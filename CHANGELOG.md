@@ -7,6 +7,47 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A payment without a request is credited only to a sender its payment
+  method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
+  asked who paid. A method whose declaration doesn't set
+  `RailDeclaration::states_payer` leaves the payer unknown: nothing is kept
+  of the proof, with no record, receipt or notice. A Kotlin, Swift or React
+  Native `PaymentMethod` can't state who paid yet, so on the bindings such a
+  proof is always kept nothing of. With a method that states who paid, the
+  proof opens its payee record only once the method confirms the payment and
+  states its sender paid it; until then it is kept, listed by
+  `Paykit::waiting_proofs`, and given up after 30 days; a proof whose sender
+  the method states didn't pay is kept nothing of at once. The same rule
+  holds for a proof the client stored, and for the credit of a record
+  already open, also one another own app opened: `confirm_payment` and
+  `verify_payment` return `None` unless this app's method states, for the
+  payment it confirms, that the record's payer paid it. `ProofWait` is now
+  `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
+  `OpeningPending`.
+- A payment without a request is never credited by hand and raises no
+  `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
+  and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
+  returns `None` while its credit can't be made with its mark, and while a
+  record of the same payer is divergent, whatever the user confirmed of it.
+  Requested payments are unchanged.
+- Removed, breaking for callers of release candidate 2: the user's pick of
+  who paid. Gone from the Rust SDK: `Paykit::pick_payer`,
+  `NoticeKind::PayerToPick` and `NoticeKind::PayerPickEnded`,
+  `SettlementSubject::PickNeeded` and `SettlementSubject::PickEnded`,
+  `ProofWait::PayerToPick` and `ProofWait::PaidByOther`, the `picked` field
+  of `ProofWait::Opens`, `Refusal::OpenedForOther` and
+  `HeldForUserReason::PayerToPick`. Gone from the bindings (Swift, Kotlin
+  and React Native): `pickPayer`, `waitingProofs`, `WaitingProof`,
+  `ProofWait`, `WalletNoticeKind.payerToPick` and `payerPickEnded`,
+  `NoticeSubject.pickNeeded` and `pickEnded`, `RefusalKind.openedForOther`
+  (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
+  `payer_to_pick`). The local state key family `wp/` is gone.
+
+## [0.2.0-rc2] - 2026-12-21
+
+Second published build of Paykit v0.2, for integration work. It is not the
+launch build.
+
 - Paykit's local state is at schema version 4. A store or backup holding
   Paykit state of another version, such as one the earlier release candidate
   wrote, is refused at every way in. `Paykit::load` and `Paykit::attach`
@@ -109,44 +150,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Allowance, it refuses with `RecoveryReason::PayerPassOwed` until the first
   reconcile after the restore, before anything is offered or kept (Paykit
   spec 8.3, Resuming on confirmation).
-- A payment without a request is credited only to a sender its payment
-  method states paid it (Paykit spec 8.4, "Who paid"). A method whose
-  declaration doesn't set `RailDeclaration::states_payer` leaves the payer
-  unknown: nothing is kept of the proof, with no record, receipt or notice,
-  and the user is never asked who paid. A Kotlin, Swift or React Native
-  `PaymentMethod` can't state who paid yet, so on the bindings such a proof
-  is always kept nothing of. With a method that states who paid, the proof
-  opens its payee record only once the method confirms the payment and
-  states its sender paid it; until then it is kept, listed by
-  `Paykit::waiting_proofs`, and given up after 30 days; a proof whose sender
-  the method states didn't pay is kept nothing of at once. The same rule
-  holds for a proof the client stored, and for the credit of a record
-  already open, also one the merchant's other wallet opened:
-  `confirm_payment` and `verify_payment` return `None` unless this wallet's
-  method states, for the payment it confirms, that the record's payer paid
-  it. New in the Rust
-  SDK: `ProofWait` (`NotConfirmed`, `MethodUnavailable`, `SenderHeld`,
-  `Opens`, `OpeningPending`), `WaitingProof`, `Rail::paid_by` and
+- A proof of a payment without a request opens its payee record only once
+  the payment method confirms the payment and who paid is settled (Paykit
+  spec 8.4). Until then it is kept and listed by `waiting_proofs`, and
+  given up after 30 days. When the method doesn't state who paid, the user
+  picks with `pick_payer`, prompted by the new `PayerToPick` notice;
+  `PayerPickEnded` tells of a pick the method overrules. New: `ProofWait`,
+  `WaitingProof`, `HeldForUserReason::PayerToPick`, `Rail::paid_by` and
   `RailDeclaration::states_payer`.
-- A payment without a request is never credited by hand and raises no
-  `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
-  and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
-  returns `None` while its credit can't be made with its mark, and while a
-  record of the same payer is divergent, whatever the user confirmed of it.
-  Requested payments are unchanged.
-- Removed before release, from development builds after `v0.2.0-rc1`: the
-  user's pick of who paid. Gone from the Rust SDK: `Paykit::pick_payer`,
-  `NoticeKind::PayerToPick` and `NoticeKind::PayerPickEnded`,
-  `SettlementSubject::PickNeeded` and `SettlementSubject::PickEnded`,
-  `ProofWait::PayerToPick` and `ProofWait::PaidByOther`, the `picked` field
-  of `ProofWait::Opens`, `Refusal::OpenedForOther` and
-  `HeldForUserReason::PayerToPick`. Gone from the bindings (Swift, Kotlin
-  and React Native): `pickPayer`, `waitingProofs`, `WaitingProof`,
-  `ProofWait`, `WalletNoticeKind.payerToPick` and `payerPickEnded`,
-  `NoticeSubject.pickNeeded` and `pickEnded`, `RefusalKind.openedForOther`
-  (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
-  `payer_to_pick`). The local state key family `wp/` is gone. State written
-  by an earlier release candidate is refused by its version.
 - A payer app records at most 128 requests not yet accepted from one sender,
   and 512 from all senders together, in 30 days (Paykit spec 8.1, "Requests
   not yet accepted"). A request past either count is not recorded, and the
