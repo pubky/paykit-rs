@@ -1505,12 +1505,16 @@ impl Paykit {
     /// (Paykit spec 8.1 step 4): the upload may hold a receipt of the same settlement, so
     /// the app can't tell it isn't credited already. Refused naming them, each shown so
     /// ([`DivergentRecord::may_hold_credit`]): a confirmation of what the refusal shows
-    /// counts for the credit, a plain one doesn't.
+    /// counts for the credit, a plain one doesn't. A payment without a request
+    /// (`unrequested`) is never credited while the view of one of them shows it divergent,
+    /// whatever the user confirmed: the credit waits with no refusal, and is made once none
+    /// does (Paykit spec 6, "Divergent records"; 8.1 step 4). Whether the credit may go on.
     pub(crate) async fn refuse_credit_while_paused(
         &mut self,
         record: &[u8; 32],
         counterparty: &[u8; 32],
-    ) -> Result<()> {
+        unrequested: bool,
+    ) -> Result<bool> {
         let mut records = vec![*record];
         for held in self
             .app
@@ -1533,8 +1537,16 @@ impl Paykit {
                 Err(error) => return Err(error),
             }
         }
+        if unrequested {
+            for record in &records {
+                if self.pause_at(record).await?.divergent {
+                    return Ok(false);
+                }
+            }
+        }
         self.refuse_where(&records, Pause::blocks_credit, true)
-            .await
+            .await?;
+        Ok(true)
     }
 
     /// The mark the client's report `event` that `record` was seen divergent sets, a duty

@@ -2046,14 +2046,10 @@ impl Paykit {
             on_heap(|| self.place_divergent_writes()).await?;
         }
         // Only then a pool of kept replies over its bounds comes back within them, so no
-        // reply that goes into its record in this receive is dropped for them; the picks
-        // and pick notices of the proofs it or the read's admission dropped end, which the
-        // pass above made only if it ran; and what was dropped is asked for in this receive
-        // (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid").
-        let trimmed = on_heap(|| self.keep_replies_in_bounds()).await?;
-        if trimmed || payer_waits {
-            on_heap(|| self.end_stale_picks()).await?;
-        }
+        // reply that goes into its record in this receive is dropped for them, and what was
+        // dropped is asked for in this receive (Paykit spec 8.1, "Replies before their
+        // record").
+        on_heap(|| self.keep_replies_in_bounds()).await?;
         let mut resend_refused = None;
         let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
         // Lists held over a `payment_lists` record that didn't read, once it reads.

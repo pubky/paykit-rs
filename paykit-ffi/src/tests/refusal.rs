@@ -511,7 +511,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         },
         RefusalKind::Label,
         RefusalKind::Rejected,
-        RefusalKind::OpenedForOther { payer: vec![9; 32] },
         RefusalKind::Cancelled,
         RefusalKind::AllowanceEnded,
         RefusalKind::AllowanceConflicted,
@@ -597,9 +596,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::AnswerOutcomeUnknown,
         },
         RefusalKind::HeldForUser {
-            reason: HeldForUserKind::PayerToPick,
-        },
-        RefusalKind::HeldForUser {
             reason: HeldForUserKind::PublicEndpointChanged,
         },
         RefusalKind::HeldForUser {
@@ -638,7 +634,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::ScopeMissing { .. }
             | K::Label
             | K::Rejected
-            | K::OpenedForOther { .. }
             | K::Cancelled
             | K::AllowanceEnded
             | K::AllowanceConflicted
@@ -1097,7 +1092,6 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::PendingProposalsFull
             | HeldForUserKind::AllowanceLedgerFull
             | HeldForUserKind::AnswerOutcomeUnknown
-            | HeldForUserKind::PayerToPick
             | HeldForUserKind::PublicEndpointChanged
             | HeldForUserKind::DestinationChanged
             | HeldForUserKind::Unknown => {}
