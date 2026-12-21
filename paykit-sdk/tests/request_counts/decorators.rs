@@ -640,6 +640,17 @@ impl Rail for RecordingRail {
         self.record("settlement_id");
         self.inner.settlement_id(endpoint_id, proof)
     }
+
+    /// Forwarded as it is, so a method's "not now" reaches the wallet as "not now"; counted
+    /// as the one lookup it is, under the same name.
+    fn settlement_answer(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &serde_json::Map<String, serde_json::Value>,
+    ) -> paykit_sdk::SettlementAnswer {
+        self.record("settlement_id");
+        self.inner.settlement_answer(endpoint_id, proof)
+    }
 }
 
 /// The host's timer, on the virtual clock: records each timer armed, and when it fires.

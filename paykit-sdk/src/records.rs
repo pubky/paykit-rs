@@ -472,6 +472,9 @@ impl Paykit {
             let mut certs = self.certificates();
             ActivityRecord::read_with(value, &own, side, &mut certs.memo).ok()?
         };
+        // The record's own proof is asked about through the call's answers, once per receive
+        // or credit, as every other reader of it ([`Paykit::settlement_answer_of`]).
+        let stored = record.proof.clone();
         bind_read(
             record,
             &own,
@@ -479,7 +482,7 @@ impl Paykit {
             label,
             &held.key,
             |t| self.app.record_key(t).ok(),
-            &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
+            &|endpoint, proof| self.settlement_id_of(stored.as_ref(), endpoint, proof),
         )
     }
 

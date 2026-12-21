@@ -195,12 +195,53 @@ pub(crate) fn check_before_effect(
     Ok(())
 }
 
+/// Whether `stored` is a proof of a payment without a request: one that names no request.
+pub(crate) fn is_unrequested_proof(stored: &StoredMessage) -> bool {
+    matches!(stored.body(), Body::PaymentProof(_)) && stored.message().refs.is_empty()
+}
+
+/// The record key a proof of a payment without a request is kept under while its payment
+/// method can't say which settlement it names: no record yet (Paykit spec 8.4, "Opened once
+/// verified"). A record key is a keyed hash of the record's collection and natural key
+/// (Dispatch spec 9.1), so no record has the all-zero key but by a hash collision; and the
+/// binding of a kept proof without a request never reads its record from the key, which is
+/// proven when the proof is placed (`state::Stored`). The key is local, and never on the
+/// wire.
+pub(crate) const NO_RECORD_YET: [u8; 32] = [0; 32];
+
+/// Whether a kept reply's `record` is [`NO_RECORD_YET`]: a proof whose settlement the method
+/// couldn't name when it was kept, filed under its record once the method names it
+/// (`Paykit::place_kept_replies`).
+pub(crate) fn no_record_yet(record: &[u8; 32]) -> bool {
+    *record == NO_RECORD_YET
+}
+
+/// What became of a proof kept with no record yet when the method was asked about it again
+/// (`Paykit::file_unnamed_proof`).
+pub(crate) enum Filed {
+    /// Filed under its record: the copy's new key and the record key.
+    Under(String, [u8; 32]),
+    /// Gone: it names no settlement, or the same message is kept under its record already.
+    Gone,
+    /// Kept as it is: the method can't say now.
+    NotNow,
+}
+
+/// Whether the payment method can't say now which settlement a proof, `proof` on its
+/// endpoint, names ([`crate::rail::SettlementAnswer::NotNow`]), by the step's one answer
+/// for it.
+pub(crate) type NotNamedNow<'a> = &'a dyn Fn(
+    &paykit_lib::PaymentEndpointIdentifier,
+    &serde_json::Map<String, serde_json::Value>,
+) -> bool;
+
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     position: pubky_dispatch_client::app::FeedPosition,
     continuity: crate::loss::Continuity,
     settlement: Settlement<'_>,
+    not_named_now: NotNamedNow<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -291,6 +332,7 @@ pub(crate) fn effect(
                 &scopes,
                 continuity.recovery_from,
                 settlement,
+                not_named_now,
             )?;
         }
         Body::PaymentRequestCancellation(_) => {
@@ -318,6 +360,7 @@ pub(crate) fn effect(
                         &scopes,
                         continuity.recovery_from,
                         settlement,
+                        not_named_now,
                     )?;
                 }
                 return Ok(());
@@ -353,6 +396,7 @@ pub(crate) fn effect(
                             &scopes,
                             continuity.recovery_from,
                             settlement,
+                            not_named_now,
                         )?;
                     }
                     return Ok(());
@@ -1844,6 +1888,7 @@ fn payer_reply(
     scopes: &[String],
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
+    not_named_now: NotNamedNow<'_>,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -1954,6 +1999,21 @@ fn payer_reply(
                 return Ok(false);
             };
             let Some(settled) = settlement(&proof.payment_endpoint_identifier, &proof.proof) else {
+                // The method can't say now which settlement it names: the proof is kept as a
+                // reply before its record all the same, under no record key yet, as new state
+                // under the spam rule and within the bounds on kept replies, and asked about
+                // again after each later receive (Paykit spec 8.4, "Opened once verified";
+                // 8.1, "Replies before their record"). Its record isn't known, so the step
+                // can't tell whether one is held: it waits, as any proof for a record the app
+                // doesn't hold, while the copy of the records may lack it.
+                if not_named_now(&proof.payment_endpoint_identifier, &proof.proof) {
+                    hold_while_unlisted(cx, RecordSide::Payee)?;
+                    if admits_new_state(cx, &sender, scopes, stored)? {
+                        keep_reply_at(cx, NO_RECORD_YET, stored, position)?;
+                        crate::publish::answers::note_proof(cx, stored, proof)?;
+                    }
+                    return Ok(true);
+                }
                 return Err(Fail::Drop(
                     "Paykit wire 1.5: the payment method names no settlement for this proof".into(),
                 ));
@@ -2028,8 +2088,19 @@ fn keep_reply(
     stored: &StoredMessage,
     position: FeedPosition,
 ) -> Result<(), Fail> {
-    let sender = stored.sender();
     let record = cx.record_key(&target.record_target())?;
+    keep_reply_at(cx, record, stored, position)
+}
+
+/// [`keep_reply`] under the record key `record`, [`NO_RECORD_YET`] for a proof whose
+/// settlement the method can't name now.
+fn keep_reply_at(
+    cx: &mut ReceiveContext<'_>,
+    record: [u8; 32],
+    stored: &StoredMessage,
+    position: FeedPosition,
+) -> Result<(), Fail> {
+    let sender = stored.sender();
     let kept = key::kept_reply(&sender, &record, &stored.message().msg_id);
     // One kept already is read bound to its key, and stays as it is.
     if state::cx_get::<KeptMessage>(cx, &kept)?.is_none() {
@@ -3255,6 +3326,8 @@ pub(crate) fn evicted_reply_writes(
     let mut writes = vec![LocalWrite::Delete {
         key: kept_key.as_bytes().to_vec(),
     }];
+    // A proof with no record yet is in no pick: a pick is of a record.
+    let pick = pick.filter(|_| !no_record_yet(&gone.record));
     if let Some(pick) = pick.filter(|pick| pick.names(gone.sender, &gone.msg_id)) {
         writes.push(LocalWrite::Delete {
             key: key::payer_pick(&gone.record).into_bytes(),
@@ -3489,6 +3562,10 @@ fn opens_record_in_step(
     record: &[u8; 32],
     reply: &StoredMessage,
 ) -> Result<bool, Fail> {
+    // A proof with no record yet opens none: no batch of it was ever built.
+    if no_record_yet(record) {
+        return Ok(false);
+    }
     let holds = holds_activity(cx.record_at(record)?.as_ref());
     opens_record_now(
         reply,
@@ -3945,6 +4022,54 @@ impl Paykit {
         Ok(())
     }
 
+    /// File `reply`, a proof kept with no record yet ([`NO_RECORD_YET`]) at `kept_key` as
+    /// `copy`, as the method now reads it (Paykit spec 8.4, "Opened once verified"). One whose
+    /// settlement it names goes under that settlement's record, `copy` unchanged, so its
+    /// acceptance time and feed position stay, in one commit that drops the copy with no
+    /// record ([`Filed::Under`]); when the same message is kept there already, that copy
+    /// stays alone ([`Filed::Gone`]). One that names no settlement goes with no notice
+    /// ([`Filed::Gone`]). One the method can't say about now stays as it is
+    /// ([`Filed::NotNow`]). A proof filed under a record is never filed back, and the count of
+    /// kept replies doesn't change: the copy filed is the one dropped.
+    pub(crate) async fn file_unnamed_proof(
+        &mut self,
+        kept_key: &str,
+        copy: &KeptMessage,
+        reply: &StoredMessage,
+    ) -> crate::error::Result<Filed> {
+        let Body::PaymentProof(proof) = reply.body() else {
+            return Err(crate::error::PaykitError::corrupt());
+        };
+        match self.settlement_answer_of(reply, &proof.payment_endpoint_identifier, &proof.proof) {
+            crate::rail::SettlementAnswer::Named(settled) => {
+                let target = ActivityTarget::payee(
+                    natural_key::payee_payment_record(&proof.payment_endpoint_identifier, &settled),
+                    None,
+                );
+                let record = self.activity_key(&target)?;
+                let kept = key::kept_reply(&reply.sender(), &record, &reply.message().msg_id);
+                let mut tx = Tx::default();
+                tx.delete(kept_key);
+                let alone = self.local_get::<KeptMessage>(&kept).await?.is_none();
+                if alone {
+                    tx.put(&kept, copy)?;
+                }
+                self.local_commit(tx).await?;
+                Ok(if alone {
+                    Filed::Under(kept, record)
+                } else {
+                    Filed::Gone
+                })
+            }
+            crate::rail::SettlementAnswer::NoSettlement => {
+                self.end_kept_copy(kept_key, reply, crate::stored::KeptEnd::Retired)
+                    .await?;
+                Ok(Filed::Gone)
+            }
+            crate::rail::SettlementAnswer::NotNow => Ok(Filed::NotNow),
+        }
+    }
+
     /// Place the messages kept before their records (Paykit spec 8.1): the payer's replies
     /// kept for requests this app held no record of, or whose record it couldn't read, and
     /// the payee's period details kept for requests whose payer record it didn't hold, each
@@ -4040,29 +4165,60 @@ impl Paykit {
                     else {
                         return Err(crate::error::PaykitError::corrupt());
                     };
-                    let target = self
-                        .rail
-                        .settlement_id(&proof.payment_endpoint_identifier, &proof.proof)
-                        .map(|settled| {
-                            ActivityTarget::payee(
-                                natural_key::payee_payment_record(
-                                    &proof.payment_endpoint_identifier,
-                                    &settled,
-                                ),
-                                None,
-                            )
-                        });
+                    // The receive's one answer for the proof: one the method can't name now
+                    // names no record. One still kept with no record yet isn't asked again:
+                    // the receive's first scan of the waiting proofs asked about it and filed
+                    // it if it could (`Paykit::waiting`).
+                    let mut not_named = no_record_yet(&record);
+                    let target = if not_named {
+                        None
+                    } else {
+                        match self.settlement_answer_of(
+                            &reply,
+                            &proof.payment_endpoint_identifier,
+                            &proof.proof,
+                        ) {
+                            crate::rail::SettlementAnswer::Named(settled) => {
+                                Some(ActivityTarget::payee(
+                                    natural_key::payee_payment_record(
+                                        &proof.payment_endpoint_identifier,
+                                        &settled,
+                                    ),
+                                    None,
+                                ))
+                            }
+                            crate::rail::SettlementAnswer::NotNow => {
+                                not_named = true;
+                                None
+                            }
+                            _ => None,
+                        }
+                    };
                     match target {
                         Some(target) if self.activity_key(&target)? == record => target,
-                        // Kept for another record than the rail's settlement names now: never
-                        // written, and given up at its 30 days.
+                        // Kept for another record than the rail's settlement names now, or
+                        // while the method can't name its settlement: never written, and
+                        // given up at its 30 days, the host told. One filed under its record
+                        // stays there whatever the method says later. One the method can't
+                        // name now, with no record yet or under a record key the app doesn't
+                        // hold, is a message whose record the app's copy may lack while the
+                        // payee's records aren't listed, so it isn't given up meanwhile, as a
+                        // kept reply whose record is absent isn't (Paykit spec 8.1, "Records
+                        // not listed yet").
                         _ => {
                             if crate::stored::later_write(
                                 crate::stored::Placed::Not,
                                 accepted_at,
                                 self.service_time(),
                             ) == crate::stored::LaterWrite::GiveUp
+                                && !(not_named
+                                    && self.side_unlisted(RecordSide::Payee).await?
+                                    && (no_record_yet(&record)
+                                        || !holds_activity(
+                                            self.app.shared_record(&record).await?.as_ref(),
+                                        )))
                             {
+                                gave_up_proof = true;
                                 self.give_up(&kept_key, &reply).await?;
                             }
                             continue;
@@ -4207,6 +4363,7 @@ impl Paykit {
             if crate::stored::later_write(placed, accepted_at, self.service_time())
                 == crate::stored::LaterWrite::GiveUp
             {
+                gave_up_proof |= unrequested;
                 self.give_up(&kept_key, &reply).await?;
             }
         }
@@ -4893,6 +5050,9 @@ impl Paykit {
         self.local_commit(tx).await?;
         // The user's block counts before receiving can recover any old replies. Only the
         // client's read runs here; the SDK's outgoing recovery follows the block below.
+        // The first read and the passes after it share one answer of the method per proof,
+        // as in a receive.
+        let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
             Some(Box::pin(self.read_before_effects(None)).await?)
         } else {
@@ -5310,6 +5470,14 @@ pub(crate) fn unrequested_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_kept_replies_no_record_yet_is_only_the_all_zero_key() {
+        assert!(no_record_yet(&NO_RECORD_YET));
+        let mut record = NO_RECORD_YET;
+        record[31] = 1;
+        assert!(!no_record_yet(&record));
+    }
 
     /// A kept reply from `sender` accepted at `at`, for `record`, an Allowance answer of a
     /// held proposal when `answers`.
