@@ -4492,6 +4492,21 @@ async fn test_publication_keeps_each_recipients_endpoints_after_reload() {
     )
     .await
     .unwrap();
+    // Each stored record kept its own set across the restart (Paykit spec 8.4).
+    for (to, own, other) in [
+        (alice, "lno1alice", "lno1carol"),
+        (carol, "lno1carol", "lno1alice"),
+    ] {
+        let at = format!("lrec/{}", pubky_dispatch_core::enc::b64(&to));
+        let stored = shop
+            .app()
+            .protocol_get("paykit", at.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = String::from_utf8(stored).unwrap();
+        assert!(stored.contains(own) && !stored.contains(other));
+    }
     let alice_key = shop.app().record_key(&target(&shop, &alice, 1)).unwrap();
     // The same sets after the restart send nothing; a request with none held is answered
     // from alice's own set (Paykit spec 8.4, "Answering a list request").

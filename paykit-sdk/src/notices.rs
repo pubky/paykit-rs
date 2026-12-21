@@ -98,7 +98,7 @@ pub enum NoticeKind {
     /// send nothing for that counterparty reports the list as
     /// [`crate::Refusal::ListDeliveryUnknown`], whose value the user confirms another
     /// version with: [`Paykit::publish_list_to`] for a chosen counterparty and
-    /// [`Paykit::withdraw_list_from`] for a withdrawn one or for an emptied list. A call
+    /// [`Paykit::withdraw_list_from`] for a withdrawn one. A call
     /// that changes what the counterparty gets, such as withdrawing a nonempty list, sends
     /// the new version instead, and the notice is removed (Paykit spec 8.4, 9).
     ListDeliveryUnknown,

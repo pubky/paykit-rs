@@ -754,9 +754,12 @@ impl Paykit {
     /// Set the Private Payment List of the counterparty the host chose to `endpoints`, and
     /// share it. The counterparty is owed the list until its conditional publication
     /// applies; no other counterparty's list, counter or answers change (Paykit spec 8.4,
-    /// 8.4.1). The same endpoints again send nothing new, so the host may call this for each
-    /// counterparty at every start and after a restore. A changed set for a counterparty
-    /// already chosen is kept even when the call is refused, and goes at a later receive.
+    /// 8.4.1). The same endpoints again send nothing new for that counterparty, so the host
+    /// may call this for each counterparty at every start and after a restore; the call still
+    /// does work already owed to it, such as delivering a queued list or answering a list
+    /// request. A changed set for a counterparty already chosen is kept even when the call
+    /// is refused, and goes at a later receive. A first share, to a counterparty not chosen,
+    /// stores nothing when it is refused: the host calls again once sharing is allowed.
     ///
     /// # Errors
     ///
@@ -768,9 +771,9 @@ impl Paykit {
     /// [`Refusal::ScopeMissing`] without `paykit_request`. [`Refusal::HeldForUser`] while the
     /// deny list holds the recipient; [`Refusal::NotNow`] while its copy isn't known, or
     /// while an earlier publication is unresolved. A store or client failure. The call makes
-    /// a restore's first read while it is pending, and lists this app's earlier publications
-    /// while a restore's search for them is owed (Paykit spec 8.4.1). Each first tells a
-    /// change of the public endpoints saved earlier and not signed: while it can't, the call
+    /// a restore's first read while it is pending, then publishes only this counterparty's
+    /// list (Paykit spec 8.4.1). That read first tells a change of the public endpoints
+    /// saved earlier and not signed: while it can't, the call
     /// ends with the store's failure, an alarm or [`Refusal::HeldForUser`] as itself, or
     /// otherwise with [`Refusal::NotNow`] ([`crate::NotNowReason::EndpointChangeUntold`])
     /// (Paykit spec 4, "Changes saved and not yet signed").
@@ -832,8 +835,8 @@ impl Paykit {
     ///
     /// [`Refusal::ListDeliveryUnknown`] when the counterparty's current list is already
     /// an empty one whose delivery the client gave up with an unknown outcome, and the
-    /// counterparty hasn't accepted it since. The counterparty is recorded as withdrawn
-    /// all the same, but nothing is sent: pass the refusal's value to
+    /// counterparty hasn't accepted it since. The counterparty stays withdrawn, and
+    /// nothing is sent: pass the refusal's value to
     /// [`Paykit::send_list_again`] only once the user confirms another withdrawal
     /// (Paykit spec 8.4, 9). [`Refusal::NotNow`] while an earlier publication is
     /// unresolved, or while a confirmed list can't be published yet. A store or client
@@ -848,18 +851,11 @@ impl Paykit {
             return Ok(());
         };
         if prior.chosen {
-            // An empty current list of unknown outcome already withdraws it: the counterparty
-            // stops being chosen under the same choice, and nothing replaces that list
-            // without the user's confirmation. Its endpoints are erased in either write.
-            let unknown = self.unknown_issue(&mut prior).await?;
-            let choice = prior.choice;
-            let mut left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
-            if let Some((_, shown)) = unknown.filter(|(_, shown)| shown.withdrawal) {
-                left.choice = choice;
-                left.withdraw = false;
-                self.local_put(&at, &left).await?;
-                return Err(Refusal::ListDeliveryUnknown(Box::new(shown)).into());
-            }
+            // The current list's delivery and acceptance settle under the choice it was sent
+            // for. A chosen counterparty's list is never empty, so the fresh withdrawal always
+            // goes, and the write erases the endpoints.
+            self.unknown_issue(&mut prior).await?;
+            let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
             return Box::pin(self.publish_recipient(left, None)).await;
         }
