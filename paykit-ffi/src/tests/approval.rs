@@ -13,8 +13,7 @@ use pubky_dispatch_client::approval::{ApprovalLink, Error, InboxHttp};
 use pubky_dispatch_core::{enc, records::AuthRequest};
 use pubky_dispatch_harness::{Backend, World};
 use reqwest::{Client, Method, RequestBuilder, Url};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -84,7 +83,7 @@ async fn sign_in(relay: &str) -> TestResult<(String, Vec<u8>)> {
 /// A relay whose connection fails after `left` more requests.
 struct Failing {
     client: Client,
-    left: AtomicUsize,
+    left: Mutex<usize>,
     error: Error,
 }
 
@@ -92,7 +91,7 @@ impl Failing {
     fn after(left: usize, error: Error) -> TestResult<Self> {
         Ok(Self {
             client: relay_client()?.https_only(false).build()?,
-            left: AtomicUsize::new(left),
+            left: Mutex::new(left),
             error,
         })
     }
@@ -100,11 +99,8 @@ impl Failing {
 
 impl InboxHttp for Failing {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, Error> {
-        self.left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .map_err(|_| self.error.clone())?;
+        let mut left = self.left.lock().unwrap();
+        *left = left.checked_sub(1).ok_or_else(|| self.error.clone())?;
         Ok(self.client.request(method, url))
     }
 }
