@@ -9208,7 +9208,9 @@ impl Paykit {
             // withheld and nothing is written: the first handoff may have paid, so the
             // attempt stays open and "may be paid", never `failed`, until the method's
             // history or a receipt tells (Paykit spec 7.2, 8.1).
-            if self.repeat_withheld(&entry).await? {
+            if self.earlier_attempts_withhold(&entry, &claim).await?
+                || self.repeat_withheld(&entry).await?
+            {
                 return Ok(Some(PayOutcome::Uncertain { attempt_id }));
             }
             let doc = match self.repeat_held(&mut entry, &claim).await? {
@@ -9249,6 +9251,71 @@ impl Paykit {
             .loss_doubt(&entry.obligation, Some(&stored), None, Initiator::Automatic)
             .await?
             .is_doubtful())
+    }
+
+    /// Whether a repeat of `entry`'s handoff is withheld by what the payment method says of
+    /// the obligation's earlier attempts, asked before the repeat, since a payment one of them
+    /// made may have come since the attempt was opened (Paykit spec 7.1, No new attempt once
+    /// paid; 7.2, No second execution): the attempts `claim` shows `failed` or `unknown`, as
+    /// the check before a new attempt asks them ([`Paykit::pending_at_method`]), and this app's
+    /// own finished attempts of the obligation the claim no longer lists that still ask the
+    /// method. A `Paid` answer withholds it, kept so the earlier attempt is reported paid and
+    /// its proof sent ([`Paykit::keep_paid_answer`]); so does a lookup that fails, for this
+    /// resume. A doubt withholds only a repeat of an attempt the user did not start.
+    async fn earlier_attempts_withhold(
+        &mut self,
+        entry: &JournalEntry,
+        claim: &ClaimView,
+    ) -> Result<bool> {
+        // The claim's `failed` and `unknown` attempts, as a new attempt's check asks them: a
+        // `Paid` answer is kept, so the earlier attempt is reported paid and its proof sent.
+        let doubtful = match self.pending_at_method(&entry.obligation, Some(claim)).await {
+            Ok((pending, other_apps)) => !pending.is_empty() || !other_apps.is_empty(),
+            Err(PaykitError::Refused(Refusal::AlreadyPaid)) => return Ok(true),
+            Err(error) => {
+                unless_stop(error)?;
+                return Ok(true);
+            }
+        };
+        // This app's own finished attempts of the obligation that still ask the method and
+        // that the claim no longer lists, such as once it holds only stubs of them.
+        let attempt = entry.attempt()?;
+        for earlier in self.journal_for_obligation(&entry.obligation).await? {
+            let id = earlier.attempt()?;
+            if id == attempt
+                || earlier.stage != Stage::Finished
+                || !(earlier.ask_method || earlier.failed_by_method)
+                || claim.attempt(&id.to_bytes()).is_some()
+            {
+                continue;
+            }
+            let verdict = match self
+                .verdict_once(
+                    id,
+                    self.app_id(),
+                    &entry.obligation,
+                    earlier.restored_for_history(),
+                    earlier.handoff_journaled_at(),
+                )
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    unless_stop(error)?;
+                    return Ok(true);
+                }
+            };
+            if let Verdict::Paid(paid) = verdict {
+                let deadline = claim.deadline;
+                self.keep_paid_answer(&entry.obligation, id, Some(earlier), paid, deadline, false)
+                    .await?;
+                return Ok(true);
+            }
+        }
+        // A doubt the user paid over when the attempt was made doesn't stop its repeat, which
+        // finishes that same payment; an automatic payment is never made over one (Paykit spec
+        // 7.1, No automatic payment of doubtful claims).
+        Ok(doubtful && !entry.user_started)
     }
 
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer

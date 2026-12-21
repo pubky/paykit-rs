@@ -1013,3 +1013,100 @@ async fn test_paid_after_failure_named_paid_refused_before_a_divergent_request_w
     );
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
+
+/// The user pays the request of `wallet` again over the doubt of its first attempt, still
+/// pending at the method, and that second call gets no answer. Returns the request, the
+/// first attempt and the second.
+async fn paid_over_the_doubt(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId, AttemptId) {
+    let (request, first) = handed_off(w, wallet).await;
+    user_resolved_failed(wallet, first).await;
+    let shown = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = shown.refusal()
+    else {
+        panic!("{shown:?}");
+    };
+    assert_eq!(doubt.pending_at_method, vec![first]);
+    let confirmed = PayOptions::default().with_may_be_paid_confirmed((**doubt).clone());
+    w.rail.next(Behaviour::Hang);
+    let second = wallet
+        .pay_request(&request, confirmed)
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(second, PayOutcome::Pending { .. }), "{second:?}");
+    (request, first, second.attempt_id())
+}
+
+/// The method keeps no history from now on and is idempotent: a resume may repeat a call
+/// it gave no word about.
+fn without_history(w: &World) {
+    w.rail.set_declaration(
+        RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_idempotent(true),
+    );
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_repeat_asks_about_the_earlier_attempt_first() {
+    // The first attempt's payment completes while the second waits for its repeat. The
+    // repeat asks the method about the first attempt before it pays: the method answers
+    // paid, so the second is not paid again; it stays "may be paid", and the first is
+    // reported paid with its proof (Paykit spec 7.1, No new attempt once paid; 7.2, No
+    // second execution).
+    use paykit_sdk::Rail;
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (request, first, second) = paid_over_the_doubt(&w, &mut wallet).await;
+    w.rail.settle(&first, true);
+    let paid = w.rail.payment(first).await.unwrap().unwrap();
+    w.rail.keep_handoff_answer(&first, paid);
+    without_history(&w);
+    let mut resumed = wallet.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&second), 1, "{resumed:?}");
+    assert!(
+        resumed.iter().any(
+            |o| matches!(o, PayOutcome::Uncertain { attempt_id, .. } if *attempt_id == second)
+        ),
+        "{resumed:?}"
+    );
+    resumed.extend(wallet.resume_payments().await.unwrap());
+    assert!(
+        resumed.iter().any(|o| matches!(
+            o,
+            PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. } if *attempt_id == first
+        )),
+        "{resumed:?}"
+    );
+    assert!(wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(w.rail.pay_calls(&second), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_repeat_over_the_doubt_the_user_confirmed_goes_once() {
+    // The first attempt is still in doubt at the method when the second waits for its
+    // repeat. The user paid over that doubt: the repeat finishes that same payment, under
+    // the same key, and goes once (Paykit spec 7.1, 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (_, first, second) = paid_over_the_doubt(&w, &mut wallet).await;
+    w.rail
+        .keep_handoff_answer(&first, paykit_sdk::rail::RailOutcome::Pending);
+    without_history(&w);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&second), 2, "{resumed:?}");
+    assert_eq!(w.rail.executions(&second), 1);
+}
