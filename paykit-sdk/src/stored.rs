@@ -3039,8 +3039,8 @@ pub(crate) mod tests {
     /// A stored entry's proof of a payment without a request is placed by who paid, as one
     /// read in the receive step: where the method doesn't declare that it states who paid,
     /// or states that the sender didn't pay, nothing is kept of it at once, no record opened
-    /// and no notice raised, and a method that doesn't declare it isn't asked who paid
-    /// (Paykit spec 8.4, "Who paid").
+    /// and no notice raised, and a method that doesn't declare it is asked nothing (Paykit
+    /// spec 8.4, "Who paid").
     #[tokio::test]
     async fn test_stored_unrequested_proof_of_an_unstated_payer_keeps_nothing() {
         for answer in ["not declared", "did not"] {
@@ -3059,6 +3059,7 @@ pub(crate) mod tests {
             assert!(wallet.notices().await.unwrap().is_empty(), "{answer}");
             if answer == "not declared" {
                 assert_eq!(rail.paid_by_asked(&attempt), 0);
+                assert!(rail.proof_checks().is_empty());
             }
         }
     }
