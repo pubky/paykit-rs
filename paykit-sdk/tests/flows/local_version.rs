@@ -9,6 +9,7 @@
 //! The earlier build's state is this build's state with its version rewritten: the refusal
 //! is by the version alone, whatever the record.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_lib::PaymentEndpointPayload;
@@ -18,8 +19,10 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use serde_json::Value;
 
 use crate::common::{draft, endpoint, request_from, store, World};
@@ -304,6 +307,83 @@ async fn test_local_version_restore_refuses_an_earlier_backup_into_an_empty_stor
     assert!(snapshot(&target, app_id).is_empty());
 }
 
+/// A transport that counts the requests sent through it.
+struct Counting {
+    inner: Arc<dyn Transport>,
+    sent: AtomicUsize,
+}
+
+impl Counting {
+    fn sent(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for Counting {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.inner.send_before(request, first)
+    }
+}
+
+/// `backup` without its signed naming part, so that a restore into an empty store asks the
+/// Dispatch for the key bundle (Dispatch spec 12.4).
+fn without_naming_part(backup: &PaykitBackup) -> PaykitBackup {
+    let mut json: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    assert!(
+        !json["naming_part"].is_null(),
+        "the backup carries its naming part"
+    );
+    json["naming_part"] = Value::Null;
+    PaykitBackup::from_bytes(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_local_version_restore_refuses_an_earlier_backup_without_a_naming_part_sending_nothing(
+) {
+    let w = World::new();
+    let (backup, app_id) = wallet_with_a_request(&w, store()).await;
+    let restore_counted = |backup: PaykitBackup| {
+        let w = &w;
+        async move {
+            let counting = Arc::new(Counting {
+                inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+                sent: AtomicUsize::new(0),
+            });
+            let target = store();
+            let mut env = w.env(&w.alice, Arc::clone(&target));
+            env.transport = Arc::clone(&counting) as Arc<dyn Transport>;
+            let restored = Paykit::restore(
+                env,
+                PaykitConfig::default(),
+                &backup,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            )
+            .await;
+            (restored, counting.sent(), target)
+        }
+    };
+    // This version's backup without the part asks the Dispatch for the key bundle.
+    let (_, sent, _) = restore_counted(without_naming_part(&backup)).await;
+    assert!(sent > 0, "a restore without the naming part fetches it");
+    // An earlier backup without it is refused before the client's restore: nothing is sent.
+    let earlier = without_naming_part(&rewrite_backup(&backup, EARLIER));
+    let (restored, sent, target) = restore_counted(earlier).await;
+    assert!(refused_for_version(&restored), "{:?}", restored.err());
+    assert_eq!(sent, 0);
+    assert!(snapshot(&target, app_id).is_empty());
+}
+
 #[tokio::test]
 async fn test_local_version_restore_in_place_refuses_an_earlier_backup_writing_nothing() {
     let w = World::new();
@@ -360,15 +440,20 @@ async fn test_local_version_restore_in_place_refuses_an_earlier_backup_before_it
 
 #[tokio::test]
 async fn test_local_version_restore_answers_a_store_failure_as_the_stores() {
-    // The installation's first read, the whole of Paykit's state, and a later one, its
-    // journal: a store failure in either answers as the store's, writing nothing.
-    for prefix in [b"p/paykit/".as_slice(), b"p/paykit/j/"] {
+    // The installation's first read, the whole of Paykit's state, a later one, its journal,
+    // and its held shared records, read through the client's record iterator: a store
+    // failure in any answers as the store's, writing nothing.
+    // `None` fails one row of the held records, as the iterator pages them.
+    for prefix in [Some(b"p/paykit/".as_slice()), Some(b"p/paykit/j/"), None] {
         let w = World::new();
         let failing = Arc::new(crate::common::FailingRecordReads::default());
         let storage: Arc<dyn StateStore> = Arc::clone(&failing) as Arc<dyn StateStore>;
         let (backup, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
         let before = snapshot(&storage, app_id);
-        failing.fail_next_scan(prefix);
+        match prefix {
+            Some(prefix) => failing.fail_next_scan(prefix),
+            None => failing.fail_next_record_row(),
+        }
         let restored = restore(&w, Arc::clone(&storage), &backup).await;
         assert!(
             matches!(
