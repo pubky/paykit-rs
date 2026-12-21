@@ -1132,6 +1132,80 @@ async fn test_allowance_complete_history_listing_an_attempt_stops_its_repeat() {
 }
 
 #[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_running_payment_counted() {
+    use paykit_sdk::Resolution;
+    const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+
+    // The payer's complete history lists an Allowance payment running. The user later marks
+    // it failed, its lookup's history window passes and the method's own answer says failed:
+    // the payment was shown running, so that failure releases nothing and the attempt stays
+    // counted (Paykit spec 7.2; 8.3, Pending holds a failure).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        crate::common::store(),
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default().with_orphan_after_s(10 * DAY_MS / 1000),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    world.rail.keep_complete_history_beside_retention();
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true)
+        .with_history_retention_ms(RETENTION_MS),
+    );
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    let facts =
+        crate::local_state::held_json(&payer, &format!("jf/{}", attempt_id.to_text())).await;
+    assert_eq!(
+        facts["d"]["history_listed"],
+        serde_json::json!(true),
+        "{facts}"
+    );
+    assert!(facts["d"]["running_seen"].is_object(), "{facts}");
+
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap()
+        .obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        pubky_dispatch_client::app::UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    world.clock.advance_ms(RETENTION_MS + 1);
+    world
+        .rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let _ = Box::pin(payer.resume_payments()).await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+#[tokio::test]
 async fn test_allowance_complete_history_listing_keeps_nothing_for_an_entry_on_another_claim() {
     // The complete history lists an Allowance payment whose attempt ID the journal holds on
     // another claim: that listing is no word of the entry's handoff, and nothing is kept

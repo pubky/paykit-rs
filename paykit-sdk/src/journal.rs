@@ -1736,6 +1736,22 @@ impl JournalEntry {
         handed_off(self.stage, self.restored)
     }
 
+    /// Whether this entry's attempt is past its wait before the handoff, so a payment the
+    /// method shows running for it may be its handoff: not waiting (`commit_pending`), not
+    /// ended unfunded, refused before the call or never dispatched, and handed off or ended
+    /// after a stage that may have handed it off. A staged attempt a host's funding record
+    /// lists is none of them (Paykit spec 7.2 step 1, "Waiting before the handoff").
+    pub(crate) fn past_staging(&self) -> bool {
+        let before_handoff =
+            matches!(self.stage, Stage::Recorded | Stage::Attempted) && !self.restored;
+        !(self.commit_pending
+            || self.ended_unfunded
+            || self.failed_before_call
+            || self.never_dispatched
+            || before_handoff
+            || self.stage == Stage::Abandoned)
+    }
+
     /// The request's acceptance is this entry's to send and place: owed, queued or not yet
     /// (Paykit spec 7.2 step 2). Placing a released one again is a no-op.
     pub(crate) fn may_place_acceptance(&self) -> Result<bool> {

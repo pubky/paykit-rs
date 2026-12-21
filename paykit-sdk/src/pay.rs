@@ -3867,7 +3867,7 @@ impl Paykit {
         &self,
         tx: &mut state::Tx,
         sightings: &[KeptSighting],
-        listed: &[(AttemptId, [u8; 32])],
+        listed: &[(AttemptId, [u8; 32], bool)],
     ) -> Result<bool> {
         let mut facts: std::collections::BTreeMap<AttemptId, (AttemptFacts, AttemptFacts)> =
             std::collections::BTreeMap::new();
@@ -3917,7 +3917,7 @@ impl Paykit {
                 sighting.deadline,
             ));
         }
-        for (attempt, obligation) in listed {
+        for (attempt, obligation, pending) in listed {
             // Kept only for an entry on this claim, as [`Paykit::keep_history_listed`] keeps it.
             if !self
                 .local_get::<state::StoredEntry>(&key::journal(attempt))
@@ -3926,6 +3926,7 @@ impl Paykit {
             {
                 continue;
             }
+            let running = *pending && self.shown_running(attempt, obligation).await?;
             if let std::collections::btree_map::Entry::Vacant(slot) = facts.entry(*attempt) {
                 let held = self
                     .attempt_facts(attempt)
@@ -3935,6 +3936,12 @@ impl Paykit {
             }
             let (_, next) = facts.get_mut(attempt).ok_or_else(PaykitError::corrupt)?;
             next.history_listed = true;
+            // The doubt a running payment leaves, as [`Paykit::keep_history_listed`] keeps it.
+            if running && next.proof.is_none() && next.running_seen.is_none() {
+                next.running_seen = Some(crate::journal::RunningSeen {
+                    obligation: *obligation,
+                });
+            }
         }
         let mut changed = false;
         for (attempt, (held, next)) in facts {
@@ -4085,7 +4092,9 @@ impl Paykit {
     /// Add to `tx` what changes of `attempt`'s facts once an Allowance ledger read this
     /// installation accepts no longer lists the attempt: deleted where no journal entry is
     /// left beside them, and marked dropped where one is, so the journal's pruning deletes
-    /// them with the entry ([`AttemptFacts::ledger_dropped`]). Nothing where none are kept.
+    /// them with the entry ([`AttemptFacts::ledger_dropped`]); marked too, with no entry,
+    /// where they keep the doubt a running payment left ([`AttemptFacts::running_seen`]),
+    /// which goes only by its own ends. Nothing where none are kept.
     /// The facts are read now and only grow ([`AttemptFacts::grows_to`]); `tx` goes in a
     /// local commit, never in a batch, whose kept copy could put an older snapshot back.
     /// Corrupt facts, an entry they don't bind to or a change that doesn't grow them, fail
@@ -4112,7 +4121,11 @@ impl Paykit {
             .map(|entry| entry.with_facts(Some(&stored)))
             .transpose()?
             .is_some();
-        if !journaled && !named {
+        // The doubt a running payment left stays too, marked, until its own ends retire it
+        // (`Paykit::retire_doubts`): the ledger's drop says nothing of whether the money
+        // moved (Paykit spec 7.2; 8.3, Pending holds a failure).
+        let running = stored.facts().running_seen.is_some();
+        if !journaled && !named && !running {
             tx.delete(&key);
             return Ok(());
         }
@@ -8767,7 +8780,12 @@ impl Paykit {
     /// Keep that the method's history listed `attempt`, this app's attempt on the claim
     /// `obligation`, for an attempt the journal holds on that claim
     /// ([`AttemptFacts::history_listed`]): read
-    /// from a complete history rather than a verdict ([`Paykit::keep_attempt_seen`]).
+    /// from a complete history rather than a verdict ([`Paykit::keep_attempt_seen`]). A
+    /// listing that shows the payment running (`pending`) also keeps the doubt it leaves
+    /// ([`AttemptFacts::running_seen`]), as the verdict on the same answer would, for an
+    /// entry on that claim past its wait before the handoff ([`Paykit::shown_running`]):
+    /// a `failed` it gets later releases nothing while the money may still move (Paykit spec
+    /// 7.2; 8.3, Pending holds a failure).
     ///
     /// # Errors
     ///
@@ -8776,10 +8794,31 @@ impl Paykit {
         &mut self,
         attempt: &AttemptId,
         obligation: &[u8; 32],
+        pending: bool,
     ) -> Result<()> {
         let held = self.attempt_facts(attempt).await?;
-        self.keep_attempt_seen(attempt, obligation, held, false, true)
+        let running = pending && self.shown_running(attempt, obligation).await?;
+        self.keep_attempt_seen(attempt, obligation, held, running, true)
             .await
+    }
+
+    /// Whether a payment the method's complete history lists as running for `attempt` keeps
+    /// the doubt it leaves: the journal holds the attempt on the claim `obligation`, past its
+    /// wait before the handoff ([`JournalEntry::past_staging`]), so a host's funding record
+    /// of an attempt it never handed off pins nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn shown_running(
+        &self,
+        attempt: &AttemptId,
+        obligation: &[u8; 32],
+    ) -> Result<bool> {
+        Ok(self
+            .local_get::<state::StoredEntry>(&key::journal(attempt))
+            .await?
+            .is_some_and(|entry| entry.obligation() == *obligation && entry.past_staging()))
     }
 
     /// Keep beside this app's attempt what the method's answer showed of it: the doubt a
