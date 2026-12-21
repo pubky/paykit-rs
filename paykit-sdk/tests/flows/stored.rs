@@ -1889,7 +1889,7 @@ async fn test_stored_note_past_its_window_kept_when_its_write_errs() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: format!("j/{}", attempt_id.to_text()).into_bytes(),
-                value: br#"{"v":4,"d":{}}"#.to_vec(),
+                value: br#"{"v":5,"d":{}}"#.to_vec(),
             }],
         )
         .await
@@ -3462,7 +3462,7 @@ async fn test_stored_receipt_dropped_payee_blocked_asked_only_once_unblocked() {
 async fn seed_reply_mark(w: &World, app: &mut Paykit, sender: &[u8; 32]) -> u64 {
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 4,
+        "v": 5,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "earliest_ms": at,

@@ -3854,7 +3854,7 @@ async fn resolved_then_stopped(
         attempt_id
     };
     let facts = serde_json::json!({
-        "v": 4,
+        "v": 5,
         "d": {
             "attempt_id": attempt_id.to_text(),
             "proof": null,

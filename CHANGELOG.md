@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Paykit's local state is at schema version 5. A store or backup holding
+  Paykit state of another version, such as one release candidate 2 wrote, is
+  refused at every way in, as before. Discard such a store and start from an
+  empty one, or restore a backup this version made into an empty store; the
+  host guide's section on stores and backups of another version has the
+  details.
 - Wallet bindings, breaking for Swift, Kotlin and React Native callers: `WalletHost::restore`
   no longer takes a `source_device` argument, so it is `restore(app_id, bytes)`.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
