@@ -27,6 +27,9 @@ pub(crate) struct SettlementWrite {
     target: RecordTarget,
     conditions: Vec<Condition>,
     bucket: Option<SettlementBucket>,
+    /// The occurrence credited, which decides whether a full bucket is told
+    /// ([`Paykit::bucket_full_notice`]).
+    kind: OccurrenceKind,
 }
 
 pub(crate) struct CreditConsent {
@@ -51,6 +54,9 @@ pub(crate) enum SettlementCredit {
     SameOccurrence,
     AlreadyCredited,
     Write(Box<SettlementWrite>),
+    /// A payment without a request whose credit can't be made with its mark now: nothing is
+    /// credited and nothing raised, as it is never credited by hand (Paykit spec 8.1 step 4).
+    Uncredited,
 }
 
 /// A record accepted as the current value of a settlement bucket.
@@ -182,9 +188,16 @@ impl Paykit {
             }
             CreditDecision::Marked(_) => return Ok(SettlementCredit::AlreadyCredited),
             CreditDecision::Credit { bucket, .. } => Some(bucket),
+            CreditDecision::Full if kind == OccurrenceKind::PaymentWithoutRequest => {
+                return Ok(SettlementCredit::Uncredited)
+            }
+            CreditDecision::NeedsUser | CreditDecision::Lost
+                if kind == OccurrenceKind::PaymentWithoutRequest =>
+            {
+                return Ok(SettlementCredit::Uncredited)
+            }
             CreditDecision::Full => {
-                self.raise_settlement_notice(SettlementSubject::Bucket(number), payer)
-                    .await?;
+                self.bucket_full_notice(number, payer, kind).await?;
                 if !consent.unmarked {
                     return Err(Refusal::SettlementBucketFull { bucket: number }.into());
                 }
@@ -207,11 +220,24 @@ impl Paykit {
                 key,
                 version: RecordVersion::NONE,
             }],
-            _ => bucket_conditions(
-                key,
-                version.ok_or(Refusal::MaybeCredited)?,
-                self.app.record_condition(&key).await?,
-            )?,
+            _ => {
+                let conditions = match version {
+                    Some(version) => {
+                        bucket_conditions(key, version, self.app.record_condition(&key).await?)
+                    }
+                    None => Err(Refusal::MaybeCredited.into()),
+                };
+                match conditions {
+                    Ok(conditions) => conditions,
+                    // A mark that can't be written on what was read: a payment without a
+                    // request, never credited by hand, credits nothing now and is credited
+                    // once the bucket reads again (Paykit spec 8.1 step 4).
+                    Err(_) if kind == OccurrenceKind::PaymentWithoutRequest => {
+                        return Ok(SettlementCredit::Uncredited)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         };
         Ok(SettlementCredit::Write(Box::new(SettlementWrite {
             number,
@@ -219,7 +245,27 @@ impl Paykit {
             conditions,
             target,
             bucket,
+            kind,
         })))
+    }
+
+    /// Tell the user that bucket `number` is full, once per bucket
+    /// ([`crate::NoticeKind::SettlementBucketFull`]; Paykit wire 5.7), whichever barrier
+    /// found it so: its marks, or the service refusing its write for the value limit. Never
+    /// for a payment without a request: its credit is never made by hand, so there is
+    /// nothing for its user to do (Paykit spec 8.1 step 4). A bucket the quota refuses is
+    /// told for every occurrence, as that credit waits for room its user can free.
+    async fn bucket_full_notice(
+        &mut self,
+        number: u16,
+        payer: [u8; 32],
+        kind: OccurrenceKind,
+    ) -> Result<()> {
+        if kind == OccurrenceKind::PaymentWithoutRequest {
+            return Ok(());
+        }
+        self.raise_settlement_notice(SettlementSubject::Bucket(number), payer)
+            .await
     }
 
     /// Apply the receipt and the requested delivery in one batch. After a definite
@@ -291,7 +337,7 @@ impl Paykit {
         {
             // Only a size refusal is dropped by the client and arrives bare, and only
             // it opens the receipt-only path (Paykit wire 5.7).
-            self.raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
+            self.bucket_full_notice(write.number, write.payer, write.kind)
                 .await?;
             if unmarked_confirmed {
                 // The refused batch's ID goes from where it was kept, so the receipt-only

@@ -220,12 +220,6 @@ pub enum HeldForUserReason {
     /// 8.3).
     #[error("the original Allowance answer has no verified outcome")]
     AnswerOutcomeUnknown,
-    /// The payment method confirms a payment without a request but doesn't state who paid
-    /// it: its record opens only for the sender the user picks among those whose kept proofs
-    /// claim it ([`crate::Paykit::waiting_proofs`], [`crate::Paykit::pick_payer`]), so it is
-    /// shown (Paykit spec 8.4, "Who paid").
-    #[error("Paykit spec 8.4: the user picks who paid this payment")]
-    PayerToPick,
     /// A public payment named the payload the user reviewed
     /// ([`crate::PayOptions::expected_payload_hash`]), and the record read at payment time
     /// offers another one under that app and identifier: the payee replaced it since. A

@@ -112,8 +112,8 @@ pub struct RailDeclaration {
     pub payment_time_tolerance_ms: u64,
     /// The method can state, for a payment it confirms, that the identity that sent a proof
     /// is the one that paid ([`Rail::paid_by`]). One that doesn't declare it never states it,
-    /// and a payment without a request it confirms waits for its user to pick who paid
-    /// (Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
+    /// and the app keeps nothing of a proof of a payment without a request: its payer is
+    /// unknown (Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
     pub states_payer: bool,
 }
 
@@ -745,8 +745,8 @@ pub trait Rail: Send + Sync {
     /// Whether the method states, for the payment `check` names, which it confirms, that
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
     /// "What a payment method declares"; 8.4, "Who paid"). Asked only of a method that
-    /// declares [`RailDeclaration::states_payer`]. `false` says only that it doesn't state
-    /// it: the payment then waits for its user to pick who paid. The default states nothing.
+    /// declares [`RailDeclaration::states_payer`]. `false` states that `sender` didn't pay
+    /// it: the app keeps nothing of the proof. The default states nothing.
     ///
     /// # Errors
     ///

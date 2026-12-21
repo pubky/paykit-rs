@@ -4344,3 +4344,56 @@ async fn test_divergent_request_to_an_app_whose_list_certificate_no_longer_count
         serde_json::to_value(list_version(1, 1)).unwrap()
     );
 }
+
+#[tokio::test]
+async fn test_divergent_unrequested_credit_waits_for_the_view_whatever_the_user_confirms() {
+    // Alice paid bob's request, and paid bob without a request. Her request's record is
+    // divergent: the user confirms it, shown that it may hold a credit, which a credit of
+    // the request may then take. The payment without a request is never credited by hand: while that
+    // record's view shows it divergent it credits nothing, whatever the user confirmed, and
+    // it is credited once the view no longer does (Paykit spec 6, "Divergent records"; 8.1
+    // step 4).
+    let w = World::new();
+    let base = store();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let payment = UnrequestedPayment::new(w.bob_id(), btc("0.0015"))
+        .with_options(PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12")));
+    let outcome = wallet.pay_without_request(payment).await.outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    shop.receive(None).await.unwrap();
+    let requested = sale(&shop, &request).await.record;
+    let unrequested = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.request_hash.is_none())
+        .unwrap()
+        .record;
+
+    set_divergent(&base, &shop, &requested, true);
+    let refused = shop.confirm_payment(&requested).await.unwrap_err();
+    assert!(shown_for_a_credit(&refused));
+    confirm_refused(&mut shop, &refused).await;
+    assert_eq!(shop.confirm_payment(&unrequested).await.unwrap(), None);
+    assert!(shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .iter()
+        .all(|a| a.record != unrequested || a.status != PayeeStatus::Receipted));
+
+    set_divergent(&base, &shop, &requested, false);
+    assert!(shop.confirm_payment(&unrequested).await.unwrap().is_some());
+    assert!(shop.confirm_payment(&requested).await.unwrap().is_some());
+}

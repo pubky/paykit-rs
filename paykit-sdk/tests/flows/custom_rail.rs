@@ -486,10 +486,10 @@ fn dropped_unnamed(events: &[pubky_dispatch_client::app::AppEvent]) -> bool {
 }
 
 #[tokio::test]
-async fn test_custom_rail_unrequested_proof_without_a_rail_is_dropped_with_its_reason() {
+async fn test_custom_rail_unrequested_proof_without_a_rail_keeps_nothing() {
     use pubky_dispatch_client::app::{App, ProtocolSet};
-    // A protocol with no rail names no settlement: an unrequested proof is dropped with
-    // that reason, never applied, and no record is written (Paykit wire 1.5).
+    // A protocol with no rail has no method to state who paid: nothing is kept of an
+    // unrequested proof, and no record is written (Paykit spec 8.4, "Who paid").
     let w = World::new();
     let rail = Arc::new(LedgerRail {
         fake: Arc::clone(&w.rail),
@@ -534,8 +534,7 @@ async fn test_custom_rail_unrequested_proof_without_a_rail_is_dropped_with_its_r
                 .unwrap(),
         ),
     );
-    let read = shop.receive(None).await.unwrap();
-    assert!(dropped_unnamed(&read.events), "{read:?}");
+    shop.receive(None).await.unwrap();
     assert!(shop
         .records_of(paykit_lib::collections::Collection::PayeeActivity.name())
         .await
