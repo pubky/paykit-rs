@@ -159,6 +159,10 @@ pub struct PaykitProtocol {
     pub(crate) held_inventory: crate::restore_held::HeldInventory,
     /// The service time the current Paykit delivery operation observed (Paykit spec 8.1).
     pub(crate) delivery: crate::send_holds::DeliveryClock,
+    /// The method's answers kept for the receive under way, shared with [`crate::Paykit`]:
+    /// a receive step's answer about its proof is the one every later pass of the receive
+    /// acts on (Paykit spec 8.4, "Opened once verified").
+    pub(crate) answers: crate::waiting::AnswersCell,
 }
 
 /// [`PaykitProtocol`]'s publishing setting: not told yet.
@@ -192,6 +196,7 @@ impl PaykitProtocol {
             extensions: Vec::new(),
             held_inventory: Default::default(),
             delivery: crate::send_holds::DeliveryClock::default(),
+            answers: crate::waiting::AnswersCell::default(),
         }
     }
 
@@ -2564,11 +2569,15 @@ fn keep_installation_stops(
 
 /// The payment method's answers about the settlements proofs name, in one receive step:
 /// each proof is asked about once, and every later question about it in the step gets that
-/// answer (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A protocol without a
-/// rail names no settlement for any proof.
+/// answer (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). The answer about the
+/// step's own message is also the receive's ([`crate::waiting::AnswersCell`]): one asked
+/// earlier in the receive is taken, and one asked here is kept for the passes after the
+/// read. A protocol without a rail names no settlement for any proof.
 struct StepSettlements<'a> {
     rail: Option<&'a dyn Rail>,
     answers: std::cell::RefCell<Vec<StepAnswer>>,
+    /// The receive's answers, and the hash of the step's message they are kept under.
+    receive: (&'a crate::waiting::AnswersCell, [u8; 32]),
 }
 
 /// One answer of [`StepSettlements`]: the Payment Endpoint Identifier and `proof` object
@@ -2580,10 +2589,15 @@ type StepAnswer = (
 );
 
 impl<'a> StepSettlements<'a> {
-    fn new(rail: Option<&'a dyn Rail>) -> Self {
+    fn new(
+        rail: Option<&'a dyn Rail>,
+        receive: &'a crate::waiting::AnswersCell,
+        message: [u8; 32],
+    ) -> Self {
         Self {
             rail,
             answers: std::cell::RefCell::new(Vec::new()),
+            receive: (receive, message),
         }
     }
 
@@ -2604,7 +2618,15 @@ impl<'a> StepSettlements<'a> {
         {
             return known.clone();
         }
-        let answer = rail.settlement_answer(endpoint, proof);
+        let (receive, message) = self.receive;
+        let answer = match receive.settlement(&message) {
+            Some(known) => known,
+            None => {
+                let answer = rail.settlement_answer(endpoint, proof);
+                receive.keep_settlement(message, &answer);
+                answer
+            }
+        };
         self.answers
             .borrow_mut()
             .push((endpoint.clone(), proof.clone(), answer.clone()));
@@ -2957,7 +2979,8 @@ impl Protocol for PaykitProtocol {
                 // One answer of the method per proof in this step: a second question about
                 // the same proof gets the first answer, so a lookup that fails after one
                 // that named its settlement never reads as "names none" (Paykit wire 1.5).
-                let answers = StepSettlements::new(self.rail.as_deref());
+                let answers =
+                    StepSettlements::new(self.rail.as_deref(), &self.answers, stored.hash());
                 receive::effect(
                     cx,
                     &stored,

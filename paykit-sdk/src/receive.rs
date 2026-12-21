@@ -4169,7 +4169,8 @@ impl Paykit {
                     // names no record. One still kept with no record yet isn't asked again:
                     // the receive's first scan of the waiting proofs asked about it and filed
                     // it if it could (`Paykit::waiting`).
-                    let target = if no_record_yet(&record) {
+                    let mut not_named = no_record_yet(&record);
+                    let target = if not_named {
                         None
                     } else {
                         match self.settlement_answer_of(
@@ -4186,28 +4187,38 @@ impl Paykit {
                                     None,
                                 ))
                             }
+                            crate::rail::SettlementAnswer::NotNow => {
+                                not_named = true;
+                                None
+                            }
                             _ => None,
                         }
                     };
                     match target {
                         Some(target) if self.activity_key(&target)? == record => target,
                         // Kept for another record than the rail's settlement names now, or
-                        // with no record yet while the method can't name its settlement:
-                        // never written, and given up at its 30 days, the host told. One
-                        // filed under its record stays there whatever the method says later.
-                        // One with no record yet is a message whose record the app's copy
-                        // may lack while the payee's records aren't listed, so it isn't
-                        // given up meanwhile, as a kept reply whose record is absent isn't
-                        // (Paykit spec 8.1, "Records not listed yet").
+                        // while the method can't name its settlement: never written, and
+                        // given up at its 30 days, the host told. One filed under its record
+                        // stays there whatever the method says later. One the method can't
+                        // name now, with no record yet or under a record key the app doesn't
+                        // hold, is a message whose record the app's copy may lack while the
+                        // payee's records aren't listed, so it isn't given up meanwhile, as a
+                        // kept reply whose record is absent isn't (Paykit spec 8.1, "Records
+                        // not listed yet").
                         _ => {
                             if crate::stored::later_write(
                                 crate::stored::Placed::Not,
                                 accepted_at,
                                 self.service_time(),
                             ) == crate::stored::LaterWrite::GiveUp
-                                && !(no_record_yet(&record)
-                                    && self.side_unlisted(RecordSide::Payee).await?)
+                                && !(not_named
+                                    && self.side_unlisted(RecordSide::Payee).await?
+                                    && (no_record_yet(&record)
+                                        || !holds_activity(
+                                            self.app.shared_record(&record).await?.as_ref(),
+                                        )))
                             {
+                                gave_up_proof = true;
                                 self.give_up(&kept_key, &reply).await?;
                             }
                             continue;
@@ -4352,6 +4363,7 @@ impl Paykit {
             if crate::stored::later_write(placed, accepted_at, self.service_time())
                 == crate::stored::LaterWrite::GiveUp
             {
+                gave_up_proof |= unrequested;
                 self.give_up(&kept_key, &reply).await?;
             }
         }
@@ -5038,6 +5050,9 @@ impl Paykit {
         self.local_commit(tx).await?;
         // The user's block counts before receiving can recover any old replies. Only the
         // client's read runs here; the SDK's outgoing recovery follows the block below.
+        // The first read and the passes after it share one answer of the method per proof,
+        // as in a receive.
+        let _answers = self.begin_read_answers();
         let first_read = if self.first_read_pending() {
             Some(Box::pin(self.read_before_effects(None)).await?)
         } else {

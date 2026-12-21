@@ -1208,7 +1208,26 @@ impl Paykit {
                             Placed::Not
                         }
                     }
-                    Some(Place::Taken) => Placed::Done,
+                    // Taken with no effect, but never while the client keeps a batch of
+                    // its write: that batch may still apply (Paykit spec 8.1, "Kept batch").
+                    Some(Place::Taken) => {
+                        if crate::receive::is_unrequested_proof(&stored)
+                            && self.held_write_kept(&stored).await?
+                        {
+                            Placed::Waits
+                        } else {
+                            Placed::Done
+                        }
+                    }
+                    // A proof the method can't name now is a message whose record the copy
+                    // may lack while the payee's records aren't listed: neither written nor
+                    // given up meanwhile (Paykit spec 8.1, "Records not listed yet").
+                    Some(Place::AwaitsWrite)
+                        if crate::receive::is_unrequested_proof(&stored)
+                            && self.side_unlisted(crate::hold::RecordSide::Payee).await? =>
+                    {
+                        Placed::Waits
+                    }
                     Some(Place::AwaitsWrite) => Placed::Not,
                     // Not decided yet: it waits, never given up meanwhile.
                     Some(Place::Undecided) => Placed::Waits,

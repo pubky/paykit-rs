@@ -917,6 +917,7 @@ impl Paykit {
         rail: Arc<dyn Rail>,
         timer: Arc<dyn Timer>,
     ) -> Self {
+        let method_answers = protocol.answers.clone();
         let paykit = Self {
             clock: app.clock(),
             homeserver: app.homeserver_reader(),
@@ -943,7 +944,7 @@ impl Paykit {
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
             read_stopped: false,
-            method_answers: crate::waiting::AnswersCell::default(),
+            method_answers,
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
@@ -1751,6 +1752,9 @@ impl Paykit {
         &mut self,
         peer: &[u8; 32],
     ) -> Result<std::result::Result<usize, crate::Refusal>> {
+        // The read and the passes after it share one answer of the method per proof, as in
+        // a receive.
+        let _answers = self.begin_read_answers();
         let read = Box::pin(self.read_before_effects(None)).await?;
         let summary = Box::pin(self.after_read(read)).await?;
         let report = summary
@@ -1772,6 +1776,10 @@ impl Paykit {
 
     /// Run the SDK's recovery work after the client's read and any explicit block.
     async fn after_read(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
+        // Every pass after a read asks the method once per proof and files the proofs kept
+        // with no record yet, whichever call made the read: a receive, which keeps its
+        // answers already, a block's first read or an Allowance proposal's count.
+        let _answers = self.begin_read_answers();
         let summary = on_heap(|| self.after_read_steps(read)).await?;
         Ok(summary.with_record_latch(self.own_record_unknown))
     }

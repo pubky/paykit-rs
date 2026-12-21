@@ -3234,12 +3234,16 @@ impl OtherAsked {
     /// Whether a credit waits for the user, shown both senders, on `verdict`: with the
     /// copy's record side not fully listed (`side_unlisted`), another record whose credit
     /// can't be told, or, for a payment without a request, a record of the settlement open
-    /// for another sender or the method stating another kept proof's sender paid (Paykit
-    /// spec 8.4, "Who paid"). A request's credit is held by neither of the last two.
+    /// for another sender, the method stating another kept proof's sender paid, or another
+    /// record's receipt whose proof the method can't name now (Paykit spec 8.4, "Who paid").
+    /// A request's credit is held by none of the last three.
     fn leaves_to_user(self, side_unlisted: bool, verdict: &crate::waiting::Verdict) -> bool {
         side_unlisted
             || verdict.uncertain
-            || (self.unrequested && (verdict.open_for_other_sender || self.stated_other))
+            || (self.unrequested
+                && (verdict.open_for_other_sender
+                    || self.stated_other
+                    || verdict.unnamed_elsewhere))
     }
 }
 
