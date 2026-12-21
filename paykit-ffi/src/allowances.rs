@@ -324,7 +324,7 @@ pub struct AllowanceView {
     /// The signed creation time of the Allowance's acceptance, in Unix milliseconds, by the
     /// accepting app's clock; null while the record holds no acceptance (Paykit wire 4.15,
     /// 5.4). It and `OneTimeRequest::created_at_ms` are signed claims from two different
-    /// clocks, so a host comparing them allows the 5-minute clock tolerance; a payee can always
+    /// clocks, so a host comparing them chooses its own clock tolerance; a payee can always
     /// date its own request later, so the comparison keeps older requests out of automatic
     /// payment and is no proof. The SDK compares neither.
     pub acceptance_created_at_ms: Option<u64>,

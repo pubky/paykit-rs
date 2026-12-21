@@ -687,7 +687,7 @@ request's signed `created_at` (bindings `OneTimeRequest.createdAtMs`), and
 acceptance (bindings `AllowanceView.acceptanceCreatedAtMs`), which is `None`
 while the record holds no acceptance. Both are signed claims from two
 different clocks, the payee app's and the accepting app's, so a host
-comparing them allows the 5-minute clock tolerance (Dispatch spec 5.3). A
+comparing them chooses its own clock tolerance. A
 payee can always date its own request later, so the comparison keeps older
 requests out of automatic payment and is not a proof.
 

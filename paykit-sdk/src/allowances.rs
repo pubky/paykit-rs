@@ -147,8 +147,8 @@ pub struct AllowanceView {
     /// record, so it is the same at every own app and after a restore. `None` while the record
     /// holds no acceptance: a proposal not yet answered, a rejected one, or a conflicted
     /// Allowance shown from a kept message alone. It and [`crate::RequestView::created_at_ms`]
-    /// are signed claims from two different clocks, so a host comparing them allows the
-    /// 5-minute clock tolerance; a payee can always date its own request later, so the
+    /// are signed claims from two different clocks, so a host comparing them chooses its
+    /// own clock tolerance; a payee can always date its own request later, so the
     /// comparison keeps older requests out of automatic payment and is no proof. The SDK
     /// compares neither.
     pub acceptance_created_at_ms: Option<u64>,

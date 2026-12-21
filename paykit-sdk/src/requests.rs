@@ -479,7 +479,7 @@ pub struct RequestView {
     /// The request's signed `created_at`, in Unix milliseconds: the time the payee's app put
     /// on it, by its own clock, informational (Dispatch spec 5.3). Always present. It and
     /// [`crate::AllowanceView::acceptance_created_at_ms`] are signed claims from two
-    /// different clocks, so a host comparing them allows the 5-minute clock tolerance; a
+    /// different clocks, so a host comparing them chooses its own clock tolerance; a
     /// payee can always date its own request later, so the comparison keeps older requests
     /// out of automatic payment and is no proof. The SDK compares neither.
     pub created_at_ms: u64,

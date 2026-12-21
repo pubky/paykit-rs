@@ -22,7 +22,7 @@ pub struct OneTimeRequest {
     pub proposal_expires_at_ms: Option<u64>,
     /// The request's signed creation time, in Unix milliseconds, by the payee app's clock;
     /// informational (Dispatch spec 5.3). It and `AllowanceView::acceptance_created_at_ms` are
-    /// signed claims from two different clocks, so a host comparing them allows the 5-minute
+    /// signed claims from two different clocks, so a host comparing them chooses its own
     /// clock tolerance; a payee can always date its own request later, so the comparison keeps
     /// older requests out of automatic payment and is no proof. The SDK compares neither.
     pub created_at_ms: u64,
