@@ -145,8 +145,8 @@ pub struct AllowanceView {
     /// the accepting app put on it, by its own clock, which is the counterparty's when the
     /// counterparty accepted; informational (Dispatch spec 5.3). Read from the Allowance
     /// record, so it is the same at every own app and after a restore. `None` while the record
-    /// holds no acceptance: a proposal not yet answered, a rejected one, or a conflicted
-    /// Allowance shown from a kept message alone. It and [`crate::RequestView::created_at_ms`]
+    /// holds no acceptance: a proposal not yet answered, or a conflicted Allowance shown
+    /// from a kept message alone. It and [`crate::RequestView::created_at_ms`]
     /// are signed claims from two different clocks, so a host comparing them chooses its
     /// own clock tolerance; a payee can always date its own request later, so the
     /// comparison keeps older requests out of automatic payment and is no proof. The SDK

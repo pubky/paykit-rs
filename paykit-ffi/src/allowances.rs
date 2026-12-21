@@ -322,7 +322,7 @@ pub struct AllowanceView {
     /// The proposed terms, when the wallet holds the proposal (Paykit wire 4.15).
     pub terms: Option<AllowanceTerms>,
     /// The signed creation time of the Allowance's acceptance, in Unix milliseconds, by the
-    /// accepting app's clock; null while the record holds no acceptance (Paykit wire 4.15,
+    /// accepting app's clock; null while the record holds no acceptance (Paykit wire 4.16,
     /// 5.4). It and `OneTimeRequest::created_at_ms` are signed claims from two different
     /// clocks, so a host comparing them chooses its own clock tolerance; a payee can always
     /// date its own request later, so the comparison keeps older requests out of automatic
