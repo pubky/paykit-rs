@@ -4379,7 +4379,18 @@ async fn proof_with_no_stated_payer(standing: Standing) -> bool {
         Standing::ListsUnknown => lists.lists_unknown(true),
     }
     let notices = shop.notices().await.unwrap();
-    let _ = shop.receive(None).await;
+    // The proof is delivered and processed in this receive, so what follows checks what was
+    // kept of it, not a proof still unread.
+    let received = shop.receive(None).await.unwrap();
+    assert!(
+        received.report.events.iter().any(|event| matches!(
+            event,
+            pubky_dispatch_client::app::AppEvent::MessageReceived { kind, sender, .. }
+                if kind == "paykit.payment_proof" && *sender == payer
+        )),
+        "{standing:?}: {:?}",
+        received.report.events
+    );
     for prefix in ["pr/", "se/", "rc/", "ob/", "hw/"] {
         let kept = shop.app().protocol_scan("paykit", prefix.as_bytes()).await;
         assert!(kept.unwrap().is_empty(), "{standing:?}: {prefix}");

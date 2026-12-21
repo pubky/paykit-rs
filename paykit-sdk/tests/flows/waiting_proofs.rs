@@ -3717,21 +3717,20 @@ async fn second_credit_refused(w: &World, shop: &mut Paykit) {
         shop.receive(None).await.unwrap();
     }
     let sales = shop.payee_activity().await.unwrap();
-    let carol = sales.iter().find(|s| s.payer == w.carol_id());
-    if let Some(carol) = carol {
-        let credited = shop.confirm_payment(&carol.record).await;
-        assert!(matches!(credited, Ok(None)), "{credited:?}");
-        assert!(no_credit_needs_user(shop).await);
-    }
+    let carol = sales
+        .iter()
+        .find(|s| s.payer == w.carol_id())
+        .unwrap_or_else(|| panic!("carol's record not opened: {sales:?}"));
+    let credited = shop.confirm_payment(&carol.record).await;
+    assert!(matches!(credited, Ok(None)), "{credited:?}");
+    assert!(no_credit_needs_user(shop).await);
     assert_eq!(receipted(shop).await, vec![w.alice_id()]);
     // The request's endpoint answers again, naming the same settlement: carol's credit is
     // refused as credited already by another, with no user action.
     w.rail.settlement_not_now_on("btc-lightning-bolt11", false);
-    if let Some(carol) = carol {
-        let credited = shop.confirm_payment(&carol.record).await;
-        assert!(matches!(credited, Ok(None)), "{credited:?}");
-        assert!(credited_elsewhere_told(shop, &carol.record).await);
-    }
+    let credited = shop.confirm_payment(&carol.record).await;
+    assert!(matches!(credited, Ok(None)), "{credited:?}");
+    assert!(credited_elsewhere_told(shop, &carol.record).await);
     assert_eq!(receipted(shop).await, vec![w.alice_id()]);
 }
 
