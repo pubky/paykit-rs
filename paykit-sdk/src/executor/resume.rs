@@ -203,6 +203,12 @@ struct Prepared {
     /// the commit that keeps the ledger shown, since a later read compares preparations only
     /// with the kept version and the current write.
     applied: Vec<String>,
+    /// The strong sightings the read of `checkpoint` verified beside a complete history and
+    /// kept nothing of ([`super::restore::ReconciledLedger::unkept_sightings`]): the
+    /// confirmation keeps them, with their obligations named paid, in the commit that keeps
+    /// `checkpoint`, so a payment by hand finds them however the method answers later
+    /// (Paykit spec 7.1, No new attempt once paid; 8.3, Resuming on confirmation).
+    sightings: Vec<(paykit_lib::AttemptId, super::restore::UnkeptSighting)>,
 }
 
 impl Paykit {
@@ -240,7 +246,10 @@ impl Paykit {
     /// `offer` shows and binds is the same: its figures, for the same periods, included. Then
     /// this app keeps that ledger write as its kept version and counts every attempt it lists
     /// that isn't `done`, and every `totals.failed` item, spent for good; their obligations
-    /// are never paid automatically again. It writes no ledger and settles no attempt.
+    /// are never paid automatically again. In the same commit it keeps the payments that
+    /// confirmation's own read of the kept checkpoint saw made, beside a complete history, with
+    /// their obligations named paid, so a payment by hand finds them (Paykit spec 7.1, No new
+    /// attempt once paid). It writes no ledger and settles no attempt.
     ///
     /// The confirmation is a local commit bound to the grant entry, the ledger version and
     /// the service time of its last read, the ledger read at the same signed head as the
@@ -260,9 +269,11 @@ impl Paykit {
     /// changed write, hold or condition isn't an error: it is [`ResumeOutcome::Changed`],
     /// with nothing kept. The Allowance's own confirmation reads the service again after the
     /// resume is kept, and where that read fails or finds something new, it is refused as
-    /// [`Paykit::confirm_allowance_executor`] refuses: the resume itself stays kept, the
-    /// Allowance's view shows `confirmation_needed` and no resume needed, and
-    /// [`Paykit::confirm_allowance_executor`] takes it.
+    /// [`Paykit::confirm_allowance_executor`] refuses, and the resume itself stays kept: the
+    /// host reads the Allowance's view again before offering anything. Where the Allowance
+    /// is unchanged, the view shows `confirmation_needed` and no resume needed, and
+    /// [`Paykit::confirm_allowance_executor`] takes it; where an end landed meanwhile, the
+    /// Allowance is no longer active, which no confirmation lifts.
     pub async fn confirm_allowance_resume(
         &mut self,
         offer: &AllowanceResumeOffer,
@@ -288,6 +299,17 @@ impl Paykit {
             &key::executor_checkpoint(&offer.record),
             &ExecutorHistory(vec![prepared.checkpoint]),
         )?;
+        // What the read of that checkpoint saw paid, which it kept nothing of, is kept with it.
+        for (attempt, seen) in &prepared.sightings {
+            self.stage_saw_paid(
+                &mut tx,
+                attempt,
+                seen.obligation,
+                seen.source,
+                seen.deadline,
+            )
+            .await?;
+        }
         self.local_commit(tx).await?;
         // The Allowance's own hold after a restore that isn't clean: lifted on the same
         // confirmation, with every check of the executor's confirmation, once the resume is
@@ -566,12 +588,14 @@ impl Paykit {
         // fails only where the ledger moved more than one own write past it, which the read
         // can't check step by step (`restored_behind`).
         let continues = !restored_behind(true, &current, &accepted.application, own);
-        // A confirmed resume that no longer continues ends here, as at any read, so the views
-        // name a resume needed whichever read found it behind; only on the Allowance record
-        // and the ledger read at one head, as `executor_ledger` reads them.
-        if settled && confirmed_since && !continues && history.0.len() == 1 {
-            let kept = ExecutorHistory(vec![checkpoint.clone()]);
-            Box::pin(self.end_continuation(record, &kept, true)).await?;
+        // A confirmed resume that no longer continues ends, as at any read, so the views name
+        // a resume needed whichever read found it behind; only on the Allowance record and
+        // the ledger read at one head, as `executor_ledger` reads them: here, or once the
+        // reads after the trial find both at one head.
+        let stale = (confirmed_since && !continues && history.0.len() == 1)
+            .then(|| ExecutorHistory(vec![checkpoint.clone()]));
+        if let Some(kept) = stale.as_ref().filter(|_| settled) {
+            Box::pin(self.end_continuation(record, kept, true)).await?;
         }
         // The ledger shown is judged before anything is answered from it: the rollback alarm
         // above, then whether it is accepted as built on the version kept, here. Only then
@@ -666,7 +690,7 @@ impl Paykit {
         // preparations the confirmation deletes taken as deleted: an offer is made only where
         // that read establishes usage, so no confirmation answers `Resumed` and leaves usage
         // unknown. The read keeps nothing (Paykit spec 8.3, Resuming on confirmation).
-        let (at, settled) = match complete {
+        let (at, settled, sightings) = match complete {
             Some(complete) => {
                 let trial = Box::pin(self.restore_executor_ledger(
                     record,
@@ -712,6 +736,9 @@ impl Paykit {
                         false,
                     ));
                 }
+                if let Some(kept) = stale.as_ref().filter(|_| !settled) {
+                    Box::pin(self.end_continuation(record, kept, true)).await?;
+                }
                 let no = |why| Ok((AllowanceResume::NotOffered(why), None, true));
                 if established.is_none() {
                     return no(Why::UsageNotEstablished);
@@ -722,9 +749,13 @@ impl Paykit {
                 if super::spend::outside_window(&terms, at).is_some() {
                     return no(Why::Inactive);
                 }
-                (at, true)
+                let mut sightings: Vec<_> = established
+                    .map(|checked| checked.unkept_sightings.into_iter().collect())
+                    .unwrap_or_default();
+                sightings.sort_by_key(|(attempt, _)| *attempt);
+                (at, true, sightings)
             }
-            None => (at, settled),
+            None => (at, settled, Vec::new()),
         };
         let no = |why| Ok((AllowanceResume::NotOffered(why), None, settled));
         let Ok(usage) = resume_usage(&terms, &ledger, at) else {
@@ -757,6 +788,7 @@ impl Paykit {
             Some(Prepared {
                 checkpoint: kept_checkpoint,
                 applied: applied.suffixes,
+                sightings,
             }),
             settled,
         ))

@@ -3841,14 +3841,38 @@ impl Paykit {
         source: crate::journal::PaidSource,
         deadline: Option<u64>,
     ) -> Result<()> {
+        let mut tx = state::Tx::default();
+        if self
+            .stage_saw_paid(&mut tx, attempt, obligation, source, deadline)
+            .await?
+        {
+            self.local_commit(tx).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Paykit::saw_paid`] added to `tx` instead of committed on its own, for a caller that
+    /// keeps the sighting in the commit of what it read it for: `false` where nothing
+    /// changes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::saw_paid`].
+    pub(crate) async fn stage_saw_paid(
+        &self,
+        tx: &mut state::Tx,
+        attempt: &AttemptId,
+        obligation: [u8; 32],
+        source: crate::journal::PaidSource,
+        deadline: Option<u64>,
+    ) -> Result<bool> {
         if !source.is_strong() {
-            return Ok(());
+            return Ok(false);
         }
         let held = self
             .attempt_facts(attempt)
             .await?
             .unwrap_or_else(|| AttemptFacts::of(attempt));
-        let mut tx = state::Tx::default();
         let mut changed = false;
         match &held.paid_seen {
             Some(seen) if seen.obligation != obligation => return Err(PaykitError::corrupt()),
@@ -3871,12 +3895,9 @@ impl Paykit {
             }
         }
         changed |= self
-            .name_seen_paid(&mut tx, &obligation, attempt, deadline)
+            .name_seen_paid(tx, &obligation, attempt, deadline)
             .await?;
-        if !changed {
-            return Ok(());
-        }
-        self.local_commit(tx).await
+        Ok(changed)
     }
 
     /// The sighting `attempt`'s facts hold ([`AttemptFacts::paid_seen`]), of `obligation`,

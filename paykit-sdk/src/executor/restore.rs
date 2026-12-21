@@ -65,6 +65,21 @@ pub(super) struct ReconciledLedger {
     /// executor in this read: the wallet's complete history answered and the ledger's
     /// continuation from its checkpoint verified (Paykit spec 8.3).
     pub(super) same_executor: bool,
+    /// The strong sightings a trial read verified and, keeping nothing, left unkept, by
+    /// attempt: what a recording read would have kept ([`Paykit::saw_paid`]). A resume
+    /// confirmation keeps them in the commit that keeps the checkpoint the trial read.
+    /// Empty for a recording read.
+    pub(super) unkept_sightings: HashMap<paykit_lib::AttemptId, UnkeptSighting>,
+}
+
+/// A strong sighting a trial read verified and kept nothing of
+/// ([`ReconciledLedger::unkept_sightings`]).
+#[derive(Clone, Debug)]
+pub(super) struct UnkeptSighting {
+    pub(super) obligation: [u8; 32],
+    pub(super) source: crate::journal::PaidSource,
+    /// The deadline of the obligation's claim, where the read had one.
+    pub(super) deadline: Option<u64>,
 }
 
 fn compacted_transfer_matches(
@@ -1278,6 +1293,7 @@ impl Paykit {
             ReconciledLedger {
                 resume_held,
                 same_executor,
+                unkept_sightings: HashMap::new(),
                 signers,
                 facts,
                 pending_at_method,
@@ -1714,6 +1730,7 @@ impl Paykit {
         // The strong sightings a trial would keep, which it counts as kept without keeping
         // them, so it counts as the read after the confirmation does.
         let mut unrecorded = HashMap::new();
+        let mut unkept_sightings = HashMap::new();
         for (id, obligation) in ledger_attempts(&ledger) {
             // Counting an attempt spent at a confirmation is no sighting, and suppresses none:
             // only what was read below shows a payment made.
@@ -1758,6 +1775,14 @@ impl Paykit {
                 self.saw_paid(&id, obligation, source, deadline).await?;
             } else if source.is_strong() {
                 unrecorded.insert(id, obligation);
+                unkept_sightings.insert(
+                    id,
+                    UnkeptSighting {
+                        obligation,
+                        source,
+                        deadline,
+                    },
+                );
             }
             if pending {
                 corroborated.push((id, obligation, shown, deadline));
@@ -2062,13 +2087,22 @@ impl Paykit {
             return Ok(None);
         }
         // Each settled tombstone the payer record corroborated now keeps what it shows; a
-        // trial keeps nothing.
-        if recording {
-            for (id, obligation, source, deadline) in corroborated {
+        // trial keeps nothing, and hands what it would keep to its caller.
+        for (id, obligation, source, deadline) in corroborated {
+            if recording {
                 self.saw_paid(&id, obligation, source, deadline).await?;
+            } else if source.is_strong() {
+                unkept_sightings.insert(
+                    id,
+                    UnkeptSighting {
+                        obligation,
+                        source,
+                        deadline,
+                    },
+                );
             }
         }
-        Ok(Some(result(
+        let mut read = result(
             counted,
             ledger,
             exact_grant,
@@ -2077,7 +2111,9 @@ impl Paykit {
             pending_at_method,
             resume_held,
             same_executor,
-        )))
+        );
+        read.unkept_sightings = unkept_sightings;
+        Ok(Some(read))
     }
 }
 

@@ -1051,3 +1051,116 @@ async fn test_allowance_resume_returns_a_store_failure_of_its_trial_while_the_he
         .iter()
         .any(|key| key.starts_with("lv/")));
 }
+
+#[tokio::test]
+async fn test_allowance_resume_confirmation_keeps_the_payment_its_trial_saw_made() {
+    // A backup holding a confirmed resume and an attempt it counted spent, restored once
+    // the method reported that attempt failed and then paid after all: the read of the
+    // checkpoint the confirmation keeps sees it paid in the complete history, and the
+    // confirmation keeps that sighting, with the obligation named paid, in the commit that
+    // keeps the resume. A payment by hand is refused straight after, once the method no
+    // longer knows the attempt (Paykit spec 7.1, No new attempt once paid; 8.3, Resuming on
+    // confirmation).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let (open, request) = Box::pin(paid_and_open(&world, &mut payer, &mut shop, &key)).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_history_payer(shop.identity());
+    let mut first = Box::pin(restored_from(&world, &backup)).await;
+    let offer = offered(&mut first, &key).await;
+    assert_eq!(
+        Box::pin(first.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    let obligation = obligation_of(&first, &open).await;
+    let confirmed = Box::pin(first.backup()).await.unwrap();
+    world.rail.set_history_payer(first.identity());
+    drop(first);
+    world.rail.settle(&open, false);
+    world.rail.complete_after_failure(&open);
+    let mut restored = Box::pin(restored_from(&world, &confirmed)).await;
+    let named = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    let offer = offered(&mut restored, &key).await;
+    assert!(!offer.confirms_allowance);
+    assert_eq!(offer.usage.lifetime().as_str(), "12");
+    // The offer keeps nothing, and neither does a confirmation of figures that differ from
+    // those its own read gives, though that read saw the payment too.
+    assert!(!kept_state(&restored).await.contains_key(&named));
+    let mut stale = offer.clone();
+    stale.confirms_allowance = true;
+    let before = kept_state(&restored).await;
+    assert!(matches!(
+        Box::pin(restored.confirm_allowance_resume(&stale, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Changed(_)
+    ));
+    assert_eq!(
+        changed(&before, &kept_state(&restored).await),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    assert!(kept_state(&restored).await.contains_key(&named));
+    world.rail.forget_history(&open);
+    let calls = world.rail.all_pay_calls();
+    let executions = world.rail.all_executions();
+    let by_hand = Box::pin(restored.pay_request(&request, paykit_sdk::PayOptions::default())).await;
+    assert!(by_hand.outcome.is_err(), "{by_hand:?}");
+    assert_eq!(world.rail.all_pay_calls(), calls);
+    assert_eq!(world.rail.all_executions(), executions);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_needed_shown_when_the_first_reads_span_two_heads() {
+    // As above, with an unrelated write landing between the offer read's first two reads,
+    // so they span two heads: the final reads agree at one head, and the confirmation found
+    // behind ends there, so the first offer already leaves both views naming a resume needed
+    // (Paykit spec 8.3, Resuming on confirmation).
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let (world, mut payer, mut shop, mut restored, key) =
+        Box::pin(restored_with_offer(Some("7"))).await;
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    assert!(!shown_resume_needed(&mut restored, &key).await);
+    // The history now answers complete for this copy, so the offer read below reads the
+    // kept checkpoint too, once the proofs of the payments are received.
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
+    Box::pin(crate::common::finish_listing(&mut restored)).await;
+    let step = Arc::new(AtomicU8::new(0));
+    let read = paykit_sdk::with_pause_before_last_resume_read(
+        step.clone(),
+        Box::pin(restored.allowance_resume(&key)),
+    );
+    let during = async {
+        while step.load(Ordering::SeqCst) != 1 {
+            tokio::task::yield_now().await;
+        }
+        let _ = Box::pin(crate::common::request_from(
+            &mut shop,
+            payer.identity(),
+            crate::common::draft("1", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        step.store(2, Ordering::SeqCst);
+    };
+    let (answer, ()) = tokio::join!(read, during);
+    let Ok(AllowanceResume::Offered(first)) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(first.usage.lifetime().as_str(), "12");
+    assert!(shown_resume_needed(&mut restored, &key).await);
+}
