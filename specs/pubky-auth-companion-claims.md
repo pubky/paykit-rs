@@ -97,8 +97,8 @@ this approval to the generic helper or sign the claim a second time.
 
 For initial enrollment the wallet chooses its scopes and checks their
 permissions under [Paykit spec 3.2](v0.2/spec.md#32-dispatch-permissions).
-Use the signed request returned
-by `WalletEnrollment::prepare_enrollment` with the original Pubky sign-in.
+Use the signed request from `WalletEnrollment::prepare_enrollment` with
+the original Pubky sign-in.
 Keep the pending auth state, including the client proof-of-possession key,
 and the approval link in protected storage before handing off to the signer.
 
@@ -110,12 +110,21 @@ abandonment. Losing a consumed grant before that save requires a new
 sign-in. A missing companion does not. Resume the read with the saved link.
 
 For initial enrollment pass the original enrollment reference, authenticated
-identity and signed approval bytes to
-`WalletEnrollment::accept_approval`. Only after verification and durable
-acceptance, acknowledge delivery. A failed acknowledgment retries separately.
-It must not repeat enrollment or request another grant. Other applications
-perform the same checks and persist acceptance in their own store. Delete the
-protected link after acknowledgment, expiry or abandonment.
+identity and signed approval bytes to `WalletEnrollment::accept_approval`.
+Other applications perform the same checks and persist acceptance in their
+own store.
+
+After `accept_approval` succeeds, the host records acceptance and the
+Dispatch delivery receipt (`Delivery.receipt`) together in one protected,
+durable write for the original link and enrollment reference. Only then
+acknowledge delivery. The link alone cannot recover the receipt once a
+piece has been deleted.
+
+If acknowledgment fails, save the updated receipt and the earliest retry
+time together. On restart, honor that time and resume acknowledgment
+with the saved receipt. Never repeat enrollment or request another grant
+for cleanup. Delete the link and receipt after acknowledgment, expiry or
+abandonment.
 
 [request]: https://github.com/pubky/pubky-dispatch/blob/main/spec/wire-format.md#39-app-request
 [approval]: https://github.com/pubky/pubky-dispatch/blob/main/spec/wire-format.md#310-approval
