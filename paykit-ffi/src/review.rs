@@ -608,7 +608,8 @@ pub enum HeldForUserKind {
     /// chooses it.
     PublicEndpointChanged,
     /// A payment of a request named the destination its user was shown
-    /// (`request_destination_preview`), and it would now use another: no attempt, activity
+    /// (`request_destination_preview`), and it would now use another, or transfer another
+    /// amount to it than the one shown: no attempt, activity
     /// record or journal entry was made and nothing was paid. Preview again, show the
     /// destination now chosen and pay it only once the user approves it.
     DestinationChanged,

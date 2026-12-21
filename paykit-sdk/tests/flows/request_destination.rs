@@ -73,6 +73,7 @@ fn naming(shown: &ShownDestination) -> PayOptions {
         .with_list_app(shown.app_id)
         .with_endpoint(shown.endpoint_id.clone())
         .with_expected_payload_hash(shown.payload_hash)
+        .with_expected_amount(shown.amount.clone())
 }
 
 fn hash(payload: &str) -> [u8; 32] {
@@ -526,9 +527,9 @@ async fn test_request_destination_never_listed_refused() {
 }
 
 #[tokio::test]
-async fn test_request_destination_name_without_app_or_endpoint_refused() {
-    // A shown payload is one app's under one identifier: a hash alone is the caller's
-    // mistake (Paykit spec 8.4).
+async fn test_request_destination_incomplete_name_refused() {
+    // A shown payload is one app's under one identifier, for one amount: a name without one
+    // of them is the caller's mistake (Paykit spec 8.4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -549,10 +550,17 @@ async fn test_request_destination_name_without_app_or_endpoint_refused() {
     for options in [
         PayOptions::default()
             .with_list_app(shown.app_id)
-            .with_expected_payload_hash(shown.payload_hash),
+            .with_expected_payload_hash(shown.payload_hash)
+            .with_expected_amount(shown.amount.clone()),
         PayOptions::default()
             .with_endpoint(shown.endpoint_id.clone())
+            .with_expected_payload_hash(shown.payload_hash)
+            .with_expected_amount(shown.amount.clone()),
+        PayOptions::default()
+            .with_list_app(shown.app_id)
+            .with_endpoint(shown.endpoint_id.clone())
             .with_expected_payload_hash(shown.payload_hash),
+        PayOptions::default().with_expected_amount(shown.amount.clone()),
     ] {
         let refused = wallet
             .pay_request(&request, options)
@@ -981,7 +989,8 @@ async fn test_request_destination_name_matching_nothing_answers_as_unnamed() {
     let named = PayOptions::default()
         .with_list_app(shop.app_id())
         .with_endpoint(endpoint(LIGHTNING))
-        .with_expected_payload_hash(hash("lno1shop"));
+        .with_expected_payload_hash(hash("lno1shop"))
+        .with_expected_amount(btc("1"));
     let refused = wallet
         .pay_request(&request, named)
         .await
@@ -1099,8 +1108,8 @@ async fn test_request_destination_preview_shows_the_confirmed_transfer() {
 #[tokio::test]
 async fn test_request_destination_unknown_transfer_never_shown() {
     // The method can't say what the invoice transfers. The user confirms paying it anyway:
-    // there is no amount to show, so the preview refuses as a named payment does (Paykit
-    // spec 7.2 step 1, 8.1).
+    // there is no amount to show, so the preview refuses it, and a payment naming any amount
+    // is held as changed (Paykit spec 7.2 step 1, 8.1).
     let w = World::new();
     w.rail.set_transfer_amount(None);
     let mut wallet = w.wallet("wallet").await;
@@ -1127,16 +1136,14 @@ async fn test_request_destination_unknown_transfer_never_shown() {
         .with_list_app(shop.app_id())
         .with_endpoint(endpoint("btc-lightning-bolt11"))
         .with_expected_payload_hash(hash("lnbc1invoice"))
+        .with_expected_amount(btc("1"))
         .with_transfer_confirmed(quote);
     let refused = wallet
         .pay_request(&request, named)
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::Destination(_))),
-        "{refused:?}"
-    );
+    assert!(held_changed(&refused), "{refused:?}");
     nothing_written(&w, &wallet, &request, applied).await;
 }
 
@@ -1518,7 +1525,8 @@ async fn test_request_destination_own_endpoint_named_under_another_app_held() {
     let named = PayOptions::default()
         .with_list_app(wallet.app_id())
         .with_endpoint(endpoint("btc-lightning-bolt11"))
-        .with_expected_payload_hash(hash("lnbc1invoice"));
+        .with_expected_payload_hash(hash("lnbc1invoice"))
+        .with_expected_amount(btc("3"));
     changed_and_unwritten(&w, &mut wallet, &request, named.clone()).await;
     let named = named.with_transfer_confirmed(quote);
     changed_and_unwritten(&w, &mut wallet, &request, named).await;
@@ -1567,4 +1575,131 @@ async fn test_request_destination_paused_list_named_held() {
         .unwrap();
     assert_eq!(current.app_id, seller.app_id());
     changed_and_unwritten(&w, &mut wallet, &request, naming(&shown)).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_another_amount_than_shown_held() {
+    // The user confirms and is shown a transfer of 1 for a request of 3. The method then
+    // quotes the 3 asked, which an unnamed payment pays without a question, another amount, or
+    // none it can say: the payment naming what was shown is held as changed each time, to the
+    // request's own endpoint and to a public one (Paykit spec 7.2 step 1, 8.1).
+    for to_public in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let mut asked = draft("3", w.clock.now_ms());
+        let mut options = PayOptions::default();
+        if to_public {
+            shop.app_mut().invite(&w.alice_id()).await.unwrap();
+            publish_endpoints(&w, &[(LIGHTNING, "lno1tips")]);
+            asked.destination = RequestDestination::Any;
+            options = public();
+        }
+        let request = request_from(&mut shop, w.alice_id(), asked).await;
+        wallet.receive(None).await.unwrap();
+        w.rail.set_transfer_amount(Some(btc("1")));
+        let refused = wallet
+            .request_destination_preview(&request, options.clone())
+            .await
+            .unwrap_err();
+        let options = options.with_transfer_confirmed(quote_of(&refused));
+        let shown = wallet
+            .request_destination_preview(&request, options.clone())
+            .await
+            .unwrap();
+        assert_eq!(shown.amount, btc("1"));
+        let named = options
+            .with_list_app(shown.app_id)
+            .with_endpoint(shown.endpoint_id.clone())
+            .with_expected_payload_hash(shown.payload_hash)
+            .with_expected_amount(shown.amount);
+        for quoted in [Some(btc("3")), Some(btc("2")), None] {
+            w.rail.set_transfer_amount(quoted);
+            changed_and_unwritten(&w, &mut wallet, &request, named.clone()).await;
+        }
+        w.rail.set_transfer_amount(Some(btc("1")));
+        let outcome = wallet.pay_request(&request, named).await.outcome.unwrap();
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_request_destination_amount_changed_before_the_handoff_not_paid() {
+    // The method quotes the amount shown while the payment is planned and the amount asked
+    // when it is read again before the handoff: the attempt fails and nothing is paid
+    // (Paykit spec 7.2 step 1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.set_transfer_amount(Some(btc("1")));
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = quote_of(&refused);
+    let confirmed = PayOptions::default().with_transfer_confirmed(quote.clone());
+    let shown = wallet
+        .request_destination_preview(&request, confirmed)
+        .await
+        .unwrap();
+    w.rail.set_transfer_amount(Some(btc("3")));
+    w.rail.next_transfer_amounts(vec![Some(btc("1"))]);
+    let refused = wallet
+        .pay_request(&request, naming(&shown).with_transfer_confirmed(quote))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::AttemptFailed(why))
+            if matches!(**why, Refusal::Transfer { .. })),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_request_destination_priced_amount_decided_by_its_rate_first() {
+    // The request's signed rate fixes the amount shown. Without the rate authorized the
+    // payment naming it asks for the rate, not for a new preview; with it, that amount is
+    // paid, and another amount named beside it is held as changed (Paykit spec 7.2 step 1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    lightning_list(
+        &w,
+        &mut shop,
+        &[wallet.app_id()],
+        list_version(1, 1),
+        "lno1shop",
+    )
+    .await;
+    let request = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = crate::conversion::priced_of(&refused);
+    let authorized = PayOptions::default().with_rate_authorized(quote.clone());
+    let shown = wallet
+        .request_destination_preview(&request, authorized)
+        .await
+        .unwrap();
+    assert_eq!(shown.amount, quote.amount);
+    let refused = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(crate::conversion::priced_of(&refused), quote);
+    let named = naming(&shown).with_rate_authorized(quote);
+    let other = named.clone().with_expected_amount(btc("1"));
+    changed_and_unwritten(&w, &mut wallet, &request, other).await;
+    let outcome = wallet.pay_request(&request, named).await.outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(
+        w.rail.paid_amount(&outcome.attempt_id()),
+        Some(shown.amount)
+    );
 }

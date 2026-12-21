@@ -112,9 +112,13 @@ To show the user where the payment goes before they approve it, preview it with
 `request_destination_preview` and name what was shown in the payment (Paykit
 spec 8.1, "Showing the destination"; 8.4). Build the payment's options once,
 preview with them, then add what was shown and pay.
-The payment is made only to that destination. When it is no longer the one
-offered, the payment is refused with `HeldForUserReason::DestinationChanged`
-(bindings: `destination_changed`) before any write, whatever the new one needs.
+The payment is made only to that destination, and only for the amount shown:
+`amount` is what the payment method transfers, excluding its fee, and goes back
+unchanged as `expected_amount`. When the destination is no longer the one
+offered, or the method would now transfer another amount, the payment is refused
+with `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
+before any write, whatever the new one needs. For an endpoint a rate prices, the
+rate is asked for first (`Refusal::PricedByRate`).
 Preview again and show the new one, leaving out `rate_authorized` and
 `transfer_confirmed` (bindings: the rate and transfer refusals in
 `confirmed_refusals`): they were given for the old one, and the preview asks
@@ -159,7 +163,8 @@ async fn pay_what_was_shown(
     let options = options
         .with_list_app(shown.app_id)
         .with_endpoint(shown.endpoint_id.clone())
-        .with_expected_payload_hash(shown.payload_hash);
+        .with_expected_payload_hash(shown.payload_hash)
+        .with_expected_amount(shown.amount.clone());
     wallet.pay_request(request, options).await
 }
 ```
@@ -1336,7 +1341,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

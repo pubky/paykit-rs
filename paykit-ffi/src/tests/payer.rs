@@ -77,9 +77,11 @@ fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
             endpoint: Some(IDENTIFIER.into()),
             public_endpoints_confirmed: public,
             expected_payload_hash: Some(vec![5; 32]),
+            expected_amount: Some(btc("1")),
             ..PaymentOptions::default()
         };
         let options = named.for_request().unwrap();
+        assert_eq!(options.expected_amount, Some(btc("1").try_into().unwrap()));
         assert_eq!(options.expected_payload_hash, Some([5; 32]));
         assert_eq!(options.list_app, Some([3; 16]));
         assert_eq!(options.endpoint.unwrap().as_str(), IDENTIFIER);
@@ -93,6 +95,35 @@ fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
     invalid(
         paykit_sdk::PayOptions::try_from(private),
         "expected payload hash",
+    );
+}
+
+#[test]
+fn test_payment_options_expected_amount_only_with_what_was_shown() {
+    // The amount shown is named with the hash it was shown with, in a request's payment, and
+    // only a public endpoint may be named without one (Paykit spec 8.1, 8.4).
+    let options = |hash: bool, amount: Option<&str>, public: bool| PaymentOptions {
+        list_app: Some(vec![3; 16]),
+        endpoint: Some(IDENTIFIER.into()),
+        public_endpoints_confirmed: public,
+        expected_payload_hash: hash.then(|| vec![5; 32]),
+        expected_amount: amount.map(btc),
+        ..PaymentOptions::default()
+    };
+    invalid(options(true, None, false).for_request(), "expected amount");
+    invalid(
+        options(false, Some("1"), false).for_request(),
+        "expected amount",
+    );
+    invalid(
+        options(true, Some("one"), false).for_request(),
+        "expected amount",
+    );
+    let public = options(true, None, true).for_request().unwrap();
+    assert_eq!(public.expected_amount, None);
+    invalid(
+        paykit_sdk::PayOptions::try_from(options(true, Some("1"), true)),
+        "expected amount",
     );
 }
 
@@ -298,6 +329,10 @@ async fn pay_without_request(world: &World) -> TestResult {
         },
         PaymentOptions {
             expected_payload_hash: Some(vec![5; 32]),
+            ..default()
+        },
+        PaymentOptions {
+            expected_amount: Some(btc("1")),
             ..default()
         },
     ] {

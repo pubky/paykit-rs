@@ -362,7 +362,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         check(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
                         check(destination.amount.value == "7" && method.calls.get() == 0)
                         val approved = options.copy(endpoint = destination.identifier, listApp = destination.appId,
-                            expectedPayloadHash = destination.payloadHash)
+                            expectedPayloadHash = destination.payloadHash, expectedAmount = destination.amount)
                         withTimeout(15_000) {
                             val watch = async { wallet.feedWait(25u) }
                             fixture.waitForHeldFeed()

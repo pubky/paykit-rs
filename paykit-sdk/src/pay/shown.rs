@@ -7,8 +7,8 @@ use super::*;
 /// [`Paykit::request_destination_preview`] found it (Paykit spec 8.1, "Showing the
 /// destination"). The host shows it on its approval screen, and the payment the user approves
 /// names it: [`PayOptions::list_app`] set to `app_id`, [`PayOptions::endpoint`] to
-/// `endpoint_id` and [`PayOptions::expected_payload_hash`] to `payload_hash` (Paykit spec 8.4,
-/// "The payload reviewed").
+/// `endpoint_id`, [`PayOptions::expected_payload_hash`] to `payload_hash` and
+/// [`PayOptions::expected_amount`] to `amount` (Paykit spec 8.4, "The payload reviewed").
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShownDestination {
@@ -26,8 +26,8 @@ pub struct ShownDestination {
     /// 7.2 step 1): the amount asked, or under the request's conversion terms the amount its
     /// rate computes; or, for a transfer of another amount the user confirmed
     /// ([`PayOptions::transfer_confirmed`]), the amount that transfer moves. A confirmed
-    /// transfer whose amount the method can't say is never shown: the preview and a payment
-    /// naming it are refused with [`Refusal::Destination`].
+    /// transfer whose amount the method can't say is never shown: the preview is refused with
+    /// [`Refusal::Destination`].
     pub amount: PaymentAmount,
 }
 
@@ -99,16 +99,27 @@ impl Named {
         destination: &RequestDestination,
     ) -> Result<Option<Self>> {
         let Some(payload_hash) = options.expected_payload_hash else {
+            if options.expected_amount.is_some() {
+                return Err(Refusal::Usage(
+                    "Paykit spec 8.4: an expected amount needs the payload hash it was shown with"
+                        .into(),
+                )
+                .into());
+            }
             return Ok(None);
         };
         let own = matches!(destination, RequestDestination::Endpoints(_));
         if matches!(options.mode, PaymentMode::Public(_)) && !own {
             return Ok(None);
         }
-        let (Some(app_id), Some(endpoint_id)) = (options.list_app, options.endpoint.clone()) else {
+        let (Some(app_id), Some(endpoint_id), Some(_)) = (
+            options.list_app,
+            options.endpoint.clone(),
+            &options.expected_amount,
+        ) else {
             return Err(Refusal::Usage(
-                "Paykit spec 8.4: an expected payload needs list_app and endpoint set to the \
-                 app and identifier the user was shown"
+                "Paykit spec 8.4: an expected payload needs list_app, endpoint and \
+                 expected_amount set to the app, identifier and amount the user was shown"
                     .into(),
             )
             .into());
@@ -147,8 +158,7 @@ impl Named {
     /// Refused when the destination chosen isn't the one named: the payee replaced the
     /// payload under that app and identifier, or the name was never one the payee offered.
     /// Judged on what selection chose, before any attempt, activity record or journal entry
-    /// (Paykit spec 8.4). The one named, with a confirmed transfer that has no amount to
-    /// show, is refused as the preview refuses it ([`Chosen::moved_amount`]).
+    /// (Paykit spec 8.4).
     pub(crate) fn refuse_other(&self, chosen: &Chosen) -> Result<()> {
         let destination = &chosen.destination;
         let same = destination.app_id == self.app_id
@@ -157,7 +167,7 @@ impl Named {
         if !same {
             return Err(Self::changed());
         }
-        chosen.moved_amount().map(drop)
+        Ok(())
     }
 
     /// The refusal of a named lookup that selects nothing offered now: what a payment
@@ -211,14 +221,29 @@ impl Named {
     }
 }
 
+/// Whether the payment method would move another amount than `shown` to the destination a
+/// payment names, or one it can't say, whatever the user confirmed (Paykit spec 7.2 step 1,
+/// 8.1): judged on the one chosen, or on the transfer that refused it. An endpoint whose rate
+/// isn't authorized yet is refused for that first ([`Refusal::PricedByRate`]).
+pub(crate) fn amount_changed(chosen: &Result<Chosen>, shown: &PaymentAmount) -> bool {
+    match chosen {
+        Ok(chosen) => chosen.paid.as_ref() != Some(shown),
+        Err(error) => matches!(
+            error.refusal(),
+            Some(Refusal::Transfer { quote, .. }) if quote.transfer.amount.as_ref() != Some(shown)
+        ),
+    }
+}
+
 impl Paykit {
     /// The destination a payment of the one-time request would use now, chosen as that
     /// payment chooses it and under the same checks, for the host to show before the user
     /// approves the payment (Paykit spec 8.1, "Showing the destination"). The host builds the
     /// payment's options once, previews with them, then adds what was shown
     /// ([`PayOptions::with_list_app`], [`PayOptions::with_endpoint`],
-    /// [`PayOptions::with_expected_payload_hash`]) and pays: the payment is made only to it,
-    /// and refused before any write when it would use another (Paykit spec 8.4).
+    /// [`PayOptions::with_expected_payload_hash`], [`PayOptions::with_expected_amount`]) and
+    /// pays: the payment is made only to it and for that amount, and refused before any write
+    /// when it would use another (Paykit spec 8.4).
     ///
     /// The preview never calls the payment method to pay or to look a payment up, and writes
     /// no payment state: no journal entry, attempt, claim, activity record, paid or settled
@@ -239,9 +264,9 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::pay_request`] before its first write. [`Refusal::Usage`] when `options`
-    /// set [`PayOptions::endpoint`], [`PayOptions::list_app`] or
-    /// [`PayOptions::expected_payload_hash`]: a preview shows the payment's own choice; and
-    /// [`Refusal::NotNow`] while the first read after a restore or the listing of the
+    /// set [`PayOptions::endpoint`], [`PayOptions::list_app`],
+    /// [`PayOptions::expected_payload_hash`] or [`PayOptions::expected_amount`]: a preview
+    /// shows the payment's own choice; and [`Refusal::NotNow`] while the first read after a restore or the listing of the
     /// records is still owed, which a payment would make first.
     pub async fn request_destination_preview(
         &mut self,
@@ -251,6 +276,7 @@ impl Paykit {
         if options.endpoint.is_some()
             || options.list_app.is_some()
             || options.expected_payload_hash.is_some()
+            || options.expected_amount.is_some()
         {
             return Err(Refusal::Usage(
                 "Paykit spec 8.1: a preview shows the payment's own choice of destination".into(),

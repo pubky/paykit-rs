@@ -141,9 +141,23 @@ pub struct PayOptions {
     /// what may be paid: every check runs as without it, and a resumed attempt pays the
     /// destination its journal entry holds. A request paid to public endpoints binds the read as above.
     ///
-    /// Refused as [`Refusal::Usage`] without `list_app` and `endpoint`, and for any other
-    /// destination: a Private Payment List paid without a request, or a Billing Period.
+    /// Refused as [`Refusal::Usage`] without `list_app` and `endpoint`, or there without
+    /// `expected_amount`, and for any other destination: a Private Payment List paid without
+    /// a request, or a Billing Period.
     pub expected_payload_hash: Option<[u8; 32]>,
+    /// The amount the user was shown for the destination `expected_payload_hash` names, in a
+    /// payment of a one-time request: [`ShownDestination::amount`] as the preview gave it, the
+    /// amount and asset the payment method transfers, excluding its fee. When the method would
+    /// now transfer another amount, or one it can't say, the payment is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] before any write, whatever was
+    /// confirmed; read again before the money moves, an amount that changed since refuses the
+    /// first handoff, the attempt written `failed` (Paykit spec 7.2 step 1, 8.1). An endpoint
+    /// a rate prices asks for its rate first ([`Refusal::PricedByRate`]).
+    ///
+    /// Required with a hash naming a Private Payment List's endpoint or the request's own;
+    /// optional for a public endpoint, which the user may choose without a preview.
+    /// [`Refusal::Usage`] without a hash, and for any other payment.
+    pub expected_amount: Option<PaymentAmount>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
     /// claim again, and a doubt that changed since, such as another own app's attempt turned
@@ -223,6 +237,15 @@ impl PayOptions {
     #[must_use]
     pub fn with_expected_payload_hash(mut self, hash: [u8; 32]) -> Self {
         self.expected_payload_hash = Some(hash);
+        self
+    }
+
+    /// The [`ShownDestination::amount`] the user was shown, with
+    /// [`PayOptions::with_expected_payload_hash`]: the payment of the request is made only
+    /// while the method transfers that amount (Paykit spec 8.1).
+    #[must_use]
+    pub fn with_expected_amount(mut self, amount: PaymentAmount) -> Self {
+        self.expected_amount = Some(amount);
         self
     }
 
@@ -2841,6 +2864,7 @@ impl Paykit {
         // destination chosen (Paykit spec 8.4).
         let named = Named::take(&mut options, &body.destination)?;
         options.named.clone_from(&named);
+        let shown_amount = options.expected_amount.take();
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -3062,7 +3086,12 @@ impl Paykit {
             )
         })
         .await;
-        // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
+        // Before the journal entry, the attempt and any record write (Paykit spec 8.4). The
+        // amount journaled is then the one shown, which the check before the handoff holds
+        // the method to ([`Paykit::transfer_holds`]).
+        if shown_amount.is_some_and(|shown| shown::amount_changed(&chosen, &shown)) {
+            return Err(Named::changed());
+        }
         let chosen = match (chosen, &named) {
             (Ok(chosen), Some(named)) => {
                 named.refuse_other(&chosen)?;
@@ -3249,7 +3278,7 @@ impl Paykit {
             _ => None,
         };
         if let Some(endpoints) = endpoints {
-            if options.expected_payload_hash.is_some() {
+            if options.expected_payload_hash.is_some() || options.expected_amount.is_some() {
                 return Err(Refusal::Usage(
                     "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
                         .into(),
@@ -5029,6 +5058,13 @@ impl Paykit {
         options: &PayOptions,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Chosen> {
+        if options.expected_amount.is_some() {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.1: an expected amount is the one shown for a one-time request"
+                    .into(),
+            )
+            .into());
+        }
         if let PaymentMode::Public(_) = options.mode {
             let (identity, gathered) = self
                 .gather_public_choices(payee, app, allowed, pricing.by, options, public_failures)
