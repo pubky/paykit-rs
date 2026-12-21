@@ -187,7 +187,15 @@ They are at most 16 KiB in all; more is `InvalidInput` naming `fields`. Choose a
 
 The signature has no expiry and names no recipient. Put both in the fields: the service the statement is for, an expiry, and a one-time value the service issued and takes once.
 
-`certificate` is the app certificate exactly as the identity key signed it, as the JSON object `{"body":...,"sig":...}` with both members base64url (Dispatch wire 2.2). The verifier checks, in this order, with the `pubky-dispatch-core` rules:
+`certificate` is the app certificate exactly as the identity key signed it, in its signed document bytes (Dispatch wire 2.2):
+
+```text
+u32_be(length of body) || body || u32_be(64) || 64-byte signature
+```
+
+To split them, read a 4-byte big-endian length, that many bytes of body (the certificate's JSON), a 4-byte big-endian length that must be 64, and the signature; refuse bytes that end early or go on after it. The certificate hash that `identity.json` lists is `hash`, BLAKE3 with a 32-byte output, over the whole of `certificate`, both lengths included, so a verifier compares it without decoding any JSON.
+
+The verifier checks, in this order, with the `pubky-dispatch-core` rules:
 
 1. The certificate's signature verifies with the key of the identity it expects, never one taken from the certificate, and the certificate hasn't expired (Dispatch wire 3.1).
 2. The identity's current `identity.json`, verified, lists the certificate's hash for its App ID (Dispatch wire 3.3, 3.8). This is what refuses a removed app: such a wallet still signs until its next `receive`. The service reads the document fresh from the identity's Homeserver. A service that has just been approved as an app of the same identity may instead use the document its own approval carries, the newest one when the signer approved, if that approval answers a request the service made a short time ago. For any later statement it reads the document again. During a certificate renewal the listed hash can already be the new one; Dispatch wire 3.8 says when the earlier one still counts.

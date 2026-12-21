@@ -20,9 +20,10 @@ const PROTOCOL_LABELS: [&str; 2] = ["paykit/", "swap/"];
 pub struct SignedStatement {
     /// The 64-byte Ed25519 signature (Dispatch wire 2.1).
     pub signature: Vec<u8>,
-    /// The certificate the app presents, exactly as the identity key signed it, in its
-    /// carrying form: the JSON object `{"body":...,"sig":...}`, both members base64url
-    /// (Dispatch wire 2.2, 3.1).
+    /// The certificate the app presents, exactly as the identity key signed it: its signed
+    /// document bytes `lp(body, signature)`, that is the body after its length as 4
+    /// big-endian bytes, then the 64-byte signature after its own (Dispatch wire 2.2, 3.1).
+    /// The certificate hash `identity.json` lists is the BLAKE3 hash of all of these bytes.
     pub certificate: Vec<u8>,
 }
 
@@ -62,8 +63,11 @@ impl NativeWallet {
             Box::pin(async move {
                 let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
                 let app = app.app();
-                let certificate =
-                    serde_json::to_vec(app.cert().signed()).map_err(|_| StoreError::Corrupt)?;
+                let certificate = app
+                    .cert()
+                    .signed()
+                    .doc_bytes()
+                    .map_err(|_| StoreError::Corrupt)?;
                 let signature =
                     app.sign_protocol(&label, &fields)
                         .map_err(|error| match error {

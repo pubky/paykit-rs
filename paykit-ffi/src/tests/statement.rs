@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{fixed, WalletError};
 use pubky_dispatch_core::{
+    enc::{hash, split_lp},
     records::AppCert,
     sig::{signed_bytes, verify, SignedDoc},
 };
@@ -40,10 +41,15 @@ async fn verifies(world: &World) -> TestResult {
     let (_, wallet, id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
     let signed = wallet.sign_statement(LABEL.into(), fields()).await?;
 
-    // What a verifier does: the certificate under the identity it expects, its hash in
-    // `identity.json`, then the signature with the key the certificate names.
+    // What a verifier does: split the certificate, verify it under the identity it expects,
+    // find the hash of its bytes in `identity.json`, then verify the signature with the key
+    // the certificate names.
     let identity = world.identity("buyer")?.public();
-    let document: SignedDoc = serde_json::from_slice(&signed.certificate)?;
+    let parts = split_lp(&signed.certificate).ok_or("the certificate doesn't split")?;
+    let [body, sig] = parts.as_slice() else {
+        return Err("the certificate isn't a body and a signature".into());
+    };
+    let document = SignedDoc::from_parts(body, &fixed(sig.clone(), "signature")?);
     let certificate = AppCert::verify(&document, &identity)?;
     assert_eq!(certificate.body().app_id.as_slice(), id);
     wallet
@@ -55,7 +61,8 @@ async fn verifies(world: &World) -> TestResult {
                 .body()
                 .apps
                 .iter()
-                .any(|listed| listed.app_id.as_slice() == id && listed.cert == certificate.hash()));
+                .any(|listed| listed.app_id.as_slice() == id
+                    && listed.cert == hash(&signed.certificate)));
         })
         .await?;
     let stranger = world.identity("stranger")?.public();
