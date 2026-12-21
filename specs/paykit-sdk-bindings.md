@@ -1,6 +1,8 @@
 # Paykit SDK Bindings Plan
 
-This plan describes the v0.1 SDK. For the payment method contract of an installed v0.2 wallet, see [Installed wallet bindings](v0.2/spec.md#installed-wallet-bindings).
+This plan describes the v0.1 SDK except where marked v0.2. For v0.2, see
+[Wallet enrollment](#v02-wallet-enrollment-through-pubky-auth) and the
+[payment method contract](v0.2/spec.md#installed-wallet-bindings).
 
 ## Goal
 
@@ -277,6 +279,31 @@ The session provider should expose only the platform state the SDK needs:
 Platform identity status should contain an optional public key and one
 capability value: signed out, public-only, or private-link-capable. The public
 key is the last initialized identity when known.
+
+### v0.2 Wallet Enrollment Through Pubky Auth
+
+The wallet bindings use the Dispatch client for
+[Dispatch app approvals](pubky-auth-companion-claims.md#dispatch-app-approvals).
+The host owns the one-shot grant. These calls never start or consume it.
+
+- `dispatch_auth_url` attaches the signed request from `prepare_enrollment`
+  and optional Dispatch origin to the original sign-in link. Save the
+  returned link in protected storage separately from pending sign-in state.
+- `dispatch_await_approval` takes the saved link and a wait in seconds. One
+  bounded read returns pending or the signed claim and a receipt. It never
+  acknowledges the message. Keep invalid input, malformed messages and relay
+  failures distinct. Preserve the HTTP status and any required retry delay.
+- `dispatch_ack_approval` takes the same link and the saved receipt. Call it
+  only after `accept_approval` verifies the claim against the authenticated
+  issuer and original enrollment and the host durably saves acceptance and
+  receipt together in protected storage.
+
+The approval receipt carries opaque Dispatch deletion progress and, when
+a delay applies, the earliest retry time in Unix milliseconds. Reject a
+malformed or mismatched receipt before deletion. Acknowledgment returns
+`Complete` or, if cleanup fails, `Incomplete` with the updated receipt and
+typed error. Persist the returned receipt before retrying. Honor its retry
+time across restarts and retry only acknowledgment.
 
 ## Payment Adapter Binding Shape
 
