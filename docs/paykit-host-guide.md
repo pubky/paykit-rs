@@ -27,6 +27,11 @@ use distinct App IDs and can both retrieve the seller's receipt for the same pay
 > count against an Allowance's limits, and a payee can influence them through the
 > destination it chooses.
 
+Use `RailPayment::user_started` to choose the fee limit, even on a repeat.
+`allowance_record_key` identifies the original attempt's Allowance, if any.
+A scheduled payment can be automatic without one. Neither field authorizes
+a payment.
+
 ## Open a wallet and pay a one-time request
 
 Use `Paykit::join` with a signer-approved `JoinRequest` at enrollment. On an

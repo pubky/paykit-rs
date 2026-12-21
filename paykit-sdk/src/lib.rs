@@ -235,6 +235,8 @@ mod tests {
                     amount: btc(),
                     idempotency_key: AttemptId::from_bytes([3; 16]),
                     payment_reference: Some(SECRET.into()),
+                    user_started: true,
+                    allowance_record_key: None,
                 }
             ),
             format!(
