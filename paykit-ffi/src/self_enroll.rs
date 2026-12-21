@@ -14,7 +14,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
-    AddOutcome, Homeserver, IdentityKeyring, IdentitySecret, KeyError, Protocols,
+    AddOutcome, Homeserver, IdentityKeyring, IdentitySecret, KeyError, KeyRecoveryStop, Protocols,
     Refusal as SignerRefusal, SecretVault, Signer, SignerEnv, SignerError, UserConfirmed,
     VaultError,
 };
@@ -31,6 +31,10 @@ pub struct SelfEnrollmentApproval {
     pub claim: Vec<u8>,
     /// The Homeserver capabilities granted by the approval (Dispatch spec 12.1).
     pub caps: String,
+    /// The 16-byte signer ID of this installation, which `identity.json` names while it signs
+    /// (Dispatch spec 4.3). Save it in the wallet's own backup, beside the identity key, as
+    /// soon as the call returns: `WalletHost::restore_own_signer` asks for it. It is no secret.
+    pub signer_id: Vec<u8>,
 }
 
 impl fmt::Debug for SelfEnrollmentApproval {
@@ -39,6 +43,7 @@ impl fmt::Debug for SelfEnrollmentApproval {
             .field("identity_bytes", &self.identity.len())
             .field("claim_bytes", &self.claim.len())
             .field("caps", &self.caps)
+            .field("signer_id_bytes", &self.signer_id.len())
             .finish()
     }
 }
@@ -109,8 +114,15 @@ fn map_signer_error(error: SignerError) -> WalletError {
         }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent | SignerRefusal::RecordsBehind { .. },
-        )
-        | SignerError::NotNamed { .. } => WalletError::SignerRestoreRequired,
+        ) => WalletError::SignerRestoreRequired,
+        SignerError::NotNamed { .. } => WalletError::NotSigner,
+        // The survey answers so for a service that is gone and for one failing for now.
+        SignerError::Refused(SignerRefusal::KeyRecovery(KeyRecoveryStop::NotServing)) => {
+            PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(
+                "the service doesn't serve the account now".into(),
+            ))
+            .into()
+        }
         SignerError::Refused(SignerRefusal::AlreadySetUp | SignerRefusal::FirstEnrollmentHeld) => {
             WalletError::EnrollmentConflict
         }
@@ -123,7 +135,8 @@ fn map_signer_error(error: SignerError) -> WalletError {
             | SignerRefusal::ClaimHeld { .. }
             | SignerRefusal::NoBackup
             | SignerRefusal::UnreadableBackup
-            | SignerRefusal::StaleBackup,
+            | SignerRefusal::StaleBackup
+            | SignerRefusal::KeyRecovery(_),
         ) => AppError::Refused(AppRefusal::Stopped).into(),
         SignerError::Refused(_) => WalletError::ApprovalRefused,
         _ => WalletError::ApprovalRefused,
@@ -185,15 +198,16 @@ impl WalletHost {
     /// On first use for this identity, this enrolls the identity at `dispatch_origin` and
     /// publishes its initial `identity.json` and signer backup before approving the app
     /// request. When this installation holds no signer records for an identity that already
-    /// has a Dispatch account, when its records are behind a newer version it signed itself,
-    /// or when another installation signs now, this returns
-    /// `WalletError::SignerRestoreRequired`; call `WalletHost::restore_own_signer` and then
-    /// this again. Passing a different `dispatch_origin` than the identity's stored origin
-    /// returns `WalletError::EnrollmentConflict`. Repeating the call with the same
-    /// `signed_request` and `dispatch_origin` after a crash or retry resumes any unfinished
-    /// signer step and returns the original approval claim idempotently. Pass the returned
-    /// `identity` and `claim` to `WalletEnrollment::accept_approval`, then call
-    /// `WalletHost::complete_enrollment`.
+    /// has a Dispatch account, or its records are behind a newer version it signed itself,
+    /// this returns `WalletError::SignerRestoreRequired`; call
+    /// `WalletHost::restore_own_signer` and then this again, once per attempt. When its
+    /// records show that another installation signs, this returns `WalletError::NotSigner`,
+    /// after which only the user starts a take-over. Passing a different `dispatch_origin` than
+    /// the identity's stored origin returns `WalletError::EnrollmentConflict`. Repeating the
+    /// call with the same `signed_request` and `dispatch_origin` after a crash or retry
+    /// resumes any unfinished signer step and returns the original approval claim
+    /// idempotently. Pass the returned `identity` and `claim` to
+    /// `WalletEnrollment::accept_approval`, then call `WalletHost::complete_enrollment`.
     ///
     /// The secret bytes are zeroized as soon as the call finishes and are never stored in
     /// the wallet store or included in errors or logs.
@@ -315,6 +329,7 @@ impl WalletHost {
                 signer.approve(review).await.map_err(map_signer_error)
             }
             .await;
+            let signer_id = signer.install_id().to_vec();
 
             let close_result = signer.close().await;
             let lease_result = signer_store.finish_leases().await;
@@ -327,34 +342,77 @@ impl WalletHost {
                 identity: identity.into(),
                 claim: approved.claim,
                 caps: approved.caps,
+                signer_id,
             })
         })
         .await
     }
 
     /// Restore this device's local signer state for the identity from its Homeserver backup
-    /// (`/priv/pubky-dispatch/v1/signer-backup.json`), taking over signing on this device
-    /// (Dispatch spec 12.8).
+    /// (`/priv/pubky-dispatch/v1/signer-backup.json`) and sign from this installation on,
+    /// while the identity's signer is still the one this wallet had (Dispatch spec 12.8).
+    /// Returns this installation's signer ID, as `SelfEnrollmentApproval::signer_id`.
+    ///
+    /// `signer_id` is the ID the wallet saved last. When the `identity.json` the Dispatch
+    /// holds names neither it nor this installation, another one signs: this changes nothing
+    /// and returns `WalletError::NotSigner`. `WalletHost::take_over_signing` is the call for
+    /// a user who wants to sign here all the same, and for a wallet with no saved ID.
     ///
     /// Call this after `WalletHost::approve_own_enrollment` returns
-    /// `WalletError::SignerRestoreRequired` (for example after a reinstall, restore from
-    /// seed or on a second device), then call that again. It may also be called on a fresh
-    /// store before the first approval, for an identity that already has a Dispatch account.
+    /// `WalletError::SignerRestoreRequired` (for example after a reinstall or a restore from
+    /// a wallet backup), then call that again. The user's own action is the confirmation
+    /// Dispatch spec 12.8 asks for: restoring the wallet, or setting up or signing in to their
+    /// profile on this device. Show no extra question, and show a failed restore as a failure
+    /// with a retry. After the restore this installation signs; one that signed before stops
+    /// signing, and its app goes on working.
     ///
-    /// The user's own action is the confirmation Dispatch spec 12.8 asks for: restoring the
-    /// wallet, or setting up or signing in to their profile on this device. Show no extra
-    /// question, and show a failed restore as a failure with a retry. After the restore this
-    /// installation signs; one that signed before stops signing, and its app goes on working.
-    /// A wallet whose user chose another app, such as Pubky Ring, as the signer never calls
-    /// this.
+    /// After a failure, call this again with the same `signer_id`, or
+    /// `WalletHost::approve_own_enrollment`: either finishes a restore that had started. Keep
+    /// the saved ID until a call returns the new one.
     ///
     /// The host's `WalletHomeserver` session for this identity must hold authenticated
     /// read/write capabilities covering `/pub/pubky-dispatch/v1/` and
     /// `/priv/pubky-dispatch/v1/signer-backup.json`. The secret bytes are zeroized as soon as
     /// the call finishes and are never stored in the wallet store or included in errors or
     /// logs.
-    pub async fn restore_own_signer(&self, identity_secret: Vec<u8>) -> Result<(), WalletError> {
+    pub async fn restore_own_signer(
+        &self,
+        identity_secret: Vec<u8>,
+        signer_id: Vec<u8>,
+    ) -> Result<Vec<u8>, WalletError> {
         let identity_secret = Zeroizing::new(identity_secret);
+        let saved = fixed(signer_id, "signer id")?;
+        self.restore_signer(identity_secret, Some(saved)).await
+    }
+
+    /// Sign for the identity from this installation on, whichever installation signs now,
+    /// which can be another app such as Pubky Ring (Dispatch spec 4.3, 12.8). Returns this
+    /// installation's signer ID, as `SelfEnrollmentApproval::signer_id`.
+    ///
+    /// Call this only when the user starts it, for example from the status a wallet shows on
+    /// `WalletError::NotSigner`; never by itself, or two devices would take the role from each
+    /// other in turns. Otherwise it is as `WalletHost::restore_own_signer`. It returns
+    /// `WalletError::NotSigner` only when another installation signs at the same moment and
+    /// wins: call it again.
+    pub async fn take_over_signing(
+        &self,
+        identity_secret: Vec<u8>,
+    ) -> Result<Vec<u8>, WalletError> {
+        self.restore_signer(Zeroizing::new(identity_secret), None)
+            .await
+    }
+}
+
+impl WalletHost {
+    /// Restore the signer from its backup, on an empty store or in place, and return this
+    /// installation's signer ID. With `saved`, only while the Dispatch's `identity.json` names
+    /// that installation or this one. That is read before the restore, so an installation that
+    /// takes over between the two isn't noticed.
+    async fn restore_signer(
+        &self,
+        identity_secret: Zeroizing<Vec<u8>>,
+        saved: Option<[u8; 16]>,
+    ) -> Result<Vec<u8>, WalletError> {
         let secret = IdentitySecret::from_slice(&identity_secret)
             .map_err(|_| WalletError::invalid("identity secret"))?;
         drop(identity_secret);
@@ -363,9 +421,12 @@ impl WalletHost {
         let this = self.clone();
         crate::runtime::run(move || async move {
             let vault = Arc::new(EphemeralVault(secret));
-            let keyring = IdentityKeyring::open(vault.clone())
-                .map_err(SignerError::from)
-                .map_err(map_signer_error)?;
+            let open_keyring = || {
+                IdentityKeyring::open(vault.clone())
+                    .map_err(SignerError::from)
+                    .map_err(map_signer_error)
+            };
+            let keyring = open_keyring()?;
             let identity = keyring.public_key();
 
             let signer_store = SignerStore::new(this.store.clone());
@@ -375,12 +436,17 @@ impl WalletHost {
                 Ok(signer) => (signer, true),
                 Err(SignerError::Refused(SignerRefusal::NotSetUp)) => {
                     let _ = signer_store.finish_leases().await;
-                    let fresh_keyring = IdentityKeyring::open(vault)
-                        .map_err(SignerError::from)
-                        .map_err(map_signer_error)?;
+                    if let Some(saved) = saved {
+                        let survey =
+                            Signer::survey_key_recovery_new(env.clone(), open_keyring()?).await;
+                        let _ = signer_store.finish_leases().await;
+                        if survey.map_err(map_signer_error)?.signer != saved {
+                            return Err(WalletError::NotSigner);
+                        }
+                    }
                     match Signer::restore_new(
                         env,
-                        fresh_keyring,
+                        open_keyring()?,
                         UserConfirmed::shown_and_confirmed(),
                     )
                     .await
@@ -400,24 +466,50 @@ impl WalletHost {
 
             let restore_result = async {
                 if restore_in_place {
+                    if let Some(saved) = saved {
+                        match signer.survey_key_recovery().await {
+                            Ok(survey)
+                                if survey.signer == saved
+                                    || survey.signer == signer.install_id() => {}
+                            Ok(_) => return Err(WalletError::NotSigner),
+                            // A step signed before is unfinished, such as a stopped restore.
+                            // `resume` sends it again, and the Dispatch refuses it when
+                            // another installation signed since.
+                            Err(SignerError::Refused(SignerRefusal::FlowInProgress)) => {}
+                            Err(error) => return Err(map_signer_error(error)),
+                        }
+                    }
                     match signer.restore(UserConfirmed::shown_and_confirmed()).await {
                         Ok(_) => {}
                         Err(SignerError::Refused(SignerRefusal::FlowInProgress))
-                            if signer.identity_doc()?.is_some() => {}
-                        Err(error) => return Err(error),
+                            if signer.identity_doc().map_err(map_signer_error)?.is_some() => {}
+                        Err(error) => return Err(map_signer_error(error)),
                     }
                 }
-                signer.resume().await
+                match signer.resume().await {
+                    // The Dispatch refused a step this store had left unfinished, as another
+                    // installation signs: the user takes over from that one.
+                    Err(SignerError::NotNamed { .. }) if saved.is_none() => {
+                        signer
+                            .restore(UserConfirmed::shown_and_confirmed())
+                            .await
+                            .map_err(map_signer_error)?;
+                        signer.resume().await
+                    }
+                    resumed => resumed,
+                }
+                .map_err(map_signer_error)
             }
             .await;
+            let signer_id = signer.install_id().to_vec();
 
             let close_result = signer.close().await;
             let lease_result = signer_store.finish_leases().await;
 
-            restore_result.map_err(map_signer_error)?;
+            restore_result?;
             close_result.map_err(map_signer_error)?;
             lease_result?;
-            Ok(())
+            Ok(signer_id)
         })
         .await
     }

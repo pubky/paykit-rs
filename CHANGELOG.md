@@ -105,6 +105,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- Wallet bindings, breaking for Swift and Kotlin callers: a wallet that holds
+  the identity key restores its signer by itself only while the identity's
+  signer is still the one it had. `SelfEnrollmentApproval` has the new field
+  `signer_id`, which the wallet saves in its own backup.
+  `WalletHost::restore_own_signer(identity_secret, signer_id)` takes the saved
+  ID and returns the new one. The new
+  `WalletHost::take_over_signing(identity_secret)` takes over whichever
+  installation signs now, only when the user starts it. The new
+  `WalletError::NotSigner` answers when another installation signs;
+  `SignerRestoreRequired` now means only that this installation's signer
+  records are missing or behind its own newer version. Exhaustive matches on
+  `WalletError` need the new case.
 
 ## [0.2.0-rc2] - 2026-12-21
 

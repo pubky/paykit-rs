@@ -27,12 +27,18 @@ pub enum WalletError {
     #[error("the enrollment is bound to another approval or authentication request")]
     EnrollmentConflict,
     /// This installation holds no signer records for an identity that already has a Dispatch
-    /// account, its records are behind a newer version it signed itself, or another
-    /// installation signs now. A wallet that holds the identity key calls
-    /// `WalletHost::restore_own_signer`, whose docs say what confirms it, and then approves
-    /// again (Dispatch spec 12.8).
+    /// account, or its records are behind a newer version it signed itself. A wallet that
+    /// holds the identity key calls `WalletHost::restore_own_signer`, whose docs say what
+    /// confirms it, and then approves again (Dispatch spec 12.8).
     #[error("restore the signer from its homeserver backup before approving")]
     SignerRestoreRequired,
+    /// This device isn't the identity's signer (Dispatch spec 4.3). From an approval of the
+    /// wallet's own enrollment or a signer restore, another installation signs, which can be
+    /// another app or device: `identity.json` names it only by a random number. Show it as a
+    /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
+    /// calls that by itself.
+    #[error("this device is not the identity's signer")]
+    NotSigner,
     /// The approval failed verification against the chosen identity and authentication request.
     #[error("approval verification failed")]
     ApprovalRefused,
