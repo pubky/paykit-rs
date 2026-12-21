@@ -169,6 +169,10 @@ Both calls can raise settlement notices, which `notices` lists and `acknowledgeN
 
 A payment without a request is credited only to a sender its payment method states paid it (Paykit spec 8.4, "Who paid"). A `PaymentMethod` through the bindings can't state who paid yet, so the wallet keeps nothing of a proof of a payment without a request: no record, receipt or notice, and the user is never asked who paid.
 
+## Share a Private Payment List
+
+`publishListTo(recipient, endpoints)` sets one counterparty's Private Payment List to `endpoints` and shares it; no other counterparty's list changes, and the same endpoints again send nothing new. Call it when adding a counterparty, when its address or invoice was used or the invoice nears expiry, at every start and after a restore, and for each counterparty when the shared details change. No endpoints is `InvalidInput` naming `endpoints`: `withdrawListFrom` removes a counterparty and erases its endpoints. Blocking needs no call. The "Sharing a Private Payment List" section of the [host guide](../docs/paykit-host-guide.md#sharing-a-private-payment-list) gives the rules.
+
 ## Generate both languages
 
 From the workspace root, build the generator and native library from this same checkout. Set `OUT` to a scratch directory. The commands below use the standard Cargo target directory. Substitute your configured target directory when it differs.
