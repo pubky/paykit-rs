@@ -1350,6 +1350,18 @@ impl Paykit {
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
+        on_heap(|| self.before_reconcile_ends()).await?;
+        end_reconcile_confirmed(&mut self.app, crate::protocol::BACKUP_NAME, confirmed).await?;
+        self.sync_continuity();
+        Ok(())
+    }
+
+    /// Paykit's own steps before its part of reconcile mode ends (Dispatch spec 12.4 step
+    /// 2.4): a restore whose verdict Paykit hasn't taken counts as not clean, the re-send
+    /// asks are queued if still due (Paykit spec 7.2), and the left-out marks no entry
+    /// stands behind go. Each is safe to run again: a store error here leaves the mode open
+    /// for the end to be made again.
+    async fn before_reconcile_ends(&mut self) -> Result<()> {
         if self.floor_write_is_kept().await? {
             return Err(crate::floor::unreadable_floor());
         }
@@ -1364,13 +1376,144 @@ impl Paykit {
             // Queued: what isn't sent now goes at the next receive.
             let _ = Box::pin(self.send_asks(&mut None)).await;
         }
-        // Before reconcile mode ends, so a store error here leaves it open for the host to
-        // end again, which runs the sweep again.
-        on_heap(|| self.drop_unbacked_left_out()).await?;
-        end_reconcile_confirmed(&mut self.app, crate::protocol::BACKUP_NAME, confirmed).await?;
-        self.sync_continuity();
-        Ok(())
+        on_heap(|| self.drop_unbacked_left_out()).await
     }
+
+    /// Finish Paykit's reconciliation by itself where nothing needs the user (Paykit spec
+    /// 7.3; Dispatch spec 8.3, 12.4 step 2.4). It reconciles, as [`Paykit::reconcile`] does,
+    /// then ends Paykit's part of reconcile mode with no confirmation when the report is
+    /// clean. A host whose restore is unfinished calls it after each [`Paykit::receive`]:
+    ///
+    /// - [`ReconcileFinish::Done`]: Paykit's part is over, or there was nothing to finish.
+    ///   Payments resume once every protocol the app runs has finished.
+    /// - [`ReconcileFinish::Later`]: the checks aren't done yet: the records still listing, a
+    ///   scope key awaited, the restore's own checks, Paykit's take of the restore's verdict,
+    ///   or a provider loss's evidence upload. Nothing ended; the host calls again after a
+    ///   later receive and shows nothing.
+    /// - [`ReconcileFinish::NeedsUser`]: a payment in doubt, the restore question still open,
+    ///   or continuity that can't be verified. Nothing ended; the host shows
+    ///   [`ReconcileNeeds`] as it shows a reconciliation today and finishes with the user's
+    ///   answer through [`Paykit::end_reconcile`].
+    ///
+    /// The reconciliation writes what [`Paykit::reconcile`] writes, whatever the answer: its
+    /// listing progress and the outcomes the payment method's history decides. Outside
+    /// reconcile mode, with no payer pass owed, it returns `Done` and does nothing.
+    /// `payer_skipped` asks nothing: it is set only for an app without `paykit_pay`, whose
+    /// user has nothing to decide, and the payer pass stays owed for an app that later holds
+    /// it, as after [`Paykit::end_reconcile`].
+    ///
+    /// # Errors
+    ///
+    /// Transport, store, Dispatch and rail failures, alarms and
+    /// [`crate::Refusal::HeldForUser`], as [`Paykit::reconcile`] returns them; never as
+    /// `Later`.
+    pub async fn finish_reconcile(&mut self) -> Result<ReconcileFinish> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        on_heap(|| self.finish_reconcile_inner()).await
+    }
+
+    async fn finish_reconcile_inner(&mut self) -> Result<ReconcileFinish> {
+        let pass_owed = self.holds("paykit_pay") && self.payer_pass_owed().await?;
+        if !self.app.reconcile_mode() && !pass_owed {
+            return Ok(ReconcileFinish::Done);
+        }
+        if !self.app.restore_question().is_empty() {
+            return Ok(self.needs_user(None, true));
+        }
+        let report = match self.reconcile_inner().await {
+            Ok(report) => report,
+            Err(error) => return self.finish_refused(error, None),
+        };
+        // A payment in doubt, or a gap in the continuity, is the user's to decide.
+        if !report.doubtful.is_empty() || self.app.chain_gap() {
+            return Ok(self.needs_user(Some(report), false));
+        }
+        // The restore's verdict isn't taken yet: a later read takes it. Ending now would
+        // count the restore as not clean for good, which a clean verdict would have lifted.
+        if self
+            .local_get::<RestoreHold>(key::RESTORE_HOLD)
+            .await?
+            .is_some_and(|hold| hold.verdict == crate::hold::RestoreVerdict::Open)
+        {
+            return Ok(ReconcileFinish::Later);
+        }
+        if let Err(error) = on_heap(|| self.before_reconcile_ends()).await {
+            return self.finish_refused(error, Some(report));
+        }
+        match Box::pin(self.app.end_reconcile_for(crate::protocol::BACKUP_NAME)).await {
+            Ok(_) => {
+                self.sync_continuity();
+                Ok(ReconcileFinish::Done)
+            }
+            Err(error) => self.finish_refused(error.into(), Some(report)),
+        }
+    }
+
+    /// The answer of [`Paykit::finish_reconcile`] for `error`: a refusal for now is `Later`,
+    /// or the user's when it comes of the continuity or the restore question; anything
+    /// else stays an error.
+    fn finish_refused(
+        &self,
+        error: PaykitError,
+        report: Option<ReconcileReport>,
+    ) -> Result<ReconcileFinish> {
+        match &error {
+            PaykitError::Refused(Refusal::NotNow(_)) => Ok(ReconcileFinish::Later),
+            PaykitError::Client(AppError::Refused(ClientRefusal::RestoreQuestionOpen)) => {
+                Ok(self.needs_user(report, true))
+            }
+            PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_))) => {
+                if self.app.chain_gap() {
+                    Ok(self.needs_user(report, false))
+                } else {
+                    Ok(ReconcileFinish::Later)
+                }
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// [`ReconcileFinish::NeedsUser`] with `report`, as the client stands now.
+    fn needs_user(
+        &self,
+        report: Option<ReconcileReport>,
+        restore_question: bool,
+    ) -> ReconcileFinish {
+        ReconcileFinish::NeedsUser(ReconcileNeeds {
+            report,
+            restore_question: restore_question || !self.app.restore_question().is_empty(),
+            continuity_unverified: self.app.chain_gap(),
+        })
+    }
+}
+
+/// The answer of [`Paykit::finish_reconcile`] (Paykit spec 7.3; Dispatch spec 12.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileFinish {
+    /// Paykit's part of reconcile mode is over, or there was nothing to finish. Payments
+    /// resume once every protocol the app runs has finished.
+    Done,
+    /// The checks aren't done yet. Nothing ended: call again after a later receive.
+    Later,
+    /// Something only the user can decide. Nothing ended: show it, and finish with the
+    /// user's answer through [`Paykit::end_reconcile`].
+    NeedsUser(ReconcileNeeds),
+}
+
+/// What [`ReconcileFinish::NeedsUser`] asks the user about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReconcileNeeds {
+    /// The reconciliation's report, with the payments in doubt. `None` when the restore
+    /// question stopped it before it ran.
+    pub report: Option<ReconcileReport>,
+    /// The restore question is open: the user answers it first
+    /// (`App::confirm_restored_registrations`; Dispatch spec 12.4).
+    pub restore_question: bool,
+    /// The continuity can't be verified: only the user's decision ends reconcile mode
+    /// (Dispatch spec 8.3).
+    pub continuity_unverified: bool,
 }
 
 /// End the reconciliation of the protocol `protocol` with the user's confirmation, once that

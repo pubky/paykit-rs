@@ -510,6 +510,44 @@ the end of the feed), the user's confirmation ends reconcile mode for every
 protocol at once (`App::end_reconcile`). A host that runs another protocol
 beside Paykit ends it the same way, with `paykit_sdk::end_reconcile_confirmed`
 once that protocol's own steps ran.
+
+A host can instead let a restore whose checks all pass finish by itself, with
+no user step: call `Paykit::finish_reconcile` after each `receive` while
+reconcile mode lasts (`finishReconciliation` in the wallet bindings). It
+reconciles as `reconcile` does, then answers:
+
+- `Done`: Paykit's part of reconcile mode is over, or there was nothing to
+  finish. Show nothing. Reconcile mode ends once every protocol has ended its
+  part.
+- `Later`: the checks aren't done yet: the records are still listing, a scope
+  key is awaited, or Paykit hasn't yet taken the restore's verdict from the
+  first read. Nothing ended. Show nothing and call again after a later
+  `receive`. A `Later` never counts the restore as not clean.
+- `NeedsUser`: a payment in doubt (`report.doubtful`), the restore question
+  still open (`restore_question`), or continuity that can't be verified
+  (`continuity_unverified`). Nothing ended. Show it as a reconciliation is
+  shown, and finish with the user's answer through `end_reconcile`.
+
+A transport, store or service failure stays an error, never `Later`: retry as
+for `receive`. Never pass a `UserConfirmed` the user didn't give to end a
+`Later` sooner. A wallet that runs `swap` finishes it with
+`finishSwapReconciliation`, which answers the same way, after the host's own
+swap steps: it read `swap.swaps` and the swaps' claims and marked uncertain any
+own attempt missing from its journal (`specs/swap/spec.md` Section 9.3).
+
+After `Done`, these can still wait for the user, each where the host reads it
+today:
+
+- payment outcomes in `report.resolved`, acknowledged with
+  `acknowledge_payment_outcome`;
+- divergent records, in `divergent_records`, confirmed with
+  `confirm_divergent`;
+- held lists, in `held_lists`, confirmed with `confirm_held_list`;
+- a request held after a restore that wasn't clean, refused with
+  `Refusal::HeldAfterRestore` and paid with the user's confirmation;
+- an Allowance not resumed after the restore, refused with
+  `HeldForUserReason::AllowanceNotResumedAfterRestore` (Resuming an Allowance
+  after a restore).
 A missing receipt or an unavailable provider can leave the outcome unresolved.
 Read `Paykit::notices()` after the first receive and on subsequent loads. A
 `PossiblyDelivered` notice identifies an outgoing message whose recipient may

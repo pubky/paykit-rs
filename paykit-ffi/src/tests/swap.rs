@@ -11,8 +11,8 @@ use std::error::Error;
 /// A result whose error is any error.
 type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
-    NativeWallet, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment, WalletError, WalletHost,
-    WalletScopes,
+    NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment,
+    WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{LocalWrite, OpBatch, RecordTarget};
 use pubky_dispatch_core::admission::PeerReason;
@@ -1082,8 +1082,16 @@ async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
 /// still settles what the restore held of its own messages. In either order nothing stays
 /// held and nothing is queued twice (`specs/swap/spec.md` Section 9.3; Dispatch spec 8.3,
 /// 12.4).
-async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> TestResult {
-    use pubky_dispatch_client::app::{AppError, OutgoingMessage, Refusal};
+/// A wallet that runs `swap`, beside the user's phone, queues a swap commit and two swap
+/// requests, is backed up and restored on a new host, which receives. With `gap`, the phone
+/// wrote on behind a checkpoint first, so the restored wallet continues unverified. Returns
+/// the restored wallet with its host and the host's directory, the phone, the commit and the two requests,
+/// sorted.
+async fn restored_swap_wallet(
+    world: &World,
+    gap: bool,
+) -> Res<(Restored, Arc<NativeWallet>, String, Vec<String>)> {
+    use pubky_dispatch_client::app::OutgoingMessage;
     let name = "gapper";
     let swap_scopes = WalletScopes {
         pay: true,
@@ -1100,17 +1108,19 @@ async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> Test
     let (phone, _) = wallet_with(world, name, phone_scopes, false).await?;
     // The other app writes on; once the cursor hold passed, the stubs after the wallet's
     // last read go behind a checkpoint.
-    for n in 1..=6u8 {
+    for n in 1..=if gap { 6u8 } else { 0 } {
         let peer = world.identity(&format!("peer{n}"))?.public();
         phone.keep_peer(peer.into()).await?;
         phone.receive().await?;
         world.advance_ms(1_000);
     }
-    world.advance_ms(120_000);
-    phone
-        .keep_peer(world.identity("peer7")?.public().into())
-        .await?;
-    phone.receive().await?;
+    if gap {
+        world.advance_ms(120_000);
+        phone
+            .keep_peer(world.identity("peer7")?.public().into())
+            .await?;
+        phone.receive().await?;
+    }
     // The wallet, idle since its last read, queues a swap commit and two requests and is
     // backed up: the backup's position lies behind the checkpoint, and nothing it holds is
     // past its delivery deadline.
@@ -1135,17 +1145,33 @@ async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> Test
     let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
     let restored_host = host(world, dir.path(), account);
     let restored = restored_host.restore(app_id, backup).await?;
-    let mut gap = false;
     for _ in 0..4 {
         restored.receive().await?;
-        gap = restored
+        let behind = restored
             .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
             .await?;
-        if gap {
+        if behind || !gap {
             break;
         }
     }
-    assert!(gap, "the restored wallet continues unverified");
+    assert_eq!(
+        restored
+            .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
+            .await?,
+        gap
+    );
+    let mut requests = vec![status, list];
+    requests.sort();
+    Ok(((restored, (restored_host, dir)), phone, commit, requests))
+}
+
+/// A restored wallet, with its host and the directory the host keeps its files in, which
+/// live as long.
+type Restored = (Arc<NativeWallet>, (Arc<WalletHost>, tempfile::TempDir));
+
+async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> TestResult {
+    use pubky_dispatch_client::app::{AppError, Refusal};
+    let ((restored, _dir), phone, commit, requests) = restored_swap_wallet(world, true).await?;
     let mut remaining = 8;
     loop {
         match restored.reconcile().await {
@@ -1175,8 +1201,6 @@ async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> Test
         .await?;
     assert_eq!(own_ends, [true, true]);
     assert!(restored.restore_state().await?.reconciling);
-    let mut requests = vec![status, list];
-    requests.sort();
     let (held, queued) = swap_queue(&restored).await?;
     assert_eq!(held, requests);
     assert_eq!(queued, requests, "the restore withdrew the commit");
@@ -1205,6 +1229,108 @@ async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> Test
     restored.shutdown().await?;
     phone.shutdown().await?;
     Ok(())
+}
+
+/// Finish Paykit's part of `wallet`'s reconciliation as a host does after each receive,
+/// expecting no user step.
+async fn finish_paykit(wallet: &NativeWallet) -> Res<()> {
+    for _ in 0..8 {
+        match wallet.finish_reconciliation().await? {
+            ReconciliationFinish::Later => {
+                wallet.receive().await?;
+            }
+            ReconciliationFinish::Done => return Ok(()),
+            ReconciliationFinish::NeedsUser { .. } => panic!("Paykit's finish asked"),
+        }
+    }
+    panic!("Paykit's finish never got past Later")
+}
+
+/// Finish both protocols of a restored `swap` wallet with no user step, in either order.
+async fn finishes_in_either_order(world: &World, swap_first: bool) -> TestResult {
+    let ((restored, _dir), phone, commit, requests) = restored_swap_wallet(world, false).await?;
+    let (held, _) = swap_queue(&restored).await?;
+    assert_eq!(held, requests);
+    if !swap_first {
+        finish_paykit(&restored).await?;
+        assert!(
+            restored.restore_state().await?.reconciling,
+            "swap's part waits"
+        );
+    }
+    assert!(matches!(
+        restored.finish_swap_reconciliation().await?,
+        ReconciliationFinish::Done
+    ));
+    if swap_first {
+        assert!(
+            restored.restore_state().await?.reconciling,
+            "Paykit's part waits"
+        );
+        finish_paykit(&restored).await?;
+    }
+    assert!(!restored.restore_state().await?.reconciling);
+    let (held, queued) = swap_queue(&restored).await?;
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(queued, requests);
+    assert!(!queued.contains(&commit));
+    restored.shutdown().await?;
+    phone.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_swap_finish_after_paykit_with_no_user_step() {
+    run(Backend::Scripted, async |world: &World| {
+        finishes_in_either_order(world, false).await
+    });
+}
+
+#[test]
+fn test_swap_finish_before_paykit_with_no_user_step() {
+    run(Backend::Scripted, async |world: &World| {
+        finishes_in_either_order(world, true).await
+    });
+}
+
+#[test]
+fn test_swap_finish_with_continuity_unverified_needs_the_user() {
+    // Neither finish ends reconcile mode while the continuity is unverified: each asks the
+    // user, and the confirmed ends finish it (Dispatch spec 8.3).
+    run(Backend::Scripted, async |world: &World| {
+        let ((restored, _dir), phone, _, requests) = restored_swap_wallet(world, true).await?;
+        let mut asked = None;
+        for _ in 0..8 {
+            match restored.finish_reconciliation().await? {
+                ReconciliationFinish::Later => {
+                    restored.receive().await?;
+                }
+                ReconciliationFinish::NeedsUser { needs } => {
+                    asked = Some(needs);
+                    break;
+                }
+                ReconciliationFinish::Done => panic!("Paykit's finish ended the mode"),
+            }
+        }
+        let asked = asked.expect("Paykit's finish asked the user");
+        assert!(asked.continuity_unverified && !asked.restore_question);
+        let ReconciliationFinish::NeedsUser { needs } =
+            restored.finish_swap_reconciliation().await?
+        else {
+            panic!("swap's finish didn't ask the user");
+        };
+        assert!(needs.continuity_unverified && needs.report.is_none());
+        assert!(restored.restore_state().await?.reconciling);
+        // The swap's finish settled the requests the restore held, as its own steps do.
+        assert!(swap_queue(&restored).await?.0.is_empty());
+        restored.end_swap_reconciliation().await?;
+        restored.end_confirmed_reconciliation().await?;
+        assert!(!restored.restore_state().await?.reconciling);
+        assert_eq!(swap_queue(&restored).await?.1, requests);
+        restored.shutdown().await?;
+        phone.shutdown().await?;
+        Ok(())
+    });
 }
 
 #[test]

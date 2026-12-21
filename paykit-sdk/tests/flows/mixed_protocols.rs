@@ -1595,3 +1595,36 @@ async fn test_mixed_protocols_confirmed_end_with_the_restore_question_open() {
     app.end_reconcile(UserConfirmed::new()).await.unwrap();
     assert!(!app.app().reconcile_mode());
 }
+
+#[tokio::test]
+async fn test_mixed_protocols_finish_reconcile_in_either_order() {
+    // Paykit's finish ends its own part only: reconcile mode ends once the other protocol
+    // ended its part too, in either order, with no confirmation (Dispatch spec 12.4).
+    for paykit_first in [true, false] {
+        let w = world();
+        let mut original = mixed(&w, "mixed", store()).await;
+        original.receive(None).await.unwrap();
+        let backup = original.backup().await.unwrap();
+        drop(original);
+        let mut app = restored_mixed(&w, &backup).await;
+        app.receive(None).await.unwrap();
+        if !paykit_first {
+            assert!(!app.app_mut().end_reconcile_for("chat").await.unwrap());
+        }
+        let mut finish = app.finish_reconcile().await.unwrap();
+        for _ in 0..8 {
+            if finish != paykit_sdk::ReconcileFinish::Later {
+                break;
+            }
+            app.receive(None).await.unwrap();
+            finish = app.finish_reconcile().await.unwrap();
+        }
+        assert_eq!(finish, paykit_sdk::ReconcileFinish::Done);
+        assert_eq!(app.app().reconcile_mode(), paykit_first, "{paykit_first}");
+        if paykit_first {
+            assert!(app.app_mut().end_reconcile_for("chat").await.unwrap());
+        }
+        assert!(!app.app().reconcile_mode());
+        app.app().may_attempt(false).unwrap();
+    }
+}
