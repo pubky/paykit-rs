@@ -23,8 +23,11 @@ const RELAY: &str = "https://relay.example/inbox";
 const ORIGIN: &str = "https://dispatch.example";
 /// Long enough for the relay's answers, and far from any test's end.
 const WAIT: Duration = Duration::from_secs(20);
+/// The bytes of a piece of an approval that doesn't fit one message (Dispatch wire 3.10.1).
+const PIECE: usize = 2048;
 
-/// A wallet's enrollment that waits for the approval of `reference`.
+/// A wallet's enrollment that waits for the approval of `reference`. It asks for every Paykit
+/// scope: the keys of so many make an approval of several pieces.
 async fn asked(
     wallet: &WalletEnrollment,
     reference: [u8; 16],
@@ -38,6 +41,11 @@ async fn asked(
     };
     let scopes = WalletScopes {
         pay: true,
+        request: true,
+        allowance: true,
+        allowance_execute: true,
+        manage_contacts: true,
+        recovery: true,
         ..Default::default()
     };
     let request = wallet
@@ -215,9 +223,8 @@ fn test_approval_failures_tell_the_wait_and_quote_nothing() {
     );
 }
 
-/// A signer's approval of about 7,500 bytes goes through the relay in pieces of 2,048. The
-/// wallet's first waits end early, it is stopped between accepting and acknowledging, and its
-/// first acknowledgment fails halfway.
+/// A signer's approval goes through the relay in pieces. The wallet's first waits end early, it
+/// is stopped between accepting and acknowledging, and its first acknowledgments are throttled.
 async fn split_approval(world: &World) -> TestResult {
     let relay = HttpRelay::builder()
         .inbox_timeout(Duration::from_millis(300))
@@ -228,17 +235,6 @@ async fn split_approval(world: &World) -> TestResult {
     let open = || WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let identity = world.identity("buyer")?.public();
     let mut signer = signer::serving(world, "buyer").await?;
-    // The approval carries the user's identity document, which grows with every app.
-    let (mut size, mut other) = (0, 100_u8);
-    while size < 7_400 {
-        let (auth, request) = asked(&open(), [other; 16]).await?;
-        let signed = serde_json::from_slice(&request.signed_request)?;
-        let review = signer.review(&signed, &auth)?;
-        let approved = Box::pin(signer.approve(review)).await?;
-        signer.claim_delivered(&approved.request).await?;
-        size = approved.claim.len();
-        other += 1;
-    }
 
     let reference = [1; 16];
     let (auth, request) = asked(&open(), reference).await?;
@@ -254,7 +250,9 @@ async fn split_approval(world: &World) -> TestResult {
     let review = signer.review(received.request().signed(), received.auth())?;
     let approved = Box::pin(signer.approve(review)).await?;
     let sealed = received.inbox().seal(&approved.claim)?;
-    assert!((7_400..8_000).contains(&sealed.len()), "{}", sealed.len());
+    // Enough that both interruptions below leave pieces to go.
+    let pieces = sealed.len().div_ceil(PIECE);
+    assert!(pieces > 2, "{} bytes", sealed.len());
     received
         .inbox()
         .post_sealed(&http, &sealed, 100, || WAIT)
@@ -286,27 +284,32 @@ async fn split_approval(world: &World) -> TestResult {
     let foreign = acknowledge(&other, &first, &http).await;
     assert_eq!(foreign.err(), Some(Failure::InvalidReceipt));
 
-    // The first acknowledgment is throttled after two deletions, the next one finishes.
+    // Throttled with pieces left, then with only the index left. The receipt moves on.
     let busy = Error::Server {
         status: 429,
         retry_after: Some(Duration::from_secs(7)),
-    };
-    let throttled = Failing::after(2, busy)?;
-    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    let DispatchAcknowledgment::Incomplete { receipt, error } =
-        acknowledge(&link, &first, &throttled).await?
-    else {
-        return Err("the relay was throttled".into());
     };
     let expected = Failure::Server {
         status: 429,
         retry_after_ms: Some(7000),
     };
-    assert_eq!(error, expected);
-    let retry_at = receipt.retry_at_ms.ok_or("no retry time")?;
-    assert!((now + 7000..now + 7000 + 60_000).contains(&retry_at));
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let mut last = first.clone();
+    for sent in [2, pieces] {
+        let throttled = Failing::after(sent, busy.clone())?;
+        let DispatchAcknowledgment::Incomplete { receipt, error } =
+            acknowledge(&link, &last, &throttled).await?
+        else {
+            return Err("the relay was throttled".into());
+        };
+        assert_eq!(error, expected);
+        let retry_at = receipt.retry_at_ms.ok_or("no retry time")?;
+        assert!((now + 7000..now + 7000 + 60_000).contains(&retry_at));
+        last = receipt.progress;
+    }
+    assert_ne!(last, first);
     // Its answer may be lost, so the receipt saved first also finishes, and again after that.
-    for receipt in [&receipt.progress, &first, &receipt.progress] {
+    for receipt in [&last, &first, &last] {
         assert!(matches!(
             acknowledge(&link, receipt, &http).await?,
             DispatchAcknowledgment::Complete
