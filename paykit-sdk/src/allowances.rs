@@ -141,6 +141,17 @@ pub struct AllowanceView {
     pub proposed_here: bool,
     /// The proposed terms. `None` only when [`AllowanceView::role`] is.
     pub terms: Option<AllowanceTerms>,
+    /// The signed `created_at` of the Allowance's acceptance, in Unix milliseconds: the time
+    /// the accepting app put on it, by its own clock, which is the counterparty's when the
+    /// counterparty accepted; informational (Dispatch spec 5.3). Read from the Allowance
+    /// record, so it is the same at every own app and after a restore. `None` while the record
+    /// holds no acceptance: a proposal not yet answered, or a conflicted Allowance shown
+    /// from a kept message alone. It and [`crate::RequestView::created_at_ms`]
+    /// are signed claims from two different clocks, so a host comparing them chooses its
+    /// own clock tolerance; a payee can always date its own request later, so the
+    /// comparison keeps older requests out of automatic payment and is no proof. The SDK
+    /// compares neither.
+    pub acceptance_created_at_ms: Option<u64>,
     /// Where it stands.
     pub status: AllowanceStatus,
     /// The executor app the record's current grant names, if it holds one that verifies.
@@ -2929,6 +2940,7 @@ impl Paykit {
             role,
             proposed_here,
             terms,
+            acceptance_created_at_ms: None,
             status: AllowanceStatus::Conflicted,
             executor_app_id: None,
             consented: false,
@@ -2955,6 +2967,7 @@ impl Paykit {
         let unresolved = !stopped(status) && self.unresolved_for_allowance(&record, held).await?;
         let status = shown_status(status, unresolved);
         let mut view = Box::pin(self.proposal_view(record, &held.proposal, status)).await?;
+        view.acceptance_created_at_ms = acceptance(held).map(|q| q.message().created_at_ms);
         view.executor_app_id = held
             .current_grant(&self.identity())
             .map(|(grant, _)| grant.app_id);
@@ -3037,6 +3050,7 @@ impl Paykit {
             role: Some(role),
             proposed_here,
             terms: Some(proposal.terms.clone()),
+            acceptance_created_at_ms: None,
             status,
             executor_app_id: None,
             consented: false,

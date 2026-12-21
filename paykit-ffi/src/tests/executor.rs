@@ -236,16 +236,39 @@ async fn payments(world: &World) -> TestResult {
     assert!(p.payer.allowance(record.clone()).await?.consented);
 
     let inside = Box::pin(p.checkout("2.00")).await?;
-    let result = p.payer.pay_under_allowance(inside, record.clone()).await?;
+    invalid(
+        p.payer
+            .pay_under_allowance(inside.clone(), record.clone(), Some("".into()))
+            .await,
+        "endpoint identifier",
+    );
+    let wrong = p
+        .payer
+        .pay_under_allowance(
+            inside.clone(),
+            record.clone(),
+            Some("btc-bitcoin-p2wpkh".into()),
+        )
+        .await?;
+    refusal(decision(wrong), "not_sent", "no_destination")?;
+    assert_eq!(p.account.calls.load(Ordering::SeqCst), 0);
+    let result = p
+        .payer
+        .pay_under_allowance(inside, record.clone(), Some("btc-lightning-bolt11".into()))
+        .await?;
     let PaymentOutcome::Paid { attempt_id, .. } = decision(result)? else {
         return Err("expected the payment at the limit to settle".into());
     };
+    assert_eq!(
+        *p.account.last_context.lock().unwrap(),
+        (false, Some(record.clone()))
+    );
     AttemptId::parse(&attempt_id)?;
     assert_eq!(p.account.count(), 1);
     let over = Box::pin(p.checkout("2.01")).await?;
     let result = p
         .payer
-        .pay_under_allowance(over.clone(), record.clone())
+        .pay_under_allowance(over.clone(), record.clone(), None)
         .await?;
     refusal(decision(result), "permanent", "not_automatic")?;
     assert_eq!(p.account.count(), 1);
@@ -268,7 +291,9 @@ async fn payments(world: &World) -> TestResult {
         "allowance_ended",
     )?;
     invalid(
-        p.payer.pay_under_allowance(over.clone(), vec![0; 31]).await,
+        p.payer
+            .pay_under_allowance(over.clone(), vec![0; 31], None)
+            .await,
         "allowance",
     );
     let app_id = p.payer.app_id().await?;
@@ -277,7 +302,7 @@ async fn payments(world: &World) -> TestResult {
     host.rail = Arc::new(p.account.rail_without_history());
     let reopened = host.load(app_id).await?;
     assert!(matches!(
-        reopened.pay_under_allowance(over, record).await,
+        reopened.pay_under_allowance(over, record, None).await,
         Err(WalletError::PaymentMethodWithoutLookup)
     ));
     assert_eq!(p.account.count(), 1);
@@ -443,7 +468,9 @@ async fn scopes(world: &World) -> TestResult {
     let request = Box::pin(p.checkout("1")).await?;
     receive(&wallet).await?;
     let hold = wallet.allowance(record.clone()).await?.hold;
-    let result = wallet.pay_under_allowance(request, record.clone()).await?;
+    let result = wallet
+        .pay_under_allowance(request, record.clone(), None)
+        .await?;
     let missing = [
         refusal(decision(result), "needs_user", "scope_missing")?,
         refusal(
@@ -506,7 +533,10 @@ async fn release(world: &World) -> TestResult {
 
     // The service applied the reservation but its reply never reached the executor (Paykit spec 8.3).
     world.lose_answer("POST", "/ops");
-    let result = p.payer.pay_under_allowance(request, record.clone()).await?;
+    let result = p
+        .payer
+        .pay_under_allowance(request, record.clone(), None)
+        .await?;
     let lost = refusal(decision(result), "outcome_unknown", "transport_no_answer")?;
     assert!(lost.kept_batch().is_some());
     receive(&p.payer).await?;

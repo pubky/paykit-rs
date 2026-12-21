@@ -35,7 +35,7 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     }
     refused(wallet.payPeriod(missing, period, PaymentOptions(null, null, false, false, emptyList())))
     refused(wallet.payPeriodAutomatically(missing, period, PeriodPriceChoice.RequestedAmount))
-    refused(wallet.payPeriodUnderAllowance(missing, period))
+    refused(wallet.payPeriodUnderAllowance(missing, period, null))
 
     // Reading a restored copy before its first listing leaves the active wallet alone (Dispatch spec 12.4).
     fixture.hostForStore(EnrollmentStore()).use { host ->

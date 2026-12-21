@@ -458,6 +458,7 @@ async fn automatic_price(world: &World) -> TestResult {
             .pay_period_automatically(id, period, PeriodPriceChoice::AtRate { quote })
             .await?,
     )?;
+    assert_eq!(*w.account.last_context.lock().unwrap(), (false, None));
     assert_eq!(w.account.count(), 1);
     w.close().await
 }
@@ -540,11 +541,15 @@ async fn funded_period(world: &World) -> TestResult {
     )?;
     paid(
         w.payer
-            .pay_period_under_allowance(id.clone(), period.clone())
+            .pay_period_under_allowance(id.clone(), period.clone(), Some(ENDPOINT.into()))
             .await?,
     )?;
+    assert_eq!(
+        *w.account.last_context.lock().unwrap(),
+        (false, Some(key.into()))
+    );
     refusal(
-        decision(w.payer.pay_period_under_allowance(id, period).await?),
+        decision(w.payer.pay_period_under_allowance(id, period, None).await?),
         "permanent",
         "already_paid",
     )?;
@@ -587,7 +592,7 @@ async fn payment_guards(world: &World) -> TestResult {
             )
             .await,
         wallet
-            .pay_period_under_allowance(id.clone(), period.clone())
+            .pay_period_under_allowance(id.clone(), period.clone(), None)
             .await,
     ] {
         assert!(matches!(

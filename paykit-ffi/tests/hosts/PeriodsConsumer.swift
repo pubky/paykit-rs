@@ -44,7 +44,7 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     )
     refused(try await wallet.payPeriod(id: missing, period: period, options: options))
     refused(try await wallet.payPeriodAutomatically(id: missing, period: period, price: .requestedAmount))
-    refused(try await wallet.payPeriodUnderAllowance(id: missing, period: period))
+    refused(try await wallet.payPeriodUnderAllowance(id: missing, period: period, endpoint: nil))
 
     // Read a restored copy before its first listing (Dispatch spec 12.4).
     let host = fixture.hostForStore(store: EnrollmentStore())
