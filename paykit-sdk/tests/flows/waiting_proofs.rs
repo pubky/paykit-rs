@@ -3927,3 +3927,128 @@ async fn test_waiting_proofs_method_stating_who_paid_answers_three_ways() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_waiting_proofs_open_record_credited_only_where_the_method_states_the_payer() {
+    // Alice's proof opened bob's shop's record with the proof alone. Bob's other wallet,
+    // which joins after, credits it only where its own method states, for the payment it
+    // confirms, that alice paid it. A method that doesn't declare it, or states that she
+    // didn't, credits nothing: no receipt, no mark, no notice, and a method that doesn't
+    // declare it is asked nothing; one that can't say now credits nothing now and
+    // credits once it can (Paykit spec 8.4, "Who paid"; 8.1 step 4).
+    for answer in ["paid", "not declared", "did not", "not now"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let attempt = paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        let record = shop.payee_activity().await.unwrap()[0].record;
+        let mut till = w
+            .join(&w.bob, "till", AppScopes::new().request().build().unwrap())
+            .await;
+        till.receive(None).await.unwrap();
+        assert_eq!(till.payee_activity().await.unwrap().len(), 1, "{answer}");
+        match answer {
+            "not declared" => w.rail.declare_no_payer(true),
+            "did not" => w.rail.state_no_payer(true),
+            "not now" => w.rail.set_paid_by_unanswered(w.alice_id(), true),
+            _ => {}
+        }
+        let notices = till.notices().await.unwrap();
+        let asked = (w.rail.paid_by_asked(&attempt), w.rail.proof_checks().len());
+        let verified = till.verify_payment(&record).await.unwrap();
+        let credited = till.confirm_payment(&record).await.unwrap();
+        if answer == "paid" {
+            assert!(verified.is_some() && credited.is_some());
+            continue;
+        }
+        assert_eq!((verified, &credited), (None, &None), "{answer}");
+        assert!(
+            till.payee_activity()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status != PayeeStatus::Receipted),
+            "{answer}"
+        );
+        assert!(till.retained_payee_receipts().await.unwrap().is_empty());
+        assert_eq!(till.notices().await.unwrap(), notices, "{answer}");
+        if answer == "not declared" {
+            let now = (w.rail.paid_by_asked(&attempt), w.rail.proof_checks().len());
+            assert_eq!(now, asked);
+        }
+        if answer == "not now" {
+            w.rail.set_paid_by_unanswered(w.alice_id(), false);
+            assert!(till.confirm_payment(&record).await.unwrap().is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_credit_retried_over_another_senders_opening_credits_no_one() {
+    // Alice's proof waits at bob's shop while the method can't say who paid. Carol's copy of
+    // it opens the record at bob's other wallet, whose method then stated that carol paid.
+    // The method now states that alice paid: the shop's credit, which would open the record
+    // for alice, meets carol's opening, reads it and decides again on carol's proof, which
+    // the method states carol didn't pay. Nothing is credited (Paykit spec 8.4, "Who paid";
+    // 8.1 step 4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let mut till = w
+        .join(&w.bob, "till", AppScopes::new().request().build().unwrap())
+        .await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let record = shop.waiting_proofs().await.unwrap()[0].record;
+    let Some(paykit_sdk::rail::RailOutcome::Paid(proved)) =
+        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
+            .await
+            .unwrap()
+    else {
+        panic!("not paid")
+    };
+    let body = paykit_lib::bodies::PaymentProof {
+        attempt_id: attempt,
+        billing_period: None,
+        payment_endpoint_identifier: endpoint("btc-lightning-bolt12"),
+        payment_app_id: till.app_id(),
+        list_version: None,
+        amount: Some(btc("0.0015")),
+        allowance_id: None,
+        label: None,
+        payment_reference: None,
+        proof: proved.proof,
+    }
+    .to_body(0)
+    .unwrap();
+    w.inject(
+        &w.carol,
+        "wallet",
+        &w.bob,
+        &[till.app_id()],
+        "paykit.payment_proof",
+        Vec::new(),
+        body,
+    );
+    till.receive(None).await.unwrap();
+    let sales = till.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!((sales[0].record, sales[0].payer), (record, w.carol_id()));
+    w.rail.set_paid_by_unanswered(w.alice_id(), false);
+    w.rail.state_payer(&attempt, w.alice_id());
+    let notices = shop.notices().await.unwrap();
+    assert_eq!(shop.confirm_payment(&record).await.unwrap(), None);
+    assert!(shop.retained_payee_receipts().await.unwrap().is_empty());
+    assert_eq!(shop.notices().await.unwrap(), notices);
+    till.receive(None).await.unwrap();
+    let sales = till.payee_activity().await.unwrap();
+    assert!(
+        sales.iter().all(|s| s.status != PayeeStatus::Receipted),
+        "{sales:?}"
+    );
+}

@@ -1117,6 +1117,14 @@ impl Paykit {
         let request_record = self.payee_request_record(&target, &bound).await?;
         let id = &proof.payment_endpoint_identifier;
         let binding = bound.binding()?;
+        // A payment without a request is credited only to a sender this app's own method
+        // states paid it, for the payment it confirms: one that doesn't declare that it
+        // states who paid is asked nothing, and nothing is credited, marked, receipted or
+        // told (Paykit spec 8.4, "Who paid"; 8.1 step 4).
+        let unrequested_credit = binding == RecordBinding::Unrequested && bound.receipt.is_none();
+        if unrequested_credit && !self.states_payer() {
+            return Ok(None);
+        }
         let payment = match request_record.as_ref() {
             Some(parent) => {
                 let Some((stored_request, request)) =
@@ -1288,6 +1296,13 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
+        let check = ProofCheck {
+            endpoint_id: proof.payment_endpoint_identifier.clone(),
+            payload,
+            amount,
+            attempt_id: proof.attempt_id,
+            proof: proof.proof.clone(),
+        };
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).
@@ -1299,6 +1314,26 @@ impl Paykit {
             crate::rail::SettlementAnswer::Named(id) => Some(id),
             crate::rail::SettlementAnswer::NotNow => return Ok(None),
             _ => None,
+        };
+        // For a payment without a request, the method confirms the payment and states who
+        // paid it before anything is told of its settlement: a proof whose sender it doesn't
+        // state paid it is credited nothing and raises no notice, whether or not another
+        // occurrence holds the settlement (Paykit spec 8.4, "Who paid").
+        let confirmed = if unrequested_credit {
+            let Some(paid_at) = self.rail.verify(check.clone()).await? else {
+                return Ok(None);
+            };
+            match self
+                .who_paid(proof_stored, check.clone(), bound.counterparty)
+                .await
+            {
+                crate::waiting::WhoPaid::Sender => Some(paid_at),
+                crate::waiting::WhoPaid::NotDeclared
+                | crate::waiting::WhoPaid::NotSender
+                | crate::waiting::WhoPaid::NotNow => return Ok(None),
+            }
+        } else {
+            None
         };
         // The settlement this proof names is credited to another occurrence: the record keeps
         // the proof without a receipt, and the user is told, once per record and proof
@@ -1361,20 +1396,17 @@ impl Paykit {
                 }
             }
         }
-        let check = ProofCheck {
-            endpoint_id: proof.payment_endpoint_identifier.clone(),
-            payload,
-            amount,
-            attempt_id: proof.attempt_id,
-            proof: proof.proof.clone(),
-        };
         // The method's evidence dates the payment, never this proof's arrival. It must be
         // no earlier than the request, within the method's tolerance, and no later than the
         // occurrence's deadline. A details destination must be unexpired; rates include both
         // signed interval boundaries (Paykit spec 7.1, 7.2, 8.2, Paykit wire 4.9). Same-asset
         // payments use no rate interval. The tolerance widens only the lower bound.
-        let Some(paid_at) = self.rail.verify(check).await? else {
-            return Ok(None);
+        let paid_at = match confirmed {
+            Some(paid_at) => paid_at,
+            None => match self.rail.verify(check).await? {
+                Some(paid_at) => paid_at,
+                None => return Ok(None),
+            },
         };
         let in_time = not_before.is_none_or(|earliest| paid_at >= earliest)
             && deadline.is_none_or(|deadline| paid_at <= deadline)
@@ -1700,16 +1732,27 @@ impl Paykit {
             if let Some(receipt) = &bound.receipt {
                 return Ok(Some(receipt.message().msg_id.clone()));
             }
+            let binding = bound.binding()?;
             // A credit waits for the user while this record, or another of the same
             // counterparty, is divergent or was seen so: its upload may hold a receipt of the
-            // same settlement (Paykit spec 6, 8.1 step 4).
-            on_heap(|| self.refuse_credit_while_paused(record, &bound.counterparty)).await?;
+            // same settlement (Paykit spec 6, 8.1 step 4). A payment without a request isn't
+            // credited while one's view shows it divergent, whatever the user confirmed.
+            if !on_heap(|| {
+                self.refuse_credit_while_paused(
+                    record,
+                    &bound.counterparty,
+                    binding == RecordBinding::Unrequested,
+                )
+            })
+            .await?
+            {
+                return Ok(None);
+            }
             let proof_stored = bound.proof.as_ref().ok_or(Refusal::NotFound)?;
             let Body::PaymentProof(proof) = proof_stored.body() else {
                 return Err(Refusal::NotFound.into());
             };
             let mut refs = vec![proof_stored.hash()];
-            let binding = bound.binding()?;
             match binding {
                 RecordBinding::Request { request_hash }
                 | RecordBinding::Period { request_hash, .. } => refs.push(request_hash),

@@ -875,6 +875,13 @@ impl Paykit {
             Body::PaymentProof(proof)
                 if first.is_none() && crate::protocol::writes_payee_label(&scopes, None) =>
             {
+                // Who paid is decided first, as in the receive step: a method that doesn't
+                // declare that it states who paid leaves the payer unknown, and the entry is
+                // taken with no effect, so it goes with no notice, before the method is asked
+                // anything (Paykit spec 8.4, "Who paid").
+                if !self.states_payer() {
+                    return Ok(Some(Place::Taken));
+                }
                 // The receive's one answer for this proof, which the judgement of its opening
                 // reads too (`Paykit::settlement_answer_of`).
                 let settlement = match self.settlement_answer_of(
@@ -1174,31 +1181,34 @@ impl Paykit {
                         // neither counted nor given up, and the receive returns the error.
                     }) => {
                         // A proof of a payment without a request opens its record only once
-                        // it may (Paykit spec 8.1, "Stored entries"; 8.4).
+                        // it may, and nothing is kept of one whose sender the method states
+                        // didn't pay (Paykit spec 8.1, "Stored entries"; 8.4, "Who paid").
                         // Judged on the proof itself, not on a second answer of the method,
                         // which may differ from the one that named this target.
-                        let unrequested = crate::receive::is_unrequested_proof(&stored);
-                        // The settlement the opening was judged on, carried to the writes
-                        // below rather than asked of the method again.
-                        let opening = if creates && unrequested {
-                            Box::pin(self.may_open(&stored)).await?
+                        let creates = if crate::receive::is_unrequested_proof(&stored) {
+                            match Box::pin(self.may_open(&stored)).await? {
+                                crate::waiting::StoredOpening::Opens => Some(true),
+                                crate::waiting::StoredOpening::Waits => Some(false),
+                                crate::waiting::StoredOpening::KeepsNothing => None,
+                            }
                         } else {
-                            None
+                            Some(creates)
                         };
-                        let creates = if unrequested {
-                            opening.is_some()
-                        } else {
-                            creates
-                        };
-                        self.place_note(
-                            &target,
-                            role,
-                            creates,
-                            stored.clone(),
-                            order,
-                            Tx::default(),
-                        )
-                        .await?
+                        match creates {
+                            Some(creates) => {
+                                self.place_note(
+                                    &target,
+                                    role,
+                                    creates,
+                                    stored.clone(),
+                                    order,
+                                    Tx::default(),
+                                )
+                                .await?
+                            }
+                            // Taken with no effect: its entry goes with no notice.
+                            None => Placed::Done,
+                        }
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -2960,5 +2970,120 @@ pub(crate) mod tests {
             .unplaced_for(&[record], &bob, crate::restore_held::Records::Allowance)
             .await
             .unwrap());
+    }
+
+    /// Bob's proof of a payment without a request, parked at alice's wallet, which holds
+    /// `paykit_request`, before its effect and noted (`se/`), on a rail of the test's own
+    /// that confirms the payment: the wallet, the rail and the payment's attempt.
+    async fn unrequested_proof_noted() -> (
+        Paykit,
+        std::sync::Arc<crate::rail::FakeRail>,
+        paykit_lib::AttemptId,
+    ) {
+        use paykit_lib::kinds::Kind;
+        let attempt = paykit_lib::AttemptId::generate().unwrap();
+        let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt12").unwrap();
+        let amount = paykit_lib::PaymentAmount {
+            value: paykit_lib::Decimal::new("0.0015").unwrap(),
+            asset: paykit_lib::Asset::new("btc").unwrap(),
+        };
+        let proof = crate::testkit::object(serde_json::json!({"rail": "fake", "tx": "stored"}));
+        let payee = crate::testkit::Dispatches::new()
+            .alice
+            .identity()
+            .app_keys("wallet")
+            .app_id_bytes();
+        let body = paykit_lib::bodies::PaymentProof {
+            attempt_id: attempt,
+            billing_period: None,
+            payment_endpoint_identifier: endpoint.clone(),
+            payment_app_id: payee,
+            list_version: None,
+            amount: Some(amount.clone()),
+            allowance_id: None,
+            label: None,
+            payment_reference: None,
+            proof: proof.clone(),
+        }
+        .to_body(0)
+        .unwrap();
+        let (mut wallet, _, stored_id, _) = Box::pin(parked_at_wallet(
+            crate::AppScopes::new().request().build().unwrap(),
+            crate::AppScopes::new().pay().build().unwrap(),
+            Kind::PaymentProof,
+            Vec::new(),
+            body,
+        ))
+        .await;
+        assert_eq!(wallet.app_id(), payee);
+        let rail = std::sync::Arc::new(crate::rail::FakeRail::new());
+        rail.confirm_payment(&attempt, &endpoint, amount, proof);
+        wallet.rail = std::sync::Arc::clone(&rail) as std::sync::Arc<dyn crate::rail::Rail>;
+        assert_eq!(
+            Box::pin(note_committed(&mut wallet, stored_id)).await,
+            (true, true)
+        );
+        (wallet, rail, attempt)
+    }
+
+    /// The `payee_activity` records alice's wallet holds.
+    async fn sales(wallet: &Paykit) -> usize {
+        wallet
+            .app
+            .records_of(Collection::PayeeActivity.name())
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// A stored entry's proof of a payment without a request is placed by who paid, as one
+    /// read in the receive step: where the method doesn't declare that it states who paid,
+    /// or states that the sender didn't pay, nothing is kept of it at once, no record opened
+    /// and no notice raised, and a method that doesn't declare it isn't asked who paid
+    /// (Paykit spec 8.4, "Who paid").
+    #[tokio::test]
+    async fn test_stored_unrequested_proof_of_an_unstated_payer_keeps_nothing() {
+        for answer in ["not declared", "did not"] {
+            let (mut wallet, rail, attempt) = Box::pin(unrequested_proof_noted()).await;
+            match answer {
+                "not declared" => rail.declare_no_payer(true),
+                _ => rail.state_no_payer(true),
+            }
+            Box::pin(wallet.place_stored(None)).await.unwrap();
+            assert!(no_notes(&wallet).await, "{answer}");
+            assert!(
+                wallet.app_mut().parked_entries().await.unwrap().is_empty(),
+                "{answer}"
+            );
+            assert_eq!(sales(&wallet).await, 0, "{answer}");
+            assert!(wallet.notices().await.unwrap().is_empty(), "{answer}");
+            if answer == "not declared" {
+                assert_eq!(rail.paid_by_asked(&attempt), 0);
+            }
+        }
+    }
+
+    /// A stored entry's proof of a payment without a request opens its record where the
+    /// method states that its sender paid, and stays kept while it can't say now (Paykit
+    /// spec 8.4, "Who paid" and "Opened once verified").
+    #[tokio::test]
+    async fn test_stored_unrequested_proof_opens_or_waits_as_the_method_states() {
+        for answer in ["paid", "not now"] {
+            let (mut wallet, rail, _) = Box::pin(unrequested_proof_noted()).await;
+            let bob = wallet
+                .local_scan::<BoundNote>(key::STORED_NOTES)
+                .await
+                .unwrap()[0]
+                .1
+                .message
+                .sender();
+            if answer == "not now" {
+                rail.set_paid_by_unanswered(bob, true);
+            }
+            Box::pin(wallet.place_stored(None)).await.unwrap();
+            let opened = answer == "paid";
+            assert_eq!(sales(&wallet).await, usize::from(opened), "{answer}");
+            assert_eq!(no_notes(&wallet).await, opened, "{answer}");
+        }
     }
 }

@@ -273,6 +273,36 @@ pub(crate) struct MethodAnswers {
     retained: Option<Vec<crate::deletions::RetainedEntry>>,
 }
 
+/// What this app's own payment method states of who paid a payment without a request it
+/// confirms ([`Paykit::who_paid`]; Paykit spec 7.2, "What a payment method declares"; 8.4,
+/// "Who paid").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WhoPaid {
+    /// The method doesn't declare that it states who paid: the payer is unknown, and nothing
+    /// is kept of the proof.
+    NotDeclared,
+    /// The method states that the proof's sender paid it: the proof may open its record and
+    /// be credited.
+    Sender,
+    /// The method states that the sender didn't pay it: nothing is kept of the proof, with no
+    /// notice.
+    NotSender,
+    /// The method can't say now: nothing is credited now, and it is asked again later.
+    NotNow,
+}
+
+/// What a stored entry's proof of a payment without a request may do now
+/// ([`Paykit::may_open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredOpening {
+    /// It opens its record.
+    Opens,
+    /// It waits, placed again at a later receive.
+    Waits,
+    /// Nothing is kept of it: it is taken with no effect (Paykit spec 8.4, "Who paid").
+    KeepsNothing,
+}
+
 /// Where a handle keeps the method's answers during a receive ([`MethodAnswers`]).
 #[derive(Clone, Default)]
 pub(crate) struct AnswersCell(std::sync::Arc<std::sync::Mutex<Option<MethodAnswers>>>);
@@ -793,21 +823,47 @@ impl Paykit {
         Ok(confirmed)
     }
 
-    /// Whether the method states that `sender` paid the payment of `one`'s proof
-    /// (`Rail::paid_by`), asked once per receive.
-    async fn states_paid(
+    /// Whether this app's own payment method declares that it states who paid
+    /// ([`crate::rail::RailDeclaration::states_payer`]): the first part of
+    /// [`Paykit::who_paid`]'s answer. It is decided first, before a record is looked up, a
+    /// block judged or the method asked anything, so the receive step, a stored entry's
+    /// placement and a credit read it before the rest (Paykit spec 8.4, "Who paid").
+    pub(crate) fn states_payer(&self) -> bool {
+        self.rail.declaration().states_payer
+    }
+
+    /// What this app's own payment method states of who paid the payment of `stored`'s
+    /// proof, checked as `check`, for `sender`, once the method confirms that payment
+    /// ([`WhoPaid`]; Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
+    /// Every place that keeps, opens, credits, marks, receipts or tells of a proof of a
+    /// payment without a request goes by this answer. A method that doesn't declare it is
+    /// asked nothing; one that does is asked once per proof and sender in a receive or a
+    /// credit ([`MethodAnswers`]), an answer it can't give now asked again at the next.
+    pub(crate) async fn who_paid(
         &self,
-        one: &Waiting,
+        stored: &StoredMessage,
         check: ProofCheck,
         sender: [u8; 32],
-    ) -> std::result::Result<bool, crate::rail::RailError> {
-        let at = (one.stored.hash(), sender);
-        if let Some(Some(known)) = self.with_answers(|a| a.paid_by.get(&at).copied()) {
-            return Ok(known);
+    ) -> WhoPaid {
+        if !self.states_payer() {
+            return WhoPaid::NotDeclared;
         }
-        let paid = self.rail.paid_by(check, sender).await?;
-        self.with_answers(|a| a.paid_by.insert(at, paid));
-        Ok(paid)
+        let at = (stored.hash(), sender);
+        let paid = match self.with_answers(|a| a.paid_by.get(&at).copied()) {
+            Some(Some(known)) => known,
+            _ => match self.rail.paid_by(check, sender).await {
+                Ok(paid) => {
+                    self.with_answers(|a| a.paid_by.insert(at, paid));
+                    paid
+                }
+                Err(_) => return WhoPaid::NotNow,
+            },
+        };
+        if paid {
+            WhoPaid::Sender
+        } else {
+            WhoPaid::NotSender
+        }
     }
 
     /// Begin keeping the method's answers for one receive ([`MethodAnswers`]), or for one
@@ -884,8 +940,9 @@ impl Paykit {
     }
 
     /// Why `one` waits, or that it may open its record now, judged anew; `None` when the
-    /// method confirms its payment and states that its sender didn't pay it, so the app
-    /// keeps nothing of it (Paykit spec 8.4, "Who paid"). Locally it drops the marker of a
+    /// method doesn't declare that it states who paid, or confirms its payment and states
+    /// that its sender didn't pay it, so the app keeps nothing of it (Paykit spec 8.4, "Who
+    /// paid"). Locally it drops the marker of a
     /// batch the client applied or dropped; it writes nothing shared.
     pub(crate) async fn judge(
         &mut self,
@@ -913,10 +970,10 @@ impl Paykit {
         }
         // Who paid: one of the method's three answers for a payment it confirms (Paykit
         // spec 8.4, "Who paid").
-        match self.states_paid(one, check, sender).await {
-            Ok(true) => Ok(Some(ProofWait::Opens)),
-            Ok(false) => Ok(None),
-            Err(_) => Ok(Some(ProofWait::MethodUnavailable)),
+        match self.who_paid(&one.stored, check, sender).await {
+            WhoPaid::Sender => Ok(Some(ProofWait::Opens)),
+            WhoPaid::NotDeclared | WhoPaid::NotSender => Ok(None),
+            WhoPaid::NotNow => Ok(Some(ProofWait::MethodUnavailable)),
         }
     }
 
@@ -1016,9 +1073,10 @@ impl Paykit {
                 Some(
                     ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld,
                 ) => {}
-                // The method states that its sender didn't pay: nothing is kept of it, at
-                // once and with no notice (Paykit spec 8.4, "Who paid"). A stored entry's
-                // proof waits for its own placement, which opens nothing for it.
+                // The method states that its sender didn't pay, or doesn't state who paid:
+                // nothing is kept of it, at once and with no notice (Paykit spec 8.4, "Who
+                // paid"). A stored entry's proof waits for its own placement, which keeps
+                // nothing of it either.
                 None => {
                     if let Some(kept_key) = &one.kept_key {
                         self.end_kept_copy(kept_key, &one.stored, crate::stored::KeptEnd::Retired)
@@ -1069,10 +1127,12 @@ impl Paykit {
         .await
     }
 
-    /// Whether `stored`, a stored entry's proof of a payment without a request, may open its
-    /// record now: no proof the inbox accepted earlier for that record may, and it may
-    /// (Paykit spec 8.1, "Stored entries"; 8.4).
-    pub(crate) async fn may_open(&mut self, stored: &StoredMessage) -> Result<Option<Vec<u8>>> {
+    /// What `stored`, a stored entry's proof of a payment without a request, may do now
+    /// ([`StoredOpening`]): open its record, when it may and no proof the inbox accepted
+    /// earlier for that record may; wait; or keep nothing, when [`Paykit::judge`] keeps
+    /// nothing of it, whatever another sender's proof claims (Paykit spec 8.1, "Stored
+    /// entries"; 8.4, "Who paid").
+    pub(crate) async fn may_open(&mut self, stored: &StoredMessage) -> Result<StoredOpening> {
         let all = self.waiting().await?;
         let msg_id = &stored.message().msg_id;
         let Some(index) = all.iter().position(|w| {
@@ -1081,27 +1141,34 @@ impl Paykit {
                 && &w.stored.message().msg_id == msg_id
                 && w.stored.sender() == stored.sender()
         }) else {
-            return Ok(None);
+            return Ok(StoredOpening::Waits);
         };
-        let record = all[index].record;
-        for (at, one) in all.iter().enumerate().take(index + 1) {
-            if one.record != record {
-                continue;
-            }
+        let own = &all[index];
+        match self.judge(own, &all).await? {
+            None => return Ok(StoredOpening::KeepsNothing),
+            // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
+            Some(ProofWait::Opens) if !self.past_its_window(own).await? => {}
+            Some(
+                ProofWait::Opens
+                | ProofWait::OpeningPending
+                | ProofWait::NotConfirmed
+                | ProofWait::MethodUnavailable
+                | ProofWait::SenderHeld,
+            ) => return Ok(StoredOpening::Waits),
+        }
+        for one in all.iter().take(index).filter(|w| w.record == own.record) {
             match self.judge(one, &all).await? {
-                // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
-                Some(ProofWait::Opens) => {
-                    return Ok((at == index).then(|| one.settlement.clone()));
+                Some(ProofWait::Opens | ProofWait::OpeningPending) => {
+                    return Ok(StoredOpening::Waits)
                 }
-                Some(ProofWait::OpeningPending) => return Ok(None),
                 Some(
                     ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld,
                 )
                 | None => {}
             }
         }
-        Ok(None)
+        Ok(StoredOpening::Opens)
     }
 
     /// The earliest proof waiting for `record` that may open it now, with every proof
