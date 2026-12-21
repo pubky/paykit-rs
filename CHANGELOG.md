@@ -7,6 +7,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
+  7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
+  about the obligation's earlier attempts, and is not made when one of them was
+  paid. The obligation's SETTLED mark is kept in the same commit as the
+  payment's `done`, so a restart before the next receive no longer loses it. A
+  payment the method showed running is no longer forgotten when the Allowance
+  ledger drops the attempt, or when only the complete payment history showed it
+  running, so its reservation stays counted. A late "paid" answer to a payment
+  the user marked failed is journaled with its proof, even after the method's
+  history window has closed. No public API or stored shape changes.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an

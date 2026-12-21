@@ -9113,7 +9113,16 @@ impl Paykit {
                     self.now(),
                 )
                 && history_vouches(&declaration, entry.restored_for_history());
-            if !kept {
+            // The method's own answer to the handoff, such as a late `pay` answer a binding
+            // keeps, needs no history: a `Paid` one is taken past the window too, so the
+            // payment is journaled with its proof before the question is let go (Paykit spec
+            // 7.2, "An owner that finds a payment it reported failed completed after all
+            // sends its proof"). Any other own answer lets it go, as the window does.
+            let own_paid = matches!(
+                self.rail.handoff_answer(attempt_id, self.app_id()),
+                Some(RailOutcome::Paid(_))
+            );
+            if !kept && !own_paid {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
                 entry.ask_method = false;
