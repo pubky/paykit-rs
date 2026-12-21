@@ -203,12 +203,15 @@ struct Prepared {
     /// the commit that keeps the ledger shown, since a later read compares preparations only
     /// with the kept version and the current write.
     applied: Vec<String>,
-    /// The strong sightings the read of `checkpoint` verified beside a complete history and
-    /// kept nothing of ([`super::restore::ReconciledLedger::unkept_sightings`]): the
-    /// confirmation keeps them, with their obligations named paid, in the commit that keeps
-    /// `checkpoint`, so a payment by hand finds them however the method answers later
-    /// (Paykit spec 7.1, No new attempt once paid; 8.3, Resuming on confirmation).
-    sightings: Vec<(paykit_lib::AttemptId, super::restore::UnkeptSighting)>,
+    /// What the read of `checkpoint` verified beside a complete history and kept nothing of
+    /// ([`super::restore::ReconciledLedger::unkept`]): the strong sightings, by attempt, and
+    /// the attempts of this installation the history listed. The confirmation keeps them, in
+    /// the commit that keeps `checkpoint`, so a payment by hand finds an attempt paid, and an
+    /// attempt the history listed is never asked of the method again, however the method
+    /// answers later (Paykit spec 7.1, No new attempt once paid; 7.2, No second execution;
+    /// 8.3, Resuming on confirmation).
+    sightings: Vec<crate::pay::KeptSighting>,
+    listed: Vec<(paykit_lib::AttemptId, [u8; 32])>,
 }
 
 impl Paykit {
@@ -300,16 +303,8 @@ impl Paykit {
             &ExecutorHistory(vec![prepared.checkpoint]),
         )?;
         // What the read of that checkpoint saw paid, which it kept nothing of, is kept with it.
-        for (attempt, seen) in &prepared.sightings {
-            self.stage_saw_paid(
-                &mut tx,
-                attempt,
-                seen.obligation,
-                seen.source,
-                seen.deadline,
-            )
+        self.stage_kept_reads(&mut tx, &prepared.sightings, &prepared.listed)
             .await?;
-        }
         self.local_commit(tx).await?;
         // The Allowance's own hold after a restore that isn't clean: lifted on the same
         // confirmation, with every check of the executor's confirmation, once the resume is
@@ -690,7 +685,7 @@ impl Paykit {
         // preparations the confirmation deletes taken as deleted: an offer is made only where
         // that read establishes usage, so no confirmation answers `Resumed` and leaves usage
         // unknown. The read keeps nothing (Paykit spec 8.3, Resuming on confirmation).
-        let (at, settled, sightings) = match complete {
+        let (at, settled, unkept) = match complete {
             Some(complete) => {
                 let trial = Box::pin(self.restore_executor_ledger(
                     record,
@@ -749,13 +744,12 @@ impl Paykit {
                 if super::spend::outside_window(&terms, at).is_some() {
                     return no(Why::Inactive);
                 }
-                let mut sightings: Vec<_> = established
-                    .map(|checked| checked.unkept_sightings.into_iter().collect())
+                let unkept = established
+                    .map(|checked| checked.unkept)
                     .unwrap_or_default();
-                sightings.sort_by_key(|(attempt, _)| *attempt);
-                (at, true, sightings)
+                (at, true, unkept)
             }
-            None => (at, settled, Vec::new()),
+            None => (at, settled, Default::default()),
         };
         let no = |why| Ok((AllowanceResume::NotOffered(why), None, settled));
         let Ok(usage) = resume_usage(&terms, &ledger, at) else {
@@ -788,7 +782,8 @@ impl Paykit {
             Some(Prepared {
                 checkpoint: kept_checkpoint,
                 applied: applied.suffixes,
-                sightings,
+                sightings: unkept.sightings.into_values().collect(),
+                listed: unkept.listed,
             }),
             settled,
         ))

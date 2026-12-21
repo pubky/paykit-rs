@@ -3842,61 +3842,119 @@ impl Paykit {
         deadline: Option<u64>,
     ) -> Result<()> {
         let mut tx = state::Tx::default();
-        if self
-            .stage_saw_paid(&mut tx, attempt, obligation, source, deadline)
-            .await?
-        {
+        let sighting = KeptSighting {
+            attempt: *attempt,
+            obligation,
+            source,
+            deadline,
+        };
+        if self.stage_kept_reads(&mut tx, &[sighting], &[]).await? {
             self.local_commit(tx).await?;
         }
         Ok(())
     }
 
-    /// [`Paykit::saw_paid`] added to `tx` instead of committed on its own, for a caller that
-    /// keeps the sighting in the commit of what it read it for: `false` where nothing
-    /// changes.
+    /// Add to `tx` what [`Paykit::saw_paid`] keeps of each of `sightings`, and what
+    /// [`Paykit::keep_history_listed`] keeps of each attempt in `listed`, for a caller that
+    /// keeps them in the commit of what it read them for: each attempt's facts and each
+    /// obligation's paid record are built up across all of them and put once, so several
+    /// attempts of one obligation are all named. `false` where nothing changes.
     ///
     /// # Errors
     ///
     /// As [`Paykit::saw_paid`].
-    pub(crate) async fn stage_saw_paid(
+    pub(crate) async fn stage_kept_reads(
         &self,
         tx: &mut state::Tx,
-        attempt: &AttemptId,
-        obligation: [u8; 32],
-        source: crate::journal::PaidSource,
-        deadline: Option<u64>,
+        sightings: &[KeptSighting],
+        listed: &[(AttemptId, [u8; 32])],
     ) -> Result<bool> {
-        if !source.is_strong() {
-            return Ok(false);
-        }
-        let held = self
-            .attempt_facts(attempt)
-            .await?
-            .unwrap_or_else(|| AttemptFacts::of(attempt));
-        let mut changed = false;
-        match &held.paid_seen {
-            Some(seen) if seen.obligation != obligation => return Err(PaykitError::corrupt()),
-            Some(seen) if seen.source.standing() >= source.standing() => {}
-            _ => {
-                let next = AttemptFacts {
-                    paid_seen: Some(crate::journal::PaidSeen {
-                        source,
-                        obligation,
-                        first_seen_ms: self.now(),
-                    }),
-                    ..held.clone()
-                };
-                next.check()?;
-                if !held.grows_to(&next) {
-                    return Err(PaykitError::corrupt());
-                }
-                tx.put(&key::attempt_facts(attempt), &next)?;
-                changed = true;
+        let mut facts: std::collections::BTreeMap<AttemptId, (AttemptFacts, AttemptFacts)> =
+            std::collections::BTreeMap::new();
+        // Each obligation's paid record as held, and as built up so far.
+        type Named = Option<state::ObligationPaidSeen>;
+        let mut named: std::collections::BTreeMap<[u8; 32], (Named, Named)> =
+            std::collections::BTreeMap::new();
+        for sighting in sightings.iter().filter(|s| s.source.is_strong()) {
+            let attempt = &sighting.attempt;
+            if let std::collections::btree_map::Entry::Vacant(slot) = facts.entry(*attempt) {
+                let held = self
+                    .attempt_facts(attempt)
+                    .await?
+                    .unwrap_or_else(|| AttemptFacts::of(attempt));
+                slot.insert((held.clone(), held));
             }
+            let (_, next) = facts.get_mut(attempt).ok_or_else(PaykitError::corrupt)?;
+            match &next.paid_seen {
+                Some(seen) if seen.obligation != sighting.obligation => {
+                    return Err(PaykitError::corrupt())
+                }
+                Some(seen) if seen.source.standing() >= sighting.source.standing() => {}
+                _ => {
+                    next.paid_seen = Some(crate::journal::PaidSeen {
+                        source: sighting.source,
+                        obligation: sighting.obligation,
+                        first_seen_ms: self.now(),
+                    });
+                }
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                named.entry(sighting.obligation)
+            {
+                let held = self
+                    .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(
+                        &sighting.obligation,
+                    ))
+                    .await?;
+                slot.insert((held.clone(), held));
+            }
+            let (_, so_far) = named
+                .get_mut(&sighting.obligation)
+                .ok_or_else(PaykitError::corrupt)?;
+            *so_far = Some(state::ObligationPaidSeen::with(
+                so_far.take(),
+                attempt,
+                sighting.deadline,
+            ));
         }
-        changed |= self
-            .name_seen_paid(tx, &obligation, attempt, deadline)
-            .await?;
+        for (attempt, obligation) in listed {
+            // Kept only for an entry on this claim, as [`Paykit::keep_history_listed`] keeps it.
+            if !self
+                .local_get::<state::StoredEntry>(&key::journal(attempt))
+                .await?
+                .is_some_and(|entry| entry.obligation() == *obligation)
+            {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = facts.entry(*attempt) {
+                let held = self
+                    .attempt_facts(attempt)
+                    .await?
+                    .unwrap_or_else(|| AttemptFacts::of(attempt));
+                slot.insert((held.clone(), held));
+            }
+            let (_, next) = facts.get_mut(attempt).ok_or_else(PaykitError::corrupt)?;
+            next.history_listed = true;
+        }
+        let mut changed = false;
+        for (attempt, (held, next)) in facts {
+            if next == held {
+                continue;
+            }
+            next.check()?;
+            if !held.grows_to(&next) {
+                return Err(PaykitError::corrupt());
+            }
+            tx.put(&key::attempt_facts(&attempt), &next)?;
+            changed = true;
+        }
+        for (obligation, (held, next)) in named {
+            let Some(next) = next.filter(|next| held.as_ref() != Some(next)) else {
+                continue;
+            };
+            tx.put(&key::obligation_paid_seen(&obligation), &next)?;
+            changed = true;
+        }
         Ok(changed)
     }
 
@@ -12524,4 +12582,14 @@ mod method_answer_table {
             Some("NoWord")
         );
     }
+}
+
+/// A strong sighting of an attempt, to keep ([`Paykit::stage_kept_reads`]).
+#[derive(Clone, Debug)]
+pub(crate) struct KeptSighting {
+    pub(crate) attempt: AttemptId,
+    pub(crate) obligation: [u8; 32],
+    pub(crate) source: crate::journal::PaidSource,
+    /// The deadline of the obligation's claim, where the read had one.
+    pub(crate) deadline: Option<u64>,
 }

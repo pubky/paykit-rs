@@ -65,21 +65,19 @@ pub(super) struct ReconciledLedger {
     /// executor in this read: the wallet's complete history answered and the ledger's
     /// continuation from its checkpoint verified (Paykit spec 8.3).
     pub(super) same_executor: bool,
-    /// The strong sightings a trial read verified and, keeping nothing, left unkept, by
-    /// attempt: what a recording read would have kept ([`Paykit::saw_paid`]). A resume
-    /// confirmation keeps them in the commit that keeps the checkpoint the trial read.
-    /// Empty for a recording read.
-    pub(super) unkept_sightings: HashMap<paykit_lib::AttemptId, UnkeptSighting>,
+    /// What a trial read verified and, keeping nothing, left unkept: the strong sightings a
+    /// recording read would have kept ([`Paykit::saw_paid`]), by attempt, and the attempts
+    /// the complete history listed ([`Paykit::keep_history_listed`]). A resume confirmation
+    /// keeps them in the commit that keeps the checkpoint the trial read. Empty for a
+    /// recording read.
+    pub(super) unkept: UnkeptReads,
 }
 
-/// A strong sighting a trial read verified and kept nothing of
-/// ([`ReconciledLedger::unkept_sightings`]).
-#[derive(Clone, Debug)]
-pub(super) struct UnkeptSighting {
-    pub(super) obligation: [u8; 32],
-    pub(super) source: crate::journal::PaidSource,
-    /// The deadline of the obligation's claim, where the read had one.
-    pub(super) deadline: Option<u64>,
+/// What a trial read kept nothing of ([`ReconciledLedger::unkept`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnkeptReads {
+    pub(super) sightings: HashMap<paykit_lib::AttemptId, crate::pay::KeptSighting>,
+    pub(super) listed: Vec<(paykit_lib::AttemptId, [u8; 32])>,
 }
 
 fn compacted_transfer_matches(
@@ -1181,14 +1179,7 @@ impl Paykit {
                             &counted_attempts,
                         ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
-                        // An unreachable claim of an attempt a confirmation counted spent
-                        // reads as no read, as everywhere else in this read: the copy below
-                        // then answers for the outcome (Paykit spec 8.3, Resuming on
-                        // confirmation).
-                        let counted = counted_attempts.contains(&entry.attempt_id);
-                        let claim = reads
-                            .read(&mut self.app, &entry.obligation, counted)
-                            .await?;
+                        let claim = reads.read(&mut self.app, &entry.obligation, false).await?;
                         let joined = if let Some(claim) = &claim {
                             self.app.shared_evidence().await?.ops.iter().any(|op| {
                                 current
@@ -1293,7 +1284,7 @@ impl Paykit {
             ReconciledLedger {
                 resume_held,
                 same_executor,
-                unkept_sightings: HashMap::new(),
+                unkept: UnkeptReads::default(),
                 signers,
                 facts,
                 pending_at_method,
@@ -1447,11 +1438,18 @@ impl Paykit {
         // never handed off again, as wherever the method's history shows this app's attempt
         // (Paykit spec 7.2, No second execution). Own lookups went through the verdict, which
         // keeps it there.
-        if !own_lookups && recording {
+        // A trial keeps nothing, and hands them to its caller ([`ReconciledLedger::unkept`]).
+        let mut unkept = UnkeptReads::default();
+        if !own_lookups {
             let listed: HashSet<_> = inventory.iter().map(|d| d.attempt_id).collect();
             for (id, obligation) in ledger_attempts(&ledger) {
-                if listed.contains(&id) {
+                if !listed.contains(&id) {
+                    continue;
+                }
+                if recording {
                     self.keep_history_listed(&id, &obligation).await?;
+                } else {
+                    unkept.listed.push((id, obligation));
                 }
             }
         }
@@ -1730,7 +1728,6 @@ impl Paykit {
         // The strong sightings a trial would keep, which it counts as kept without keeping
         // them, so it counts as the read after the confirmation does.
         let mut unrecorded = HashMap::new();
-        let mut unkept_sightings = HashMap::new();
         for (id, obligation) in ledger_attempts(&ledger) {
             // Counting an attempt spent at a confirmation is no sighting, and suppresses none:
             // only what was read below shows a payment made.
@@ -1775,9 +1772,10 @@ impl Paykit {
                 self.saw_paid(&id, obligation, source, deadline).await?;
             } else if source.is_strong() {
                 unrecorded.insert(id, obligation);
-                unkept_sightings.insert(
+                unkept.sightings.insert(
                     id,
-                    UnkeptSighting {
+                    crate::pay::KeptSighting {
+                        attempt: id,
                         obligation,
                         source,
                         deadline,
@@ -2092,9 +2090,10 @@ impl Paykit {
             if recording {
                 self.saw_paid(&id, obligation, source, deadline).await?;
             } else if source.is_strong() {
-                unkept_sightings.insert(
+                unkept.sightings.insert(
                     id,
-                    UnkeptSighting {
+                    crate::pay::KeptSighting {
+                        attempt: id,
                         obligation,
                         source,
                         deadline,
@@ -2112,7 +2111,7 @@ impl Paykit {
             resume_held,
             same_executor,
         );
-        read.unkept_sightings = unkept_sightings;
+        read.unkept = unkept;
         Ok(Some(read))
     }
 }

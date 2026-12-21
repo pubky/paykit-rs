@@ -372,17 +372,15 @@ impl Paykit {
             return Ok(false);
         };
         let mut second = HashMap::new();
-        // An unreachable claim of an attempt a confirmed resume counted spent is read as none
-        // (`counted`, [`super::restore::claim_read_counted`]): only a dated proof then explains
-        // the copy, and without one it doesn't verify. Each attempt reads for itself, so an
-        // uncounted attempt of the same obligation needs a read that reaches the claim.
+        // An attempt a confirmed resume counted spent needs no claim and no proof
+        // ([`needs_no_claim`]); every other attempt reads its claim for itself, so an uncounted
+        // attempt of the same obligation needs a read that reaches the claim.
         for (attempt, _) in &copied {
             if needs_no_claim(&attempt.id, counted) {
                 continue;
             }
-            let counted = counted.contains(&attempt.id);
             if let Some(Some(read)) =
-                super::restore::claim_read_counted(&mut self.app, &attempt.obligation, counted)
+                super::restore::claim_read_counted(&mut self.app, &attempt.obligation, false)
                     .await?
             {
                 second.insert(attempt.obligation, read);
@@ -390,7 +388,9 @@ impl Paykit {
         }
         let payments: HashMap<_, _> = copied
             .iter()
-            .filter(|(attempt, _)| attempt.outcome == EntryOutcome::Done)
+            .filter(|(attempt, _)| {
+                attempt.outcome == EntryOutcome::Done && !needs_no_claim(&attempt.id, counted)
+            })
             .map(|(attempt, value)| (attempt.id, (attempt.obligation, *value)))
             .collect();
         let dated: HashSet<_> = if payments.is_empty() {
