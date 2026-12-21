@@ -11,8 +11,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   approves the payment, and pay only that one (Paykit spec 8.1, 8.4).
   `Paykit::request_destination_preview(request, options)` and
   `NativeWallet::request_destination_preview(id, options)` return a
-  `ShownDestination` (app, identifier, payload, payload hash, amount) chosen as
-  the payment would choose it. The preview writes no payment state and calls
+  `ShownDestination` (app, identifier, payload, payload hash, and the amount the
+  payment moves) chosen as the payment would choose it, and refused as the
+  payment would refuse it before its first write. The preview writes no payment state and calls
   the payment method only to select. A request payment to a Private Payment
   List or to the request's own endpoints may now set `expected_payload_hash`
   with `list_app` and `endpoint`, which select as before: it is made only to

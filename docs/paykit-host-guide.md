@@ -118,7 +118,11 @@ writes no payment state: no journal entry, attempt, claim, activity record,
 paid or settled mark. It answers from what the wallet keeps, and keeps only the
 public records it saw and a divergence it found, so that a later payment is
 never shown older data. A request the payment would hold answers the preview
-with the same refusal. With no usable list, the preview sends a list request
+with the same refusal: a possible earlier payment it knows of
+(`Refusal::MayBePaid`, passed with the same confirmation), an endpoint of an app
+the payee removed, or an `orphan_after_s` below the method's floor. A transfer
+the user confirmed whose amount the method can't say has no amount to show,
+and the preview is refused with `Refusal::Destination`. With no usable list, the preview sends a list request
 only when one is due, as any list request is sent (reading the deny list
 first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
 a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
@@ -132,7 +136,8 @@ async fn approval_screen(
     request: &RequestRef,
     options: &PayOptions,
 ) -> Result<ShownDestination> {
-    // The host's method shows `payload` (such as an address) and `amount`.
+    // The host's method shows `payload` (such as an address) and `amount`, the amount
+    // the payment moves: a transfer of another amount the user confirmed shows that one.
     wallet.request_destination_preview(request, options.clone()).await
 }
 

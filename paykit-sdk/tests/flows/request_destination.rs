@@ -957,12 +957,13 @@ async fn test_request_destination_preview_after_a_failure_later_paid_asks_no_met
 #[tokio::test]
 async fn test_request_destination_name_matching_nothing_answers_as_unnamed() {
     // No list is held: a payment naming a destination answers as one naming nothing, which
-    // waits for the payee's list (Paykit spec 8.4, No usable list).
+    // waits for the payee's list, asked for once (Paykit spec 8.4, No usable list).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    let sent = w.bob.dispatch().entries_from(&w.alice_id());
     let named = PayOptions::default()
         .with_list_app(shop.app_id())
         .with_endpoint(endpoint(LIGHTNING))
@@ -976,6 +977,8 @@ async fn test_request_destination_name_matching_nothing_answers_as_unnamed() {
         matches!(refused.refusal(), Some(Refusal::WaitingForList { .. })),
         "{refused:?}"
     );
+    wallet.flush().await.unwrap();
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent + 1);
     assert!(wallet.payments().await.unwrap().is_empty());
     assert!(w.rail.all_executions().is_empty());
 }
@@ -1029,4 +1032,313 @@ async fn test_request_destination_outstanding_list_request_reads_nothing_more() 
     assert_eq!(kept(&wallet).await, stored);
     assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
     assert!(wallet.payments().await.unwrap().is_empty());
+}
+
+/// The transfer a refusal by the transfer check shows the user.
+fn quote_of(refused: &PaykitError) -> paykit_sdk::TransferQuote {
+    match refused.refusal() {
+        Some(Refusal::Transfer { quote, .. }) => (**quote).clone(),
+        _ => panic!("not a transfer refusal: {refused:?}"),
+    }
+}
+
+/// The doubt a refusal for a possible earlier payment shows the user.
+fn doubt_of(refused: &PaykitError) -> paykit_sdk::PaymentDoubt {
+    match refused.refusal() {
+        Some(Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) => (**doubt).clone(),
+        _ => panic!("not a doubt to confirm: {refused:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_shows_the_confirmed_transfer() {
+    // The request asks 1 btc; the method's invoice fixes the transfer at 3. The user
+    // confirms that transfer: the preview shows the 3 the payment moves, and pays it (Paykit
+    // spec 7.2 step 1, 8.1).
+    let w = World::new();
+    w.rail.set_transfer_amount(Some(btc("3")));
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = quote_of(&refused);
+    let confirmed = PayOptions::default().with_transfer_confirmed(quote.clone());
+    let shown = wallet
+        .request_destination_preview(&request, confirmed.clone())
+        .await
+        .unwrap();
+    assert_eq!(shown.amount, btc("3"));
+    let outcome = wallet
+        .pay_request(&request, naming(&shown).with_transfer_confirmed(quote))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn test_request_destination_unknown_transfer_never_shown() {
+    // The method can't say what the invoice transfers. The user confirms paying it anyway:
+    // there is no amount to show, so the preview refuses as a named payment does (Paykit
+    // spec 7.2 step 1, 8.1).
+    let w = World::new();
+    w.rail.set_transfer_amount(None);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let applied = w.alice.dispatch().applied().len();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = quote_of(&refused);
+    assert_eq!(quote.transfer.amount, None);
+    let confirmed = PayOptions::default().with_transfer_confirmed(quote.clone());
+    let refused = wallet
+        .request_destination_preview(&request, confirmed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    let named = PayOptions::default()
+        .with_list_app(shop.app_id())
+        .with_endpoint(endpoint("btc-lightning-bolt11"))
+        .with_expected_payload_hash(hash("lnbc1invoice"))
+        .with_transfer_confirmed(quote);
+    let refused = wallet
+        .pay_request(&request, named)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    nothing_written(&w, &wallet, &request, applied).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_of_a_removed_app_refused() {
+    // Bob removes the shop, whose request carries its own endpoint: the preview refuses the
+    // endpoint as the payment does, before any write (Paykit spec 4, 7.2, 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let shop_id = shop.app_id();
+    let now = w.clock.now_ms();
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|a| a.app_id != shop_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: shop_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    w.clock.advance_ms(1000);
+    let applied = w.alice.dispatch().applied().len();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    nothing_written(&w, &wallet, &request, applied).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_holds_for_a_known_doubt() {
+    // An attempt orphaned and resolved `unknown`: the request may be paid. The preview holds
+    // for the doubt the payment holds for, and both pass once the user confirms it (Paykit
+    // spec 7.1, 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let pay_calls = w.rail.all_pay_calls();
+    let held = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let doubt = doubt_of(&held);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(doubt_of(&refused), doubt);
+    let confirmed = PayOptions::default().with_may_be_paid_confirmed(doubt);
+    let shown = wallet
+        .request_destination_preview(&request, confirmed.clone())
+        .await
+        .unwrap();
+    assert_eq!(shown.payload.as_str(), "lnbc1invoice");
+    assert_eq!(w.rail.all_pay_calls(), pay_calls);
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_refuses_a_short_orphan_window() {
+    // An orphan window below the method's floor: the preview refuses it as the payment does,
+    // before showing anything (Dispatch spec 10.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let floor = paykit_sdk::orphan_floor_s(&paykit_sdk::Rail::declaration(&*w.rail));
+    let short = PayOptions::default().with_orphan_after_s(floor - 1);
+    let applied = w.alice.dispatch().applied().len();
+    let previewed = wallet
+        .request_destination_preview(&request, short.clone())
+        .await
+        .unwrap_err();
+    let paid = wallet
+        .pay_request(&request, short)
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(previewed.to_string(), paid.to_string());
+    nothing_written(&w, &wallet, &request, applied).await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default().with_orphan_after_s(floor))
+        .await
+        .unwrap();
+    assert_eq!(shown.payload.as_str(), "lnbc1invoice");
+}
+
+#[tokio::test]
+async fn test_request_destination_replaced_payload_held_before_the_method_is_asked() {
+    // Bob replaces his list's payload under the shown identifier, and the method would
+    // transfer another amount to the new one: the payment naming the old payload is held as
+    // changed, not refused for a transfer the user never saw (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    lightning_list(
+        &w,
+        &mut shop,
+        &[wallet.app_id()],
+        list_version(1, 1),
+        "lno1first",
+    )
+    .await;
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    lightning_list(
+        &w,
+        &mut shop,
+        &[wallet.app_id()],
+        list_version(1, 2),
+        "lno1second",
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.set_transfer_amount(Some(btc("2")));
+    let applied = w.alice.dispatch().applied().len();
+    let refused = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    nothing_written(&w, &wallet, &request, applied).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_name_offered_nothing_asks_nothing() {
+    // Bob's shop's list pays the request. A payment naming an app that offers nothing, as
+    // one whose list was used up or never sent, is held as changed: it asks no app for a
+    // list and keeps nothing, also while bob is blocked (Paykit spec 8.4).
+    let w = World::new();
+    let (mut wallet, _shop, request) = contacts_wallet(&w).await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    let named = naming(&shown).with_list_app(wallet.app_id());
+    for blocked in [false, true] {
+        let mut options = named.clone();
+        if blocked {
+            wallet.block(&w.bob_id()).await.unwrap();
+            let refused = wallet
+                .request_destination_preview(&request, PayOptions::default())
+                .await
+                .unwrap_err();
+            options = options.with_blocked_confirmed(blocked_payment(&refused));
+        }
+        wallet.flush().await.unwrap();
+        let sent = w.bob.dispatch().entries_from(&w.alice_id());
+        let applied = w.alice.dispatch().applied().len();
+        let before = kept(&wallet).await;
+        let refused = wallet
+            .pay_request(&request, options)
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(held_changed(&refused), "{refused:?}");
+        assert_eq!(changed(&before, &kept(&wallet).await), Vec::<String>::new());
+        wallet.flush().await.unwrap();
+        assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
+        unpaid(&w, &wallet, applied).await;
+    }
 }

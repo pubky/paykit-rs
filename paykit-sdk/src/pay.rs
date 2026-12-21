@@ -170,6 +170,11 @@ pub struct PayOptions {
     /// Find the destination for a preview, which writes no payment state and asks for a
     /// list only when one is due ([`Paykit::request_destination_preview`]).
     pub(crate) previewing: bool,
+    /// The destination the user was shown, taken from `expected_payload_hash` for a payment
+    /// of a one-time request to a Private Payment List or its own endpoints: selection only
+    /// looks it up, asking no app for a list, and refuses it replaced before the method is
+    /// asked ([`Named`]; Paykit spec 8.4).
+    pub(crate) named: Option<Named>,
     /// The signed rate details to use for a Billing Period, identified by their message ID.
     /// By default the latest usable details that price the chosen endpoint are used.
     pub period_details: Option<String>,
@@ -874,6 +879,32 @@ pub(crate) struct Chosen {
     pub(crate) payment_amount: PaymentAmount,
     pub(crate) paid: Option<PaymentAmount>,
     pub(crate) price: Option<KeptPrice>,
+}
+
+/// Whether checking a payment's doubt asks the payment method about earlier attempts
+/// ([`Paykit::refuse_doubtful`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodHistory {
+    /// Asked, as a payment asks it: its answer may be kept.
+    Ask,
+    /// Asked nothing, as a preview judges it (Paykit spec 8.1, "Showing the destination").
+    AsKept,
+}
+
+impl Chosen {
+    /// The amount the payment moves, excluding the method's fee, as the user is shown it
+    /// before paying (Paykit spec 7.2 step 1, 8.1): a blocked payee's confirmation and a
+    /// preview name it. A transfer the user confirmed whose amount the method can't say has
+    /// none to show, and is refused.
+    pub(crate) fn moved_amount(&self) -> Result<PaymentAmount> {
+        self.paid.clone().ok_or_else(|| {
+            Refusal::Destination(
+                "Paykit spec 7.2 step 1: the transfer amount is unknown, so it can't be shown"
+                    .into(),
+            )
+            .into()
+        })
+    }
 }
 
 /// How a payment's amount to each endpoint is computed (Paykit spec 7.2 step 1,
@@ -2808,6 +2839,7 @@ impl Paykit {
         // The payload the user was shown, taken out of the options and compared with the
         // destination chosen (Paykit spec 8.4).
         let named = Named::take(&mut options, &body.destination)?;
+        options.named.clone_from(&named);
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -2883,8 +2915,22 @@ impl Paykit {
         let restored = self.restored_attempts(&obligation).await?;
         let claim = if reads == Reads::Only {
             // A preview answers from the claim as kept: reading it from the Dispatch, or asking
-            // the method about an earlier attempt, may write what it learns.
-            self.claim_as_kept(&obligation).await?
+            // the method about an earlier attempt, may write what it learns. A doubt it already
+            // knows holds it as it holds the payment.
+            let view = self.claim_as_kept(&obligation).await?;
+            self.refuse_doubtful(
+                &obligation,
+                &stored,
+                None,
+                deadline,
+                view.as_ref(),
+                restored,
+                &options,
+                by,
+                MethodHistory::AsKept,
+            )
+            .await?;
+            view
         } else {
             self.payable_claim(&obligation, &stored, None, deadline, restored, &options, by)
                 .await?
@@ -3029,6 +3075,7 @@ impl Paykit {
                 let unnamed = PayOptions {
                     list_app: None,
                     endpoint: None,
+                    named: None,
                     ..options.clone()
                 };
                 Box::pin(self.request_destination(
@@ -3049,11 +3096,7 @@ impl Paykit {
         // A blocked payee's request is paid, and shown in a preview, only once the user
         // confirms it (Paykit spec 8.1).
         if blocked {
-            let amount = chosen.paid.clone().ok_or_else(|| {
-                Refusal::Destination(
-                    "Paykit spec 8.1: the blocked payment's transfer amount is unknown".into(),
-                )
-            })?;
+            let amount = chosen.moved_amount()?;
             let shown = BlockedPayment {
                 payee: request.payee,
                 request: Some(*request),
@@ -3062,9 +3105,10 @@ impl Paykit {
             };
             refuse_blocked(true, shown, options.blocked_confirmed.as_ref())?;
         }
-        if reads == Reads::Only {
-            return Ok(Planned::Shown(ShownDestination::of(&chosen)?));
-        }
+        let shown = match reads {
+            Reads::Only => Some(ShownDestination::of(&chosen)?),
+            Reads::Writing => None,
+        };
         let Chosen {
             destination,
             carrier,
@@ -3126,6 +3170,26 @@ impl Paykit {
             user_resolved: None,
             billing_period: None,
         };
+        // A preview runs the checks the payment makes of the attempt before its first write
+        // that read no claim and write nothing, and refuses as they refuse (Paykit spec 8.1,
+        // "Showing the destination").
+        if let Some(shown) = shown {
+            let mut entry = entry;
+            crate::paykit::check_orphan_window_override(
+                options.orphan_after_s,
+                &self.config,
+                self.rail.as_ref(),
+            )?;
+            entry.keep_carrier(&carrier);
+            self.payee_checks_before_write(
+                &mut entry,
+                &carrier,
+                by,
+                options.unconfirmed_identity_confirmed,
+            )
+            .await?;
+            return Ok(Planned::Shown(shown));
+        }
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -3242,6 +3306,9 @@ impl Paykit {
                     self.clocks(),
                 )
                 .map_err(Refusal::NoDestination)?;
+            }
+            if let Some(named) = &options.named {
+                named.refuse_replaced(&gathered)?;
             }
             return self
                 .choose(payee, gathered, pricing, options, identity.as_ref())?
@@ -4507,7 +4574,46 @@ impl Paykit {
         if let Some(view) = &view {
             self.refuse_claim(view)?;
         }
-        if let Some(view) = &view {
+        self.refuse_doubtful(
+            obligation,
+            request,
+            period,
+            deadline,
+            view.as_ref(),
+            restored,
+            options,
+            by,
+            MethodHistory::Ask,
+        )
+        .await?;
+        Ok(view)
+    }
+
+    /// Refused while the claim `view` leaves the payment in doubt and the user hasn't
+    /// confirmed exactly that doubt (Paykit spec 7.1, 7.3; [`Paykit::payable_claim`]): an open
+    /// attempt under a pinned deadline other than this app's, which no confirmation passes;
+    /// else the doubt of `restored`, the claim's and a provider loss's for `request`, or its
+    /// Billing Period named by `period`; one a provider loss leaves in doubt is refused an
+    /// automatic payment `by` whatever was confirmed. With [`MethodHistory::Ask`], the
+    /// payment method is asked about earlier failed or `unknown` attempts, as a payment asks;
+    /// with [`MethodHistory::AsKept`], as a preview judges it, it is asked nothing: another
+    /// own app's failed attempt holds as it holds a payment, and this app's own only as the
+    /// confirmation in `options` names it pending, which only the payment's question found.
+    // Each input is a separate part of the doubt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn refuse_doubtful(
+        &mut self,
+        obligation: &[u8; 32],
+        request: &StoredMessage,
+        period: Option<PeriodRef>,
+        deadline: Option<u64>,
+        view: Option<&ClaimView>,
+        restored: Vec<AttemptId>,
+        options: &PayOptions,
+        by: Initiator,
+        history: MethodHistory,
+    ) -> Result<()> {
+        if let Some(view) = view {
             if !view.attempts.is_empty() && view.deadline != deadline {
                 return Err(Refusal::MayBePaid {
                     reason: "Paykit spec 7.1: the claim's pinned deadline isn't this app's".into(),
@@ -4524,7 +4630,7 @@ impl Paykit {
             ids
         };
         let mut unknown = kept.unknown;
-        if let Some(view) = &view {
+        if let Some(view) = view {
             unknown.extend(
                 view.attempts
                     .iter()
@@ -4532,8 +4638,14 @@ impl Paykit {
                     .map(|a| a.attempt_id),
             );
         }
-        let (pending_at_method, other_app_failed) =
-            self.pending_at_method(obligation, view.as_ref()).await?;
+        let (pending_at_method, other_app_failed) = self
+            .pending_at_method(
+                obligation,
+                view,
+                history,
+                options.may_be_paid_confirmed.as_ref(),
+            )
+            .await?;
         // A SETTLED claim is refused above.
         // An automatic payment is judged without the user's statement (Paykit spec 7.3).
         let loss_doubt = self
@@ -4552,12 +4664,12 @@ impl Paykit {
         };
         let doubt = PaymentDoubt {
             obligation: *obligation,
-            step: view.as_ref().map(|v| v.step),
+            step: view.map(|v| v.step),
             restored,
             unknown: ids(unknown),
             orphaned: ids(kept.orphaned),
             next_possibly_duplicate: kept.next_possibly_duplicate
-                || view.as_ref().is_some_and(|v| v.next_possibly_duplicate),
+                || view.is_some_and(|v| v.next_possibly_duplicate),
             pending_at_method,
             other_app_failed,
             divergent: kept.divergent,
@@ -4591,7 +4703,7 @@ impl Paykit {
             }
             .into());
         }
-        Ok(view)
+        Ok(())
     }
 
     /// The attempts `view` shows `failed` that this app's payment method still reports
@@ -4635,6 +4747,8 @@ impl Paykit {
         &mut self,
         obligation: &[u8; 32],
         view: Option<&ClaimView>,
+        history: MethodHistory,
+        confirmed: Option<&PaymentDoubt>,
     ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
         let me = self.app_id();
         // The `failed` attempts, each with whether another own app made it, and the
@@ -4671,6 +4785,17 @@ impl Paykit {
             // method: there is nothing to ask about it (Paykit spec 7.2, "Waiting before the
             // handoff").
             if !other_app && entry.as_ref().is_some_and(|entry| entry.ended_unfunded) {
+                continue;
+            }
+            // Asked nothing, as a preview judges it ([`MethodHistory::AsKept`]).
+            if history == MethodHistory::AsKept {
+                if failed && other_app {
+                    other_apps.push(attempt);
+                } else if failed
+                    && confirmed.is_some_and(|doubt| doubt.pending_at_method.contains(&attempt))
+                {
+                    pending.push(attempt);
+                }
                 continue;
             }
             let restored = !other_app
@@ -4914,6 +5039,26 @@ impl Paykit {
         let lists =
             on_heap(|| self.gather_private_list_choices(payee, app, allowed, pricing.by, options))
                 .await?;
+        // A named destination is only looked up: replaced, it is held before the method is
+        // asked; offered nowhere the method pays, the payment answers as one naming nothing,
+        // which alone asks for a list (Paykit spec 8.4).
+        if let Some(named) = &options.named {
+            named.refuse_replaced(&lists.gathered)?;
+            return match self.choose(
+                payee,
+                lists.gathered,
+                pricing,
+                options,
+                lists.identity.as_ref(),
+            ) {
+                Ok(Some(chosen)) => Ok(chosen),
+                Ok(None) => Err(Named::not_offered()),
+                Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
+                    Err(Named::not_offered())
+                }
+                Err(error) => Err(error),
+            };
+        }
         // Endpoints the conversion terms leave unusable refuse the payment for that, unless a
         // list has expired or is used up: a newer list may serve then, and the payee is asked
         // for it as below.
@@ -6109,21 +6254,9 @@ impl Paykit {
         // The own identity.json, read again and confirmed, before any write: no attempt
         // without a copy revalidated in the last 60 s (Paykit spec 4, Dispatch spec 12.6).
         self.own_identity_confirmed(true).await??;
-        // The payee's identity.json, before any write: a payment the user started whose
-        // payee's Dispatch couldn't confirm it needs the user's confirmation first, and an
-        // automatic one isn't made (Paykit spec 7.2 step 1, Dispatch spec 4.3).
-        // A record it reads again tightens the entry's read limits, journaled with the entry.
-        let identity = on_heap(|| {
-            self.check_destination(
-                &mut entry,
-                &carrier,
-                by,
-                unconfirmed.map(Confirmation::any),
-                true,
-            )
-        })
-        .await??;
-        self.current_rate_details(&entry, &identity)??;
+        let identity = self
+            .payee_checks_before_write(&mut entry, &carrier, by, unconfirmed)
+            .await?;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
         let op = ClaimOp::attempt(
@@ -6651,6 +6784,28 @@ impl Paykit {
                 Ok(PayOutcome::Failed { attempt_id, reason })
             }
         }
+    }
+
+    /// The payee's `identity.json`, before any write of an attempt (Paykit spec 7.2 step 1,
+    /// Dispatch spec 4.3): a payment the user started whose payee's Dispatch couldn't confirm
+    /// it needs the user's confirmation first, and an automatic one isn't made; the
+    /// destination is still its current app's ([`Paykit::check_destination`]), and a rate it
+    /// is priced by still that app's ([`Paykit::current_rate_details`]). A record it reads
+    /// again tightens the entry's read limits, journaled with the entry. A preview makes the
+    /// same checks of the attempt it would plan.
+    pub(crate) async fn payee_checks_before_write(
+        &mut self,
+        entry: &mut JournalEntry,
+        carrier: &Carrier,
+        by: Initiator,
+        unconfirmed: Option<UserConfirmed>,
+    ) -> Result<PeerIdentity> {
+        let identity = on_heap(|| {
+            self.check_destination(entry, carrier, by, unconfirmed.map(Confirmation::any), true)
+        })
+        .await??;
+        self.current_rate_details(entry, &identity)??;
+        Ok(identity)
     }
 
     /// The own `identity.json` revalidated in the last [`REVALIDATION_MS`] (Paykit spec 4,
@@ -9973,7 +10128,10 @@ impl Paykit {
                 }
             }
         };
-        let doubtful = match self.pending_at_method(&entry.obligation, Some(view)).await {
+        let doubtful = match self
+            .pending_at_method(&entry.obligation, Some(view), MethodHistory::Ask, None)
+            .await
+        {
             Ok((pending, other_apps)) => [pending, other_apps].concat(),
             Err(error) => return answer(Err(error)),
         };

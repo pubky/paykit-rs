@@ -211,7 +211,10 @@ pub struct ShownDestination {
     pub payload: String,
     /// The 32-byte hash of `payload`, for `PaymentOptions.expected_payload_hash`.
     pub payload_hash: Vec<u8>,
-    /// The amount the payment hands the payment method for this endpoint.
+    /// The amount the payment moves to this endpoint, excluding the method's fee: the amount
+    /// asked or computed by the request's rate, or the amount of a transfer the user
+    /// confirmed (`PaymentOptions.transfer_confirmed`). A confirmed transfer whose amount the
+    /// method can't say is never shown: the preview is refused instead.
     pub amount: Amount,
 }
 impl std::fmt::Debug for ShownDestination {
