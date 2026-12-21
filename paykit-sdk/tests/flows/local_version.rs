@@ -9,7 +9,6 @@
 //! The earlier build's state is this build's state with its version rewritten: the refusal
 //! is by the version alone, whatever the record.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_lib::PaymentEndpointPayload;
@@ -19,10 +18,8 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
-use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
 use pubky_dispatch_client::testing::Fault;
-use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use serde_json::Value;
 
 use crate::common::{draft, endpoint, request_from, store, World};
@@ -307,34 +304,6 @@ async fn test_local_version_restore_refuses_an_earlier_backup_into_an_empty_stor
     assert!(snapshot(&target, app_id).is_empty());
 }
 
-/// A transport that counts the requests sent through it.
-struct Counting {
-    inner: Arc<dyn Transport>,
-    sent: AtomicUsize,
-}
-
-impl Counting {
-    fn sent(&self) -> usize {
-        self.sent.load(Ordering::SeqCst)
-    }
-}
-
-impl Transport for Counting {
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        self.inner.send(request)
-    }
-
-    fn send_before<'a>(
-        &'a self,
-        request: Request,
-        first: &'a FirstSend,
-    ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        self.inner.send_before(request, first)
-    }
-}
-
 /// `backup` without its signed naming part, so that a restore into an empty store asks the
 /// Dispatch for the key bundle (Dispatch spec 12.4).
 fn without_naming_part(backup: &PaykitBackup) -> PaykitBackup {
@@ -352,25 +321,14 @@ async fn test_local_version_restore_refuses_an_earlier_backup_without_a_naming_p
 ) {
     let w = World::new();
     let (backup, app_id) = wallet_with_a_request(&w, store()).await;
+    // The requests the restore of `backup` into an empty store sends, by the router's log.
     let restore_counted = |backup: PaykitBackup| {
         let w = &w;
         async move {
-            let counting = Arc::new(Counting {
-                inner: Arc::clone(&w.router) as Arc<dyn Transport>,
-                sent: AtomicUsize::new(0),
-            });
             let target = store();
-            let mut env = w.env(&w.alice, Arc::clone(&target));
-            env.transport = Arc::clone(&counting) as Arc<dyn Transport>;
-            let restored = Paykit::restore(
-                env,
-                PaykitConfig::default(),
-                &backup,
-                Arc::clone(&w.rail) as Arc<dyn Rail>,
-                w.timer(),
-            )
-            .await;
-            (restored, counting.sent(), target)
+            let before = w.router.log().len();
+            let restored = restore(w, Arc::clone(&target), &backup).await;
+            (restored, w.router.log().len() - before, target)
         }
     };
     // This version's backup without the part asks the Dispatch for the key bundle.
