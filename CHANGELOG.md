@@ -119,15 +119,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   opens its payee record only once the method confirms the payment and
   states its sender paid it; until then it is kept, listed by
   `Paykit::waiting_proofs`, and given up after 30 days; a proof whose sender
-  the method states didn't pay is kept nothing of at once. New in the Rust
+  the method states didn't pay is kept nothing of at once. The same rule
+  holds for a proof the client stored, and for the credit of a record
+  already open, also one the merchant's other wallet opened:
+  `confirm_payment` and `verify_payment` return `None` unless this wallet's
+  method states, for the payment it confirms, that the record's payer paid
+  it. New in the Rust
   SDK: `ProofWait` (`NotConfirmed`, `MethodUnavailable`, `SenderHeld`,
   `Opens`, `OpeningPending`), `WaitingProof`, `Rail::paid_by` and
   `RailDeclaration::states_payer`.
 - A payment without a request is never credited by hand and raises no
   `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
   and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
-  returns `None` while its credit can't be made with its mark. Requested
-  payments are unchanged.
+  returns `None` while its credit can't be made with its mark, and while a
+  record of the same payer is divergent, whatever the user confirmed of it.
+  Requested payments are unchanged.
 - Removed before release, from development builds after `v0.2.0-rc1`: the
   user's pick of who paid. Gone from the Rust SDK: `Paykit::pick_payer`,
   `NoticeKind::PayerToPick` and `NoticeKind::PayerPickEnded`,
@@ -139,8 +145,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `ProofWait`, `WalletNoticeKind.payerToPick` and `payerPickEnded`,
   `NoticeSubject.pickNeeded` and `pickEnded`, `RefusalKind.openedForOther`
   (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
-  `payer_to_pick`). The local state key family `wp/` is gone; a store that
-  holds one is refused, as any unknown key.
+  `payer_to_pick`). The local state key family `wp/` is gone. State written
+  by an earlier release candidate is refused by its version.
 - A payer app records at most 128 requests not yet accepted from one sender,
   and 512 from all senders together, in 30 days (Paykit spec 8.1, "Requests
   not yet accepted"). A request past either count is not recorded, and the
