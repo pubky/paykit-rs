@@ -7,6 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The payment method is told who started an attempt (Paykit spec 7.2).
+  `RailPayment` gains `user_started` and `allowance_record_key`, and the
+  bindings' `MethodPayment` gains `userStarted` and `allowanceRecordKey`: whether
+  the user started the attempt and, for an attempt made under an Allowance,
+  that Allowance's record key. Both are read from the attempt's journal
+  entry, so a resumed or repeated call carries the same values. They let a
+  host apply its own rules to an automatic payment, such as a fee limit, and
+  grant no authority. A Rust `Rail` built by hand sets both members.
+- The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
+  optional endpoint identifier. With one, the payment uses that endpoint or
+  none, within the request's and the Allowance's terms; without one they
+  behave as before. Existing callers pass `null`.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
