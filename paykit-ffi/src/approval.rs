@@ -1,297 +1,52 @@
-//! Wallet enrollment over the original Pubky Auth inbox (Dispatch wire 3.9 and 3.10.1).
-
-mod relay;
-#[cfg(test)]
-mod tests;
-
+//! Receiving the approval a signer app sends over the wallet's own Pubky sign-in
+//! (Dispatch wire 3.10.1).
+//!
+//! The Dispatch client binds the link to the signed request, and reads, checks and deletes
+//! the messages. This module adds the wallet's HTTPS client and the calls for Kotlin and
+//! Swift. It never touches the sign-in's grant, and it accepts nothing:
+//! [`crate::WalletEnrollment::accept_approval`] verifies what it reads.
 use crate::runtime;
-use pubky_dispatch_client::approval::{ApprovalLink, Delivery, Error, Receipt};
-use pubky_dispatch_core::enc;
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use pubky_dispatch_client::approval::{ApprovalLink, Error, InboxHttp, Receipt};
+use reqwest::{redirect::Policy, Client, ClientBuilder, Url};
+use rustls::{crypto::ring, ClientConfig, RootCertStore};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use zeroize::Zeroizing;
 
-/// A failure of the approval exchange. Only fixed descriptions and public limits,
-/// status codes and times cross the binding. Never log a link, claim or receipt.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+/// Why a call of the approval exchange failed. It quotes no link, claim or receipt.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum DispatchApprovalError {
-    /// The original shared-secret sign-in link is invalid or ambiguous.
+    /// The link isn't a shared-secret Pubky sign-in, or a value in it is missing or repeated.
     #[error("invalid sign-in link")]
     InvalidLink,
-    /// The signed app request failed verification or belongs to another sign-in.
+    /// The signed app request doesn't verify, or it was made for another sign-in.
     #[error("invalid app request")]
     InvalidRequest,
-    /// The proposed Dispatch origin is invalid.
+    /// The proposed Dispatch origin isn't one.
     #[error("invalid Dispatch origin")]
     InvalidOrigin,
-    /// The relay is invalid or outside the wallet's relay policy.
+    /// The sign-in's relay isn't an HTTPS inbox.
     #[error("invalid approval inbox")]
     InvalidInbox,
-    /// The saved progress is invalid or belongs to a different link.
+    /// The receipt is damaged, or belongs to another sign-in.
     #[error("invalid approval receipt")]
     InvalidReceipt,
-    /// An incoming approval is malformed or inconsistent.
+    /// What the inbox holds isn't a complete approval.
     #[error("invalid approval message")]
     InvalidMessage,
-    /// A relay message exceeds its permitted length.
-    #[error("approval message too large")]
-    Oversized {
-        /// Maximum permitted bytes for this message.
-        limit: u64,
-    },
-    /// Cleanup ran out of time. A read timeout instead returns no delivery.
-    #[error("approval cleanup timed out")]
-    Timeout,
-    /// The runtime or transport is unavailable.
-    #[error("approval inbox unavailable")]
+    /// The relay can't be reached, or an acknowledgment ran out of time. Try again.
+    #[error("approval relay unavailable")]
     Unavailable,
-    /// The relay returned a failure. Never repeat an unchanged 413.
+    /// The relay answered with a failure.
     #[error("approval relay returned HTTP {status}")]
     Server {
-        /// HTTP status code.
+        /// The HTTP status.
         status: u16,
-        /// Minimum wait in milliseconds. Stop if it exceeds the remaining window.
+        /// How long to wait before the next call, in milliseconds, when the relay is busy.
         retry_after_ms: Option<u64>,
     },
-    /// The saved retry time has not elapsed. No deletion was attempted.
-    #[error("approval cleanup must wait")]
-    RetryPending,
-}
-
-use DispatchApprovalError as Failure;
-
-/// An unverified signed claim and its receipt. Keep the claim out of generated
-/// record descriptions. Never display or log the contents.
-#[derive(uniffi::Object)]
-pub struct DispatchApproval {
-    claim: Zeroizing<Vec<u8>>,
-    receipt: DispatchApprovalReceipt,
-}
-
-#[uniffi::export]
-impl DispatchApproval {
-    /// Pass the original bytes to [`crate::WalletEnrollment::accept_approval`]
-    /// with the authenticated issuer and original enrollment reference.
-    pub fn claim(&self) -> Vec<u8> {
-        self.claim.to_vec()
-    }
-
-    /// Persist this with acceptance before calling [`dispatch_ack_approval`].
-    pub fn receipt(&self) -> DispatchApprovalReceipt {
-        self.receipt.clone()
-    }
-}
-
-/// Store both fields together in protected, integrity-checked storage, bound
-/// to the original link and enrollment. Do not edit them or mix deliveries.
-#[derive(Clone, uniffi::Record)]
-pub struct DispatchApprovalReceipt {
-    /// Opaque deletion progress for this link.
-    pub progress: Vec<u8>,
-    /// Earliest cleanup retry in Unix milliseconds. Stop if the time exceeds
-    /// retention. The maximum value means no retry time could be represented.
-    pub retry_at_ms: Option<u64>,
-}
-
-impl std::fmt::Debug for DispatchApproval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DispatchApproval").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for DispatchApprovalReceipt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DispatchApprovalReceipt")
-            .field("retry_at_ms", &self.retry_at_ms)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The result of acknowledging an already accepted approval (Dispatch wire 3.10.1).
-#[derive(uniffi::Enum)]
-pub enum DispatchAcknowledgment {
-    /// Cleanup succeeded. The saved link and receipt can be removed.
-    Complete,
-    /// Keep acceptance and retry only cleanup, within retention.
-    Incomplete {
-        /// Replace the previous receipt in protected storage before retrying.
-        receipt: DispatchApprovalReceipt,
-        /// Cause of the failure or outstanding delay.
-        error: DispatchApprovalError,
-    },
-}
-
-/// Attach the original [`crate::EnrollmentRequest::signed_request`] and optional
-/// Dispatch origin once. The host owns the one-shot grant and validates it with
-/// Pubky. Protect the returned link separately from the pending grant state.
-/// Only use a signer and public HTTPS inbox authorized by the host.
-#[uniffi::export]
-pub fn dispatch_auth_url(
-    grant_url: String,
-    signed_request: Vec<u8>,
-    dispatch_origin: Option<String>,
-) -> Result<String, DispatchApprovalError> {
-    let grant = Zeroizing::new(grant_url);
-    let link = ApprovalLink::attach(&grant, &signed_request, dispatch_origin.as_deref())?;
-    relay::check(&grant)?;
-    Ok(link)
-}
-
-/// Read once within a single deadline. A pending result (including a zero
-/// wait) permits another read of the same retained inbox. This never consumes
-/// the grant or acknowledges the approval (Dispatch wire 3.10.1).
-#[uniffi::export]
-pub async fn dispatch_await_approval(
-    auth_url: String,
-    timeout_secs: u32,
-) -> Result<Option<Arc<DispatchApproval>>, DispatchApprovalError> {
-    let link = Zeroizing::new(auth_url);
-    runtime::run_while_waited(move || async move { Ok(read(&link, timeout_secs).await) })
-        .await
-        .map_err(|_| Failure::Unavailable)?
-}
-
-fn open(link: &str) -> Result<ApprovalLink, Failure> {
-    let request = ApprovalLink::parse(link)?;
-    relay::check(link)?;
-    Ok(request)
-}
-
-async fn read(link: &str, seconds: u32) -> Result<Option<Arc<DispatchApproval>>, Failure> {
-    let request = open(link)?;
-    if seconds == 0 {
-        return Ok(None);
-    }
-    let wait = Duration::from_secs(seconds.into());
-    let Some(Delivery { claim, receipt }) = request.inbox().read(relay::client()?, wait).await?
-    else {
-        return Ok(None);
-    };
-    let progress = Progress {
-        link: enc::hash(link.as_bytes()),
-        receipt,
-    };
-    Ok(Some(Arc::new(DispatchApproval {
-        claim: Zeroizing::new(claim),
-        receipt: progress.save(None)?,
-    })))
-}
-
-/// Call only after verifying the authenticated issuer, session and claim and
-/// durably saving acceptance with the receipt for this exact link. Keep a
-/// single acknowledgment in progress. Never repeat installation or obtain
-/// another grant for cleanup (Dispatch wire 3.10.1).
-#[uniffi::export]
-pub async fn dispatch_ack_approval(
-    auth_url: String,
-    receipt: DispatchApprovalReceipt,
-) -> Result<DispatchAcknowledgment, DispatchApprovalError> {
-    let link = Zeroizing::new(auth_url);
-    let mut progress = Progress::restore(&link, &receipt.progress)?;
-    if waiting(receipt.retry_at_ms, now()) {
-        return Ok(DispatchAcknowledgment::Incomplete {
-            receipt,
-            error: Failure::RetryPending,
-        });
-    }
-    let attempt = runtime::run(move || async move {
-        let request = match open(&link) {
-            Ok(request) => request,
-            Err(error) => return Ok(Err(error)),
-        };
-        let result = match relay::client() {
-            Ok(client) => {
-                request
-                    .inbox()
-                    .acknowledge(client, &mut progress.receipt)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        Ok(progress.finish(result, now()))
-    })
-    .await;
-    match attempt {
-        Ok(result) => result,
-        Err(_) => Ok(DispatchAcknowledgment::Incomplete {
-            receipt: DispatchApprovalReceipt {
-                retry_at_ms: None,
-                ..receipt
-            },
-            error: Failure::Unavailable,
-        }),
-    }
-}
-
-// Dispatch checks the channel and piece cursor before its first deletion.
-// Also bind the local record to the exact saved link, including the app
-// request and origin, even if two links name the same inbox.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Progress {
-    link: [u8; 32],
-    receipt: Receipt,
-}
-
-impl Progress {
-    fn restore(link: &str, bytes: &[u8]) -> Result<Self, Failure> {
-        let value: Self = serde_json::from_slice(bytes).map_err(|_| Failure::InvalidReceipt)?;
-        if value.link != enc::hash(link.as_bytes()) {
-            return Err(Failure::InvalidReceipt);
-        }
-        Ok(value)
-    }
-
-    fn save(&self, retry_at_ms: Option<u64>) -> Result<DispatchApprovalReceipt, Failure> {
-        Ok(DispatchApprovalReceipt {
-            progress: serde_json::to_vec(self).map_err(|_| Failure::InvalidReceipt)?,
-            retry_at_ms,
-        })
-    }
-
-    fn finish(
-        &self,
-        result: Result<(), Error>,
-        now: Option<Duration>,
-    ) -> Result<DispatchAcknowledgment, Failure> {
-        let error = match result {
-            Ok(()) => return Ok(DispatchAcknowledgment::Complete),
-            Err(Error::InvalidMessage) => return Err(Failure::InvalidReceipt),
-            Err(error) => error,
-        };
-        // Only the latest response sets a new delay. Old deadlines have
-        // already elapsed. Keep the cursor even on timeout or overflow.
-        let retry_at_ms = delay(&error).map(|wait| {
-            now.and_then(|time| time.checked_add(wait))
-                .map(ceil_ms)
-                .unwrap_or(u64::MAX)
-        });
-        Ok(DispatchAcknowledgment::Incomplete {
-            receipt: self.save(retry_at_ms)?,
-            error: error.into(),
-        })
-    }
-}
-
-fn now() -> Option<Duration> {
-    SystemTime::now().duration_since(UNIX_EPOCH).ok()
-}
-
-fn waiting(deadline: Option<u64>, now: Option<Duration>) -> bool {
-    deadline
-        .is_some_and(|ms| ms == u64::MAX || now.is_none_or(|time| time < Duration::from_millis(ms)))
-}
-
-fn ceil_ms(time: Duration) -> u64 {
-    u64::try_from(time.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
-}
-
-fn delay(error: &Error) -> Option<Duration> {
-    match error {
-        Error::Server { retry_after, .. } => error.backoff().or(*retry_after),
-        _ => None,
-    }
 }
 
 impl From<Error> for DispatchApprovalError {
@@ -301,16 +56,183 @@ impl From<Error> for DispatchApprovalError {
             Error::InvalidRequest => Self::InvalidRequest,
             Error::InvalidOrigin => Self::InvalidOrigin,
             Error::InvalidInbox => Self::InvalidInbox,
-            Error::InvalidMessage | Error::InvalidClaim => Self::InvalidMessage,
-            Error::Oversized { limit } => Self::Oversized {
-                limit: limit as u64,
-            },
-            Error::Timeout => Self::Timeout,
-            Error::Unavailable | Error::Capacity => Self::Unavailable,
+            Error::InvalidMessage | Error::InvalidClaim | Error::Oversized { .. } => {
+                Self::InvalidMessage
+            }
+            Error::Timeout | Error::Unavailable | Error::Capacity => Self::Unavailable,
             Error::Server { status, .. } => Self::Server {
                 status,
-                retry_after_ms: delay(&error).map(ceil_ms),
+                retry_after_ms: error.backoff().map(millis),
             },
         }
     }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// An approval read from the inbox, not verified yet.
+#[derive(uniffi::Record)]
+pub struct DispatchApproval {
+    /// The signed claim, for [`crate::WalletEnrollment::accept_approval`].
+    pub claim: Vec<u8>,
+    /// What [`dispatch_ack_approval`] needs to delete the approval from the relay.
+    pub receipt: DispatchApprovalReceipt,
+}
+
+/// How far the deletion of an accepted approval has come. Save both fields in one protected
+/// write, together with the acceptance and bound to the link.
+#[derive(uniffi::Record)]
+pub struct DispatchApprovalReceipt {
+    /// The deletion progress, opaque to the host.
+    pub progress: Vec<u8>,
+    /// The earliest time for the next acknowledgment, in Unix milliseconds, when the relay
+    /// asked for a delay.
+    pub retry_at_ms: Option<u64>,
+}
+
+impl DispatchApprovalReceipt {
+    fn new(receipt: &Receipt, wait: Option<Duration>) -> Result<Self, DispatchApprovalError> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        Ok(Self {
+            progress: serde_json::to_vec(receipt)
+                .map_err(|_| DispatchApprovalError::InvalidReceipt)?,
+            retry_at_ms: wait.map(|wait| millis(now.unwrap_or_default().saturating_add(wait))),
+        })
+    }
+}
+
+/// What an acknowledgment did.
+#[derive(uniffi::Enum)]
+pub enum DispatchAcknowledgment {
+    /// The relay no longer holds the approval. Delete the link and the receipt.
+    Complete,
+    /// Messages are left. The acceptance stands: only the acknowledgment is to be retried.
+    Incomplete {
+        /// Save it in place of the earlier one before the next acknowledgment.
+        receipt: DispatchApprovalReceipt,
+        /// Why messages are left.
+        error: DispatchApprovalError,
+    },
+}
+
+/// Attach the signed app request ([`crate::EnrollmentRequest::signed_request`]) and the
+/// Dispatch origin the wallet proposes, if any, to the wallet's own sign-in link. The link
+/// carries the sign-in's secret: save it in protected storage before opening the signer.
+#[uniffi::export]
+pub fn dispatch_auth_url(
+    grant_url: String,
+    signed_request: Vec<u8>,
+    dispatch_origin: Option<String>,
+) -> Result<String, DispatchApprovalError> {
+    let grant = Zeroizing::new(grant_url);
+    let link = ApprovalLink::attach(&grant, &signed_request, dispatch_origin.as_deref())?;
+    // The client also takes a relay on plain HTTP; the wallet's own must use HTTPS.
+    let https = Url::parse(&grant).is_ok_and(|url| {
+        url.query_pairs()
+            .any(|(name, value)| name == "relay" && value.starts_with("https://"))
+    });
+    if !https {
+        return Err(DispatchApprovalError::InvalidInbox);
+    }
+    Ok(link)
+}
+
+/// Wait up to `timeout_secs` for the approval of a link [`dispatch_auth_url`] made. `None`
+/// means it isn't complete yet: call again. The relay may end a wait early. Reading deletes
+/// nothing, so a call that failed, or that the host stopped waiting for, can be repeated.
+#[uniffi::export]
+pub async fn dispatch_await_approval(
+    auth_url: String,
+    timeout_secs: u32,
+) -> Result<Option<DispatchApproval>, DispatchApprovalError> {
+    let link = Zeroizing::new(auth_url);
+    let wait = Duration::from_secs(timeout_secs.into());
+    runtime::run_while_waited(move || async move {
+        Ok(match client() {
+            Ok(relay) => read(&link, &relay, wait).await,
+            Err(error) => Err(error),
+        })
+    })
+    .await
+    .map_err(|_| DispatchApprovalError::Unavailable)?
+}
+
+/// Delete an accepted approval from the relay. Call it only once the acceptance and the
+/// receipt are saved, and not before the receipt's `retry_at_ms`. It runs to its end even if
+/// the host stops waiting, and repeating it is safe: a message already gone counts as deleted.
+#[uniffi::export]
+pub async fn dispatch_ack_approval(
+    auth_url: String,
+    receipt: DispatchApprovalReceipt,
+) -> Result<DispatchAcknowledgment, DispatchApprovalError> {
+    let link = Zeroizing::new(auth_url);
+    runtime::run(move || async move {
+        Ok(match client() {
+            Ok(relay) => acknowledge(&link, &receipt.progress, &relay).await,
+            Err(error) => Err(error),
+        })
+    })
+    .await
+    .map_err(|_| DispatchApprovalError::Unavailable)?
+}
+
+pub(crate) async fn read(
+    link: &str,
+    relay: &impl InboxHttp,
+    wait: Duration,
+) -> Result<Option<DispatchApproval>, DispatchApprovalError> {
+    let link = ApprovalLink::parse(link)?;
+    let Some(delivery) = link.inbox().read(relay, wait).await? else {
+        return Ok(None);
+    };
+    Ok(Some(DispatchApproval {
+        claim: delivery.claim,
+        receipt: DispatchApprovalReceipt::new(&delivery.receipt, None)?,
+    }))
+}
+
+pub(crate) async fn acknowledge(
+    link: &str,
+    progress: &[u8],
+    relay: &impl InboxHttp,
+) -> Result<DispatchAcknowledgment, DispatchApprovalError> {
+    let link = ApprovalLink::parse(link)?;
+    let mut receipt: Receipt =
+        serde_json::from_slice(progress).map_err(|_| DispatchApprovalError::InvalidReceipt)?;
+    match link.inbox().acknowledge(relay, &mut receipt).await {
+        Ok(()) => Ok(DispatchAcknowledgment::Complete),
+        // The client found that the receipt names another inbox, before deleting anything.
+        Err(Error::InvalidMessage) => Err(DispatchApprovalError::InvalidReceipt),
+        Err(error) => Ok(DispatchAcknowledgment::Incomplete {
+            receipt: DispatchApprovalReceipt::new(&receipt, error.backoff())?,
+            error: error.into(),
+        }),
+    }
+}
+
+/// The relay client: HTTPS only, no redirects, and the trust anchors and crypto provider of
+/// the wallet's Dispatch transport. The relay is the wallet's own setting, not another
+/// party's as a Dispatch origin is, so its address isn't restricted.
+pub(crate) fn relay_client() -> Result<ClientBuilder, DispatchApprovalError> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| DispatchApprovalError::Unavailable)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(true)
+        .no_proxy()
+        .redirect(Policy::none()))
+}
+
+/// Each call makes a client of its own, so that none reuses a connection that was cut while
+/// the app was suspended.
+fn client() -> Result<Client, DispatchApprovalError> {
+    relay_client()?
+        .build()
+        .map_err(|_| DispatchApprovalError::Unavailable)
 }

@@ -12,37 +12,16 @@ No production `WalletStore` ships for Kotlin or Swift: the host writes one that 
 2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. Set `swap` as well for a wallet that swaps: it adds the owner's `swap` scope (`specs/swap/spec.md` Section 2), and an approval without it is refused. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
 3. Call `acceptApproval` with the user's selected identity and the original signed companion claim. It verifies the identity, the request, certificate and scope keys before committing the original result. An interrupted host reopens the same reference.
 
-### Receive the approval through Pubky Auth
+### Receive the approval from a separate signer app
 
-For a [Dispatch app approval](../specs/pubky-auth-companion-claims.md#dispatch-app-approvals),
-the host owns the original sign-in and its single grant listener.
+The approval of a separate signer app comes back through the relay of the wallet's own Pubky sign-in ([Dispatch app approvals](../specs/pubky-auth-companion-claims.md#dispatch-app-approvals)). The host starts that sign-in with its Pubky SDK, receives the grant once and keeps the session. The calls below carry only the approval: none of them starts, reads or repeats the grant.
 
-1. With the signed request from `prepareEnrollment`, call `dispatchAuthUrl`
-   on the original grant link. Use a host-approved public HTTPS inbox on
-   port 443. Save the complete pending sign-in, including its proof key,
-   and save the returned link separately in protected storage before handoff.
-2. Save the authenticated issuer and usable session as soon as the grant
-   arrives. Remove pending sign-in state on completion, expiry or abandonment.
-   Losing a consumed grant before saving the session requires a new sign-in.
-3. Call `dispatchAwaitApproval` with the saved link and a wait in seconds.
-   No result means pending, including a zero wait. Read again within retention
-   without starting another sign-in. Keep the grant and approval separate.
-   Verify the issuer, client and capabilities of the session. Call
-   `acceptApproval` on the original enrollment with that issuer and the
-   bytes from `claim()`. Never accept the claim on the strength of the link alone.
-4. Save acceptance and the entire `receipt()` together in one durable, protected
-   write for this request and link. If that write is missing, reread the
-   retained claim and repeat acceptance with the same inputs. Only after
-   that write succeeds call `dispatchAckApproval` with the link and receipt.
-5. On `Incomplete`, persist the returned progress and `retryAtMs` together.
-   Wait until that Unix millisecond time and retry only acknowledgment.
-   Keep just one cleanup in progress. A relay failure reports its HTTP
-   status and any minimum delay in milliseconds. Never shorten the delay
-   to fit the remaining window or repeat an unchanged 413.
+1. **Attach, then save the link.** Call `dispatchAuthUrl(grantUrl, signedRequest, dispatchOrigin)` with the sign-in link and the `signedRequest` of step 2 above. The sign-in's relay must be an HTTPS inbox. The link that comes back carries the sign-in's secret. Save it in protected storage with the enrollment reference, apart from the pending sign-in, and only then open the signer with it.
+2. **Wait.** Call `dispatchAwaitApproval(authUrl, timeoutSecs)` with the saved link until it returns an approval. No result means the approval isn't complete yet, and the relay may end a wait earlier than asked. Reading deletes nothing: after an error, a wait the host stopped, a suspension or a restart, call again with the same link. After `Server` with a `retryAfterMs`, wait that long first. A relay keeps the messages for a limited time, five minutes by default.
+3. **Accept, then save the receipt.** Verify the session's issuer, client and capabilities first. Then call `acceptApproval(reference, identity, claim)` with that issuer as the `identity`, never one taken from the link or the claim. Once it returns, the approval is in the wallet's store. Record the acceptance and the approval's `receipt` in one protected, durable write bound to the link. If the app stopped before that write, read the approval and accept it again: the same approval is accepted again.
+4. **Acknowledge last.** Only after that write, call `dispatchAckApproval(authUrl, receipt)`, one call at a time. It deletes the approval from the relay. On `Complete`, delete the link and the receipt. On `Incomplete`, save the `receipt` it returns in place of the earlier one, then call again, but not before its `retryAtMs`, also after a restart. If the call throws `Unavailable`, keep the saved receipt and call again later. A failed acknowledgment never undoes the acceptance: don't repeat the enrollment or the sign-in for it. When the relay's time for the messages is over, stop and delete the link and the receipt.
 
-Delete the link and receipt on completion, expiry or abandonment. If expiry
-prevents joining, offer revocation and use fresh app keys for a new enrollment.
-Never log links, signed requests, claims, receipts or network diagnostics.
+If the messages expire before the approval was accepted, the user approves again: delete the link, offer to revoke the approved app in the signer, and start with a new enrollment reference, which makes new app keys. Never log the link, the signed request, the claim or the receipt.
 
 ## Enroll with the user's identity key
 

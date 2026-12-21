@@ -347,6 +347,12 @@ fun main() = runBlocking {
             "&secret=$encodedSecret&relay=https://relay.example/inbox"
         val link = dispatchAuthUrl(grant, resumed.signedRequest, null)
         check(dispatchAwaitApproval(link, 0u) == null)
+        val damaged = DispatchApprovalReceipt(ByteArray(0), null)
+        check(damaged.toString() == "DispatchApprovalReceipt(<redacted>)")
+        try {
+            dispatchAckApproval(link, damaged)
+            error("damaged receipt accepted")
+        } catch (_: DispatchApprovalException.InvalidReceipt) { }
         try {
             wallet.prepareEnrollment(reference, "wallet.example", clientKey, caps, ByteArray(32) { 10 }, WalletScopes(pay = true))
             error("changed secret accepted")

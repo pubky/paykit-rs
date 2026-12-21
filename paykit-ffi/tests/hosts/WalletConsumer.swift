@@ -440,6 +440,12 @@ private enum WalletConsumer {
         let link = try dispatchAuthUrl(grantUrl: grant, signedRequest: resumed.signedRequest, dispatchOrigin: nil)
         let approval = try await dispatchAwaitApproval(authUrl: link, timeoutSecs: 0)
         precondition(approval == nil)
+        let damaged = DispatchApprovalReceipt(progress: Data(), retryAtMs: nil)
+        precondition(String(reflecting: damaged) == "DispatchApprovalReceipt(<redacted>)")
+        do {
+            _ = try await dispatchAckApproval(authUrl: link, receipt: damaged)
+            preconditionFailure("damaged receipt accepted")
+        } catch DispatchApprovalError.InvalidReceipt {}
         do {
             _ = try await next.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: caps, authSecret: Data(repeating: 10, count: 32), scopes: WalletScopes(pay: true))
             preconditionFailure("changed secret accepted")
