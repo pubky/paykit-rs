@@ -93,7 +93,7 @@ impl Failing {
 impl InboxHttp for Failing {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, Error> {
         self.left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .map_err(|_| self.error.clone())?;
