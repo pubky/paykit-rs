@@ -197,6 +197,7 @@ impl ListRecipient {
         if self.restored_generation.is_some_and(|(generation, _)| {
             !(2..=pubky_dispatch_core::json::MAX_INT).contains(&generation)
         }) || self.chosen == self.endpoints.is_empty()
+            || (self.chosen && self.withdraw)
         {
             return Err(crate::PaykitError::corrupt());
         }
@@ -757,9 +758,16 @@ impl Paykit {
     /// 8.4.1). The same endpoints again send nothing new for that counterparty, so the host
     /// may call this for each counterparty at every start and after a restore; the call still
     /// does work already owed to it, such as delivering a queued list or answering a list
-    /// request. A changed set for a counterparty already chosen is kept even when the call
-    /// is refused, and goes at a later receive. A first share, to a counterparty not chosen,
-    /// stores nothing when it is refused: the host calls again once sharing is allowed.
+    /// request.
+    ///
+    /// What a refused call leaves depends on where it is refused. The refusals made before
+    /// the set is looked at (the first read after a restore, no endpoints, a missing scope)
+    /// store nothing and leave an earlier set as it was. While sends to the counterparty are
+    /// held (it is blocked, or the deny list's copy isn't known), a changed set for a
+    /// counterparty already chosen is kept and goes at a later receive, and a first share,
+    /// to a counterparty not chosen, stores nothing: the host calls again once sharing is
+    /// allowed. Once the set is stored, a failure of its publication leaves it stored, and a
+    /// later receive delivers it.
     ///
     /// # Errors
     ///
@@ -1696,6 +1704,14 @@ mod tests {
         .unwrap();
         unchosen.chosen = false;
         assert!(unchosen.check().is_err());
+        // A chosen counterparty is owed its list, never also a withdrawal.
+        let mut both = ListRecipient::new(
+            [2; 32],
+            BTreeMap::from([("btc-lightning-bolt12".into(), "lno1first".into())]),
+        )
+        .unwrap();
+        both.withdraw = true;
+        assert!(both.check().is_err());
         let mut malformed = ListRecipient::new(
             [2; 32],
             BTreeMap::from([("bad/id".into(), "lno1first".into())]),
