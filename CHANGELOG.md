@@ -31,6 +31,43 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   since release candidate 2 that holds a payment in flight over a confirmed
   doubt reads that doubt as unconfirmed, and holds the payment's repeat until
   the method answers. The local state version stays 5.
+- `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
+  gives the request's signed `created_at`, and
+  `AllowanceView::acceptance_created_at_ms` (bindings
+  `AllowanceView.acceptance_created_at_ms`) the signed `created_at` of the
+  Allowance's acceptance, `None` while the record holds none. A host can apply
+  its own rule on them, such as paying automatically only requests created
+  after the acceptance; the SDK compares neither.
+- The payment method is told who started an attempt (Paykit spec 7.2).
+  `RailPayment` gains `user_started` and `allowance_record_key`, and the
+  bindings' `MethodPayment` gains `userStarted` and `allowanceRecordKey`: whether
+  the user started the attempt and, for an attempt made under an Allowance,
+  that Allowance's record key. Both are read from the attempt's journal
+  entry, so a resumed or repeated call carries the same values. They let a
+  host apply its own rules to an automatic payment, such as a fee limit, and
+  grant no authority. A Rust `Rail` built by hand sets both members.
+- The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
+  optional endpoint identifier. With one, the payment uses that endpoint or
+  none, within the request's and the Allowance's terms; without one they
+  behave as before. Existing callers pass `null`.
+- The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
+  The client's `App::end_reconcile_for` takes no confirmation now, and refuses
+  for now (`Refusal::NotNow`) while the continuity is unverified or after a
+  restore whose own checks aren't done yet; there only the user's confirmation
+  ends reconcile mode, for every protocol at once. In an app that runs Paykit
+  alone, `Paykit::end_reconcile` still does it all. In an app that runs other
+  protocols beside Paykit, it ends Paykit's part only and passes that refusal
+  on; the new `Paykit::prepare_end_reconcile` (Paykit's own steps) and
+  `Paykit::end_reconcile_every_protocol` (the end, the last step) let the host
+  run every protocol's steps before the end. In a wallet that runs `swap`,
+  `NativeWallet::end_confirmed_reconciliation` and
+  `NativeWallet::end_swap_reconciliation` are now one operation, Paykit's
+  steps, then the swap's, then the end: either call alone finishes both, and
+  one stopped before its last write leaves reconcile mode on. Every confirmed
+  end refuses while the restore question is open, also when the user ended
+  reconcile mode before the restore's checks finished and a later feed page
+  opened the question. The signer keeps
+  removals through a recovery and an overwrite, and gains `holds_claim`.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

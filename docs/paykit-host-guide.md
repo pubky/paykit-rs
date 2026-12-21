@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/a3483273ac9b09e792c84626b4424f3a20bcf634/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -26,6 +26,11 @@ use distinct App IDs and can both retrieve the seller's receipt for the same pay
 > without the user present, such as automatic payments and an Allowance's: fees don't
 > count against an Allowance's limits, and a payee can influence them through the
 > destination it chooses.
+
+Use `RailPayment::user_started` to choose the fee limit, even on a repeat.
+`allowance_record_key` identifies the original attempt's Allowance, if any.
+A scheduled payment can be automatic without one. Neither field authorizes
+a payment.
 
 ## Open a wallet and pay a one-time request
 
@@ -503,6 +508,18 @@ cancellation can withhold that repeat and leave the original payment uncertain.
 
 After restoring, process `receive` and `reconcile`, show unresolved attempts
 using the report, and complete `end_reconcile` after user confirmation.
+Paykit's part ends first (`App::end_reconcile_for`). Where the client refuses
+that for now, while the continuity is unverified (`App::chain_gap`) or after a
+restore whose own checks aren't done yet (the receive key check, then a read to
+the end of the feed), the user's confirmation ends reconcile mode for every
+protocol at once (`App::end_reconcile`). So in an app that runs another
+protocol beside Paykit, `end_reconcile` ends Paykit's part only, and passes
+that refusal on: the host's confirmed end runs every protocol's own steps,
+Paykit's through `Paykit::prepare_end_reconcile`, then makes the end for every
+protocol its last step, through `Paykit::end_reconcile_every_protocol`. Each
+step is safe to run again, so a confirmed end stopped before its last write
+leaves reconcile mode on and is made again. Paykit's own restore-held messages
+aren't settled by these steps: a later `receive` decides them.
 A missing receipt or an unavailable provider can leave the outcome unresolved.
 Read `Paykit::notices()` after the first receive and on subsequent loads. A
 `PossiblyDelivered` notice identifies an outgoing message whose recipient may
@@ -678,6 +695,18 @@ usage left unknown (no complete history and no own lookups it may use, or a
 lookup that fails), leaves the request unpaid. Use the request and
 receipt views to show a completed payment. The user can still choose to pay
 a request by hand with `Paykit::pay_request`.
+
+Paykit adds no rule on when a request was created relative to the
+Allowance. A host that pays automatically only requests created after the
+Allowance was accepted reads two times: `RequestView::created_at_ms`, the
+request's signed `created_at` (bindings `OneTimeRequest.createdAtMs`), and
+`AllowanceView::acceptance_created_at_ms`, the signed `created_at` of the
+acceptance (bindings `AllowanceView.acceptanceCreatedAtMs`), which is `None`
+while the record holds no acceptance. Both are signed claims from two
+different clocks, the payee app's and the accepting app's, so a host
+comparing them chooses its own clock tolerance. A
+payee can always date its own request later, so the comparison keeps older
+requests out of automatic payment and is not a proof.
 
 | Case | What to show or do |
 |---|---|

@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 93 at N, 107 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 106 at N, 260 at 8N
   store bytes scanned: 559770 at N, 1865434 at 8N
   reads by key family (calls; entries; bytes):
@@ -82,6 +82,7 @@ axis: records
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 4 at N, 4 at 8N; 4086 at N, 4086 at 8N
@@ -95,7 +96,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 93 at N, 107 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 112 at N, 308 at 8N
   store bytes scanned: 627594 at N, 2407642 at 8N
   reads by key family (calls; entries; bytes):
@@ -165,6 +166,7 @@ axis: messages
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 6 at N, 20 at 8N; 5844 at N, 18150 at 8N
@@ -178,7 +180,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 93 at N, 107 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 128 at N, 371 at 8N
   store bytes scanned: 743740 at N, 3331475 at 8N
   reads by key family (calls; entries; bytes):
@@ -248,6 +250,7 @@ axis: journal
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 8 at N, 36 at 8N; 8172 at N, 36774 at 8N

@@ -166,6 +166,7 @@ async fn test_allowance_refusals_end_is_final_at_every_scheduled_retry() {
         .outcome
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.pay_call_contexts(), [(false, Some(key))]);
     Box::pin(payer.end_allowance(&key)).await.unwrap();
 
     // A scheduler that fires again and again gets the final refusal every time, never a

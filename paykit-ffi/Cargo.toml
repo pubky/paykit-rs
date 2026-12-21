@@ -46,6 +46,7 @@ zeroize = "1"
 [dev-dependencies]
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 base64 = "0.22"
+pubky-dispatch.workspace = true
 pubky-dispatch-harness.workspace = true
 rusqlite = "0.32"
 tempfile = "3"

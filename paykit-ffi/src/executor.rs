@@ -4,8 +4,22 @@ use crate::{
     fixed, AllowanceHold, AllowanceUsage, DispatchAlarm, NativeWallet, PaymentResult, RequestId,
     WalletError,
 };
-use paykit_sdk::UserConfirmed;
+use paykit_sdk::{ExecutorDecision, ExecutorPayOptions, PaymentEndpointIdentifier, UserConfirmed};
 use std::sync::Arc;
+
+/// Restrict the executor to one permitted endpoint after its eligibility checks.
+pub(crate) fn allowance_route(
+    endpoint: Option<&str>,
+) -> Result<Option<ExecutorDecision>, WalletError> {
+    let Some(value) = endpoint else {
+        return Ok(None);
+    };
+    let id = PaymentEndpointIdentifier::new(value)
+        .map_err(|_| WalletError::invalid("endpoint identifier"))?;
+    Ok(Some(ExecutorDecision::Allow(
+        ExecutorPayOptions::default().with_endpoint(id),
+    )))
+}
 
 /// What confirming a resume binds, opaque to the host: pass it back unchanged with the
 /// user's answer (Paykit spec 8.3, Resuming on confirmation).
@@ -151,21 +165,33 @@ impl NativeWallet {
     /// grant, ledger, terms and complete payment-method history must authorize it. A missing
     /// payment lookup fails before journaling. The result carries the payment outcome or
     /// refusal. The opening claim, reservation and request association share one batch
-    /// (Paykit spec 8.3).
+    /// (Paykit spec 8.3). An endpoint restricts this payment to that identifier within the
+    /// request and Allowance terms. If none matches, no other endpoint is used.
     pub async fn pay_under_allowance(
         &self,
         id: RequestId,
         allowance: Vec<u8>,
+        endpoint: Option<String>,
     ) -> Result<PaymentResult, WalletError> {
         let request = id.try_into()?;
         let allowance = fixed(allowance, "allowance")?;
+        let route = allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
                 }
-                Ok(app.pay_under_allowance(&request, &allowance).await.into())
+                let result = match route {
+                    Some(choice) => {
+                        app.pay_under_allowance_with(&request, &allowance, |_| {
+                            std::future::ready(choice)
+                        })
+                        .await
+                    }
+                    None => app.pay_under_allowance(&request, &allowance).await,
+                };
+                Ok(result.into())
             })
         })
         .await

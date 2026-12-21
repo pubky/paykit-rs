@@ -97,6 +97,7 @@ struct Inner {
     next_proof: Option<Map<String, Value>>,
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
+    call_contexts: Vec<(bool, Option<[u8; 32]>)>,
     declaration: Option<RailDeclaration>,
     endpoints: Option<Vec<PaymentEndpointIdentifier>>,
     choice: Option<Choice>,
@@ -552,6 +553,8 @@ impl FakeRail {
             amount,
             idempotency_key: key,
             payment_reference: None,
+            user_started: true,
+            allowance_record_key: None,
         })
         .await
     }
@@ -564,6 +567,11 @@ impl FakeRail {
     /// Every attempt passed to [`Rail::pay`] and its call count, including repeats.
     pub fn all_pay_calls(&self) -> BTreeMap<AttemptId, u64> {
         self.lock().calls.clone()
+    }
+
+    /// Original user choice and Allowance key in call order, including repeats.
+    pub fn pay_call_contexts(&self) -> Vec<(bool, Option<[u8; 32]>)> {
+        self.lock().call_contexts.clone()
     }
 
     /// The amount each call of [`Rail::pay`] under `key` was asked to transfer, repeats
@@ -866,6 +874,9 @@ impl Rail for FakeRail {
         let answer = {
             let mut inner = self.lock();
             let key = payment.idempotency_key;
+            inner
+                .call_contexts
+                .push((payment.user_started, payment.allowance_record_key));
             let calls = inner.calls.entry(key).or_insert(0);
             *calls = calls.saturating_add(1);
             inner
@@ -1191,6 +1202,8 @@ mod tests {
             amount: amount("1"),
             idempotency_key: AttemptId::from_bytes([key; 16]),
             payment_reference: None,
+            user_started: true,
+            allowance_record_key: None,
         }
     }
 

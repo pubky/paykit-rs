@@ -6041,6 +6041,10 @@ async fn test_repeat_of_a_hand_payment_on_a_request_associated_with_an_allowance
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(world.rail.pay_calls(&attempt_id), 2);
     assert_eq!(world.rail.executions(&attempt_id), 1);
+    assert_eq!(
+        world.rail.pay_call_contexts(),
+        [(false, Some(key)), (true, None), (true, None)]
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -6186,6 +6190,7 @@ async fn repeat_after(change: AllowanceChange) {
     let mut payer =
         Box::pin(world.load_on_clock(&world.alice, store, app_id, world.clock.clone())).await;
     assert!(!payer.allowance(&key).await.unwrap().consented);
+    assert_eq!(world.rail.pay_call_contexts(), [(false, Some(key))]);
     repeat_without_method_history(&world);
     Box::pin(payer.resume_payments()).await.unwrap();
     assert_eq!(
@@ -6197,6 +6202,9 @@ async fn repeat_after(change: AllowanceChange) {
         }
     );
     assert_eq!(world.rail.executions(&attempt_id), 1);
+    if !matches!(change, AllowanceChange::End) {
+        assert_eq!(world.rail.pay_call_contexts(), [(false, Some(key)); 2]);
+    }
 }
 
 #[tokio::test]

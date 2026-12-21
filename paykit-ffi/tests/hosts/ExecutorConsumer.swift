@@ -41,7 +41,7 @@ private func checkExecutorCheckout(
         }
         let request = try await fixture.sendCheckout()
         try await wallet.finishReceive()
-        let result = try await wallet.payUnderAllowance(id: request, allowance: record)
+        let result = try await wallet.payUnderAllowance(id: request, allowance: record, endpoint: "btc-lightning-bolt11")
         precondition(result.publicFailures.isEmpty)
         guard case let .error(.Permanent(failure)) = result.decision else {
             preconditionFailure("expected the per-payment limit to refuse the checkout")

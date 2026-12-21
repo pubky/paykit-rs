@@ -492,6 +492,7 @@ impl Paykit {
                 payment_reference: request.payment_reference.as_str().to_owned(),
                 label: request.label.as_ref().map(|l| l.as_str().to_owned()),
                 proposal_expires_at_ms: request.proposal_expires_at,
+                created_at_ms: stored.message().created_at_ms,
                 recurring: request.is_recurring(),
                 recurrence: request.recurrence,
                 status: RequestStatus::Unrecorded,

@@ -321,6 +321,13 @@ pub struct AllowanceView {
     pub proposed_here: bool,
     /// The proposed terms, when the wallet holds the proposal (Paykit wire 4.15).
     pub terms: Option<AllowanceTerms>,
+    /// The signed creation time of the Allowance's acceptance, in Unix milliseconds, by the
+    /// accepting app's clock; null while the record holds no acceptance (Paykit wire 4.16,
+    /// 5.4). It and `OneTimeRequest::created_at_ms` are signed claims from two different
+    /// clocks, so a host comparing them chooses its own clock tolerance; a payee can always
+    /// date its own request later, so the comparison keeps older requests out of automatic
+    /// payment and is no proof. The SDK compares neither.
+    pub acceptance_created_at_ms: Option<u64>,
     /// The state derived from the messages and local stops (Paykit spec 8.3).
     pub status: AllowanceStatus,
     /// The executor App ID named by the verified current grant, if any (Paykit spec 8.3).
@@ -348,6 +355,7 @@ impl From<sdk::AllowanceView> for AllowanceView {
             role: view.role.map(Into::into),
             proposed_here: view.proposed_here,
             terms: view.terms.map(Into::into),
+            acceptance_created_at_ms: view.acceptance_created_at_ms,
             status: view.status.into(),
             executor_app_id: view.executor_app_id.map(Into::into),
             consented: view.consented,
