@@ -90,45 +90,51 @@ the claim-specific channel identifier.
 
 ## Dispatch app approvals
 
-For enrollment and renewal use the [Dispatch app request][request],
-[signed approval][approval] and [inbox delivery][inbox]. The Dispatch client
-owns the link, relay messages, retry rules and acknowledgment. Do not pass
-this approval to the generic helper or sign the claim a second time.
+For enrollment and renewal, use the [Dispatch app request][request],
+[signed approval][approval] and [inbox delivery rules][inbox]. The Dispatch
+client provides the inbox operations. The host handles consent, signer
+state, grant issuance, storage and retries. Never send a signed approval
+through the generic helper or sign it again.
 
-For initial enrollment the wallet chooses its scopes and checks their
-permissions under [Paykit spec 3.2](v0.2/spec.md#32-dispatch-permissions).
-Use the signed request from `WalletEnrollment::prepare_enrollment` with
-the original Pubky sign-in.
-Keep the pending auth state, including the client proof-of-possession key,
-and the approval link in protected storage before handing off to the signer.
+Before handoff, protect the pending auth state, including the client's
+proof-of-possession key, and the approval link. The [SDK](paykit-sdk.md#pubkysessionprovider)
+and [bindings](paykit-sdk-bindings.md#pubky-session-binding-shape) treat
+the grant as one-shot. Save the authenticated issuer and usable session
+or credential immediately. Losing a consumed grant before that save
+requires a new sign-in. Missing pieces do not. Read them again with the
+saved link while the relay retains them. Delete pending auth state on
+completion, expiry or abandonment.
 
-The [SDK](paykit-sdk.md#pubkysessionprovider) and
-[bindings](paykit-sdk-bindings.md#pubky-session-binding-shape) treat the
-grant as one-shot. Save the authenticated issuer and usable credential or
-session immediately. Delete pending auth state on completion, expiry or
-abandonment. Losing a consumed grant before that save requires a new
-sign-in. A missing companion does not. Resume the read with the saved link.
+For every enrollment and renewal, each app must verify the signed claim
+against the authenticated issuer and original request. Check the
+certificate, scopes and permissions under
+[Paykit spec 3.2](v0.2/spec.md#32-dispatch-permissions). Durably accept
+the approval before acknowledging it.
 
-For initial enrollment pass the original enrollment reference, authenticated
-identity and signed approval bytes to `WalletEnrollment::accept_approval`.
-Other applications perform the same checks and persist acceptance in their
-own store.
+For initial wallet enrollment, use the signed request from
+`WalletEnrollment::prepare_enrollment` with the original sign-in. Pass
+the same enrollment reference, authenticated identity and signed claim
+to `WalletEnrollment::accept_approval`. Renewals and other apps use their
+own acceptance path.
 
-After `accept_approval` succeeds, the host records acceptance and the
-Dispatch delivery receipt (`Delivery.receipt`) together in one protected,
-durable write for the original link and enrollment reference. Only then
-acknowledge delivery. The link alone cannot recover the receipt once a
-piece has been deleted.
+For both flows, the host records acceptance and the Dispatch delivery
+receipt (`Delivery.receipt`) together in one protected, durable write
+bound to the original request and link. Only then start acknowledgment.
+If the wallet stops after `accept_approval` but before this write, it can
+reread the retained message and repeat that call with the same inputs.
+Losing the receipt does not undo acceptance. If an app cannot finish
+joining because the approval expired before acceptance, offer revocation
+and use fresh app keys for a new enrollment.
 
-If acknowledgment fails, save the updated receipt and the earliest retry
-time together. On restart, honor that time and resume acknowledgment
-with the saved receipt. Never repeat enrollment or request another grant
-for cleanup. Delete the link and receipt after acknowledgment, expiry or
-abandonment.
+After a deletion, the link alone may no longer recover the receipt. If
+acknowledgment fails, save the updated receipt and earliest retry time
+together. Honor that time across restarts and retry only acknowledgment.
+Never repeat installation, enrollment, renewal or the grant for cleanup.
+Delete the link and receipt after acknowledgment, expiry or abandonment.
 
-[request]: https://github.com/pubky/pubky-dispatch/blob/main/spec/wire-format.md#39-app-request
-[approval]: https://github.com/pubky/pubky-dispatch/blob/main/spec/wire-format.md#310-approval
-[inbox]: https://github.com/pubky/pubky-dispatch/blob/main/spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox
+[request]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#39-app-request
+[approval]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#310-approval
+[inbox]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox
 
 ## Approval Ordering And Errors
 
