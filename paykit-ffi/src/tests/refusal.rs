@@ -1174,6 +1174,32 @@ fn test_wallet_errors_full_quota_comes_as_what_frees_it() {
 }
 
 #[test]
+fn test_wallet_errors_refused_restore_keeps_a_store_failure_apart() {
+    use pubky_dispatch_client::error::StoreError;
+    // A restore the store failed answers as the store's failure, which may be retried; one
+    // refused for the backup's contents stays a refusal of the data.
+    assert!(matches!(
+        WalletError::from(PaykitError::Client(AppError::Store(
+            StoreError::Unavailable
+        ))),
+        WalletError::Storage {
+            failure: crate::StorageError::Unavailable
+        }
+    ));
+    let (case, failure) = categorized(
+        PaykitError::Client(AppError::InvalidData(
+            "the backup layer of `paykit`: the backup holds Paykit state of another version".into(),
+        ))
+        .into(),
+    )
+    .expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str()),
+        ("outcome_unknown", "invalid_data")
+    );
+}
+
+#[test]
 fn test_wallet_errors_store_failure_keeps_its_kept_batch() {
     use pubky_dispatch_client::error::StoreError;
     assert!(matches!(
