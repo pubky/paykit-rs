@@ -105,6 +105,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- A wallet that is its identity's signer can review another app's request to
+  join the identity, list the identity's apps and revoke one:
+  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
+  review shows the scopes and permissions as typed values, and an app's
+  client ID as the unverified text it is. Nothing approves another app yet.
+  A revocation names the path whose Homeserver grants the host revokes. The
+  new `WalletError::NotSigner` answers a device that isn't the identity's
+  signer; exhaustive matches on `WalletError` need the new case.
 
 ## [0.2.0-rc2] - 2026-12-21
 

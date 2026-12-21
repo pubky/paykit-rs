@@ -49,6 +49,10 @@ After a crash or a failure, repeat the call with the same `signedRequest` and `d
 
 The `WalletHomeserver` given to that `WalletHost` must act with a session of the identity. That session must read and write `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/signer-backup.json`. An app's grant never covers `identity.json` or the signer backup (Dispatch spec 3.4, Dispatch wire 3.9 step 3), so this is the identity's own session. Creating and keeping that session is the host's duty.
 
+### Other apps of the identity
+
+A wallet that is its identity's signer can review another app's request to join (`reviewApp`), list the identity's apps (`apps`) and revoke one (`revokeApp`). They use the same `identitySecret` and Homeserver session. The host guide's "Other apps of the identity" says what to show and what the host does after a revocation.
+
 ## Threads, waiting and the payment method
 
 Every wallet call runs on Paykit's own threads. The thread that calls only waits for the answer, so any thread can call, the main thread included. An open wallet runs its calls one at a time, in the order they arrive. A read waits behind a call that is running, such as a payment waiting for the host's `pay`. Cancelling a Kotlin coroutine stops its wait. A cancelled Swift task keeps waiting for the answer. Neither stops the call: it runs to its end, and its result is in the store for the next read. The one exception is `feedWait`, which changes nothing: a stopped Kotlin wait ends it. A commit in progress keeps the store's writer until it finishes.

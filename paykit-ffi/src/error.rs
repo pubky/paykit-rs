@@ -31,6 +31,10 @@ pub enum WalletError {
     /// to restore the signer from its Homeserver backup before approving (Dispatch spec 12.8).
     #[error("restore the signer from its homeserver backup before approving")]
     SignerRestoreRequired,
+    /// This device isn't the identity's signer: another installation signs for the identity, or
+    /// this one holds no signer records for it (Dispatch spec 4.3). Nothing was signed.
+    #[error("this device is not the identity's signer")]
+    NotSigner,
     /// The approval failed verification against the chosen identity and authentication request.
     #[error("approval verification failed")]
     ApprovalRefused,

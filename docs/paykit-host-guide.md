@@ -937,6 +937,16 @@ The bindings report these changes in a later receive report, and don't keep them
 
 A push only wakes the app: it can arrive twice or not at all. Read the feed with `receive` for the payment's state; never take it from the push.
 
+### Other apps of the identity
+
+A wallet that approved itself with `approveOwnEnrollment` or took over signing with `restoreOwnSigner` is the identity's signer, so other apps ask it to join the identity: a shop connecting its server, for example. `WalletHost` has three calls for them. Each takes the identity secret, opens the signer records this device already holds and closes them again. None creates a signer, and the wallet can stay open.
+
+- `reviewApp(identitySecret, link)` checks the request in a sign-in link and returns a `ReviewedApp`. Its `summary()` holds what to show: the App ID, the scopes and Dispatch permissions as typed values, the Homeserver capabilities, the identity's own Dispatch origin, and whether the app is listed already (`renews`). `clientId` is text the app chose and nobody verified: show it only as what the app calls itself. Which apps the user may approve is the wallet's choice. Nothing is signed or sent, and these bindings don't approve another app yet. Keep the link out of logs: it holds the sign-in secret.
+- `apps(identitySecret)` lists the identity's apps, the wallet's own included, with their scopes, their certificates' expiry and their standing. The signer keeps no names: store the name the user knows an app by.
+- `revokeApp(identitySecret, appId)` removes an app for good. Show which app it is and that it can come back only with new keys, and call it once the user confirms. Then do what is left: revoke every Homeserver grant of the identity that names the returned `appRecordPath`, at once and whatever the `standing`, since the signer revokes no grant and the app can write there until then; and while the `standing` is `Revoking`, call it again later until it is `Removed`.
+
+`NotSigner` means this device doesn't sign for the identity: another app or device does, or the wallet hasn't approved itself yet. Send the user to where the identity signs; don't offer `restoreOwnSigner` for it. The wallet's own app is refused with `ApprovalRefused`, in a review and in a revocation.
+
 ### Thread stack for a Rust host
 
 Paykit's calls are deeply nested futures. They run on the stack of the thread that polls them, on top of the host's own frames. The repository's figures are approximate: the deepest wallet flow needs under 0.5 MiB of stack in a release build and under 1.9 MiB in a debug build, as the note on the wallet bindings' thread stack size says (`paykit-ffi/src/runtime.rs`), and the stack budget of the SDK's enrolled-restore test records about 1.5 to 1.6 MiB in a debug build on macOS arm64 (`paykit-sdk/tests/flows/common.rs`). The figures differ with the compiler and the target. Give each thread that polls Paykit 4 MiB, as the wallet bindings do: set it with `std::thread::Builder::stack_size`, or with `thread_stack_size` on a Tokio runtime builder for the threads that runtime starts. `thread_stack_size` covers only the runtime's own threads: a future passed to `Runtime::block_on` or run by `#[tokio::main]`, and every task of a current-thread runtime, is polled on the calling thread, so either spawn Paykit's calls onto a multi-thread runtime or create the calling thread with `std::thread::Builder::stack_size`. A stack overflow aborts the process; it isn't an error the host can catch.
@@ -1195,7 +1205,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 
 ## Wallet errors
 
-The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `RestoreQuestionOpen`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A payment the call started may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
+The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `RestoreQuestionOpen`, `NotSigner`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A payment the call started may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
 
 | Case | What it means |
 |---|---|
