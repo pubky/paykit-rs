@@ -987,7 +987,7 @@ A shared record the Dispatch shows divergent pauses the payments, credits and or
 
 The wallet that holds the identity key can restore the signer on a new installation with `Signer::restore_new`, on the user's confirmation, from the identity key in the new installation's keyring and the signer's encrypted backup on the Homeserver; exporting the key and importing it there are the wallet's. Once the old installation sees its successor, `Signer::status` reports `ManagedBy` with the new installation: show which installation signs now, and stop offering signer actions on the old one.
 
-In the Kotlin and Swift bindings, make this restore with `restoreOwnSigner`. Call it after `approveOwnEnrollment` returns `SignerRestoreRequired`, and only on the user's confirmation.
+The confirmation a restore needs is the user's own action: restoring the wallet, or setting up or signing in to their profile on this device. Ask no extra question. In the Kotlin and Swift bindings, make this restore with `restoreOwnSigner`, after `approveOwnEnrollment` returns `SignerRestoreRequired`, then call `approveOwnEnrollment` again.
 
 ## Notices and errors
 

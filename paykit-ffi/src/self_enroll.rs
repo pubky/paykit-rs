@@ -184,14 +184,15 @@ impl WalletHost {
     ///
     /// On first use for this identity, this enrolls the identity at `dispatch_origin` and
     /// publishes its initial `identity.json` and signer backup before approving the app
-    /// request. If the identity already has a Dispatch account or another active signer
-    /// installation, this returns `WalletError::SignerRestoreRequired`; obtain user
-    /// confirmation and call `WalletHost::restore_own_signer` before retrying. Passing a
-    /// different `dispatch_origin` than the identity's stored origin returns
-    /// `WalletError::EnrollmentConflict`. Repeating the call with the same `signed_request`
-    /// and `dispatch_origin` after a crash or retry resumes any unfinished signer step and
-    /// returns the original approval claim idempotently. Pass the returned `identity` and
-    /// `claim` to `WalletEnrollment::accept_approval`, then call
+    /// request. When this installation holds no signer records for an identity that already
+    /// has a Dispatch account, when its records are behind a newer version it signed itself,
+    /// or when another installation signs now, this returns
+    /// `WalletError::SignerRestoreRequired`; call `WalletHost::restore_own_signer` and then
+    /// this again. Passing a different `dispatch_origin` than the identity's stored origin
+    /// returns `WalletError::EnrollmentConflict`. Repeating the call with the same
+    /// `signed_request` and `dispatch_origin` after a crash or retry resumes any unfinished
+    /// signer step and returns the original approval claim idempotently. Pass the returned
+    /// `identity` and `claim` to `WalletEnrollment::accept_approval`, then call
     /// `WalletHost::complete_enrollment`.
     ///
     /// The secret bytes are zeroized as soon as the call finishes and are never stored in
@@ -332,15 +333,20 @@ impl WalletHost {
     }
 
     /// Restore this device's local signer state for the identity from its Homeserver backup
-    /// (`/priv/pubky-dispatch/v1/signer-backup.json`) after obtaining user confirmation to
-    /// take over signing on this device (Dispatch spec 12.8).
+    /// (`/priv/pubky-dispatch/v1/signer-backup.json`), taking over signing on this device
+    /// (Dispatch spec 12.8).
     ///
     /// Call this after `WalletHost::approve_own_enrollment` returns
     /// `WalletError::SignerRestoreRequired` (for example after a reinstall, restore from
-    /// seed, on a second device, or when another signer such as Pubky Ring previously
-    /// enrolled the identity), or proactively on a fresh store for an identity that already
-    /// has a Dispatch account. Only call this after confirming with the user that this device
-    /// should take over signing from any previous signer installation.
+    /// seed or on a second device), then call that again. It may also be called on a fresh
+    /// store before the first approval, for an identity that already has a Dispatch account.
+    ///
+    /// The user's own action is the confirmation Dispatch spec 12.8 asks for: restoring the
+    /// wallet, or setting up or signing in to their profile on this device. Show no extra
+    /// question, and show a failed restore as a failure with a retry. After the restore this
+    /// installation signs; one that signed before stops signing, and its app goes on working.
+    /// A wallet whose user chose another app, such as Pubky Ring, as the signer never calls
+    /// this.
     ///
     /// The host's `WalletHomeserver` session for this identity must hold authenticated
     /// read/write capabilities covering `/pub/pubky-dispatch/v1/` and
