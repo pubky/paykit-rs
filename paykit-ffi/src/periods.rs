@@ -470,24 +470,33 @@ impl NativeWallet {
     }
 
     /// Pay the period under its subscription's selected Allowance, reserving budget and opening
-    /// the claim together. Currency conversion is ineligible (Paykit spec 8.2, 8.3).
+    /// the claim together. An endpoint restricts the choice to that identifier.
+    /// Currency conversion is ineligible (Paykit spec 8.2, 8.3).
     pub async fn pay_period_under_allowance(
         &self,
         id: RequestId,
         period: BillingPeriod,
+        endpoint: Option<String>,
     ) -> Result<PaymentResult, WalletError> {
         let request = id.try_into()?;
         let period = period.try_into()?;
+        let route = crate::executor::allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
                 }
-                Ok(app
-                    .pay_period_under_allowance(&request, &period)
-                    .await
-                    .into())
+                let result = match route {
+                    Some(choice) => {
+                        app.pay_period_under_allowance_with(&request, &period, |_| {
+                            std::future::ready(choice)
+                        })
+                        .await
+                    }
+                    None => app.pay_period_under_allowance(&request, &period).await,
+                };
+                Ok(result.into())
             })
         })
         .await
