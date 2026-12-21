@@ -867,7 +867,12 @@ impl Paykit {
             // flagged, reaches this settlement's answer.
             let occurrence =
                 paykit_lib::derive::occurrence_tag(self.app.naming_key(), &target.natural_key);
-            let named = names(&bound);
+            // Only a record with a receipt is asked about: one without credits nothing.
+            let named = if bound.receipt.is_some() {
+                names(&bound)
+            } else {
+                Some(false)
+            };
             let matched = bound.receipt.is_some()
                 && (named == Some(true) || {
                     if mark.is_none() {
