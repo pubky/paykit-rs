@@ -5850,6 +5850,7 @@ async fn test_resume_rebuilt_entry_silent_history_not_written_over_unknown() {
 /// resume gives.
 async fn failed_by_hand_past_the_history_window(
     late_paid: bool,
+    running: bool,
 ) -> (World, Paykit, AttemptId, Vec<PayOutcome>) {
     const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
     let w = World::new();
@@ -5888,6 +5889,7 @@ async fn failed_by_hand_past_the_history_window(
         let paid = w.rail.payment(attempt).await.unwrap().unwrap();
         w.rail.keep_handoff_answer(&attempt, paid);
     }
+    w.rail.set_handoff_running(&attempt, running);
     let resumed = wallet.resume_payments().await.unwrap();
     if late_paid {
         // The proof is journaled beside the attempt, so nothing that lets the late answer
@@ -5905,7 +5907,7 @@ async fn test_resume_late_paid_past_the_history_window_journals_its_proof() {
     // needs no history, so the payment is journaled with its proof and reported paid, the
     // proof sent (Paykit spec 7.2, "An owner that finds a payment it reported failed
     // completed after all sends its proof").
-    let (_w, _wallet, attempt, resumed) = failed_by_hand_past_the_history_window(true).await;
+    let (_w, _wallet, attempt, resumed) = failed_by_hand_past_the_history_window(true, false).await;
     assert!(
         resumed.iter().any(|o| matches!(
             o,
@@ -5919,7 +5921,8 @@ async fn test_resume_late_paid_past_the_history_window_journals_its_proof() {
 async fn test_resume_past_the_history_window_with_no_own_answer_stops_asking() {
     // With no answer of its own from the method, the history window closed ends the
     // asking, as before: nothing is looked up again.
-    let (w, mut wallet, attempt, resumed) = failed_by_hand_past_the_history_window(false).await;
+    let (w, mut wallet, attempt, resumed) =
+        failed_by_hand_past_the_history_window(false, false).await;
     assert!(
         !resumed
             .iter()
@@ -5929,4 +5932,32 @@ async fn test_resume_past_the_history_window_with_no_own_answer_stops_asking() {
     let asked = w.rail.lookups_asked(&attempt);
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.lookups_asked(&attempt), asked);
+}
+
+#[tokio::test]
+async fn test_resume_past_the_history_window_keeps_asking_while_the_call_runs() {
+    // The history window closed while the method's call for the attempt is still running:
+    // the asking stays, so the `Paid` the call answers later is journaled with its proof and
+    // reported (Paykit spec 7.2, "An owner that finds a payment it reported failed completed
+    // after all sends its proof").
+    let (w, mut wallet, attempt, resumed) =
+        failed_by_hand_past_the_history_window(false, true).await;
+    assert!(
+        !resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Paid { attempt_id, .. } if *attempt_id == attempt)),
+        "{resumed:?}"
+    );
+    w.rail.set_handoff_running(&attempt, false);
+    w.rail.settle(&attempt, true);
+    let paid = w.rail.payment(attempt).await.unwrap().unwrap();
+    w.rail.keep_handoff_answer(&attempt, paid);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(|o| matches!(
+            o,
+            PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. } if *attempt_id == attempt
+        )),
+        "{resumed:?}"
+    );
 }

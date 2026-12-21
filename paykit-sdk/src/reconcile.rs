@@ -1106,6 +1106,16 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
+        // The user's `done` on the claim carries the obligation's SETTLED mark, committed
+        // only once the Dispatch applies it, so no crash after it leaves the obligation
+        // unmarked; the answer's proof can only raise its bound, kept below (Paykit spec 7.2,
+        // Kept proofs). With no journal entry the claim's deadline isn't known here, and the
+        // mark comes from the answer alone.
+        if on_claim && resolution == Resolution::Done {
+            if let Some(own) = entry.as_ref() {
+                batch = batch.local(self.settled_mark_with_done(own).await?);
+            }
+        }
         // With no claim entry, the journal keeps the user's `done` on the entry itself: no
         // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
         if !on_claim && resolution == Resolution::Done {
@@ -1188,11 +1198,12 @@ impl Paykit {
         {
             on_heap(|| self.keep_executor_reply(own, &applied.proofs)).await?;
         }
-        // The user's `done` applied: its answer's SETTLED proof is kept as the obligation's
-        // mark now, not at the next read of the feed (Paykit spec 7.2, Kept proofs). A batch
-        // kept unanswered or refused returns above and marks nothing. It goes last: the
-        // `done` is applied and finished whatever happens here, so a failure to keep the mark
-        // leaves only the mark, which the next read of the feed keeps, and is not the call's.
+        // The user's `done` applied: its answer's SETTLED proof gives the obligation's mark
+        // its exact bound now, not at the next read of the feed (Paykit spec 7.2, Kept
+        // proofs). A batch kept unanswered or refused returns above and marks nothing. It
+        // goes last: the `done` is applied and finished whatever happens here, so a failure
+        // to keep the bound leaves only the bound, which the next read of the feed keeps, and
+        // is not the call's.
         if on_claim && resolution == Resolution::Done {
             let _ = self.keep_settled_mark(obligation).await;
         }

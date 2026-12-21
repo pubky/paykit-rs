@@ -393,11 +393,12 @@ pub(crate) struct JournalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unconfirmed_identity: Option<String>,
     /// The earlier attempts of the obligation, by their IDs, whose payment the user confirmed
-    /// may still be made when this staged attempt was opened: those still pending at the
-    /// payment method, other own apps' failures and those the claim showed `unknown` (Paykit
-    /// spec 7.1). A doubt the renewed
-    /// view finds beyond them was never confirmed. Retained only while `commit_pending` is
-    /// true.
+    /// may still be made when this attempt was opened: those still pending at the payment
+    /// method, other own apps' failures and those the claim showed `unknown` (Paykit spec
+    /// 7.1). A doubt a staged attempt's renewed view, or a repeat's check of the earlier
+    /// attempts, finds beyond them was never confirmed. Only on a user's payment, and
+    /// retained while the attempt is open before or at its handoff (`Attempted` or
+    /// `Paying`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) staged_doubt_confirmed: Vec<String>,
     /// The attempt waited before its handoff (`commit_pending`) and ended there, with no
@@ -901,7 +902,9 @@ impl JournalEntry {
             && !self.failed_before_call
             && !self.never_dispatched
             && !self.ended_unfunded;
-        if self.stage != Stage::Attempted {
+        if self.stage == Stage::Paying {
+            self.leave_wait();
+        } else if self.stage != Stage::Attempted {
             self.clear_staged_commit();
         }
         Ok(self)
@@ -1058,6 +1061,15 @@ impl JournalEntry {
         self.staged_doubt_confirmed = Vec::new();
     }
 
+    /// Clear the staged marks as the attempt is handed off, keeping the doubt the user
+    /// confirmed when it was opened, which a repeat of the handoff is judged by (Paykit spec
+    /// 7.1, No automatic payment of doubtful claims).
+    pub(crate) fn leave_wait(&mut self) {
+        let confirmed = std::mem::take(&mut self.staged_doubt_confirmed);
+        self.clear_staged_commit();
+        self.staged_doubt_confirmed = confirmed;
+    }
+
     /// Whether the entry's stage and flags hold together as the journal's writers leave
     /// them: the part of [`JournalEntry::check`] that a read's overlay of the method's word
     /// ([`JournalEntry::with_facts`]) can change, so it is checked on its own as well.
@@ -1068,7 +1080,7 @@ impl JournalEntry {
     ///   owed;
     /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
-    ///   waiting payment;
+    ///   waiting payment, and a confirmed doubt only on a user's payment;
     /// - the member rules ([`members_hold`]);
     /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
     /// - `history_vouched` only on a restored entry.
@@ -1092,10 +1104,9 @@ impl JournalEntry {
                 && !self.failed_by_method
                 && !self.failed_before_call
                 && self.rail_proof.is_none();
-        let staged = !(self.staged_blocked_confirmed
-            || self.staged_unconfirmed_identity.is_some()
-            || !self.staged_doubt_confirmed.is_empty())
+        let staged = !(self.staged_blocked_confirmed || self.staged_unconfirmed_identity.is_some())
             || self.commit_pending && self.user_started;
+        let doubt_confirmed = self.staged_doubt_confirmed.is_empty() || self.user_started;
         // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
         let bound = self.transfer_bound.is_some()
             || self.restored
@@ -1110,6 +1121,7 @@ impl JournalEntry {
             && waiting
             && self.ended_unfunded_holds()
             && staged
+            && doubt_confirmed
             && members_hold(&self.members())
             && bound
             && (!self.history_vouched || self.restored)

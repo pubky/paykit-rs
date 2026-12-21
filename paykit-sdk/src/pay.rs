@@ -4265,7 +4265,9 @@ impl Paykit {
         if matches!(stage, Stage::Finished | Stage::Abandoned) {
             entry.end_before_the_call();
         }
-        if stage != Stage::Attempted {
+        if stage == Stage::Paying {
+            entry.leave_wait();
+        } else if stage != Stage::Attempted {
             entry.clear_staged_commit();
         }
         entry.stage = stage;
@@ -4534,7 +4536,9 @@ impl Paykit {
     /// history survives a restore. Another own app's Paid answer always counts. The answer is
     /// judged as every reader judges it ([`Paykit::verdict`]): a failed attempt its payment
     /// may still be running for, a Paid answer that can't vouch for it or the doubt kept from
-    /// a payment shown running before, is held as pending.
+    /// a payment shown running before, is held as pending. This app's own finished attempts
+    /// of the obligation that still ask the method are judged as its `failed` ones, also
+    /// where the claim no longer lists them or is gone.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -4619,6 +4623,40 @@ impl Paykit {
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Verdict::Running | Verdict::Doubt => pending.push(attempt),
+                Verdict::NotMade | Verdict::NoWord => {}
+            }
+        }
+        // This app's own finished attempts of the obligation that still ask the method and
+        // that the claim doesn't list, such as once it holds only stubs of them or is gone:
+        // judged as the claim's `failed` ones are.
+        for earlier in self.journal_for_obligation(obligation).await? {
+            let id = earlier.attempt()?;
+            if earlier.stage != Stage::Finished
+                || !(earlier.ask_method || earlier.failed_by_method)
+                || view.is_some_and(|view| view.attempt(&id.to_bytes()).is_some())
+            {
+                continue;
+            }
+            if self.paid_seen(&id).await?.is_some() {
+                return Err(Refusal::AlreadyPaid.into());
+            }
+            let verdict = self
+                .verdict(
+                    id,
+                    me,
+                    obligation,
+                    earlier.restored_for_history(),
+                    earlier.handoff_journaled_at(),
+                )
+                .await?;
+            match verdict {
+                Verdict::Paid(paid) => {
+                    let deadline = view.and_then(|view| view.deadline);
+                    self.keep_paid_answer(obligation, id, Some(earlier), paid, deadline, false)
+                        .await?;
+                    return Err(Refusal::AlreadyPaid.into());
+                }
+                Verdict::Running | Verdict::Doubt => pending.push(id),
                 Verdict::NotMade | Verdict::NoWord => {}
             }
         }
@@ -6238,6 +6276,12 @@ impl Paykit {
         // The user's confirmation over an unconfirmed Dispatch lookup covers the payee version
         // the checks before the write judged, and no other (Paykit spec 7.2 step 1).
         let confirmed_for = unconfirmed.map(|_| identity.doc.hash());
+        // The doubt the user confirmed goes with the attempt, staged or not, so a repeat of
+        // its handoff pays over that doubt only (Paykit spec 7.1).
+        entry.staged_doubt_confirmed = doubt_confirmed
+            .into_iter()
+            .map(AttemptId::to_text)
+            .collect();
         if let Some(commit) = commit {
             // The attempt waits before its handoff: journaled before the agreement is asked
             // for, so a crash, a hold or a transient error leaves it open and waiting, never
@@ -6247,10 +6291,6 @@ impl Paykit {
             entry.staged_blocked_confirmed = blocked_confirmed;
             entry.staged_unconfirmed_identity =
                 confirmed_for.map(|hash| pubky_dispatch_core::enc::b64(&hash));
-            entry.staged_doubt_confirmed = doubt_confirmed
-                .into_iter()
-                .map(AttemptId::to_text)
-                .collect();
             self.save(&entry).await?;
             let staged = StagedAttempt {
                 attempt_id,
@@ -8765,8 +8805,16 @@ impl Paykit {
             now_ms,
         );
         if let Some(obligation) = own.filter(|_| judged.raises_doubt || listed) {
-            self.keep_attempt_seen(&attempt_id, obligation, held, judged.raises_doubt, listed)
-                .await?;
+            let paid = matches!(judged.verdict, Verdict::Paid(_));
+            self.keep_attempt_seen(
+                &attempt_id,
+                obligation,
+                held,
+                judged.raises_doubt,
+                listed,
+                paid,
+            )
+            .await?;
         }
         Ok(judged.verdict)
     }
@@ -8792,7 +8840,7 @@ impl Paykit {
     ) -> Result<()> {
         let held = self.attempt_facts(attempt).await?;
         let running = pending && self.shown_running(attempt, obligation).await?;
-        self.keep_attempt_seen(attempt, obligation, held, running, true)
+        self.keep_attempt_seen(attempt, obligation, held, running, true, false)
             .await
     }
 
@@ -8819,8 +8867,12 @@ impl Paykit {
     /// running payment leaves, on the claim `obligation` (`doubt`,
     /// [`AttemptFacts::running_seen`]), and that its history listed it (`listed`,
     /// [`AttemptFacts::history_listed`]), only for an attempt the journal holds, the only one
-    /// ever repeated, so no facts are left that nothing ends. Nothing is written where the
-    /// facts hold them already; the doubt isn't kept beside a proof.
+    /// ever repeated, so no facts are left that nothing ends. A listing that showed the
+    /// payment made (`paid`) is kept only for an entry whose handoff a resume may repeat
+    /// ([`state::StoredEntry::repeatable`]): for any other, the caller keeps the proof, and
+    /// no commit comes between the answer and the proof, so no crash leaves the payment
+    /// shown made and its proof nowhere (Paykit spec 7.2, Kept proofs). Nothing is written
+    /// where the facts hold them already; the doubt isn't kept beside a proof.
     async fn keep_attempt_seen(
         &mut self,
         attempt: &AttemptId,
@@ -8828,6 +8880,7 @@ impl Paykit {
         held: Option<AttemptFacts>,
         doubt: bool,
         listed: bool,
+        paid: bool,
     ) -> Result<()> {
         let held = held.unwrap_or_else(|| AttemptFacts::of(attempt));
         let mut next = held.clone();
@@ -8843,7 +8896,9 @@ impl Paykit {
             && self
                 .local_get::<state::StoredEntry>(&key::journal(attempt))
                 .await?
-                .is_some_and(|entry| entry.obligation() == *obligation)
+                .is_some_and(|entry| {
+                    entry.obligation() == *obligation && (!paid || entry.repeatable())
+                })
         {
             next.history_listed = true;
         }
@@ -9111,12 +9166,14 @@ impl Paykit {
             // keeps, needs no history: a `Paid` one is taken past the window too, so the
             // payment is journaled with its proof before the question is let go (Paykit spec
             // 7.2, "An owner that finds a payment it reported failed completed after all
-            // sends its proof"). Any other own answer lets it go, as the window does.
-            let own_paid = matches!(
-                self.rail.handoff_answer(attempt_id, self.app_id()),
-                Some(RailOutcome::Paid(_))
-            );
-            if !kept && !own_paid {
+            // sends its proof"). The question also stays while the call itself is still
+            // running, whose answer may yet be `Paid`. Any other own answer lets it go, as the
+            // window does.
+            let own = self.rail.handoff_answer(attempt_id, self.app_id());
+            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
+            let running =
+                matches!(own, Some(RailOutcome::Pending)) || self.rail.handoff_running(attempt_id);
+            if !kept && !own_paid && !running {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
                 entry.ask_method = false;
@@ -9322,66 +9379,32 @@ impl Paykit {
     /// Whether a repeat of `entry`'s handoff is withheld by what the payment method says of
     /// the obligation's earlier attempts, asked before the repeat, since a payment one of them
     /// made may have come since the attempt was opened (Paykit spec 7.1, No new attempt once
-    /// paid; 7.2, No second execution): the attempts `claim` shows `failed` or `unknown`, as
-    /// the check before a new attempt asks them ([`Paykit::pending_at_method`]), and this app's
-    /// own finished attempts of the obligation the claim no longer lists that still ask the
-    /// method. A `Paid` answer withholds it, kept so the earlier attempt is reported paid and
-    /// its proof sent ([`Paykit::keep_paid_answer`]); so does a lookup that fails, for this
-    /// resume. A doubt withholds only a repeat of an attempt the user did not start.
+    /// paid; 7.2, No second execution), as the check before a new attempt asks them
+    /// ([`Paykit::pending_at_method`]). A `Paid` answer withholds it, kept so the earlier
+    /// attempt is reported paid and its proof sent ([`Paykit::keep_paid_answer`]); so does a
+    /// lookup that fails, for this resume. A doubt withholds it unless the user confirmed that
+    /// doubt when the attempt was opened ([`JournalEntry::staged_doubt_confirmed`]).
     async fn earlier_attempts_withhold(
         &mut self,
         entry: &JournalEntry,
         claim: &ClaimView,
     ) -> Result<bool> {
-        // The claim's `failed` and `unknown` attempts, as a new attempt's check asks them: a
-        // `Paid` answer is kept, so the earlier attempt is reported paid and its proof sent.
         let doubtful = match self.pending_at_method(&entry.obligation, Some(claim)).await {
-            Ok((pending, other_apps)) => !pending.is_empty() || !other_apps.is_empty(),
+            Ok((pending, other_apps)) => [pending, other_apps].concat(),
             Err(PaykitError::Refused(Refusal::AlreadyPaid)) => return Ok(true),
             Err(error) => {
                 unless_stop(error)?;
                 return Ok(true);
             }
         };
-        // This app's own finished attempts of the obligation that still ask the method and
-        // that the claim no longer lists, such as once it holds only stubs of them.
-        let attempt = entry.attempt()?;
-        for earlier in self.journal_for_obligation(&entry.obligation).await? {
-            let id = earlier.attempt()?;
-            if id == attempt
-                || earlier.stage != Stage::Finished
-                || !(earlier.ask_method || earlier.failed_by_method)
-                || claim.attempt(&id.to_bytes()).is_some()
-            {
-                continue;
-            }
-            let verdict = match self
-                .verdict_once(
-                    id,
-                    self.app_id(),
-                    &entry.obligation,
-                    earlier.restored_for_history(),
-                    earlier.handoff_journaled_at(),
-                )
-                .await
-            {
-                Ok(verdict) => verdict,
-                Err(error) => {
-                    unless_stop(error)?;
-                    return Ok(true);
-                }
-            };
-            if let Verdict::Paid(paid) = verdict {
-                let deadline = claim.deadline;
-                self.keep_paid_answer(&entry.obligation, id, Some(earlier), paid, deadline, false)
-                    .await?;
-                return Ok(true);
-            }
-        }
-        // A doubt the user paid over when the attempt was made doesn't stop its repeat, which
-        // finishes that same payment; an automatic payment is never made over one (Paykit spec
-        // 7.1, No automatic payment of doubtful claims).
-        Ok(doubtful && !entry.user_started)
+        // A doubt the user confirmed when the attempt was opened doesn't stop its repeat,
+        // which finishes that same payment; one found since was never shown to the user, and
+        // an automatic payment confirms none (Paykit spec 7.1, No automatic payment of
+        // doubtful claims).
+        let confirmed = &entry.staged_doubt_confirmed;
+        Ok(doubtful
+            .iter()
+            .any(|attempt| !confirmed.contains(&attempt.to_text())))
     }
 
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer

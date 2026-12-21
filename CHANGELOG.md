@@ -16,7 +16,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   ledger drops the attempt, or when only the complete payment history showed it
   running, so its reservation stays counted. A late "paid" answer to a payment
   the user marked failed is journaled with its proof, even after the method's
-  history window has closed. No public API or stored shape changes.
+  history window has closed, and is still asked for while the method's call
+  runs. A repeat pays over only the doubt the user confirmed when the attempt
+  was opened, never one found since. The check before a new or staged payment
+  also asks about this app's earlier attempts the claim no longer lists. A
+  history answer showing an earlier attempt paid commits nothing before its
+  proof, and a user's `done` carries the obligation's SETTLED mark in its
+  batch. No public API or stored shape changes.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

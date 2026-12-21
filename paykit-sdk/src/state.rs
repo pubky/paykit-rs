@@ -1870,6 +1870,12 @@ impl StoredEntry {
         self.0.restored
     }
 
+    /// Whether a resume may repeat the entry's handoff: it is `Paying`, and no restore
+    /// brought it back.
+    pub(crate) fn repeatable(&self) -> bool {
+        self.0.stage == crate::journal::Stage::Paying && !self.0.restored
+    }
+
     /// Whether the entry's attempt is past its wait before the handoff
     /// ([`JournalEntry::past_staging`]).
     pub(crate) fn past_staging(&self) -> bool {
