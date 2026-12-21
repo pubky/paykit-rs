@@ -103,6 +103,44 @@ async fn payment_after_restart(wallet: &Paykit, attempt_id: &AttemptId) -> Resul
 }
 ```
 
+To show the user where the payment goes before they approve it, preview it with
+`request_destination_preview`, which writes nothing, and name what was shown in
+the payment (Paykit spec 8.1, "Showing the destination"; 8.4). Build the
+payment's options once, preview with them, then add what was shown and pay.
+The payment is made only to that destination. When it would now use another,
+it is refused with `HeldForUserReason::DestinationChanged` (bindings:
+`destination_changed`) before any write: preview again and show the new one. A
+request the payment would hold answers the preview with the same refusal, and
+with no usable list the preview asks the payee for one and answers
+`WaitingForList`. The preview doesn't read the deny list, which a read may act
+on by writing: the payment refuses a blocked payee as `Refusal::Blocked`.
+
+```rust
+use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
+
+async fn approval_screen(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    options: &PayOptions,
+) -> Result<ShownDestination> {
+    // The host's method shows `payload` (such as an address) and `amount`.
+    wallet.request_destination_preview(request, options.clone()).await
+}
+
+async fn pay_what_was_shown(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    options: PayOptions,
+    shown: &ShownDestination,
+) -> PayResult {
+    let options = options
+        .with_list_app(shown.app_id)
+        .with_endpoint(shown.endpoint_id.clone())
+        .with_expected_payload_hash(shown.payload_hash);
+    wallet.pay_request(request, options).await
+}
+```
+
 `RequestView::status` describes the SDK's stored view. Read it together with
 `manual_only`, `held` and `divergent`. `PayResult` carries the outcome or error
 and any unavailable public endpoint apps. Keep an explicit conservative fallback
@@ -1257,6 +1295,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the new destination and pay it only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

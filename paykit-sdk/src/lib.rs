@@ -126,7 +126,7 @@ pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
     BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
-    StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
+    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,

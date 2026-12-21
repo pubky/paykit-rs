@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A payer app can show a one-time request's destination before the user
+  approves the payment, and pay only that one (Paykit spec 8.1, 8.4).
+  `Paykit::request_destination_preview(request, options)` and
+  `NativeWallet::request_destination_preview(id, options)` return a
+  `ShownDestination` (app, identifier, payload, payload hash, amount) chosen as
+  the payment would choose it, and write nothing. A request payment that sets
+  `list_app`, `endpoint` and `expected_payload_hash` from it is made only to
+  it, and is refused with the new `HeldForUserReason::DestinationChanged`
+  (bindings: `destination_changed`) before any write when it would use
+  another. In the bindings, `expected_payload_hash` on `pay_request` no longer
+  needs `public_endpoints_confirmed`.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an

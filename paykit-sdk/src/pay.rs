@@ -28,6 +28,10 @@
 //! second execution").
 
 mod offline;
+mod shown;
+
+pub use shown::ShownDestination;
+pub(crate) use shown::{Named, Planned, Reads};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -123,8 +127,19 @@ pub struct PayOptions {
     /// attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`] for
     /// [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff that
     /// may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
+    ///
+    /// For a payment of a one-time request ([`Paykit::pay_request`]), in either mode, the
+    /// hash of the payload of the [`ShownDestination`] the user was shown, with `list_app` set
+    /// to its `app_id` and `endpoint` to its `endpoint_id`. The payment then chooses its
+    /// destination as one naming nothing would, and so as the preview did, and is made only
+    /// when that is the one named; when it would use another it is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] before an attempt, an activity record
+    /// or a journal entry is made (Paykit spec 8.1, 8.4). Naming never widens what may be
+    /// paid: every check runs as without it, and a resumed attempt pays the destination its
+    /// journal entry holds.
+    ///
     /// Refused as [`Refusal::Usage`] without `list_app` and `endpoint`, and for any other
-    /// destination: a Private Payment List or a request's own endpoints.
+    /// destination: a Private Payment List paid without a request, or a Billing Period.
     pub expected_payload_hash: Option<[u8; 32]>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
@@ -192,7 +207,8 @@ impl PayOptions {
     }
 
     /// In [`PaymentMode::Public`], pay only the payload the user reviewed, named by its
-    /// hash ([`crate::app_records::PublicEndpoint::payload_hash`]; Paykit spec 8.4).
+    /// hash ([`crate::app_records::PublicEndpoint::payload_hash`]; Paykit spec 8.4); for a
+    /// one-time request, the [`ShownDestination::payload_hash`] the user was shown.
     #[must_use]
     pub fn with_expected_payload_hash(mut self, hash: [u8; 32]) -> Self {
         self.expected_payload_hash = Some(hash);
@@ -2475,6 +2491,10 @@ impl Paykit {
 
     /// Pay a one-time request by hand (Paykit spec 7.2, 8.1 step 3).
     ///
+    /// A payment approved on a [`Paykit::request_destination_preview`] names what was shown
+    /// ([`PayOptions::expected_payload_hash`]) and is made only to it, or refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] before any write (Paykit spec 8.4).
+    ///
     /// # Errors
     ///
     /// A [`Refusal`] for a request that isn't payable: rejected, cancelled, paid, being paid
@@ -2719,37 +2739,72 @@ impl Paykit {
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
         // Finish the request reads before polling the payment and its outgoing messages.
-        let plan = on_heap(|| {
-            self.plan_request(request, options, by, allowance, authorize, public_failures)
+        let planned = on_heap(|| {
+            self.plan_request(
+                request,
+                options,
+                by,
+                allowance,
+                authorize,
+                Reads::Writing,
+                public_failures,
+            )
         })
         .await?;
-        on_heap(|| self.execute_with_commit(plan, commit)).await
+        let Planned::Pay(plan) = planned else {
+            return Err(PaykitError::corrupt());
+        };
+        on_heap(|| self.execute_with_commit(*plan, commit)).await
     }
 
-    async fn plan_request(
+    /// Plan the payment of a one-time request, or with [`Reads::Only`] find the destination it
+    /// would use and stop there, having written nothing (Paykit spec 8.1, "Showing the
+    /// destination"). Both choose it in the same code.
+    // Each input is a separate part of the plan, and the failures are this call's sink.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn plan_request(
         &mut self,
         request: &RequestRef,
         mut options: PayOptions,
         by: Initiator,
         allowance: Option<[u8; 32]>,
         authorize: Option<ExecutorAuthorizer<'_>>,
+        reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
-    ) -> Result<Plan> {
+    ) -> Result<Planned> {
         self.refuse_held_back()?;
         self.refresh_own()?;
-        on_heap(|| self.first_read_before_writing()).await?;
-        self.refresh_own()?;
-        self.records_known().await?;
+        if reads == Reads::Only {
+            // The reads a payment makes first can write: a preview is refused until they
+            // are made instead, as a quote is.
+            self.require_first_read()?;
+            self.refuse_while_unlisted().await?;
+        } else {
+            on_heap(|| self.first_read_before_writing()).await?;
+            self.refresh_own()?;
+            self.records_known().await?;
+        }
+        // The destination the user was shown, taken out of the options so the payment chooses
+        // as the preview did, and compared once chosen (Paykit spec 8.4).
+        let named = Named::take(&mut options)?;
         self.require_pay()?;
         self.app
             .may_attempt(by == Initiator::Automatic)
             .map_err(held_back)?;
         self.refuse_while_payer_pass_owed().await?;
-        let (target, record) = on_heap(|| self.payer_request(request)).await?;
+        let (target, record) = if reads == Reads::Only {
+            // No kept cancellation is placed: `kept_stop` below still refuses it.
+            self.read_payer_request(request).await?
+        } else {
+            on_heap(|| self.payer_request(request)).await?
+        };
         let (stored, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let (stored, body) = (stored.clone(), body.clone());
         if body.is_recurring() {
             return Err(Refusal::Recurring.into());
+        }
+        if let Some(named) = &named {
+            selected_app(&body.destination, &named.as_app_choice())?;
         }
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
@@ -2816,7 +2871,8 @@ impl Paykit {
             )
             .await?;
         // A blocked payee's request is paid only once the user confirms it (Paykit spec 8.1).
-        let blocked = self.denied_for_user(&request.payee).await?;
+        // A preview doesn't read the deny list, which a read may act on by writing.
+        let blocked = reads == Reads::Writing && self.denied_for_user(&request.payee).await?;
         let restored = self.restored_attempts(&obligation).await?;
         let claim = self
             .payable_claim(&obligation, &stored, None, deadline, restored, &options, by)
@@ -2934,15 +2990,7 @@ impl Paykit {
                 }
             }
         }
-        let Chosen {
-            destination,
-            carrier,
-            reserve,
-            bound,
-            payment_amount,
-            paid,
-            price,
-        } = Box::pin({
+        let chosen = Box::pin({
             self.request_destination(
                 &request.payee,
                 &stored,
@@ -2955,6 +3003,22 @@ impl Paykit {
             )
         })
         .await?;
+        if reads == Reads::Only {
+            return Ok(Planned::Shown(ShownDestination::of(&chosen)?));
+        }
+        // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
+        if let Some(named) = &named {
+            named.refuse_other(&chosen)?;
+        }
+        let Chosen {
+            destination,
+            carrier,
+            reserve,
+            bound,
+            payment_amount,
+            paid,
+            price,
+        } = chosen;
         if blocked {
             let amount = paid.ok_or_else(|| {
                 Refusal::Destination(
@@ -3021,7 +3085,7 @@ impl Paykit {
             user_resolved: None,
             billing_period: None,
         };
-        Ok(Plan {
+        Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
             carrier,
@@ -3042,7 +3106,7 @@ impl Paykit {
             conditions: Vec::new(),
             record_writes: Vec::new(),
             orphan_after_s: options.orphan_after_s,
-        })
+        })))
     }
 
     /// Choose the request's destination under its accepted identifiers and pricing

@@ -52,6 +52,67 @@ fn test_payee_public_endpoint_debug_shows_only_payload_length() {
     );
 }
 
+#[test]
+fn test_shown_destination_debug_shows_only_payload_length() {
+    let shown = crate::ShownDestination {
+        app_id: vec![1, 2],
+        identifier: IDENTIFIER.into(),
+        payload: "destin\u{e9}".into(),
+        payload_hash: vec![9; 32],
+        amount: btc("1"),
+    };
+    assert_eq!(
+        format!("{shown:?}"),
+        r#"ShownDestination { app_id: [1, 2], identifier: "btc-lightning-bolt11", payload_bytes: 8 }"#
+    );
+}
+
+#[test]
+fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
+    // A request's payment names what its user was shown without public endpoints; outside a
+    // request a hash still binds only a public endpoint (Paykit spec 8.1, 8.4).
+    for public in [false, true] {
+        let named = PaymentOptions {
+            list_app: Some(vec![3; 16]),
+            endpoint: Some(IDENTIFIER.into()),
+            public_endpoints_confirmed: public,
+            expected_payload_hash: Some(vec![5; 32]),
+            ..PaymentOptions::default()
+        };
+        let options = named.for_request().unwrap();
+        assert_eq!(options.expected_payload_hash, Some([5; 32]));
+        assert_eq!(options.list_app, Some([3; 16]));
+        assert_eq!(options.endpoint.unwrap().as_str(), IDENTIFIER);
+    }
+    let private = PaymentOptions {
+        list_app: Some(vec![3; 16]),
+        endpoint: Some(IDENTIFIER.into()),
+        expected_payload_hash: Some(vec![5; 32]),
+        ..PaymentOptions::default()
+    };
+    invalid(
+        paykit_sdk::PayOptions::try_from(private),
+        "expected payload hash",
+    );
+}
+
+#[test]
+fn test_payment_options_request_hash_without_app_or_endpoint_invalid() {
+    // A shown payload is one app's under one identifier (Paykit spec 8.4).
+    for (list_app, endpoint) in [
+        (None, Some(IDENTIFIER.to_owned())),
+        (Some(vec![3; 16]), None),
+    ] {
+        let unpinned = PaymentOptions {
+            list_app,
+            endpoint,
+            expected_payload_hash: Some(vec![5; 32]),
+            ..PaymentOptions::default()
+        };
+        invalid(unpinned.for_request(), "expected payload hash");
+    }
+}
+
 /// The payment's refusal or failure as an error, for the refusal helpers.
 fn refusal(result: Result<PaymentResult, WalletError>) -> Result<(), WalletError> {
     match result?.decision {
@@ -223,6 +284,28 @@ async fn pay_without_request(world: &World) -> TestResult {
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), private_hash)).await,
         "expected payload hash",
     );
+    // A preview shows the payment's own choice: naming a destination there is refused
+    // before the request is looked up (Paykit spec 8.1).
+    let unknown = || crate::RequestId {
+        payee: shop_id.clone(),
+        request_hash: vec![0; 32],
+    };
+    for named in [
+        pinned(),
+        PaymentOptions {
+            endpoint: Some(IDENTIFIER.into()),
+            ..default()
+        },
+        PaymentOptions {
+            expected_payload_hash: Some(vec![5; 32]),
+            ..default()
+        },
+    ] {
+        invalid(
+            Box::pin(payer.request_destination_preview(unknown(), named)).await,
+            "preview options",
+        );
+    }
     invalid(
         Box::pin(payer.payee_public_endpoints(vec![7; 33], false)).await,
         "payee identity",

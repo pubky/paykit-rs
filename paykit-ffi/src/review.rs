@@ -619,6 +619,11 @@ pub enum HeldForUserKind {
     /// Read `payee_public_endpoints` again, show the current row and pay it only once the user
     /// chooses it.
     PublicEndpointChanged,
+    /// A payment of a request named the destination its user was shown
+    /// (`request_destination_preview`), and it would now use another: no attempt, activity
+    /// record or journal entry was made and nothing was paid. Preview again, show the
+    /// destination now chosen and pay it only once the user approves it.
+    DestinationChanged,
     /// A reason these bindings don't know.
     Unknown,
 }
@@ -686,6 +691,7 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::AnswerOutcomeUnknown => Self::AnswerOutcomeUnknown,
             R::PayerToPick => Self::PayerToPick,
             R::PublicEndpointChanged => Self::PublicEndpointChanged,
+            R::DestinationChanged => Self::DestinationChanged,
             _ => Self::Unknown,
         }
     }

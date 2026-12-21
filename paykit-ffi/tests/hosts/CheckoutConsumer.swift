@@ -490,7 +490,14 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     case .ordinary: break
     }
     try await payer.finishReceive()
-    let charged = try await payThenCancel(payer: payer, method: method, request: request, options: options, waitingAt: fixture, release: true)
+    // The approval screen shows the destination, and the payment names it.
+    let destination = try await payer.requestDestinationPreview(id: request, options: options)
+    precondition(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
+    precondition(destination.amount.value == "7" && method.calls == 0)
+    let approved = PaymentOptions(
+        endpoint: destination.identifier, listApp: destination.appId, publicEndpointsConfirmed: false,
+        unconfirmedIdentityConfirmed: false, confirmedRefusals: [], expectedPayloadHash: destination.payloadHash)
+    let charged = try await payThenCancel(payer: payer, method: method, request: request, options: approved, waitingAt: fixture, release: true)
     guard case .outcome(.paid) = charged.decision else { preconditionFailure("the payment was not recorded paid") }
     try await payer.shutdown()
 
