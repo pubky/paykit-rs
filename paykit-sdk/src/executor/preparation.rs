@@ -138,7 +138,9 @@ impl Paykit {
     /// The preparations named in `resolved` are taken as resolved already: a resume read
     /// matched them to the version it keeps, and the confirmation deletes them in the commit
     /// that keeps it, so the read of the checkpoint that commit keeps leaves them out
-    /// ([`super::resume::Prepared`]).
+    /// ([`super::resume::Prepared`]). The preparations found refused or never sent are
+    /// deleted, unless `keep_store` is set: a read that keeps nothing passes over them as
+    /// deleted and writes nothing.
     pub(super) async fn prepared_ledger(
         &mut self,
         record: &[u8; 32],
@@ -146,6 +148,7 @@ impl Paykit {
         current: &AppliedRecord,
         grant: &Condition,
         resolved: &[String],
+        keep_store: bool,
     ) -> Result<Option<AppliedProposals>> {
         let prefix = format!("{}{}/", key::LEDGER_PROPOSALS, b64(record));
         let proposals = self.local_scan::<LedgerProposal>(&prefix).await?;
@@ -229,7 +232,7 @@ impl Paykit {
             return Err(PaykitError::corrupt());
         }
         let writes = discarded.into_writes();
-        if !writes.is_empty() {
+        if !keep_store && !writes.is_empty() {
             self.app
                 .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
                 .await?;

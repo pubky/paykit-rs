@@ -377,6 +377,9 @@ impl Paykit {
         // the copy, and without one it doesn't verify. Each attempt reads for itself, so an
         // uncounted attempt of the same obligation needs a read that reaches the claim.
         for (attempt, _) in &copied {
+            if needs_no_claim(attempt.outcome, &attempt.id, counted) {
+                continue;
+            }
             let counted = counted.contains(&attempt.id);
             if let Some(Some(read)) =
                 super::restore::claim_read_counted(&mut self.app, &attempt.obligation, counted)
@@ -422,6 +425,7 @@ impl Paykit {
                 copied: &copied,
                 second: &second,
                 dated: &dated,
+                counted,
             },
             |attempt, read| {
                 evidence.ops.iter().find_map(|op| {
@@ -545,6 +549,20 @@ fn copied_attempts<'a>(before: &'a Ledger, ledger: &Ledger) -> Option<Vec<(Copie
     Some(entries.chain(promoted).collect())
 }
 
+/// Whether a successor's `outcome` for `attempt` needs no claim to explain it: a failure
+/// written for an attempt a confirmed resume counted spent for good. That attempt stays
+/// counted spent whatever becomes of its claim, and its obligation is never paid
+/// automatically again, so the failure releases nothing (Paykit spec 8.3, Resuming on
+/// confirmation: counted spent for good "whether or not its claim is still there"). Each
+/// entry a successor changes is judged by it on its own.
+pub(super) fn needs_no_claim(
+    outcome: EntryOutcome,
+    attempt: &AttemptId,
+    counted: &HashSet<AttemptId>,
+) -> bool {
+    outcome == EntryOutcome::Failed && counted.contains(attempt)
+}
+
 /// What a copied successor is decided on.
 pub(super) struct SuccessorReads<'a> {
     pub(super) terms: &'a paykit_lib::allowances::AllowanceTerms,
@@ -558,6 +576,8 @@ pub(super) struct SuccessorReads<'a> {
     pub(super) second: &'a HashMap<[u8; 32], pubky_dispatch_client::app::ClaimRead>,
     /// The copied payments a dated payer proof shows paid.
     pub(super) dated: &'a HashSet<AttemptId>,
+    /// The attempts a confirmed resume counted spent for good ([`needs_no_claim`]).
+    pub(super) counted: &'a HashSet<AttemptId>,
 }
 
 /// Whether a copied successor is the copy the proved outcomes give, decided from the read
@@ -578,6 +598,13 @@ pub(super) fn successor_from_reads(
         .map(|attempt| attempt.id)
         .collect();
     for attempt in reads.copied {
+        if needs_no_claim(attempt.outcome, &attempt.id, reads.counted) {
+            facts.insert(
+                attempt.id,
+                AttemptEvidence::from(ClaimState::Failed { by_owner: true }),
+            );
+            continue;
+        }
         let Some(read) = reads.second.get(&attempt.obligation) else {
             continue;
         };
@@ -803,6 +830,16 @@ mod tests {
     /// failure verifies, given the check's read; with what the count of the copied ledger
     /// then gives, the claim gone.
     fn decide(second: Option<Outcome>, signed_failure: bool) -> (bool, String) {
+        decide_counted(second, signed_failure, false)
+    }
+
+    /// [`decide`], with the attempt counted spent for good by a confirmed resume where
+    /// `counted`.
+    fn decide_counted(
+        second: Option<Outcome>,
+        signed_failure: bool,
+        counted: bool,
+    ) -> (bool, String) {
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
             "per_payment_amount":null,"active_from":null,"expires_at":null,
@@ -840,6 +877,11 @@ mod tests {
                 copied: &copied,
                 second: &second,
                 dated: &HashSet::new(),
+                counted: &if counted {
+                    HashSet::from([id])
+                } else {
+                    HashSet::new()
+                },
             },
             |_, _| Some(1),
             // Only the signed failure, where held, verifies; nothing signed shows `done`.
@@ -897,5 +939,90 @@ mod tests {
     fn test_outcomes_successor_unexplained_when_the_failure_doesnt_verify() {
         assert!(!decide(Some(Outcome::Failed), false).0);
         assert!(!decide(Some(Outcome::Done), false).0);
+    }
+
+    #[test]
+    fn test_outcomes_successor_counted_failure_explained_without_its_claim() {
+        // A failure for an attempt a confirmed resume counted spent for good needs no claim
+        // (Paykit spec 8.3, Resuming on confirmation): no read, or one nothing signed
+        // verifies, still explains it.
+        assert!(decide_counted(None, false, true).0);
+        assert!(decide_counted(Some(Outcome::Failed), false, true).0);
+        assert!(decide_counted(Some(Outcome::Failed), true, true).0);
+    }
+
+    #[test]
+    fn test_outcomes_successor_counted_failure_judged_per_entry() {
+        // A successor failing a counted attempt and an uncounted one at once: the counted one
+        // needs no claim, the other still needs its verified failure (Paykit spec 8.3).
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
+            "per_payment_amount":null,"active_from":null,"expires_at":null,
+            "allowed_payment_endpoint_identifiers":null
+        }))
+        .unwrap();
+        let counted_id = AttemptId::from_bytes(ATTEMPT);
+        let other_id = AttemptId::from_bytes([0x44; 16]);
+        let other_obligation = [0x55; 32];
+        let mut before = Ledger::empty(
+            [7; 32],
+            AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
+            [8; 32],
+        );
+        for (obligation, attempt_id, at) in [
+            (OBLIGATION, counted_id, 1_000),
+            (other_obligation, other_id, 1_001),
+        ] {
+            before.entries.push(LedgerEntry {
+                obligation,
+                attempt_id,
+                value: Decimal::new("10").unwrap(),
+                asset: terms.asset.clone(),
+                at,
+                outcome: None,
+            });
+        }
+        let mut successor = before.clone();
+        for entry in &mut successor.entries {
+            entry.outcome = Some(EntryOutcome::Failed);
+        }
+        let copied = [
+            Copied {
+                id: counted_id,
+                obligation: OBLIGATION,
+                at: 1_000,
+                outcome: EntryOutcome::Failed,
+            },
+            Copied {
+                id: other_id,
+                obligation: other_obligation,
+                at: 1_001,
+                outcome: EntryOutcome::Failed,
+            },
+        ];
+        let counted = HashSet::from([counted_id]);
+        let explained = |second: &HashMap<[u8; 32], ClaimRead>| {
+            successor_from_reads(
+                &SuccessorReads {
+                    terms: &terms,
+                    before: &before,
+                    successor: &successor.to_json().unwrap(),
+                    copied: &copied,
+                    second,
+                    dated: &HashSet::new(),
+                    counted: &counted,
+                },
+                |_, _| Some(1),
+                |_, claim, _| matches!(claim.state, ClaimState::Failed { by_owner: false }),
+            )
+            .unwrap()
+        };
+        // Only the uncounted attempt's claim is read: explained.
+        assert!(explained(&HashMap::from([(
+            other_obligation,
+            read(Outcome::Failed)
+        )])));
+        // Neither claim read: the uncounted failure is unexplained.
+        assert!(!explained(&HashMap::new()));
     }
 }

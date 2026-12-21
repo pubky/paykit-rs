@@ -1056,6 +1056,7 @@ impl Paykit {
             &current,
             &exact_grant,
             trial.unwrap_or_default(),
+            !recording,
         ))
         .await?
         else {
@@ -1156,14 +1157,17 @@ impl Paykit {
                         reads.keep(entry.obligation, Some(claim));
                     }
                     // A failure written for an attempt a confirmation counted spent for good,
-                    // in a successor that passed the checks above, needs no claim: the attempt
-                    // stays counted spent whatever becomes of its claim, and its obligation is
-                    // never paid automatically again, so the failure releases nothing (Paykit
-                    // spec 8.3, Resuming on confirmation: counted spent for good "whether or
-                    // not its claim is still there").
+                    // in a successor that passed the checks above, needs no claim; a successor
+                    // changing several entries is judged entry by entry in the copy below
+                    // ([`super::outcomes::needs_no_claim`]).
                     Some(LedgerChange::Outcome(entry))
-                        if entry.outcome == Some(EntryOutcome::Failed)
-                            && counted_attempts.contains(&entry.attempt_id) => {}
+                        if entry.outcome.is_some_and(|outcome| {
+                            super::outcomes::needs_no_claim(
+                                outcome,
+                                &entry.attempt_id,
+                                &counted_attempts,
+                            )
+                        }) => {}
                     Some(LedgerChange::Outcome(entry)) => {
                         // An unreachable claim of an attempt a confirmation counted spent
                         // reads as no read, as everywhere else in this read: the copy below
