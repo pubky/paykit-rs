@@ -1129,7 +1129,7 @@ impl Paykit {
     /// Paykit reads or writes any of its own state, and with nothing sent. The client's
     /// load runs first and may have settled its own saved record edits in its own state by
     /// then. No earlier format is read: discard the store and start from an empty one, or
-    /// restore a backup this version made.
+    /// restore a backup this version made into an empty store.
     pub async fn load(
         env: AppEnv,
         config: PaykitConfig,
@@ -1299,8 +1299,11 @@ impl Paykit {
     /// the way to recover; Paykit state of another version, such as an earlier development
     /// build or release candidate wrote, in the backup (restore from a backup this version
     /// made, or start from an empty store) or, for a restore in place, in the installation
-    /// (restore into an empty store), refused before anything at all is written; a store
-    /// failure.
+    /// (restore into an empty store), refused before anything at all is written: the
+    /// installation is as it was and opens as before, unless its own state is of another
+    /// version, which its load refuses. The version check sends nothing; a restore into an
+    /// empty store from a backup without the signed naming part asks the Dispatch for the
+    /// key bundle before it (Dispatch spec 12.4). A store failure.
     pub async fn restore(
         env: AppEnv,
         config: PaykitConfig,
