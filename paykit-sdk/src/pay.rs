@@ -8886,10 +8886,12 @@ impl Paykit {
         paid: bool,
     ) -> Result<()> {
         let held = self.attempt_facts(attempt).await?;
-        let entry = self
-            .local_get::<state::StoredEntry>(&key::journal(attempt))
-            .await?;
-        let running = pending && shown_running(entry.as_ref(), obligation);
+        let running = pending && {
+            let entry = self
+                .local_get::<state::StoredEntry>(&key::journal(attempt))
+                .await?;
+            shown_running(entry.as_ref(), obligation)
+        };
         self.keep_attempt_seen(attempt, obligation, held, running, true, paid)
             .await
     }
