@@ -36,7 +36,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `NativeWallet::end_confirmed_reconciliation` and
   `NativeWallet::end_swap_reconciliation` are now one operation, Paykit's
   steps, then the swap's, then the end: either call alone finishes both, and
-  one stopped before its last write leaves reconcile mode on. The signer keeps
+  one stopped before its last write leaves reconcile mode on. Every confirmed
+  end refuses while the restore question is open, also when the user ended
+  reconcile mode before the restore's checks finished and a later feed page
+  opened the question. The signer keeps
   removals through a recovery and an overwrite, and gains `holds_claim`.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
