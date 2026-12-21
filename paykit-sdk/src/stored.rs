@@ -1152,12 +1152,14 @@ impl Paykit {
         } else {
             self.read_lists_if_behind(proofs).await?;
         }
-        for (order, note_key, note, stored) in notes {
-            // A note may go since the scan, ended where the method's answer that keeps
-            // nothing of its proof was learnt ([`Paykit::end_stored_note`]).
-            if self.local_get::<StoredNote>(&note_key).await?.is_none() {
+        for (order, note_key, _, stored) in notes {
+            // The note as it is now, not as the scan read it: one may have been ended since,
+            // where the method's answer that keeps nothing of its proof was learnt, gone or
+            // marked placed with its entry still to forget ([`Paykit::end_stored_note`]). A
+            // note marked placed is ended again, never placed a second time.
+            let Some(note) = self.local_get::<StoredNote>(&note_key).await? else {
                 continue;
-            }
+            };
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
                 // corrupt store, never a message past its window.
