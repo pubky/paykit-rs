@@ -1509,16 +1509,6 @@ impl Stored for crate::publish::history::PublicationHistory {
     }
 }
 
-impl sealed::Sealed for crate::publish::ListSettings {}
-impl Stored for crate::publish::ListSettings {
-    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
-        if !matches!(family, StateKey::ListSettings) {
-            return corrupt();
-        }
-        self.check()
-    }
-}
-
 impl sealed::Sealed for crate::publish::ListRecipient {}
 impl Stored for crate::publish::ListRecipient {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
@@ -2652,7 +2642,6 @@ pub(crate) mod key {
     pub(crate) const RESTORE_CONSENTS: &str = "rsc/";
     pub(crate) const EXECUTION_APPROVALS: &str = "xa/";
     pub(crate) const RESTORE_APPROVALS: &str = "xr/";
-    pub(crate) const LIST_SETTINGS: &str = "list";
     pub(crate) const PUBLICATIONS: &str = "lp/";
     pub(crate) const LIST_RESERVATIONS: &str = "lres/";
     pub(crate) const PUBLICATION_HISTORY: &str = "lhi/";
@@ -3271,7 +3260,6 @@ pub(crate) mod key {
 /// every builder's key parses to its own family, so the two can't drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StateKey {
-    ListSettings,
     ListRecipient([u8; 32]),
     ListReservation([u8; 32]),
     PublicationHistory([u8; 32]),
@@ -3676,7 +3664,6 @@ impl StateKey {
         };
         Some(match text {
             "ld" => Self::ListDiscovery,
-            "list" => Self::ListSettings,
             "ct" => Self::CursorTime,
             "rh" => Self::RestoreHold,
             "he" => Self::HoldEpoch,

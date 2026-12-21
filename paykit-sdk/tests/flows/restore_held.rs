@@ -628,10 +628,9 @@ async fn carried_list(in_place: bool) {
     let to = w.alice_id();
     shop.app_mut().invite(&to).await.unwrap();
     shop.app_mut().hold_queued(&to).await.unwrap();
-    shop.set_list_endpoints(publishing::offered("lno1first"))
+    shop.publish_list_to(to, publishing::offered("lno1first"))
         .await
         .unwrap();
-    shop.publish_list_to(to).await.unwrap();
     let key = shop
         .app()
         .record_key(&publishing::target(&shop, &to, 1))
@@ -3361,10 +3360,9 @@ async fn test_restore_held_resent_accepted_list_gets_no_unknown_notice() {
     let storage = store();
     let mut shop = shop_on(&w, storage.clone()).await;
     let to = w.alice_id();
-    shop.set_list_endpoints(publishing::offered("lno1first"))
+    shop.publish_list_to(to, publishing::offered("lno1first"))
         .await
         .unwrap();
-    shop.publish_list_to(to).await.unwrap();
     let (original, list) = sent_list(&shop, &to).await;
     assert!(!list.payment_endpoints.is_empty() && list.expires_at > w.clock.now_ms());
     receive_message(&mut wallet, &original).await;

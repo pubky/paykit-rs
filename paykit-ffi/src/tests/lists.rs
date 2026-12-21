@@ -65,18 +65,19 @@ async fn check_sharing(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestResul
             vec![valid(), endpoint("btc-lightning-bolt11", "another")],
             "identifier",
         ),
+        (Vec::new(), "endpoints"),
     ] {
         assert!(matches!(
-            wallet.set_list_endpoints(endpoints).await,
+            wallet.publish_list_to(recipient.to_vec(), endpoints).await,
             Err(WalletError::InvalidInput { field }) if field == name
         ));
     }
 
     let error = wallet
-        .set_list_endpoints(vec![valid()])
+        .publish_list_to(recipient.to_vec(), vec![valid()])
         .await
         .err()
-        .ok_or("payer set list endpoints")?;
+        .ok_or("payer published a list")?;
     let (case, failure) = categorized(error).ok_or("expected a selling scope refusal")?;
     assert_eq!(case, "needs_user");
     assert_eq!(failure.code(), "scope_missing");
@@ -85,17 +86,8 @@ async fn check_sharing(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestResul
         Some(RefusalKind::ScopeMissing { scope }) if scope == "paykit_request"
     ));
 
-    let error = wallet
-        .publish_list_to(recipient.to_vec())
-        .await
-        .err()
-        .ok_or("payer published a list")?;
-    let (case, failure) = categorized(error).ok_or("expected a publication refusal")?;
-    assert_eq!(case, "needs_user");
-    assert_eq!(failure.code(), "scope_missing");
-
     for result in [
-        wallet.publish_list_to(vec![1; 31]).await,
+        wallet.publish_list_to(vec![1; 31], vec![valid()]).await,
         wallet.withdraw_list_from(vec![2; 33]).await,
     ] {
         assert!(matches!(result, Err(WalletError::InvalidInput { field }) if field == "recipient"));
@@ -394,8 +386,12 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         peer.public(),
     ))
     .await?;
-    let Err(WalletError::NeedsUser { failure }) =
-        seller.publish_list_to(peer.public().into()).await
+    let Err(WalletError::NeedsUser { failure }) = seller
+        .publish_list_to(
+            peer.public().into(),
+            vec![endpoint("btc-lightning-bolt11", "lnbc1example")],
+        )
+        .await
     else {
         return Err("expected a list delivery refusal".into());
     };

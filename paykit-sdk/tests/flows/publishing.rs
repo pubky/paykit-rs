@@ -57,8 +57,9 @@ async fn test_publication_updates_one_contacts_payable_list() {
             assert_eq!(record.policy, target.collection.policy);
             assert_eq!(before.counter, counter - 1);
         }
-        shop.set_list_endpoints(offered(offer)).await.unwrap();
-        shop.publish_list_to(w.alice_id()).await.unwrap();
+        shop.publish_list_to(w.alice_id(), offered(offer))
+            .await
+            .unwrap();
         wallet.receive(None).await.unwrap();
         let result = wallet
             .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
@@ -104,8 +105,9 @@ async fn test_publication_restored_withdrawal_never_admits_its_recipient() {
         .await;
     let recipient = w.alice_id();
     let backup = shop.backup().await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1first"))
+        .await
+        .unwrap();
     let target = target(&shop, &recipient, 1);
     let key = shop.app().record_key(&target).unwrap();
     let held = shop.app().shared_record(&key).await.unwrap().unwrap();
@@ -185,10 +187,9 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let backup = shop.backup().await.unwrap();
-    shop.set_list_endpoints(offered("lno1former"))
+    shop.publish_list_to(w.alice_id(), offered("lno1former"))
         .await
         .unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
     let paid = wallet
         .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
@@ -211,7 +212,9 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     shop.app_mut().refresh_identity().await.unwrap();
     shop.app_mut().follow_provider().await.unwrap();
     let carol = w.carol.identity().public();
-    shop.publish_list_to(carol).await.unwrap();
+    shop.publish_list_to(carol, offered("lno1former"))
+        .await
+        .unwrap();
     let current = target(&shop, &carol, 2);
     let current_key = shop.app().record_key(&current).unwrap();
     assert!(changed.record(&former_key).is_some());
@@ -333,16 +336,6 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     let second = ListPublicationRecord::read(second.content.value().unwrap()).unwrap();
     assert_eq!((second.generation, second.counter), (2, 2));
     assert_ne!(second.msg_id, withdrawn.msg_id);
-    let before = changed.applied().len();
-    restored
-        .set_list_endpoints(offered("lno1private"))
-        .await
-        .unwrap();
-    assert_eq!(
-        changed.applied().len(),
-        before,
-        "a withdrawal-only recipient was enrolled"
-    );
 }
 
 #[tokio::test]
@@ -376,11 +369,6 @@ async fn test_publication_lost_first_race_reads_the_winning_counter() {
     .await
     .unwrap();
     other.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1new")).await.unwrap();
-    other
-        .set_list_endpoints(offered("lno1winning"))
-        .await
-        .unwrap();
     let recipient = w.alice_id();
     let target = target(&shop, &recipient, 1);
     let key = shop.app().record_key(&target).unwrap();
@@ -391,19 +379,24 @@ async fn test_publication_lost_first_race_reads_the_winning_counter() {
                 tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
-                    .block_on(other.publish_list_to(recipient))
+                    .block_on(other.publish_list_to(recipient, offered("lno1winning")))
                     .unwrap();
             })
             .join()
             .unwrap();
         },
     );
-    let lost = shop.publish_list_to(recipient).await.unwrap_err();
+    let lost = shop
+        .publish_list_to(recipient, offered("lno1new"))
+        .await
+        .unwrap_err();
     assert!(hook.fired());
     assert_eq!(lost.code(), Some(ErrorCode::Conflict), "{lost}");
     assert!(lost.kept_batch().is_none());
     assert_eq!(w.record_writes(&w.bob, &key), 1);
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1new"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     wallet.receive(None).await.unwrap();
     let result = wallet
@@ -441,13 +434,13 @@ async fn test_publication_lost_answer_settles_the_original_before_replacing_its_
     let id = shop.app_id();
     let target = target(&shop, &w.alice_id(), 1);
     let key = shop.app().record_key(&target).unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
-        .await
-        .unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let first = shop.publish_list_to(w.alice_id()).await.unwrap_err();
+    let first = shop
+        .publish_list_to(w.alice_id(), offered("lno1original"))
+        .await
+        .unwrap_err();
     let batch = first.kept_batch().unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 1);
     let owed = shop.app().queued_messages("paykit").await.unwrap();
@@ -462,15 +455,24 @@ async fn test_publication_lost_answer_settles_the_original_before_replacing_its_
     );
     drop(shop);
     let mut shop = w.load_on_clock(&w.bob, storage, id, w.clock.clone()).await;
-    let still_owed = shop.publish_list_to(w.alice_id()).await.unwrap_err();
+    let still_owed = shop
+        .publish_list_to(w.alice_id(), offered("lno1original"))
+        .await
+        .unwrap_err();
     assert!(
         matches!(still_owed.refusal(), Some(Refusal::NotNow(_))),
         "{still_owed}"
     );
     assert_eq!(w.record_writes(&w.bob, &key), 1);
-    shop.set_list_endpoints(offered("lno1changed"))
+    // The change is kept while the original's batch is unresolved.
+    let waiting = shop
+        .publish_list_to(w.alice_id(), offered("lno1changed"))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        matches!(waiting.refusal(), Some(Refusal::NotNow(_))),
+        "{waiting}"
+    );
     assert!(matches!(
         shop.app().kept_batch(batch).await.unwrap(),
         Some(KeptBatchStatus::Kept { .. })
@@ -488,7 +490,9 @@ async fn test_publication_lost_answer_settles_the_original_before_replacing_its_
             .any(|m| m.msg_id == original && !m.may_send),
         "{original_view:?}"
     );
-    shop.publish_list_to(w.alice_id()).await.unwrap();
+    shop.publish_list_to(w.alice_id(), offered("lno1changed"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     wallet.receive(None).await.unwrap();
     let result = wallet
@@ -513,15 +517,15 @@ async fn test_publication_expired_original_batch_still_waits_at_the_same_counter
     let _wallet = w.wallet("wallet").await;
     let recipient = w.alice_id();
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
-        .await
-        .unwrap();
     let target = target(&shop, &recipient, 1);
     let key = shop.app().record_key(&target).unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let lost = shop.publish_list_to(recipient).await.unwrap_err();
+    let lost = shop
+        .publish_list_to(recipient, offered("lno1original"))
+        .await
+        .unwrap_err();
     let batch = lost.kept_batch().unwrap();
     let owned = shop.app().queued_messages("paykit").await.unwrap();
     let original = owned.iter().find(|m| m.kept_batch == Some(batch)).unwrap();
@@ -541,10 +545,9 @@ async fn test_publication_expired_original_batch_still_waits_at_the_same_counter
     let held = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
     assert_eq!(held.msg_id, original.msg_id);
     assert_eq!(held.message_hash, original.hash);
-    shop.set_list_endpoints(offered("lno1replacement"))
-        .await
-        .unwrap();
-    let result = shop.publish_list_to(recipient).await;
+    let result = shop
+        .publish_list_to(recipient, offered("lno1replacement"))
+        .await;
     assert!(
         matches!(
             result.as_ref().err().and_then(|e| e.refusal()),
@@ -578,16 +581,15 @@ async fn test_publication_imported_original_settles_before_a_new_generation_list
         .app()
         .record_key(&target(&shop, &recipient, 1))
         .unwrap();
-    shop.set_list_endpoints(offered("lno1old")).await.unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let lost = shop.publish_list_to(recipient).await.unwrap_err();
+    let lost = shop
+        .publish_list_to(recipient, offered("lno1old"))
+        .await
+        .unwrap_err();
     let batch = lost.kept_batch().unwrap();
     assert_eq!(w.record_writes(&w.bob, &first_key), 1);
-    shop.set_list_endpoints(offered("lno1afterimport"))
-        .await
-        .unwrap();
     let next = w.bob.dispatch().import_into_at([85; 32], NEXT);
     w.router.add_dispatch(NEXT, &next);
     let changed = w
@@ -616,7 +618,9 @@ async fn test_publication_imported_original_settles_before_a_new_generation_list
     let current = target(&shop, &recipient, 2);
     let key = shop.app().record_key(&current).unwrap();
     assert!(next.record(&key).is_none());
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1afterimport"))
+        .await
+        .unwrap();
     let RecordRead::Fresh(held) = shop.app_mut().read_record_fresh(&current).await.unwrap() else {
         panic!("no current publication")
     };
@@ -645,10 +649,9 @@ async fn test_publication_restored_contact_needs_a_new_sharing_choice() {
     let mut wallet = w.wallet("wallet").await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    shop.set_list_endpoints(offered("lno1before"))
+    shop.publish_list_to(w.alice_id(), offered("lno1before"))
         .await
         .unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
     let backup = shop.backup().await.unwrap();
     shop.withdraw_list_from(w.alice_id()).await.unwrap();
@@ -681,7 +684,6 @@ async fn test_publication_restored_contact_needs_a_new_sharing_choice() {
         ),
         "{before_reset:?}"
     );
-    shop.set_list_endpoints(offered("lno1after")).await.unwrap();
     shop.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     let held = wallet
@@ -703,7 +705,9 @@ async fn test_publication_restored_contact_needs_a_new_sharing_choice() {
     assert_eq!(w.record_writes(&w.bob, &key), withdrawn);
     assert!(w.rail.all_executions().is_empty());
 
-    shop.publish_list_to(w.alice_id()).await.unwrap();
+    shop.publish_list_to(w.alice_id(), offered("lno1after"))
+        .await
+        .unwrap();
     wallet.receive(None).await.unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), withdrawn + 1);
     let paid = wallet
@@ -740,16 +744,6 @@ async fn interrupted_keep(after_commit: bool) {
     let mut wallet = w.wallet("wallet").await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    shop.set_list_endpoints(
-        [(
-            endpoint("btc-lightning-bolt12"),
-            paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
-        )]
-        .into_iter()
-        .collect(),
-    )
-    .await
-    .unwrap();
     let publisher = shop.app_id();
     let before = w.bob.dispatch().applied().len();
     if after_commit {
@@ -757,7 +751,18 @@ async fn interrupted_keep(after_commit: bool) {
     } else {
         disk.fail_before_keep();
     }
-    let err = shop.publish_list_to(w.alice_id()).await.unwrap_err();
+    let err = shop
+        .publish_list_to(
+            w.alice_id(),
+            [(
+                endpoint("btc-lightning-bolt12"),
+                paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.kept_batch().is_some(), after_commit, "{err}");
     assert_eq!(w.bob.dispatch().applied().len(), before);
     drop(shop);
@@ -769,7 +774,18 @@ async fn interrupted_keep(after_commit: bool) {
     if after_commit {
         let batch = kept[0].kept_batch.unwrap();
         assert_eq!(Some(batch), err.kept_batch());
-        let pending = shop.publish_list_to(w.alice_id()).await.unwrap_err();
+        let pending = shop
+            .publish_list_to(
+                w.alice_id(),
+                [(
+                    endpoint("btc-lightning-bolt12"),
+                    paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await
+            .unwrap_err();
         assert!(
             matches!(pending.refusal(), Some(paykit_sdk::Refusal::NotNow(_))),
             "{pending}"
@@ -782,7 +798,17 @@ async fn interrupted_keep(after_commit: bool) {
     }
 
     shop.receive(None).await.unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
+    shop.publish_list_to(
+        w.alice_id(),
+        [(
+            endpoint("btc-lightning-bolt12"),
+            paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
+        )]
+        .into_iter()
+        .collect(),
+    )
+    .await
+    .unwrap();
     wallet.receive(None).await.unwrap();
     let paid = wallet
         .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
@@ -821,12 +847,11 @@ async fn test_publication_later_provider_refusal_does_not_release_the_lost_origi
         .app()
         .record_key(&target(&shop, &recipient, 1))
         .unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
     let original = shop
-        .publish_list_to(recipient)
+        .publish_list_to(recipient, offered("lno1first"))
         .await
         .unwrap_err()
         .kept_batch()
@@ -872,10 +897,9 @@ async fn test_publication_later_provider_refusal_does_not_release_the_lost_origi
         ),
         "{ended:?}"
     );
-    shop.set_list_endpoints(offered("lno1afterloss"))
-        .await
-        .unwrap();
-    let issue = shop.publish_list_to(recipient).await;
+    let issue = shop
+        .publish_list_to(recipient, offered("lno1afterloss"))
+        .await;
     assert!(
         matches!(issue.as_ref().err().and_then(|e|e.refusal()),
         Some(paykit_sdk::Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
@@ -918,12 +942,11 @@ async fn test_publication_older_in_place_restore_retains_the_later_unresolved_re
         .app()
         .record_key(&target(&shop, &recipient, 1))
         .unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
     let original = shop
-        .publish_list_to(recipient)
+        .publish_list_to(recipient, offered("lno1first"))
         .await
         .unwrap_err()
         .kept_batch()
@@ -941,14 +964,18 @@ async fn test_publication_older_in_place_restore_retains_the_later_unresolved_re
     .unwrap();
     assert!(shop.app().kept_batch(original).await.unwrap().is_none());
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1other")).await.unwrap();
-    let held = shop.publish_list_to(recipient).await.unwrap_err();
+    let held = shop
+        .publish_list_to(recipient, offered("lno1other"))
+        .await
+        .unwrap_err();
     assert!(
         matches!(held.refusal(), Some(Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
         "{held}"
     );
     assert_eq!(w.record_writes(&w.bob, &first), 1);
-    shop.publish_list_to(other.identity()).await.unwrap();
+    shop.publish_list_to(other.identity(), offered("lno1other"))
+        .await
+        .unwrap();
     other.receive(None).await.unwrap();
     let paid = other
         .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
@@ -985,9 +1012,6 @@ async fn test_publication_requires_a_current_own_identity_after_reading_the_coun
     let owner = shop.identity();
     shop.app_mut().invite(&recipient).await.unwrap();
     wallet.app_mut().invite(&owner).await.unwrap();
-    shop.set_list_endpoints(offered("lno1current"))
-        .await
-        .unwrap();
     let held = w.homeserver.identity_doc(&owner).unwrap();
     let key = shop
         .app()
@@ -1002,7 +1026,10 @@ async fn test_publication_requires_a_current_own_identity_after_reading_the_coun
             homeserver.remove(owner, pubky_dispatch_core::records::IDENTITY_PATH);
         },
     );
-    let denied = shop.publish_list_to(recipient).await.unwrap_err();
+    let denied = shop
+        .publish_list_to(recipient, offered("lno1current"))
+        .await
+        .unwrap_err();
     assert!(hook.fired());
     assert!(
         matches!(denied.refusal(), Some(Refusal::IdentityUnavailable(_))),
@@ -1016,7 +1043,9 @@ async fn test_publication_requires_a_current_own_identity_after_reading_the_coun
         .unwrap()
         .is_empty());
     w.homeserver.publish(&held).unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1current"))
+        .await
+        .unwrap();
     wallet.receive(None).await.unwrap();
     let paid = wallet
         .pay_without_request(UnrequestedPayment::new(owner, btc("0.001")))
@@ -1047,14 +1076,11 @@ async fn test_publication_restored_pending_batch_needs_its_matching_applied_writ
         .await;
     let _wallet = w.wallet("wallet").await;
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
-        .await
-        .unwrap();
     w.bob.dispatch().fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
     let batch = shop
-        .publish_list_to(recipient)
+        .publish_list_to(recipient, offered("lno1original"))
         .await
         .unwrap_err()
         .kept_batch()
@@ -1070,11 +1096,10 @@ async fn test_publication_restored_pending_batch_needs_its_matching_applied_writ
     .await
     .unwrap();
     elsewhere.receive(None).await.unwrap();
-    elsewhere
-        .set_list_endpoints(offered("lno1new"))
+    let no_outcome = elsewhere
+        .publish_list_to(recipient, offered("lno1new"))
         .await
-        .unwrap();
-    let no_outcome = elsewhere.publish_list_to(recipient).await.unwrap_err();
+        .unwrap_err();
     assert!(
         matches!(no_outcome.refusal(),Some(Refusal::HeldForUser(paykit_sdk::HeldForUserReason::Unresolved(reason))) if reason.contains("previous publication")),
         "{no_outcome}"
@@ -1104,16 +1129,15 @@ async fn test_publication_restored_pending_batch_needs_its_matching_applied_writ
         2,
         "verified earlier application permits the restore withdrawal"
     );
-    restored
-        .set_list_endpoints(offered("lno1new"))
-        .await
-        .unwrap();
     assert_eq!(
         w.record_writes(&w.bob, &key),
         2,
         "restore did not renew sharing permission"
     );
-    restored.publish_list_to(recipient).await.unwrap();
+    restored
+        .publish_list_to(recipient, offered("lno1new"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 3);
 }
 
@@ -1142,10 +1166,9 @@ async fn test_publication_observed_by_a_second_installation_survives_selected_re
     let key = publisher.app().record_key(&counter).unwrap();
 
     publisher
-        .set_list_endpoints(offered("lno1observed"))
+        .publish_list_to(recipient, offered("lno1observed"))
         .await
         .unwrap();
-    publisher.publish_list_to(recipient).await.unwrap();
     let RecordRead::Fresh(current) = observer
         .app_mut()
         .read_record_fresh(&counter)
@@ -1209,10 +1232,6 @@ async fn test_publication_observed_by_a_second_installation_survives_selected_re
     assert_eq!(withdrawal.counter, issued.counter + 1);
     assert_ne!(withdrawal.msg_id, issued.msg_id);
     assert_ne!(withdrawal.message_hash, issued.message_hash);
-    restored
-        .set_list_endpoints(offered("lno1unselected"))
-        .await
-        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 2);
 }
 
@@ -1237,10 +1256,13 @@ async fn test_publication_retained_report_remains_available_after_selling_scope_
     let contact = w.bob_id();
     let key = app.app().record_key(&target(&app, &contact, 1)).unwrap();
     let at = format!("lhi/{}", b64(&key));
-    app.set_list_endpoints(offered("lno1first")).await.unwrap();
-    app.publish_list_to(contact).await.unwrap();
+    app.publish_list_to(contact, offered("lno1first"))
+        .await
+        .unwrap();
     let first = app.app().shared_record(&key).await.unwrap().unwrap();
-    app.set_list_endpoints(offered("lno1second")).await.unwrap();
+    app.publish_list_to(contact, offered("lno1second"))
+        .await
+        .unwrap();
     let second = app.app().shared_record(&key).await.unwrap().unwrap();
     let first_value: serde_json::Value =
         serde_json::from_slice(first.content.value().unwrap()).unwrap();
@@ -1298,7 +1320,7 @@ async fn test_publication_retained_report_remains_available_after_selling_scope_
     .unwrap();
     assert_eq!(after["d"]["floor"], state["d"]["floor"]);
     let refusal = app
-        .set_list_endpoints(offered("lno1withoutauthority"))
+        .publish_list_to(contact, offered("lno1withoutauthority"))
         .await
         .unwrap_err();
     assert!(
@@ -1344,8 +1366,10 @@ async fn test_publication_labelled_seller_can_ask_and_pay_as_a_payer() {
     assert!(accepts(&payer, Kind::PrivatePaymentList.as_str()));
     assert!(accepts(&shop, Kind::PaymentProof.as_str()));
     let prior = shop.app().queued_messages("paykit").await.unwrap();
-    assert!(shop.set_list_endpoints(offered("lno1shop")).await.is_err());
-    assert!(shop.publish_list_to(w.alice_id()).await.is_err());
+    assert!(shop
+        .publish_list_to(w.alice_id(), offered("lno1shop"))
+        .await
+        .is_err());
     assert_eq!(
         shop.app().queued_messages("paykit").await.unwrap().len(),
         prior.len()
@@ -1390,10 +1414,9 @@ async fn test_publication_labelled_seller_can_ask_and_pay_as_a_payer() {
         .iter()
         .any(received));
     publisher
-        .set_list_endpoints(offered("lno1plain"))
+        .publish_list_to(w.alice_id(), offered("lno1plain"))
         .await
         .unwrap();
-    publisher.publish_list_to(w.alice_id()).await.unwrap();
     payer.receive(None).await.unwrap();
     let result = payer.pay_without_request(payment()).await.outcome.unwrap();
     assert!(matches!(result, PayOutcome::Paid { .. }), "{result:?}");
@@ -1435,10 +1458,9 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     assert_eq!(app.app().cert().hash(), authorized.hash());
     let counter = target(&app, &w.bob_id(), 1);
     let key = app.app().record_key(&counter).unwrap();
-    app.set_list_endpoints(offered("lno1original"))
+    app.publish_list_to(w.bob_id(), offered("lno1original"))
         .await
         .unwrap();
-    app.publish_list_to(w.bob_id()).await.unwrap();
     let first = app.app().shared_record(&key).await.unwrap().unwrap();
     let issue = ListPublicationRecord::read(first.content.value().unwrap()).unwrap();
     assert!(matches!(
@@ -1643,10 +1665,9 @@ async fn check_request_intake(standing: RequestStanding, restored: bool) {
         .unwrap();
         fresh
     } else {
-        shop.set_list_endpoints(offered("lno1chosen"))
+        shop.publish_list_to(sender, offered("lno1chosen"))
             .await
             .unwrap();
-        shop.publish_list_to(sender).await.unwrap();
         lists
     };
     shop.receive(None).await.unwrap();
@@ -1725,9 +1746,6 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     shop.app_mut().invite(&wallet.identity()).await.unwrap();
     let publisher = shop.app_id();
     let other = wallet.app_id();
-    shop.set_list_endpoints(offered("lno1current"))
-        .await
-        .unwrap();
     request_list(&mut wallet, &mut shop, publisher, None).await;
     assert!(published(&shop, &wallet).await.is_empty());
     assert!(shop
@@ -1736,7 +1754,9 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
         .await
         .unwrap()
         .is_empty());
-    shop.publish_list_to(wallet.identity()).await.unwrap();
+    shop.publish_list_to(wallet.identity(), offered("lno1current"))
+        .await
+        .unwrap();
     wallet.receive(None).await.unwrap();
     let result = wallet
         .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
@@ -1837,7 +1857,7 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     assert_eq!(published(&shop, &wallet).await.len(), 6);
     request_list(&mut wallet, &mut shop, publisher, None).await;
     assert_eq!(published(&shop, &wallet).await.len(), 6);
-    shop.set_list_endpoints(offered("lno1replacement"))
+    shop.publish_list_to(wallet.identity(), offered("lno1replacement"))
         .await
         .unwrap();
     let changed = published(&shop, &wallet).await;
@@ -1879,10 +1899,9 @@ async fn test_publication_request_for_an_unchanged_offer_uses_the_active_generat
             let mut shop = w.shop().await;
             let app = shop.app_id();
             shop.app_mut().invite(&wallet.identity()).await.unwrap();
-            shop.set_list_endpoints(offered("lno1current"))
+            shop.publish_list_to(wallet.identity(), offered("lno1current"))
                 .await
                 .unwrap();
-            shop.publish_list_to(wallet.identity()).await.unwrap();
             let first = ListVersion::new(1, 1).unwrap();
             assert_eq!(published(&shop, &wallet).await[0].version, first);
 
@@ -1953,8 +1972,10 @@ async fn contemporaneous_publishers(
     .unwrap();
     second.receive(None).await.unwrap();
     for (publisher, offer) in [(&mut shop, "lno1first"), (&mut second, "lno1second")] {
-        publisher.set_list_endpoints(offered(offer)).await.unwrap();
-        publisher.publish_list_to(wallet.identity()).await.unwrap();
+        publisher
+            .publish_list_to(wallet.identity(), offered(offer))
+            .await
+            .unwrap();
     }
     assert_eq!(shop.app_id(), second.app_id());
     assert_eq!(published(&shop, &wallet).await[0].version.counter(), 1);
@@ -2026,7 +2047,10 @@ async fn test_publication_missing_answers_age_once_across_reload_and_withdrawal(
             .record_key(&target(&shop, &recipient, 1))
             .unwrap();
         for offer in ["lno1third", "lno1fourth", "lno1fifth"] {
-            second.set_list_endpoints(offered(offer)).await.unwrap();
+            second
+                .publish_list_to(recipient, offered(offer))
+                .await
+                .unwrap();
         }
         assert_eq!(w.record_writes(&w.bob, &key), 5);
         request_list(&mut wallet, &mut shop, publisher, None).await;
@@ -2082,10 +2106,9 @@ async fn repeat_across_generations(second_installation_withdraws: bool) {
     let publisher = shop.app_id();
     let recipient = wallet.identity();
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1current"))
+    shop.publish_list_to(recipient, offered("lno1current"))
         .await
         .unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
     let first = published(&shop, &wallet).await[0].version;
     request_list(&mut wallet, &mut shop, publisher, Some(first)).await;
     let original = published(&shop, &wallet).await;
@@ -2202,10 +2225,9 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     let publisher = shop.app_id();
     shop.app_mut().invite(&recipient).await.unwrap();
     wallet.app_mut().invite(&w.alice_id()).await.unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
+    shop.publish_list_to(recipient, offered("lno1original"))
         .await
         .unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
     let first = published(&shop, &wallet).await[0].version;
     request_list(&mut wallet, &mut shop, publisher, Some(first)).await;
     let mut expected = published(&shop, &wallet).await;
@@ -2240,10 +2262,9 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     other.receive(None).await.unwrap();
     other.app_mut().invite(&recipient).await.unwrap();
     other
-        .set_list_endpoints(offered("lno1other"))
+        .publish_list_to(recipient, offered("lno1other"))
         .await
         .unwrap();
-    other.publish_list_to(recipient).await.unwrap();
     let opaque = other
         .app()
         .record_key(&target(&other, &recipient, 2))
@@ -2319,11 +2340,12 @@ async fn test_publication_restored_answers_use_the_retained_request_and_current_
             .await;
         let app = shop.app_id();
         shop.app_mut().invite(&wallet.identity()).await.unwrap();
-        shop.set_list_endpoints(offered("lno1old")).await.unwrap();
-        shop.publish_list_to(wallet.identity()).await.unwrap();
+        shop.publish_list_to(wallet.identity(), offered("lno1old"))
+            .await
+            .unwrap();
         let old = published(&shop, &wallet).await[0].version;
         w.clock.advance_ms(31 * 86_400_000);
-        shop.set_list_endpoints(offered("lno1current"))
+        shop.publish_list_to(wallet.identity(), offered("lno1current"))
             .await
             .unwrap();
         let before = shop.backup().await.unwrap();
@@ -2363,10 +2385,9 @@ async fn test_publication_restored_answers_use_the_retained_request_and_current_
         assert!(withdrawals.last().unwrap().withdrawn);
         request_list(&mut wallet, &mut shop, app, Some(old)).await;
         assert_eq!(published(&shop, &wallet).await, withdrawals);
-        shop.set_list_endpoints(offered("lno1chosen"))
+        shop.publish_list_to(wallet.identity(), offered("lno1chosen"))
             .await
             .unwrap();
-        shop.publish_list_to(wallet.identity()).await.unwrap();
         let fresh = published(&shop, &wallet).await;
         assert_eq!(
             fresh.last().unwrap().version,
@@ -2414,10 +2435,9 @@ async fn test_publication_replaces_an_undelivered_withdrawal_only_when_due() {
     let payer = w.alice_id();
     shop.app_mut().invite(&payer).await.unwrap();
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
+    shop.publish_list_to(payer, offered("lno1original"))
         .await
         .unwrap();
-    shop.publish_list_to(payer).await.unwrap();
     wallet.receive(None).await.unwrap();
     let pay = || UnrequestedPayment::new(w.bob_id(), btc("0.001"));
     assert!(matches!(
@@ -2525,19 +2545,20 @@ async fn test_publication_reselecting_one_contact_retires_only_its_withdrawal_re
         )
         .await;
     carol.app_mut().invite(&shop.identity()).await.unwrap();
-    shop.set_list_endpoints(offered("lno1current"))
-        .await
-        .unwrap();
     for payer in [&alice, &carol] {
         let id = payer.identity();
         shop.app_mut().invite(&id).await.unwrap();
-        shop.publish_list_to(id).await.unwrap();
+        shop.publish_list_to(id, offered("lno1current"))
+            .await
+            .unwrap();
         assert_eq!(published(&shop, payer).await[0].version.counter(), 1);
         assert_eq!(give_up_withdrawal(&mut shop, id).await.counter, 2);
     }
     shop.receive(None).await.unwrap();
     w.clock.advance_ms(HOUR_MS / 2);
-    shop.publish_list_to(alice.identity()).await.unwrap();
+    shop.publish_list_to(alice.identity(), offered("lno1current"))
+        .await
+        .unwrap();
     let reselected = published(&shop, &alice).await;
     assert_eq!(reselected.last().unwrap().version.counter(), 3);
     assert!(!reselected.last().unwrap().withdrawn);
@@ -2610,10 +2631,9 @@ async fn test_publication_retry_waits_when_a_restored_publisher_already_withdrew
     let mut shop = w.shop().await;
     let payer = buyer.identity();
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1original"))
+    shop.publish_list_to(payer, offered("lno1original"))
         .await
         .unwrap();
-    shop.publish_list_to(payer).await.unwrap();
     let empty = give_up_withdrawal(&mut shop, payer).await;
     shop.receive(None).await.unwrap();
     let saved = shop.backup().await.unwrap();
@@ -2662,8 +2682,9 @@ async fn test_publication_retry_after_a_move_requires_the_original_application()
     let mut shop = w.shop().await;
     let payer = buyer.identity();
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let original = give_up_withdrawal(&mut shop, payer).await;
     shop.receive(None).await.unwrap();
 
@@ -2726,8 +2747,9 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
     let mut shop = w.shop().await;
     let payer = buyer.identity();
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     assert_eq!(give_up_withdrawal(&mut shop, payer).await.counter, 2);
     shop.receive(None).await.unwrap();
     let saved = shop.backup().await.unwrap();
@@ -2802,9 +2824,10 @@ async fn test_publication_stops_retrying_when_its_only_older_offer_never_reached
         let payer = buyer.identity();
         let mut shop = w.shop().await;
         shop.app_mut().invite(&payer).await.unwrap();
-        shop.set_list_endpoints(offered("lno1never")).await.unwrap();
         shop.app_mut().hold_queued(&payer).await.unwrap();
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1never"))
+            .await
+            .unwrap();
         let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
         let held = shop.app().shared_record(&key).await.unwrap().unwrap();
         let first = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
@@ -2836,8 +2859,9 @@ async fn test_publication_keeps_an_unknown_withdrawal_and_a_failed_resend_from_a
         let payer = buyer.identity();
         let mut shop = w.shop().await;
         shop.app_mut().invite(&payer).await.unwrap();
-        shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
         if !accepted {
             w.alice.dispatch().fail_next(Fault::LoseAnswer {
                 path: "/inbox".into(),
@@ -2925,9 +2949,10 @@ async fn test_publication_acknowledged_list_notice_goes_once_its_list_expires() 
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (list, _) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
     shop.receive(None).await.unwrap();
@@ -3000,8 +3025,9 @@ async fn test_publication_reports_an_unknown_withdrawal_and_sends_another_only_o
         )
         .await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     buyer.receive(None).await.unwrap();
     let (empty, key) = unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
@@ -3082,8 +3108,9 @@ async fn test_publication_refuses_an_earlier_unknown_delivery_shown_again() {
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
     })
@@ -3123,15 +3150,18 @@ async fn test_publication_takes_a_counterparty_chosen_again_over_a_confirmed_wit
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
     })
     .await;
     // Taken from the pending duty, before any receive.
     let shown = unknown_shown(shop.withdraw_list_from(payer).await.unwrap_err());
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 3);
     // The list chosen again supersedes the unknown withdrawal: nothing more is sent.
     shop.send_list_again(&shown, UserConfirmed::new())
@@ -3151,9 +3181,10 @@ async fn test_publication_reports_an_unknown_nonempty_list_and_sends_it_again_on
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (list, key) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
     shop.receive(None).await.unwrap();
@@ -3161,7 +3192,11 @@ async fn test_publication_reports_an_unknown_nonempty_list_and_sends_it_again_on
         n.kind == NoticeKind::ListDeliveryUnknown
             && n.msg_id.as_deref() == Some(list.msg_id.as_str())
     }));
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     assert!(!shown.withdrawal());
     assert_eq!(shown.version(), paykit_sdk::ListVersion::new(1, 1).unwrap());
     assert_eq!(w.record_writes(&w.bob, &key), 1);
@@ -3171,51 +3206,41 @@ async fn test_publication_reports_an_unknown_nonempty_list_and_sends_it_again_on
         .await
         .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 2);
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
 }
 
 #[tokio::test]
-async fn test_publication_withdrawal_by_an_emptied_list_takes_the_same_confirmation() {
-    use paykit_sdk::UserConfirmed;
-
+async fn test_publication_empty_endpoints_are_refused() {
     let w = World::new();
     let mut buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
-    buyer.receive(None).await.unwrap();
-    let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.set_list_endpoints(std::collections::BTreeMap::new())
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    // An empty set is no share, for a counterparty not chosen or chosen: withdraw instead
+    // (Paykit spec 8.4, "Withdrawing a list").
+    for chosen in [false, true] {
+        let refused = shop
+            .publish_list_to(payer, std::collections::BTreeMap::new())
             .await
-            .unwrap();
-    })
-    .await;
-    shop.receive(None).await.unwrap();
-    // Withdrawing the counterparty sends nothing more on its own.
-    let shown = unknown_shown(shop.withdraw_list_from(payer).await.unwrap_err());
-    assert!(shown.withdrawal());
-    assert_eq!(
-        unknown_shown(shop.withdraw_list_from(payer).await.unwrap_err()),
-        shown
-    );
-    // Choosing it again with the list still empty would send the same empty content.
-    assert_eq!(
-        unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
-        shown
-    );
-    assert_eq!(w.record_writes(&w.bob, &key), 2);
+            .unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
+            "{refused:?}"
+        );
+        assert_eq!(w.record_writes(&w.bob, &key), usize::from(chosen));
+        if !chosen {
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap();
+        }
+    }
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
-    shop.send_list_again(&shown, UserConfirmed::new())
-        .await
-        .unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 3);
-    buyer.receive(None).await.unwrap();
-    assert!(!pays(&w, &mut buyer).await);
 }
 
 #[tokio::test]
@@ -3240,12 +3265,17 @@ async fn test_publication_keeps_a_confirmation_until_a_receive_sends_its_list() 
         .await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     // Sends to the counterparty are held: the confirmed list can't be reserved, before
     // any batch exists, and the confirmation is kept.
     shop.block(&payer).await.unwrap();
@@ -3268,7 +3298,9 @@ async fn test_publication_keeps_a_confirmation_until_a_receive_sends_its_list() 
     shop.receive(None).await.unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 2);
     assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
 }
@@ -3295,23 +3327,33 @@ async fn test_publication_change_undone_before_it_went_sends_nothing_over_an_unk
         .await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     // While sends are held a change is reserved for no one; undoing it leaves the same list.
     shop.block(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1second"))
-        .await
-        .unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
+    for offer in ["lno1second", "lno1first"] {
+        shop.publish_list_to(payer, offered(offer))
+            .await
+            .unwrap_err();
+    }
     shop.unblock(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 1);
     assert_eq!(
-        unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err()
+        ),
         shown
     );
 }
@@ -3342,8 +3384,9 @@ async fn test_publication_answers_past_their_bounds_issue_nothing_over_a_given_u
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     // Four requests naming the newest version each get a newer one: the daily bound.
     for counter in 1..=4 {
@@ -3356,7 +3399,7 @@ async fn test_publication_answers_past_their_bounds_issue_nothing_over_a_given_u
         assert_eq!(w.record_writes(&w.bob, &key), counter as usize + 1);
     }
     let (_, _) = unknown_list(&w, &mut shop, payer, async |shop| {
-        shop.set_list_endpoints(offered("lno1second"))
+        shop.publish_list_to(payer, offered("lno1second"))
             .await
             .unwrap();
     })
@@ -3369,7 +3412,11 @@ async fn test_publication_answers_past_their_bounds_issue_nothing_over_a_given_u
     shop.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 6);
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1second"))
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(shown.version(), paykit_sdk::ListVersion::new(1, 6).unwrap());
 }
 
@@ -3382,12 +3429,13 @@ async fn test_publication_notice_of_a_version_superseded_while_its_batch_waited_
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     w.alice.dispatch().fail_next(Fault::Unanswered {
         path: "/inbox".into(),
         after: 0,
     });
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     let held = shop.app().shared_record(&key).await.unwrap().unwrap();
     let first = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
@@ -3396,7 +3444,7 @@ async fn test_publication_notice_of_a_version_superseded_while_its_batch_waited_
         path: "/ops".into(),
         after: 0,
     });
-    let _ = shop.set_list_endpoints(offered("lno1second")).await;
+    let _ = shop.publish_list_to(payer, offered("lno1second")).await;
     assert!(shop
         .app_mut()
         .withdraw_message("paykit", &first.msg_id)
@@ -3422,9 +3470,10 @@ async fn test_publication_answers_a_list_request_over_a_list_of_unknown_delivery
         let payer = buyer.identity();
         let mut shop = w.shop().await;
         shop.app_mut().invite(&payer).await.unwrap();
-        shop.set_list_endpoints(offered("lno1first")).await.unwrap();
         let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
-            shop.publish_list_to(payer).await.unwrap();
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap();
         })
         .await;
         shop.receive(None).await.unwrap();
@@ -3444,7 +3493,9 @@ async fn test_publication_answers_a_list_request_over_a_list_of_unknown_delivery
             .unwrap()
             .iter()
             .any(|n| n.kind == paykit_sdk::NoticeKind::ListDeliveryUnknown));
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
         buyer.receive(None).await.unwrap();
         assert!(pays(&w, &mut buyer).await, "expired {expired}");
     }
@@ -3465,7 +3516,7 @@ async fn test_publication_confirmed_withdrawal_builds_on_a_counter_another_insta
     assert_eq!(shown.version(), paykit_sdk::ListVersion::new(1, 3).unwrap());
     second.receive(None).await.unwrap();
     second
-        .set_list_endpoints(offered("lno1third"))
+        .publish_list_to(payer, offered("lno1third"))
         .await
         .unwrap();
     shop.receive(None).await.unwrap();
@@ -3491,8 +3542,9 @@ async fn test_publication_confirmed_withdrawal_after_two_moves_starts_the_curren
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
     })
@@ -3535,8 +3587,9 @@ async fn test_publication_stops_reporting_an_unknown_withdrawal_once_nothing_is_
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
     })
@@ -3573,11 +3626,12 @@ async fn test_publication_takes_only_a_proof_naming_its_own_unknown_list_as_its_
         .await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     w.alice.dispatch().fail_next(Fault::LoseAnswer {
         path: "/inbox".into(),
     });
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     let held = shop.app().shared_record(&key).await.unwrap().unwrap();
     let list = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
@@ -3587,7 +3641,11 @@ async fn test_publication_takes_only_a_proof_naming_its_own_unknown_list_as_its_
         .await
         .unwrap());
     shop.receive(None).await.unwrap();
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     let shop_app = shop.app_id();
     let proof = |app: [u8; 16], version: Option<paykit_sdk::ListVersion>| {
         let attempt = paykit_lib::AttemptId::generate().unwrap();
@@ -3633,7 +3691,11 @@ async fn test_publication_takes_only_a_proof_naming_its_own_unknown_list_as_its_
         w.clock.advance_ms(1);
         shop.receive(None).await.unwrap();
         assert_eq!(
-            unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
+            unknown_shown(
+                shop.publish_list_to(payer, offered("lno1first"))
+                    .await
+                    .unwrap_err()
+            ),
             shown,
             "{app:?} {version:?}"
         );
@@ -3652,7 +3714,9 @@ async fn test_publication_takes_only_a_proof_naming_its_own_unknown_list_as_its_
     w.clock.advance_ms(1);
     proof(shop_app, Some(shown.version()));
     shop.receive(None).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 1);
     drop(buyer);
 }
@@ -3666,13 +3730,14 @@ async fn test_publication_takes_a_proof_paid_from_the_unknown_list_as_its_arriva
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     // The inbox takes the list but its answer is lost: the payer holds it, and the shop
     // can't tell.
     w.alice.dispatch().fail_next(Fault::LoseAnswer {
         path: "/inbox".into(),
     });
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     let held = shop.app().shared_record(&key).await.unwrap().unwrap();
     let list = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
@@ -3682,7 +3747,11 @@ async fn test_publication_takes_a_proof_paid_from_the_unknown_list_as_its_arriva
         .await
         .unwrap());
     shop.receive(None).await.unwrap();
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     assert!(!shown.withdrawal());
     // The buyer pays from that list; its proof names the version it paid from.
     buyer.receive(None).await.unwrap();
@@ -3690,7 +3759,9 @@ async fn test_publication_takes_a_proof_paid_from_the_unknown_list_as_its_arriva
     shop.receive(None).await.unwrap();
     // It arrived: nothing is left of unknown outcome, nothing is sent in its place, and its
     // notice is gone.
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 1);
     assert!(list_notices(&shop).await.is_empty());
 }
@@ -3704,8 +3775,9 @@ async fn test_publication_takes_a_list_request_naming_the_unknown_withdrawal_as_
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     // The inbox takes the withdrawal but its answer is lost: the payer holds it.
     w.alice.dispatch().fail_next(Fault::LoseAnswer {
         path: "/inbox".into(),
@@ -3848,8 +3920,9 @@ async fn test_publication_proof_naming_an_unknown_withdrawal_leaves_it_unknown()
     let mut shop = contacts_shop(&w, crate::common::store()).await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
         shop.withdraw_list_from(payer).await.unwrap();
     })
@@ -3899,13 +3972,18 @@ async fn unknown_list_over_an_unread_settlement(
         )
         .await;
     shop.app_mut().invite(&payer).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (_, key) = unknown_list(w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
     shop.receive(None).await.unwrap();
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     proof_naming(w, shop.app_id(), None, "t1");
     shop.receive(None).await.unwrap();
     seen.armed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3952,7 +4030,9 @@ async fn test_publication_proof_kept_over_an_unread_settlement_record_settles_th
     proof_naming(&w, shop.app_id(), Some(shown.version()), "t1");
     shop.receive(None).await.unwrap();
     assert_eq!(kept_replies(&shop).await, 1);
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), 1);
     assert!(list_notices(&shop).await.is_empty());
 }
@@ -3998,7 +4078,11 @@ async fn test_publication_proof_dropped_to_make_room_leaves_the_list_unknown() {
     assert!(!kept);
     // Dropped, it shows nothing of the list.
     assert_eq!(
-        unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err()
+        ),
         shown
     );
     assert_eq!(list_notices(&shop).await.len(), 1);
@@ -4014,13 +4098,18 @@ async fn unknown_list_after_a_settlement(
     let mut shop = contacts_shop(w, crate::common::store()).await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (_, key) = unknown_list(w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
     shop.receive(None).await.unwrap();
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     proof_naming(w, shop.app_id(), None, "t1");
     shop.receive(None).await.unwrap();
     (shop, shown, key)
@@ -4043,7 +4132,11 @@ async fn test_publication_blocked_proof_of_a_held_settlement_leaves_the_list_unk
     shop.unblock(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
     assert_eq!(
-        unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err()
+        ),
         shown
     );
     assert_eq!(w.record_writes(&w.bob, &key), 1);
@@ -4083,7 +4176,11 @@ async fn test_publication_proof_of_a_held_settlement_while_the_lists_are_unknown
         .unwrap()
         .is_some());
     assert_eq!(
-        unknown_shown(shop.publish_list_to(payer).await.unwrap_err()),
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err()
+        ),
         shown
     );
     assert_eq!(list_notices(&shop).await.len(), 1);
@@ -4102,12 +4199,17 @@ async fn confirmed_while_blocked(
     let mut shop = contacts_shop(w, crate::common::store()).await;
     shop.app_mut().invite(&payer).await.unwrap();
     shop.receive(None).await.unwrap();
-    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
     let (_, key) = unknown_list(w, &mut shop, payer, async |shop| {
-        shop.publish_list_to(payer).await.unwrap();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
     })
     .await;
-    let shown = unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
     shop.block(&payer).await.unwrap();
     let refused = shop
         .send_list_again(&shown, UserConfirmed::new())
@@ -4141,7 +4243,9 @@ async fn test_publication_waiting_confirmation_leaves_the_list_once_the_earlier_
     assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
     shop.receive(None).await.unwrap();
     assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
-    shop.publish_list_to(payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -4153,9 +4257,9 @@ async fn test_publication_waiting_confirmation_leaves_the_list_once_the_list_cha
     assert_eq!(shop.lists_waiting_to_send_again().await.unwrap(), [payer]);
     // New endpoints: the next publication sends the changed list instead, so the
     // confirmation no longer waits.
-    shop.set_list_endpoints(offered("lno1changed"))
+    shop.publish_list_to(payer, offered("lno1changed"))
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
 }
 
@@ -4183,8 +4287,10 @@ async fn test_publication_to_the_own_identity_is_a_usage_error() {
     // caller fixes, and nothing waits for it (Paykit spec 8.4).
     let w = World::new();
     let mut shop = w.shop().await;
-    shop.set_list_endpoints(offered("lno1own")).await.unwrap();
-    let refused = shop.publish_list_to(w.bob_id()).await.unwrap_err();
+    let refused = shop
+        .publish_list_to(w.bob_id(), offered("lno1own"))
+        .await
+        .unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
         "{refused:?}"
@@ -4196,9 +4302,384 @@ async fn test_publication_without_the_request_scope_names_the_scope() {
     // Only an app holding `paykit_request` publishes a list (Paykit spec 8.4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let refused = wallet.publish_list_to(w.bob_id()).await.unwrap_err();
+    let refused = wallet
+        .publish_list_to(w.bob_id(), offered("lno1wallet"))
+        .await
+        .unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(paykit_sdk::Refusal::ScopeMissing(scope)) if scope == "paykit_request"),
         "{refused:?}"
     );
+}
+
+/// Bob's shop with alice's and carol's wallets, each chosen with a list of its own:
+/// `lno1alice` and `lno1carol`, received by both.
+async fn two_recipients(
+    w: &World,
+    storage: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (Paykit, Paykit, Paykit) {
+    use paykit_sdk::{AppScopes, PaykitConfig};
+    let mut alice = w.wallet("wallet").await;
+    let mut carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    carol.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+            PaykitConfig::default(),
+            storage,
+        )
+        .await;
+    for (to, offer) in [(w.alice_id(), "lno1alice"), (w.carol_id(), "lno1carol")] {
+        shop.app_mut().invite(&to).await.unwrap();
+        shop.publish_list_to(to, offered(offer)).await.unwrap();
+    }
+    alice.receive(None).await.unwrap();
+    carol.receive(None).await.unwrap();
+    (shop, alice, carol)
+}
+
+/// Each Private Payment List `shop` signed to `to`, by version: its payloads, and whether
+/// the recipient's inbox accepted it.
+async fn lists_signed_to(
+    shop: &Paykit,
+    to: &[u8; 32],
+) -> Vec<(paykit_lib::ListVersion, Vec<String>, bool)> {
+    let mut lists = Vec::new();
+    for sent in shop.app().sent_to(to, 0, u64::MAX).await.unwrap() {
+        if sent.kind != paykit_lib::Kind::PrivatePaymentList.as_str() {
+            continue;
+        }
+        let signed = pubky_dispatch_core::message::Message::parse(
+            sent.plaintext.json(),
+            paykit_lib::kinds::OPAQUE_MEMBERS,
+        )
+        .unwrap();
+        let list = paykit_lib::bodies::PrivatePaymentList::from_body(&signed.body).unwrap();
+        let payloads = list
+            .payment_endpoints
+            .values()
+            .map(|endpoint| endpoint.payload.as_str().to_owned())
+            .collect();
+        lists.push((list.version, payloads, sent.accepted_at_ms.is_some()));
+    }
+    lists.sort_by_key(|(version, ..)| *version);
+    lists
+}
+
+/// The publishing state `shop` keeps for `recipient`: its choice and its reservation.
+async fn recipient_state(shop: &Paykit, recipient: &[u8; 32]) -> Vec<Option<Vec<u8>>> {
+    let mut state = Vec::new();
+    for family in ["lrec/", "lres/"] {
+        let key = format!("{family}{}", pubky_dispatch_core::enc::b64(recipient));
+        state.push(
+            shop.app()
+                .protocol_get("paykit", key.as_bytes())
+                .await
+                .unwrap(),
+        );
+    }
+    state
+}
+
+fn version(counter: u64) -> paykit_lib::ListVersion {
+    paykit_lib::ListVersion::new(1, counter).unwrap()
+}
+
+#[tokio::test]
+async fn test_publication_changes_only_the_recipient_whose_endpoints_change() {
+    let w = World::new();
+    let (mut shop, _, _) = two_recipients(&w, crate::common::store()).await;
+    let (alice, carol) = (w.alice_id(), w.carol_id());
+    let alice_key = shop.app().record_key(&target(&shop, &alice, 1)).unwrap();
+    let carol_key = shop.app().record_key(&target(&shop, &carol, 1)).unwrap();
+    let carol_before = recipient_state(&shop, &carol).await;
+    let carol_lists = lists_signed_to(&shop, &carol).await;
+    shop.publish_list_to(alice, offered("lno1alice2"))
+        .await
+        .unwrap();
+    // Alice's version moves; carol's counter, record, answers and delivery state don't
+    // (Paykit spec 8.4, 8.4.1).
+    assert_eq!(w.record_writes(&w.bob, &alice_key), 2);
+    assert_eq!(w.record_writes(&w.bob, &carol_key), 1);
+    assert_eq!(recipient_state(&shop, &carol).await, carol_before);
+    assert_eq!(lists_signed_to(&shop, &carol).await, carol_lists);
+    assert_eq!(
+        lists_signed_to(&shop, &alice).await,
+        [
+            (version(1), vec!["lno1alice".to_owned()], true),
+            (version(2), vec!["lno1alice2".to_owned()], true),
+        ]
+    );
+    // The same set again is cheap and sends nothing: no reservation, no list.
+    let alice_before = recipient_state(&shop, &alice).await;
+    let requests = w.router.log().len();
+    shop.publish_list_to(alice, offered("lno1alice2"))
+        .await
+        .unwrap();
+    assert_eq!(w.router.log().len() - requests, UNCHANGED_CALL_REQUESTS);
+    assert_eq!(w.record_writes(&w.bob, &alice_key), 2);
+    assert_eq!(lists_signed_to(&shop, &alice).await.len(), 2);
+    assert_eq!(recipient_state(&shop, &alice).await, alice_before);
+}
+
+/// The Dispatch requests a repeat of an unchanged set makes: none.
+const UNCHANGED_CALL_REQUESTS: usize = 0;
+
+#[tokio::test]
+async fn test_publication_never_sends_one_recipients_endpoints_to_another() {
+    let w = World::new();
+    let (mut shop, mut alice_wallet, _) = two_recipients(&w, crate::common::store()).await;
+    let (alice, carol) = (w.alice_id(), w.carol_id());
+    // A list to alice queued and held, then changed while carol holds another set.
+    shop.app_mut().hold_queued(&alice).await.unwrap();
+    shop.publish_list_to(alice, offered("lno1queued"))
+        .await
+        .unwrap();
+    shop.publish_list_to(alice, offered("lno1newest"))
+        .await
+        .unwrap();
+    shop.app_mut().release_queued(&alice).await.unwrap();
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    // Whatever was signed to each carries only that recipient's own payloads, and of
+    // alice's, only the newest set reached her inbox (Paykit spec 8.4).
+    let to_alice = lists_signed_to(&shop, &alice).await;
+    let to_carol = lists_signed_to(&shop, &carol).await;
+    for (_, payloads, _) in &to_alice {
+        assert!(
+            payloads
+                .iter()
+                .all(|p| p.starts_with("lno1alice") || p == "lno1queued" || p == "lno1newest"),
+            "{to_alice:?}"
+        );
+    }
+    for (_, payloads, _) in &to_carol {
+        assert_eq!(payloads, &["lno1carol"], "{to_carol:?}");
+    }
+    let accepted: Vec<_> = to_alice
+        .iter()
+        .filter(|(.., accepted)| *accepted)
+        .map(|(_, payloads, _)| payloads.clone())
+        .collect();
+    assert_eq!(
+        accepted,
+        [vec!["lno1alice".to_owned()], vec!["lno1newest".to_owned()]],
+        "{to_alice:?}"
+    );
+    alice_wallet.receive(None).await.unwrap();
+    assert!(pays(&w, &mut alice_wallet).await);
+}
+
+#[tokio::test]
+async fn test_publication_keeps_each_recipients_endpoints_after_reload() {
+    use paykit_sdk::PaykitConfig;
+    let w = World::new();
+    let storage = crate::common::store();
+    let (shop, _, _) = two_recipients(&w, storage.clone()).await;
+    let (alice, carol) = (w.alice_id(), w.carol_id());
+    let publisher = shop.app_id();
+    drop(shop);
+    let mut shop = Paykit::load(
+        w.env(&w.bob, storage),
+        PaykitConfig::default(),
+        publisher,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let alice_key = shop.app().record_key(&target(&shop, &alice, 1)).unwrap();
+    // The same sets after the restart send nothing; a request with none held is answered
+    // from alice's own set (Paykit spec 8.4, "Answering a list request").
+    for (to, offer) in [(alice, "lno1alice"), (carol, "lno1carol")] {
+        shop.publish_list_to(to, offered(offer)).await.unwrap();
+    }
+    assert_eq!(w.record_writes(&w.bob, &alice_key), 1);
+    ask_shop(&w, &shop, None);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        lists_signed_to(&shop, &alice).await,
+        [
+            (version(1), vec!["lno1alice".to_owned()], true),
+            (version(2), vec!["lno1alice".to_owned()], true),
+        ]
+    );
+    assert_eq!(lists_signed_to(&shop, &carol).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_publication_withdrawal_erases_the_recipients_endpoints() {
+    let w = World::new();
+    let (mut shop, mut alice_wallet, _) = two_recipients(&w, crate::common::store()).await;
+    let alice = w.alice_id();
+    let choice = format!("lrec/{}", pubky_dispatch_core::enc::b64(&alice));
+    let holds = |bytes: Option<Vec<u8>>| {
+        String::from_utf8(bytes.unwrap())
+            .unwrap()
+            .contains("lno1alice")
+    };
+    assert!(holds(
+        shop.app()
+            .protocol_get("paykit", choice.as_bytes())
+            .await
+            .unwrap()
+    ));
+    shop.withdraw_list_from(alice).await.unwrap();
+    // The same write that queued the empty version erased the set (Paykit spec 8.4,
+    // "Withdrawing a list"): a request is answered with nothing.
+    assert!(!holds(
+        shop.app()
+            .protocol_get("paykit", choice.as_bytes())
+            .await
+            .unwrap()
+    ));
+    ask_shop(&w, &shop, None);
+    shop.receive(None).await.unwrap();
+    // Choosing her again takes a fresh set, and only that one goes.
+    shop.publish_list_to(alice, offered("lno1fresh"))
+        .await
+        .unwrap();
+    let lists = lists_signed_to(&shop, &alice).await;
+    assert_eq!(
+        lists,
+        [
+            (version(1), vec!["lno1alice".to_owned()], true),
+            (version(2), Vec::new(), true),
+            (version(3), vec!["lno1fresh".to_owned()], true),
+        ]
+    );
+    alice_wallet.receive(None).await.unwrap();
+    assert!(pays(&w, &mut alice_wallet).await);
+}
+
+#[tokio::test]
+async fn test_publication_unknown_list_holds_back_no_change_or_withdrawal() {
+    for withdraw in [false, true] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&payer).await.unwrap();
+        let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap();
+        })
+        .await;
+        shop.receive(None).await.unwrap();
+        // The same list again needs the user's confirmation; a change or a withdrawal is a
+        // newer version owed for another reason, and goes without one (Paykit spec 8.4,
+        // "Publishing").
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err(),
+        );
+        if withdraw {
+            shop.withdraw_list_from(payer).await.unwrap();
+        } else {
+            shop.publish_list_to(payer, offered("lno1second"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(w.record_writes(&w.bob, &key), 2, "withdraw {withdraw}");
+        let sent = if withdraw {
+            Vec::new()
+        } else {
+            vec!["lno1second".to_owned()]
+        };
+        assert_eq!(
+            lists_signed_to(&shop, &payer).await.last(),
+            Some(&(version(2), sent, true)),
+            "withdraw {withdraw}"
+        );
+        buyer.receive(None).await.unwrap();
+        assert_eq!(pays(&w, &mut buyer).await, !withdraw);
+    }
+}
+
+#[tokio::test]
+async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_own_list_is_set() {
+    use paykit_sdk::{AppScopes, PaykitConfig};
+    let w = World::new();
+    let mut alice_wallet = w.wallet("wallet").await;
+    let mut carol_wallet = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    carol_wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let (alice, carol) = (w.alice_id(), w.carol_id());
+    for to in [alice, carol] {
+        shop.app_mut().invite(&to).await.unwrap();
+    }
+    shop.publish_list_to(alice, offered("lno1before"))
+        .await
+        .unwrap();
+    alice_wallet.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut restored = Paykit::restore(
+        w.env(&w.bob, crate::common::store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let alice_key = restored
+        .app()
+        .record_key(&target(&restored, &alice, 1))
+        .unwrap();
+    let carol_key = restored
+        .app()
+        .record_key(&target(&restored, &carol, 1))
+        .unwrap();
+    // The restore carries no set: alice is owed the fresh withdrawal, and nothing payable
+    // goes until the host sets her list (Paykit spec 8.4, "Publishing").
+    assert_eq!(w.record_writes(&w.bob, &alice_key), 2);
+    assert_eq!(
+        lists_signed_to(&restored, &alice).await.last(),
+        Some(&(version(2), Vec::new(), true))
+    );
+    restored
+        .publish_list_to(alice, offered("lno1after"))
+        .await
+        .unwrap();
+    assert_eq!(
+        lists_signed_to(&restored, &alice).await.last(),
+        Some(&(version(3), vec!["lno1after".to_owned()], true))
+    );
+    // Setting alice's list changes nothing for carol, whom the restored state holds
+    // nothing of: her request naming a held version still causes a withdrawal (Paykit spec
+    // 8.4, "Withdrawing a list").
+    let body = paykit_lib::bodies::PrivatePaymentListRequest {
+        held_version: Some(version(1)),
+        app_id: Some(restored.app_id()),
+    }
+    .to_body()
+    .unwrap();
+    w.inject(
+        &w.carol,
+        "wallet",
+        &w.bob,
+        &[restored.app_id()],
+        paykit_lib::Kind::PrivatePaymentListRequest.as_str(),
+        Vec::new(),
+        body,
+    );
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &carol_key), 1);
+    assert_eq!(
+        lists_signed_to(&restored, &carol).await,
+        [(version(1), Vec::new(), true)]
+    );
+    drop(carol_wallet);
+    alice_wallet.receive(None).await.unwrap();
+    assert!(pays(&w, &mut alice_wallet).await);
 }

@@ -2430,15 +2430,15 @@ async fn funded_period_with_older_payable_destination(priced: bool) {
             .with_conversion(paykit_lib::bodies::Conversion::PerPeriod)
             .with_accepted_endpoint_identifiers(identifiers);
         request.destination = paykit_lib::bodies::RequestDestination::RequiredApp(shop.app_id());
-        Box::pin(shop.set_list_endpoints(std::collections::BTreeMap::from([(
-            endpoint.clone(),
-            paykit_lib::PaymentEndpointPayload::new("lnbc1first").unwrap(),
-        )])))
+        Box::pin(shop.publish_list_to(
+            payer.identity(),
+            std::collections::BTreeMap::from([(
+                endpoint.clone(),
+                paykit_lib::PaymentEndpointPayload::new("lnbc1first").unwrap(),
+            )]),
+        ))
         .await
         .unwrap();
-        Box::pin(shop.publish_list_to(payer.identity()))
-            .await
-            .unwrap();
     }
     let req = Box::pin(request_from(&mut shop, payer.identity(), request)).await;
     Box::pin(payer.receive(None)).await.unwrap();

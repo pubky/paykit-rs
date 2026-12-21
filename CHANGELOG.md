@@ -7,6 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Each counterparty gets a Private Payment List of its own.
+  `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
+  endpoints and shares them; it changes no other counterparty's list, and an
+  unchanged set sends nothing new. `Paykit::set_list_endpoints`, the one
+  shared list it set, and `NativeWallet::set_list_endpoints` are removed;
+  `NativeWallet::publish_list_to` takes `endpoints: Vec<ListEndpoint>` after
+  `recipient`. An empty set is refused (`Refusal::Usage`; `InvalidInput`
+  naming `endpoints` in the bindings): `withdraw_list_from`, unchanged,
+  withdraws and erases the counterparty's endpoints. After a restore, a list
+  request from a counterparty the restored state holds nothing of causes a
+  withdrawal whatever other counterparties' lists the host has set (Paykit
+  spec 8.4). A counterparty's list state an earlier development build wrote
+  doesn't read: it is refused as a corrupt store.
 - Paykit's local state is at schema version 4. A store or backup holding
   Paykit state of another version, such as one the earlier release candidate
   wrote, is refused at every way in. `Paykit::load` and `Paykit::attach`

@@ -2299,8 +2299,7 @@ mod tests {
             msg_id: String::new(),
         };
         assert_send(&wallet.confirm_held_list(&held_list, confirmed));
-        assert_send(&wallet.set_list_endpoints(std::collections::BTreeMap::new()));
-        assert_send(&wallet.publish_list_to(key));
+        assert_send(&wallet.publish_list_to(key, std::collections::BTreeMap::new()));
         assert_send(&wallet.withdraw_list_from(key));
         let unknown = crate::UnknownListDelivery {
             recipient: key,

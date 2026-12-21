@@ -6,7 +6,6 @@ import com.synonym.paykit.*
 internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) {
     val recipient = fixture.payee()
     val endpoint = ListEndpoint(identifier = "btc-lightning-bolt11", payload = "lnbc1example")
-    wallet.setListEndpoints(listOf(endpoint))
     wallet.withdrawListFrom(recipient)
     check(wallet.heldLists().isEmpty())
     check(wallet.publicationConflicts().isEmpty())
@@ -31,7 +30,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
     fixture.restoredListSeller().use { seller ->
         val payer = wallet.identity()
         val original = try {
-            seller.publishListTo(payer)
+            seller.publishListTo(payer, listOf(endpoint))
             error("sent a replacement without confirmation")
         } catch (error: WalletException.NeedsUser) {
             error.failure.use { failure ->

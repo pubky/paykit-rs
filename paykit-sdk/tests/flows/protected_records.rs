@@ -1687,8 +1687,7 @@ async fn test_wire_privacy_no_paykit_collection_names_on_the_wire() {
         crate::common::endpoint("btc-lightning-bolt12"),
         PaymentEndpointPayload::new("lno1wireprivacy").unwrap(),
     );
-    shop.set_list_endpoints(endpoints).await.unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
+    shop.publish_list_to(w.alice_id(), endpoints).await.unwrap();
     wallet.receive(None).await.unwrap();
 
     // 4. Allowance proposal -> acceptance -> execution (`allowance_proposals`, `allowances`,

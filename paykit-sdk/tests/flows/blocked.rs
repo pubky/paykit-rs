@@ -2753,22 +2753,24 @@ async fn refused_first_share(held: Held, previously_withdrawn: bool) {
     let mut shop = contacts_seller_wallet(&w, storage.clone()).await;
     let app = shop.app_id();
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1chosen"))
-        .await
-        .unwrap();
     let key = shop
         .app()
         .record_key(&target(&shop, &recipient, 1))
         .unwrap();
     if previously_withdrawn {
-        shop.publish_list_to(recipient).await.unwrap();
+        shop.publish_list_to(recipient, offered("lno1chosen"))
+            .await
+            .unwrap();
         shop.withdraw_list_from(recipient).await.unwrap();
     }
     let prior = if previously_withdrawn { 2 } else { 0 };
     assert_eq!(w.record_writes(&w.bob, &key), prior);
     let delivered = w.alice.dispatch().entries_from(&w.bob_id());
     hold_publication(&w, &mut shop, held).await;
-    let err = shop.publish_list_to(recipient).await.unwrap_err();
+    let err = shop
+        .publish_list_to(recipient, offered("lno1chosen"))
+        .await
+        .unwrap_err();
     assert!(held.refused(&err), "{err}");
     assert_eq!(w.record_writes(&w.bob, &key), prior);
     assert!(shop.queued_in_delivery().await.unwrap().is_empty());
@@ -2794,7 +2796,9 @@ async fn refused_first_share(held: Held, previously_withdrawn: bool) {
     );
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), delivered);
     assert!(shop.queued_in_delivery().await.unwrap().is_empty());
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1chosen"))
+        .await
+        .unwrap();
     assert_eq!(w.record_writes(&w.bob, &key), prior + 1);
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), delivered + 1);
 }
@@ -2811,14 +2815,25 @@ async fn test_blocked_chosen_list_keeps_its_update_and_can_withdraw_while_held()
         let mut shop = contacts_seller_wallet(&w, storage.clone()).await;
         let app = shop.app_id();
         shop.app_mut().invite(&recipient).await.unwrap();
-        shop.set_list_endpoints(offered("lno1old")).await.unwrap();
-        shop.publish_list_to(recipient).await.unwrap();
+        shop.publish_list_to(recipient, offered("lno1old"))
+            .await
+            .unwrap();
         let key = shop
             .app()
             .record_key(&target(&shop, &recipient, 1))
             .unwrap();
         hold_publication(&w, &mut shop, held).await;
-        shop.set_list_endpoints(offered("lno1new")).await.unwrap();
+        // Each change is kept while held, and the newest goes after (Paykit spec 8.4,
+        // "Blocked counterparties"). An unknown copy is read again at the next call.
+        let offers: &[&str] = match held {
+            Held::Blocked => &["lno1between", "lno1new"],
+            Held::Unknown => &["lno1new"],
+        };
+        for offer in offers {
+            shop.publish_list_to(recipient, offered(offer))
+                .await
+                .unwrap_err();
+        }
         assert_eq!(w.record_writes(&w.bob, &key), 1);
         drop(shop);
         let mut shop = Paykit::load(
@@ -4062,11 +4077,10 @@ async fn test_blocked_queued_list_waits_on_a_stale_deny_copy() {
     let recipient = wallet.identity();
     let mut shop = contacts_seller_wallet(&w, store()).await;
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1chosen"))
+    shop.app_mut().hold_queued(&recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1chosen"))
         .await
         .unwrap();
-    shop.app_mut().hold_queued(&recipient).await.unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
     let queued = verdicts(&shop).await;
     let list = queued
         .iter()
@@ -4112,10 +4126,9 @@ async fn test_blocked_withdrawal_goes_first_and_on_retry_but_its_resend_waits() 
     let w = World::new();
     let _wallet = w.wallet("wallet").await;
     let mut shop = contacts_shop(&w).await;
-    shop.set_list_endpoints(crate::publishing::offered("lno1first"))
+    shop.publish_list_to(w.alice_id(), crate::publishing::offered("lno1first"))
         .await
         .unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
     // The withdrawal is queued while alice's inbox takes nothing, then alice is blocked.
     shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
     shop.withdraw_list_from(w.alice_id()).await.unwrap();
@@ -5869,10 +5882,9 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     let _wallet = w.wallet("wallet").await;
     shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
-    shop.set_list_endpoints(crate::publishing::offered("lno1first"))
+    shop.publish_list_to(w.alice_id(), crate::publishing::offered("lno1first"))
         .await
         .unwrap();
-    shop.publish_list_to(w.alice_id()).await.unwrap();
     let list = verdicts(&shop)
         .await
         .into_iter()
@@ -6519,11 +6531,10 @@ async fn test_blocked_receive_stopped_before_any_page_observes_no_time() {
     let storage = store();
     let mut shop = contacts_seller_wallet(&w, storage.clone()).await;
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1chosen"))
+    shop.app_mut().hold_queued(&recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1chosen"))
         .await
         .unwrap();
-    shop.app_mut().hold_queued(&recipient).await.unwrap();
-    shop.publish_list_to(recipient).await.unwrap();
     // A read of the lists the client tells as a gap at its next receive.
     shop.app_mut().allow_list().await.unwrap();
     let slow = std::sync::Arc::new(pubky_dispatch_client::clock::TestClock::new(
@@ -6651,12 +6662,11 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
         .await;
     shop.receive(None).await.unwrap();
     shop.app_mut().invite(&recipient).await.unwrap();
-    shop.set_list_endpoints(offered("lno1chosen"))
-        .await
-        .unwrap();
     shop.app_mut().hold_queued(&recipient).await.unwrap();
     let signed_at = w.clock.now_ms();
-    shop.publish_list_to(recipient).await.unwrap();
+    shop.publish_list_to(recipient, offered("lno1chosen"))
+        .await
+        .unwrap();
     // A minute inside its window, the lists read again and the client's hold released.
     let cutoff = signed_at - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
         + pubky_dispatch_client::app::SENT_RETENTION_MS;

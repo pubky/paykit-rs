@@ -1810,11 +1810,6 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            StateKey::ListSettings => {
-                state::restored::<crate::publish::ListSettings>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                continue;
-            }
             StateKey::ListDiscovery => continue,
             StateKey::ListRecipient(_) => {
                 let recipient =

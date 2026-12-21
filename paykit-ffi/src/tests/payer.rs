@@ -320,13 +320,15 @@ async fn pay_without_request(world: &World) -> TestResult {
     );
 
     // The payee shares its Private Payment List; a payment without a request pays it.
-    Box::pin(seller.set_list_endpoints(BTreeMap::from([(
-        identifier.clone(),
-        PaymentEndpointPayload::new("lnbc1list")?,
-    )])))
-    .await?;
     Box::pin(receive(&mut seller)).await?;
-    Box::pin(seller.publish_list_to(buyer)).await?;
+    Box::pin(seller.publish_list_to(
+        buyer,
+        BTreeMap::from([(
+            identifier.clone(),
+            PaymentEndpointPayload::new("lnbc1list")?,
+        )]),
+    ))
+    .await?;
     Box::pin(received(&payer)).await?;
     let list_attempt = paid(Box::pin(payment()).await?)?;
     assert_eq!(calls(), 2);
