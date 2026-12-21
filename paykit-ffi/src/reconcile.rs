@@ -231,20 +231,22 @@ impl NativeWallet {
 
     /// Finish Paykit's reconciliation by itself where nothing needs the user (Paykit spec
     /// 7.3; Dispatch spec 12.4). It reconciles, as [`Self::reconcile`] does, and ends
-    /// Paykit's part of reconcile mode with no confirmation when nothing is in doubt. Call it
-    /// after each `receive` while a restore is unfinished:
+    /// Paykit's part of reconcile mode with no confirmation. Call it after each `receive`
+    /// while a restore is unfinished:
     ///
     /// - `Done`: Paykit's part is over; ask nothing. Payments resume once every protocol the
     ///   wallet runs has finished (a wallet that runs `swap` also calls
     ///   [`Self::finish_swap_reconciliation`]). Payments in doubt don't hold it: each stays
-    ///   "may have been paid" on its own row, held as before, and the user decides it there.
-    ///   The report it carries lists them, for information.
+    ///   held on its own until the user decides it. The report it carries lists them, for
+    ///   information, a one-time request's row shows its own (`MayBePaid`), and
+    ///   [`Self::reconcile`] lists them again.
     /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
     ///   read to the end of the feed, the records still listing, or a provider loss's
     ///   evidence upload. Nothing ended; call again after the next `receive`, show nothing.
     /// - `NeedsUser`: the restore question, unverified continuity, a record sealed under a
-    ///   key not held, or checks the client says only the user's decision ends. Show it and
-    ///   answer it, always, with the confirmed end:
+    ///   key not held, or checks the client says only the user's decision ends. Show it. The
+    ///   restore question is answered first ([`Self::confirm_restored_registrations`]), as the
+    ///   confirmed end refuses while it is open; answer anything else with the confirmed end:
     ///   [`Self::end_confirmed_reconciliation`].
     ///
     /// Transport, store and service failures stay errors, never `Later`.
@@ -270,7 +272,8 @@ impl NativeWallet {
     /// - `NeedsUser`: the restore question, unverified continuity, the certificate lacking
     ///   `swap` or its key, a `swap.swaps` record sealed under a key not held, or checks the
     ///   client says only the user's decision ends. It carries no report. Nothing ended;
-    ///   answer it, always, with the confirmed end: `end_swap_reconciliation`.
+    ///   answer it as `finish_reconciliation`'s, with `end_swap_reconciliation` as the
+    ///   confirmed end.
     ///
     /// A wallet that doesn't run `swap` refuses it as invalid input.
     pub async fn finish_swap_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
@@ -370,8 +373,8 @@ fn require_swap(app: &paykit_sdk::Paykit) -> Result<(), WalletError> {
 pub enum ReconciliationFinish {
     /// This protocol's part of reconcile mode is over, or there was nothing to finish. Ask
     /// nothing. `report` is the reconciliation Paykit's finish ran, if any: its payments in
-    /// doubt stay "may have been paid" on their own rows, held as before, until the user
-    /// decides each one there (`resolveConfirmedAttempt`), when they choose to.
+    /// doubt stay held, each on its own, until the user decides it
+    /// (`resolveConfirmedAttempt`), when they choose to.
     Done {
         /// The reconciliation's report; `None` for the swap's finish and when nothing ran.
         report: Option<WalletReconciliation>,
@@ -382,7 +385,7 @@ pub enum ReconciliationFinish {
     /// confirmed call.
     Later,
     /// Something only the user can decide. Nothing ended: show it, then finish with the
-    /// user's answer through the confirmed call.
+    /// user's answer through the confirmed call, an open restore question answered first.
     NeedsUser {
         /// What to show.
         needs: ReconciliationNeeds,

@@ -13,9 +13,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   missing; nothing ended) or `NeedsUser(ReconcileNeeds)` (the restore question,
   unverified continuity, a record sealed under a key not held, or checks only
   the user's decision ends; nothing ended). Payments in doubt don't hold the
-  end: they stay held on their own obligations, and an own attempt a restore
-  left in doubt now shows `RequestStatus::MayBePaid` instead of
-  `BeingPaidHere`. Each cause and its answer is `ReconcileWait::answer`.
+  end: they stay held on their own obligations, and a one-time request whose
+  own attempt a restore left in doubt now shows `RequestStatus::MayBePaid`
+  instead of `BeingPaidHere`, `Open` or `Expired`. Each cause and its answer is `ReconcileWait::answer`.
   `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
   host finish another protocol's part by the same judge. The wallet bindings
   add `finishReconciliation` and `finishSwapReconciliation`, returning

@@ -612,13 +612,15 @@ fn first_kept_stop(
 }
 
 /// The values a list read of the requests shares across its records, each read once when
-/// first needed: the hold's own values, the copy of the deny list, and the block floor with
-/// the raise owed. Nothing is written between the reads, as the list reads take `&self`.
+/// first needed: the hold's own values, the copy of the deny list, the block floor with the
+/// raise owed, and this app's open payments. Nothing is written between the reads, as the
+/// list reads take `&self`.
 #[derive(Default)]
 pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
     denied: Option<std::collections::HashSet<[u8; 32]>>,
     floor: Option<crate::floor::FloorReads>,
+    open_payments: Option<Vec<crate::journal::JournalEntry>>,
 }
 
 /// The request in a record, with its body.
@@ -2374,7 +2376,9 @@ impl Paykit {
         let periods = crate::periods::period_views(periods, record);
         let payee = record.counterparty;
         let hash = stored.hash();
-        let mut status = self.request_status(record, request, &payee, &hash).await?;
+        let mut status = self
+            .request_status(record, request, &payee, &hash, reads)
+            .await?;
         // A cancellation kept for the request and not placed yet is a cancellation all the
         // same (Paykit spec 8.1), a subscription's included (Paykit spec 8.2), read with a
         // restore's check. A subscription that has ended is a view of the time (Paykit spec
@@ -2568,21 +2572,34 @@ impl Paykit {
         })
     }
 
-    /// Whether this app's open attempt on `obligation`, as `view` shows it, is one a restore
-    /// left in doubt (Paykit spec 7.2, What a restore loses): a restored journal entry with
-    /// no proof from the method, or an own open attempt no journal entry holds after a
-    /// restore. Read from existing state only; the obligation's holds are unchanged.
+    /// Whether a restore left a payment of `obligation` by this app in doubt (Paykit spec 7.2,
+    /// What a restore loses): a restored journal entry still open with no proof from the
+    /// method, whether or not a claim lists its attempt, or an own open attempt of `view` no
+    /// journal entry holds after a restore. Read from existing state only; the obligation's
+    /// holds are unchanged.
     async fn left_in_doubt_by_restore(
         &self,
         obligation: &[u8; 32],
-        view: &pubky_dispatch_core::claims::ClaimView,
+        view: Option<&pubky_dispatch_core::claims::ClaimView>,
+        reads: &mut ListReads,
     ) -> Result<bool> {
-        let entries = self.journal_for_obligation(obligation).await?;
-        let open: Vec<&crate::journal::JournalEntry> =
-            entries.iter().filter(|e| e.open()).collect();
+        if reads.open_payments.is_none() {
+            let mut journal = self.journal().await?;
+            journal.retain(crate::journal::JournalEntry::open);
+            reads.open_payments = Some(journal);
+        }
+        let open: Vec<&crate::journal::JournalEntry> = reads
+            .open_payments
+            .iter()
+            .flatten()
+            .filter(|e| &e.obligation == obligation)
+            .collect();
         if open.iter().any(|e| e.restored && e.rail_proof.is_none()) {
             return Ok(true);
         }
+        let Some(view) = view else {
+            return Ok(false);
+        };
         let held: Vec<[u8; 16]> = open
             .iter()
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
@@ -2605,6 +2622,7 @@ impl Paykit {
         request: &PaymentRequest,
         payee: &[u8; 32],
         hash: &[u8; 32],
+        reads: &mut ListReads,
     ) -> Result<RequestStatus> {
         if record.shows_paid() {
             return Ok(RequestStatus::Paid);
@@ -2637,13 +2655,12 @@ impl Paykit {
             match view.status {
                 ClaimStatus::Settled => return Ok(RequestStatus::Paid),
                 ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
-                    return Ok(
-                        if self.left_in_doubt_by_restore(&obligation, &view).await? {
-                            RequestStatus::MayBePaid
-                        } else {
-                            RequestStatus::BeingPaidHere
-                        },
-                    );
+                    let doubt = self.left_in_doubt_by_restore(&obligation, Some(&view), reads);
+                    return Ok(if doubt.await? {
+                        RequestStatus::MayBePaid
+                    } else {
+                        RequestStatus::BeingPaidHere
+                    });
                 }
                 ClaimStatus::Attempting => {
                     // Another own app's attempt stays open once orphaned, until it is
@@ -2695,6 +2712,14 @@ impl Paykit {
                     }
                 }
             }
+        }
+        // A restored attempt no claim shows open, as once its claim is gone, may have been paid
+        // all the same (Paykit spec 7.2, 8.4).
+        if self
+            .left_in_doubt_by_restore(&obligation, None, reads)
+            .await?
+        {
+            return Ok(RequestStatus::MayBePaid);
         }
         // A loss can leave no claim at the new service while another app paid before it
         // (Paykit spec 7.3).

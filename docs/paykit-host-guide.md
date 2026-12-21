@@ -525,9 +525,11 @@ does, judges each cause in one place (`ReconcileWait::answer`), then answers:
   finish. Ask nothing. Payments the restore left in doubt don't hold it: from
   the end on, uncertainty is per obligation (Dispatch spec 12.4 step 2.4).
   `Done` carries the reconciliation's report, which lists them. Each stays
-  "may be paid" on its own row (`RequestStatus::MayBePaid`), held from every
-  automatic payment and repeat, and paid by hand only over its doubt; the user
-  decides it there, when they choose to (`resolve_attempt`). The finish
+  held from every automatic payment and repeat, and paid by hand only over its
+  doubt, until the user decides it, when they choose to (`resolve_attempt`). A
+  one-time request's row shows its doubt (`RequestStatus::MayBePaid`). A
+  Billing Period's or an unrequested payment's is in the report, and
+  `Paykit::reconcile` lists every one again, after the end too. The finish
   decides, acknowledges or clears nothing of them. A restore whose first read
   gave no verdict counts as not clean, as at the confirmed end. Reconcile mode
   ends once every protocol has ended its part: the finish never ends another
@@ -541,8 +543,11 @@ does, judges each cause in one place (`ReconcileWait::answer`), then answers:
 - `NeedsUser`: the restore question still open (`restore_question`),
   continuity that can't be verified (`continuity_unverified`), a record sealed
   under a scope key the app doesn't hold, or checks the client says only the
-  user's decision ends (`cause` names which). Nothing ended. Show it and answer
-  it, always, with the confirmed end above.
+  user's decision ends (`cause` names which). Nothing ended. The restore
+  question comes in or out of reconcile mode, as a later page of the feed can
+  open it, and is answered first (`Paykit::confirm_restored_registrations`),
+  since every confirmed end refuses while it is open; then call this again.
+  Show anything else and answer it with the confirmed end above.
 
 Each call answers from state only: a `Later` or `NeedsUser` stays the answer
 until the state changes. A transport, store or service failure stays an error,
@@ -560,7 +565,8 @@ missing from its journal (`specs/swap/spec.md` Section 9.3).
 After `Done`, these can still wait for the user, each where the host reads it
 today:
 
-- payments in doubt, each on its own row, decided with `resolve_attempt`;
+- payments in doubt, as `reconcile` lists them, each decided with
+  `resolve_attempt`;
 - payment outcomes in `report.resolved`, acknowledged with
   `acknowledge_payment_outcome`;
 - divergent records, in `divergent_records`, confirmed with
