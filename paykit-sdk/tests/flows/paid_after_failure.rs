@@ -1209,6 +1209,56 @@ async fn test_paid_after_failure_new_payment_asks_about_an_attempt_its_gone_clai
 }
 
 #[tokio::test]
+async fn test_paid_after_failure_attempt_its_gone_claim_held_found_paid_names_the_obligation() {
+    // As above, but the method shows that attempt paid: the new payment is refused as paid,
+    // and the attempt, failed on its claim, names the obligation paid, so the payee's receipt
+    // can still tell the user it was paid after it was reported failed (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (request, first) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    user_resolved_failed(&mut wallet, first).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    w.clock
+        .advance_ms(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+    w.rail.settle(&first, true);
+    already_paid(
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    assert!(holds(&wallet, &format!("ps/{}", b64(&obligation))).await);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_staged_handoff_ended_by_a_doubt_found_since() {
+    // The first attempt's method said it failed, so the staged second was opened with no
+    // doubt to confirm. When the agreement comes the method shows the first running again:
+    // the second ends unfunded, so the user's next payment shows that doubt (Paykit spec
+    // 7.1; 7.2, "Waiting before the handoff").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (request, first) = handed_off(&w, &mut wallet).await;
+    w.rail.settle(&first, false);
+    wallet.resume_payments().await.unwrap();
+    let staged = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(staged, PayOutcome::Pending { .. }), "{staged:?}");
+    w.rail
+        .keep_handoff_answer(&first, paykit_sdk::rail::RailOutcome::Pending);
+    let funded = wallet.fund_staged_attempt(staged.attempt_id()).await;
+    assert!(funded.is_err(), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&staged.attempt_id()), 0);
+}
+
+#[tokio::test]
 async fn test_settled_mark_kept_with_the_payments_done() {
     // The payment's `done` applies: the obligation's SETTLED mark is held once the payment
     // returns, before any read of the feed, and after the app is loaded again, when no read

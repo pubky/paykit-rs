@@ -4652,7 +4652,8 @@ impl Paykit {
             match verdict {
                 Verdict::Paid(paid) => {
                     let deadline = view.and_then(|view| view.deadline);
-                    self.keep_paid_answer(obligation, id, Some(earlier), paid, deadline, false)
+                    let failed = failed_on_claim_when_paid(&earlier);
+                    self.keep_paid_answer(obligation, id, Some(earlier), paid, deadline, failed)
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
@@ -8823,6 +8824,8 @@ impl Paykit {
     /// `obligation`, for an attempt the journal holds on that claim
     /// ([`AttemptFacts::history_listed`]): read
     /// from a complete history rather than a verdict ([`Paykit::keep_attempt_seen`]). A
+    /// listing that shows the payment made (`paid`) is kept as [`Paykit::keep_attempt_seen`]
+    /// keeps one, so the sighting the caller keeps comes first. A
     /// listing that shows the payment running (`pending`) also keeps the doubt it leaves
     /// ([`AttemptFacts::running_seen`]), as the verdict on the same answer would, for an
     /// entry on that claim past its wait before the handoff ([`Paykit::shown_running`]):
@@ -8837,10 +8840,11 @@ impl Paykit {
         attempt: &AttemptId,
         obligation: &[u8; 32],
         pending: bool,
+        paid: bool,
     ) -> Result<()> {
         let held = self.attempt_facts(attempt).await?;
         let running = pending && self.shown_running(attempt, obligation).await?;
-        self.keep_attempt_seen(attempt, obligation, held, running, true, false)
+        self.keep_attempt_seen(attempt, obligation, held, running, true, paid)
             .await
     }
 

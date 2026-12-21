@@ -1205,6 +1205,77 @@ async fn test_allowance_complete_history_pending_keeps_the_running_payment_count
     assert_eq!(usage.lifetime().as_str(), "7");
 }
 
+/// An Allowance payment the payer's complete history lists made, for an entry still being
+/// paid or, with `resolved`, one the user marked failed first: the batches the store
+/// committed, and the attempt.
+async fn listed_paid_in_the_complete_history(
+    resolved: bool,
+) -> (
+    std::sync::Arc<crate::paid_after_failure::RecordingStore>,
+    paykit_lib::AttemptId,
+) {
+    let storage = std::sync::Arc::new(crate::paid_after_failure::RecordingStore::default());
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        std::sync::Arc::clone(&storage)
+            as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default(),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    if resolved {
+        let obligation = payer.payments().await.unwrap()[0].obligation;
+        Box::pin(payer.resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        ))
+        .await
+        .unwrap();
+    }
+    world.rail.settle(&attempt, true);
+    let _ = Box::pin(payer.reconcile_allowance(&key)).await;
+    (storage, attempt)
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_paid_commits_nothing_before_its_sighting() {
+    // The complete history lists made an attempt the user marked failed: no commit keeps
+    // that listing before the payment's sighting, so no crash leaves the payment shown made
+    // and kept nowhere (Paykit spec 7.2, Kept proofs).
+    let (storage, attempt) = Box::pin(listed_paid_in_the_complete_history(true)).await;
+    let facts = format!("jf/{}", attempt.to_text());
+    assert!(storage
+        .first_putting(&facts, |f| f["d"]["paid_seen"].is_object())
+        .is_some());
+    assert_eq!(
+        storage.first_putting(&facts, |f| {
+            f["d"]["history_listed"] == serde_json::json!(true)
+                && f["d"]["paid_seen"].is_null()
+                && f["d"]["proof"].is_null()
+        }),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_paid_keeps_the_listing_of_a_payment_in_flight() {
+    // The complete history lists made an attempt still being paid: its listing is kept, as
+    // it guards that attempt's own repeat (Paykit spec 7.2, No second execution).
+    let (storage, attempt) = Box::pin(listed_paid_in_the_complete_history(false)).await;
+    assert!(storage
+        .first_putting(&format!("jf/{}", attempt.to_text()), |f| {
+            f["d"]["history_listed"] == serde_json::json!(true)
+        })
+        .is_some());
+}
+
 #[tokio::test]
 async fn test_allowance_complete_history_listing_keeps_nothing_for_an_entry_on_another_claim() {
     // The complete history lists an Allowance payment whose attempt ID the journal holds on

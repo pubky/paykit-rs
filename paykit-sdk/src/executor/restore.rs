@@ -1446,16 +1446,22 @@ impl Paykit {
             // Each with whether the history shows it running, which keeps the doubt it
             // leaves as the verdict on the same answer would (Paykit spec 8.3, Pending holds
             // a failure).
+            // And whether it shows it made, whose sighting is kept after it.
             let listed: HashMap<_, _> = inventory
                 .iter()
-                .map(|d| (d.attempt_id, d.outcome == crate::rail::RailOutcome::Pending))
+                .map(|d| {
+                    let pending = d.outcome == crate::rail::RailOutcome::Pending;
+                    let paid = matches!(d.outcome, crate::rail::RailOutcome::Paid(_));
+                    (d.attempt_id, (pending, paid))
+                })
                 .collect();
             for (id, obligation) in ledger_attempts(&ledger) {
-                let Some(&pending) = listed.get(&id) else {
+                let Some(&(pending, paid)) = listed.get(&id) else {
                     continue;
                 };
                 if recording {
-                    self.keep_history_listed(&id, &obligation, pending).await?;
+                    self.keep_history_listed(&id, &obligation, pending, paid)
+                        .await?;
                 } else {
                     unkept.listed.push((id, obligation, pending));
                 }

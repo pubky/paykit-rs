@@ -1080,7 +1080,8 @@ impl JournalEntry {
     ///   owed;
     /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
-    ///   waiting payment, and a confirmed doubt only on a user's payment;
+    ///   waiting payment, and a confirmed doubt only on a user's payment open before or at
+    ///   its handoff;
     /// - the member rules ([`members_hold`]);
     /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
     /// - `history_vouched` only on a restored entry.
@@ -1106,7 +1107,8 @@ impl JournalEntry {
                 && self.rail_proof.is_none();
         let staged = !(self.staged_blocked_confirmed || self.staged_unconfirmed_identity.is_some())
             || self.commit_pending && self.user_started;
-        let doubt_confirmed = self.staged_doubt_confirmed.is_empty() || self.user_started;
+        let doubt_confirmed = self.staged_doubt_confirmed.is_empty()
+            || self.user_started && matches!(self.stage, Stage::Attempted | Stage::Paying);
         // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
         let bound = self.transfer_bound.is_some()
             || self.restored
@@ -1184,6 +1186,15 @@ impl JournalEntry {
                 pubky_dispatch_core::enc::unb64_array::<32>(h).map_err(|_| PaykitError::corrupt())
             })
             .transpose()
+    }
+
+    /// The earlier attempts whose doubt the user confirmed
+    /// ([`JournalEntry::staged_doubt_confirmed`]), each an attempt ID, or a corrupt store.
+    pub(crate) fn doubt_confirmed(&self) -> Result<Vec<paykit_lib::AttemptId>> {
+        self.staged_doubt_confirmed
+            .iter()
+            .map(|id| paykit_lib::AttemptId::parse(id).map_err(|_| PaykitError::corrupt()))
+            .collect()
     }
 
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
@@ -1469,6 +1480,7 @@ impl JournalEntry {
             return bad();
         }
         self.staged_identity_confirmed()?;
+        self.doubt_confirmed()?;
         if !self.state_holds() {
             return bad();
         }
@@ -2879,6 +2891,38 @@ pub(crate) mod tests {
         let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read, seen);
         read.check().unwrap();
+    }
+
+    /// The doubt the user confirmed is held only on a user's payment open before or at its
+    /// handoff, and only as attempt IDs: any other entry holding it is a corrupt store.
+    #[test]
+    fn test_journal_confirmed_doubt_only_on_a_users_open_payment() {
+        let confirmed = vec![paykit_lib::AttemptId::from_bytes([9; 16]).to_text()];
+        let mut entry = an_entry(Stage::Paying);
+        entry.transfer_bound = Some(TransferBound::Asked {});
+        assert!(entry.state_holds());
+        entry.staged_doubt_confirmed = confirmed.clone();
+        assert!(entry.state_holds());
+        entry.user_started = false;
+        assert!(!entry.state_holds());
+        for stage in [Stage::RailFailed, Stage::Finished, Stage::Abandoned] {
+            let mut entry = an_entry(stage);
+            entry.transfer_bound = Some(TransferBound::Asked {});
+            assert!(entry.state_holds(), "{stage:?}");
+            entry.staged_doubt_confirmed = confirmed.clone();
+            assert!(!entry.state_holds(), "{stage:?}");
+        }
+    }
+
+    /// A confirmed doubt that doesn't name an attempt ID refuses the entry as corrupt.
+    #[test]
+    fn test_journal_confirmed_doubt_refused_unless_attempt_ids() {
+        let attempt = paykit_lib::AttemptId::from_bytes([9; 16]);
+        let mut entry = an_entry(Stage::Paying);
+        entry.staged_doubt_confirmed = vec![attempt.to_text()];
+        assert_eq!(entry.doubt_confirmed().unwrap(), [attempt]);
+        entry.staged_doubt_confirmed = vec!["not an attempt".into()];
+        assert!(entry.doubt_confirmed().is_err());
     }
 
     /// A rebuilt entry vouched for by the method's history stays restored for everything but
