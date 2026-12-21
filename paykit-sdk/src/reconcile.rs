@@ -963,20 +963,33 @@ impl Paykit {
         let read = self.app.read_claim(obligation).await?;
         let (basis, op) = match read
             .as_ref()
-            .and_then(|read| Some((read.view.step, read.view.attempt(&attempt.to_bytes())?)))
+            .and_then(|read| Some((&read.view, read.view.attempt(&attempt.to_bytes())?)))
         {
-            Some((step, held)) => {
+            Some((claim, held)) => {
                 let basis = if held.owner == self.app_id() {
                     Basis::Owner
                 } else {
                     Basis::Reconcile
                 };
+                // An offline payment's entry from before its recording is confirmed names no
+                // deadline: the claim's is the one it recorded, as that confirmation takes it
+                // ([`Paykit::record_offline_attempt`]).
+                if let Some(own) = entry
+                    .as_mut()
+                    .filter(|e| basis == Basis::Owner && e.offline.is_some())
+                {
+                    own.deadline = claim.deadline;
+                }
                 let op = match resolution {
                     Resolution::Done => {
-                        ClaimOp::done(*obligation, step, attempt.to_bytes(), basis, None)?
+                        ClaimOp::done(*obligation, claim.step, attempt.to_bytes(), basis, None)?
                     }
-                    Resolution::Unknown => ClaimOp::unknown(*obligation, step, attempt.to_bytes()),
-                    Resolution::Failed => ClaimOp::failed(*obligation, step, attempt.to_bytes()),
+                    Resolution::Unknown => {
+                        ClaimOp::unknown(*obligation, claim.step, attempt.to_bytes())
+                    }
+                    Resolution::Failed => {
+                        ClaimOp::failed(*obligation, claim.step, attempt.to_bytes())
+                    }
                 };
                 (basis, Some(op))
             }
@@ -1109,12 +1122,16 @@ impl Paykit {
         // The user's `done` on the claim carries the obligation's SETTLED mark, committed
         // only once the Dispatch applies it, so no crash after it leaves the obligation
         // unmarked; the answer's proof can only raise its bound, kept below (Paykit spec 7.2,
-        // Kept proofs). With no journal entry the claim's deadline isn't known here, and the
-        // mark comes from the answer alone.
-        if on_claim && resolution == Resolution::Done {
-            if let Some(own) = entry.as_ref() {
-                batch = batch.local(self.settled_mark_with_done(own).await?);
-            }
+        // Kept proofs). Its bound is by the deadline the claim itself is pinned to, as read
+        // above, whoever made the attempt and whether the journal holds it or not.
+        if let Some(read) = read
+            .as_ref()
+            .filter(|_| on_claim && resolution == Resolution::Done)
+        {
+            batch = batch.local(
+                self.settled_mark_with_done(obligation, read.view.deadline)
+                    .await?,
+            );
         }
         // With no claim entry, the journal keeps the user's `done` on the entry itself: no
         // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
@@ -1143,8 +1160,7 @@ impl Paykit {
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
                 entry.end_unfunded();
-                entry.clear_staged_commit();
-                entry.stage = Stage::Finished;
+                entry.enter_stage(Stage::Finished);
                 if ask {
                     self.learn(entry, |facts| {
                         if facts.proof.is_none() && !facts.method_failed {
@@ -1184,8 +1200,7 @@ impl Paykit {
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
             entry.end_unfunded();
-            entry.clear_staged_commit();
-            entry.stage = Stage::Finished;
+            entry.enter_stage(Stage::Finished);
             batch = batch.local(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;

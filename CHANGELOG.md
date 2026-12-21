@@ -22,7 +22,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   also asks about this app's earlier attempts the claim no longer lists. A
   history answer showing an earlier attempt paid commits nothing before its
   proof, and a user's `done` carries the obligation's SETTLED mark in its
-  batch. No public API changes. One stored member changes its meaning: a
+  batch, bound by the claim's own deadline, also for an attempt another own
+  app made. An Allowance attempt handed off after the backup its payer was
+  restored from keeps the doubt too, once the complete payment history shows
+  it running. No public API changes. One stored member changes its meaning: a
   journal entry's `staged_doubt_confirmed` is now also set for a user's payment
   that doesn't wait, and kept through `Paying`. A store written by a build made
   since release candidate 2 that holds a payment in flight over a confirmed

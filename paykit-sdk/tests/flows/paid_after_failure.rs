@@ -7,8 +7,8 @@ use paykit_sdk::rail::Behaviour;
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration, Refusal, RequestRef,
-    Resolution,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentDoubt, RailDeclaration,
+    Refusal, RequestRef, Resolution,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -975,6 +975,52 @@ async fn test_settled_mark_failing_to_store_keeps_the_users_done_with_it() {
 }
 
 #[tokio::test]
+async fn test_settled_mark_goes_with_a_done_on_another_apps_attempt() {
+    // The user resolves `done` an attempt another own app made, which this app's journal
+    // doesn't hold: the mark still goes in the commit that applies the `done`, bound by the
+    // deadline the claim is pinned to, as this app read it. The store fails as that commit
+    // is made, so the call reports its batch kept (Paykit spec 7.2, Kept proofs).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (_, attempt) = handed_off(&w, &mut wallet).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    orphan(&w, &mut wallet, &obligation, attempt).await;
+    let storage = Arc::new(FaultStore::new(crate::common::store(), StoreFault::None));
+    let mut other = w
+        .wallet_on("second", Arc::clone(&storage) as Arc<dyn StateStore>)
+        .await;
+    other.receive(None).await.unwrap();
+    assert!(!holds(&other, &crate::local_state::journal(&attempt)).await);
+    let pinned = pinned_deadline(&mut other, &obligation).await;
+    let mark = format!("so/{}", b64(&obligation));
+    storage.fail_put_once(b"p/paykit/so/");
+    let kept = other
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await;
+    assert!(kept.is_err(), "{kept:?}");
+    assert!(!holds(&other, &mark).await);
+    other.receive(None).await.unwrap();
+    assert_eq!(
+        crate::local_state::held_json(&other, &mark).await["d"]["deletable_from_ms"],
+        json!(pinned + pubky_dispatch_core::claims::RECONCILIATION_MS)
+    );
+}
+
+/// The deadline the claim of `obligation` is pinned to.
+pub(crate) async fn pinned_deadline(wallet: &mut Paykit, obligation: &[u8; 32]) -> u64 {
+    wallet
+        .app_mut()
+        .read_claim(obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .deadline
+        .unwrap()
+}
+
+#[tokio::test]
 async fn test_paid_after_failure_named_paid_refused_before_a_divergent_request_warns() {
     // The method answers paid after the payment's failure was written, and the answer is kept
     // for the obligation. The request record is then shown divergent, a warning the user
@@ -1012,8 +1058,16 @@ async fn test_paid_after_failure_named_paid_refused_before_a_divergent_request_w
 async fn paid_over_the_doubt(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId, AttemptId) {
     let (request, first) = handed_off(w, wallet).await;
     user_resolved_failed(wallet, first).await;
+    let doubt = doubt_shown(wallet, &request).await;
+    assert_eq!(doubt.pending_at_method, vec![first]);
+    let second = pending_over(w, wallet, &request, doubt).await;
+    (request, first, second)
+}
+
+/// The doubt the user is shown before `request` is paid again.
+async fn doubt_shown(wallet: &mut Paykit, request: &RequestRef) -> PaymentDoubt {
     let shown = wallet
-        .pay_request(&request, PayOptions::default())
+        .pay_request(request, PayOptions::default())
         .await
         .outcome
         .unwrap_err();
@@ -1023,16 +1077,43 @@ async fn paid_over_the_doubt(w: &World, wallet: &mut Paykit) -> (RequestRef, Att
     else {
         panic!("{shown:?}");
     };
-    assert_eq!(doubt.pending_at_method, vec![first]);
-    let confirmed = PayOptions::default().with_may_be_paid_confirmed((**doubt).clone());
+    (**doubt).clone()
+}
+
+/// The user pays `request` over `doubt`, and the call gets no answer. Returns the attempt.
+async fn pending_over(
+    w: &World,
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    doubt: PaymentDoubt,
+) -> AttemptId {
     w.rail.next(Behaviour::Hang);
-    let second = wallet
-        .pay_request(&request, confirmed)
+    let outcome = wallet
+        .pay_request(
+            request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+        )
         .await
         .outcome
         .unwrap();
-    assert!(matches!(second, PayOutcome::Pending { .. }), "{second:?}");
-    (request, first, second.attempt_id())
+    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+    outcome.attempt_id()
+}
+
+/// Move the clock past the time `attempt` is open on its claim without being orphaned, so
+/// any app may resolve it.
+async fn orphan(w: &World, wallet: &mut Paykit, obligation: &[u8; 32], attempt: AttemptId) {
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
 }
 
 /// The method keeps no history from now on and is idempotent: a resume may repeat a call
@@ -1051,40 +1132,191 @@ fn without_history(w: &World) {
 async fn test_paid_after_failure_repeat_asks_about_the_earlier_attempt_first() {
     // The first attempt's payment completes while the second waits for its repeat. The
     // repeat asks the method about the first attempt before it pays: the method answers
-    // paid, so the second is not paid again; it stays "may be paid", and the first is
-    // reported paid with its proof (Paykit spec 7.1, No new attempt once paid; 7.2, No
-    // second execution).
+    // paid, so the second is not paid again; it stays "may be paid", and the same resume
+    // reports the first paid with its proof, whichever of the two the journal lists first
+    // (Paykit spec 7.1, No new attempt once paid; 7.2, No second execution).
     use paykit_sdk::Rail;
+    let mut orders = std::collections::BTreeSet::new();
+    // Attempt IDs are random, and the journal lists its entries in their order.
+    for _ in 0..64 {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let (request, first, second) = paid_over_the_doubt(&w, &mut wallet).await;
+        w.rail.settle(&first, true);
+        let paid = w.rail.payment(first).await.unwrap().unwrap();
+        w.rail.keep_handoff_answer(&first, paid);
+        without_history(&w);
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert_eq!(w.rail.pay_calls(&second), 1, "{resumed:?}");
+        assert!(
+            resumed.iter().any(
+                |o| matches!(o, PayOutcome::Uncertain { attempt_id, .. } if *attempt_id == second)
+            ),
+            "{resumed:?}"
+        );
+        let first_listed_first = first.to_text() < second.to_text();
+        assert_eq!(
+            resumed
+                .iter()
+                .filter(|o| matches!(
+                    o,
+                    PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }
+                        if *attempt_id == first
+                ))
+                .count(),
+            1,
+            "first listed first: {first_listed_first}, {resumed:?}"
+        );
+        assert!(wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .is_err());
+        assert_eq!(w.rail.pay_calls(&second), 1);
+        assert_eq!(w.rail.all_pay_calls().len(), 2);
+        orders.insert(first_listed_first);
+        if orders.len() == 2 {
+            return;
+        }
+    }
+    panic!("the attempts were always listed in one order");
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_repeat_over_the_doubt_settled_elsewhere_finishes() {
+    // The second attempt, paid over the doubt the user confirmed, waits for its repeat while
+    // the user resolves it `done` in another app. Its entry owes the acceptance, which the
+    // resume sends as it finishes the entry; the finished entry reads back, and every resume
+    // after it goes on (Paykit spec 7.2 step 2).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let (request, first, second) = paid_over_the_doubt(&w, &mut wallet).await;
-    w.rail.settle(&first, true);
-    let paid = w.rail.payment(first).await.unwrap().unwrap();
-    w.rail.keep_handoff_answer(&first, paid);
+    let (_, _, second) = paid_over_the_doubt(&w, &mut wallet).await;
+    let journal = crate::local_state::journal(&second);
+    let entry = crate::local_state::held_json(&wallet, &journal).await;
+    assert_eq!(entry["d"]["acceptance_owed"], json!(true), "{entry}");
     without_history(&w);
-    let mut resumed = wallet.resume_payments().await.unwrap();
-    assert_eq!(w.rail.pay_calls(&second), 1, "{resumed:?}");
-    assert!(
-        resumed.iter().any(
-            |o| matches!(o, PayOutcome::Uncertain { attempt_id, .. } if *attempt_id == second)
-        ),
-        "{resumed:?}"
-    );
-    resumed.extend(wallet.resume_payments().await.unwrap());
-    assert!(
-        resumed.iter().any(|o| matches!(
-            o,
-            PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. } if *attempt_id == first
-        )),
-        "{resumed:?}"
-    );
-    assert!(wallet
-        .pay_request(&request, PayOptions::default())
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    orphan(&w, &mut wallet, &obligation, second).await;
+    let mut other = w.wallet("second").await;
+    other.receive(None).await.unwrap();
+    other
+        .resolve_attempt(&obligation, second, Resolution::Done, UserConfirmed::new())
         .await
-        .outcome
-        .is_err());
+        .unwrap();
+    for _ in 0..3 {
+        wallet.resume_payments().await.unwrap();
+    }
+    let payments = wallet.payments().await.unwrap();
+    let finished = payments.iter().find(|p| p.attempt_id == second).unwrap();
+    assert_eq!(finished.stage, paykit_sdk::Stage::Finished);
+    let entry = crate::local_state::held_json(&wallet, &journal).await;
+    assert_eq!(entry["d"]["acceptance_released"], json!(true), "{entry}");
     assert_eq!(w.rail.pay_calls(&second), 1);
-    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+/// The options of a payment still carry the doubt the user confirmed for another: this one's
+/// claim is in no doubt, so its attempt keeps none, started by the user or `automatic`. It is
+/// journaled, resumed and finished as any other (Paykit spec 7.1, No automatic payment of
+/// doubtful claims).
+async fn confirmation_of_another_payment_is_not_kept(automatic: bool) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let sent = draft("3", w.clock.now_ms());
+    let (request, first) = handed_off_with(&w, &mut wallet, &mut shop, sent).await;
+    user_resolved_failed(&mut wallet, first).await;
+    let doubt = doubt_shown(&mut wallet, &request).await;
+    let next = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let options = PayOptions::default().with_may_be_paid_confirmed(doubt);
+    let outcome = if automatic {
+        wallet.pay_request_automatically(&next, options).await
+    } else {
+        wallet.pay_request(&next, options).await
+    }
+    .outcome
+    .unwrap();
+    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+    let attempt = outcome.attempt_id();
+    let entry =
+        crate::local_state::held_json(&wallet, &crate::local_state::journal(&attempt)).await;
+    assert!(
+        entry["d"]["staged_doubt_confirmed"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{entry}"
+    );
+    w.rail.settle(&attempt, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Paid { attempt_id, .. } if *attempt_id == attempt)),
+        "{resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_automatic_payment_keeps_no_confirmation_of_another() {
+    confirmation_of_another_payment_is_not_kept(true).await;
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_users_payment_keeps_no_confirmation_of_another() {
+    confirmation_of_another_payment_is_not_kept(false).await;
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_repeat_judged_by_an_unknown_earlier_attempt() {
+    // The first attempt was resolved `unknown`, and the user paid again over that doubt: the
+    // second's repeat goes once. An entry that names no confirmed doubt is held by it: it is
+    // not paid again and stays "may be paid" (Paykit spec 7.1, No automatic payment of
+    // doubtful claims; 7.2, No second execution).
+    for confirmed in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (request, first) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        orphan(&w, &mut wallet, &obligation, first).await;
+        wallet
+            .resolve_attempt(
+                &obligation,
+                first,
+                Resolution::Unknown,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        let doubt = doubt_shown(&mut wallet, &request).await;
+        assert_eq!(doubt.unknown, vec![first]);
+        let second = pending_over(&w, &mut wallet, &request, doubt).await;
+        let journal = crate::local_state::journal(&second);
+        let mut entry = crate::local_state::held_json(&wallet, &journal).await;
+        assert_eq!(
+            entry["d"]["staged_doubt_confirmed"],
+            json!([first.to_text()]),
+            "{entry}"
+        );
+        if !confirmed {
+            entry["d"]["staged_doubt_confirmed"] = json!([]);
+            crate::local_state::put(&mut wallet, &journal, &entry).await;
+        }
+        without_history(&w);
+        let resumed = wallet.resume_payments().await.unwrap();
+        let calls = if confirmed { 2 } else { 1 };
+        assert_eq!(w.rail.pay_calls(&second), calls, "{resumed:?}");
+        assert_eq!(w.rail.executions(&second), 1);
+        assert!(
+            confirmed
+                || resumed.iter().any(|o| matches!(
+                    o,
+                    PayOutcome::Uncertain { attempt_id, .. } if *attempt_id == second
+                )),
+            "{resumed:?}"
+        );
+    }
 }
 
 #[tokio::test]

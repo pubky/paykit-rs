@@ -5978,3 +5978,25 @@ async fn test_resume_past_the_history_window_keeps_asking_while_the_call_runs() 
         );
     }
 }
+
+#[tokio::test]
+async fn test_resume_past_the_history_window_takes_the_answer_of_a_call_ending_meanwhile() {
+    // The history window closed, and the call still running ends, paid, just as the resume
+    // reads what the method has of it: the resume finds the call running or its answer,
+    // never neither, so the payment is journaled with its proof and reported (Paykit spec
+    // 7.2, "An owner that finds a payment it reported failed completed after all sends its
+    // proof").
+    let (w, mut wallet, attempt, _) =
+        failed_by_hand_past_the_history_window(false, StillRunning::Call).await;
+    w.rail.settle(&attempt, true);
+    let paid = w.rail.payment(attempt).await.unwrap().unwrap();
+    w.rail.end_call_after_next_read(&attempt, paid);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(|o| matches!(
+            o,
+            PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. } if *attempt_id == attempt
+        )),
+        "{resumed:?}"
+    );
+}

@@ -1205,6 +1205,106 @@ async fn test_allowance_complete_history_pending_keeps_the_running_payment_count
     assert_eq!(usage.lifetime().as_str(), "7");
 }
 
+/// What the journal of a wallet restored from a backup holds of an attempt the installation
+/// the backup is of handed off after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BackedUp {
+    /// The attempt, still waiting before its handoff.
+    Waiting,
+    /// Nothing: the attempt was made after the backup.
+    Nothing,
+}
+
+/// An Allowance attempt handed off after the backup its payer is then restored from, and
+/// still running: the restored wallet, the Allowance and the attempt.
+async fn restored_before_the_handoff(
+    held: BackedUp,
+) -> (World, paykit_sdk::Paykit, [u8; 32], paykit_lib::AttemptId) {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let (attempt, backup) = match held {
+        BackedUp::Waiting => {
+            let request = Box::pin(request_from(
+                &mut shop,
+                payer.identity(),
+                draft("7", world.clock.now_ms()),
+            ))
+            .await;
+            Box::pin(payer.receive(None)).await.unwrap();
+            let staged = Box::pin(payer.pay_under_allowance_staged(
+                &request,
+                &key,
+                |_ctx| async {
+                    paykit_sdk::ExecutorDecision::Allow(
+                        paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                    )
+                },
+                |_staged| async { paykit_sdk::CommitOutcome::Pending },
+            ))
+            .await
+            .outcome
+            .unwrap();
+            let attempt = staged.attempt_id();
+            let backup = Box::pin(payer.backup()).await.unwrap();
+            world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+            let funded = Box::pin(payer.fund_staged_attempt(attempt)).await.unwrap();
+            assert!(
+                matches!(funded, paykit_sdk::PayOutcome::Pending { .. }),
+                "{funded:?}"
+            );
+            (attempt, backup)
+        }
+        BackedUp::Nothing => {
+            let backup = Box::pin(payer.backup()).await.unwrap();
+            let attempt = Box::pin(open_funded_request(
+                &world, &mut payer, &mut shop, &key, "7",
+            ))
+            .await;
+            (attempt, backup)
+        }
+    };
+    assert_eq!(world.rail.pay_calls(&attempt), 1);
+    drop(payer);
+    let restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    let entry = crate::local_state::held(&restored, &crate::local_state::journal(&attempt)).await;
+    assert_eq!(entry.is_some(), held == BackedUp::Waiting);
+    (world, restored, key, attempt)
+}
+
+/// The restored wallet of [`restored_before_the_handoff`] reads the complete history, which
+/// lists the attempt running: the doubt is kept, so no later silence or failure of the method
+/// alone releases the reservation. The listing itself is kept only beside an entry, whose
+/// repeat it guards (Paykit spec 7.2, "What a restore loses"; 8.3, Pending holds a failure).
+async fn listed_running_keeps_the_doubt(held: BackedUp) {
+    let (_world, mut restored, key, attempt) = Box::pin(restored_before_the_handoff(held)).await;
+    let read = Box::pin(restored.reconcile_allowance(&key)).await;
+    let facts = crate::local_state::held(&restored, &format!("jf/{}", attempt.to_text()))
+        .await
+        .map(|facts| serde_json::from_slice::<serde_json::Value>(&facts).unwrap())
+        .unwrap_or_default();
+    assert!(facts["d"]["running_seen"].is_object(), "{facts}, {read:?}");
+    assert_eq!(
+        facts["d"]["history_listed"] == serde_json::json!(true),
+        held == BackedUp::Waiting,
+        "{facts}"
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_doubt_of_an_attempt_backed_up_waiting() {
+    Box::pin(listed_running_keeps_the_doubt(BackedUp::Waiting)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_doubt_of_an_attempt_past_the_backup() {
+    Box::pin(listed_running_keeps_the_doubt(BackedUp::Nothing)).await;
+}
+
 /// An Allowance payment the payer's complete history lists made, for an entry still being
 /// paid or, with `resolved`, one the user marked failed first: the batches the store
 /// committed, and the attempt.

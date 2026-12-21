@@ -902,11 +902,7 @@ impl JournalEntry {
             && !self.failed_before_call
             && !self.never_dispatched
             && !self.ended_unfunded;
-        if self.stage == Stage::Paying {
-            self.leave_wait();
-        } else if self.stage != Stage::Attempted {
-            self.clear_staged_commit();
-        }
+        self.enter_stage(self.stage);
         Ok(self)
     }
 
@@ -950,11 +946,12 @@ impl JournalEntry {
     fn record_sent(&mut self) -> Result<()> {
         self.step = None;
         self.record_held = false;
-        self.stage = if self.owes_acceptance()? {
+        let stage = if self.owes_acceptance()? {
             Stage::AcceptanceOwed
         } else {
             Stage::Finished
         };
+        self.enter_stage(stage);
         Ok(())
     }
 }
@@ -1061,13 +1058,28 @@ impl JournalEntry {
         self.staged_doubt_confirmed = Vec::new();
     }
 
-    /// Clear the staged marks as the attempt is handed off, keeping the doubt the user
-    /// confirmed when it was opened, which a repeat of the handoff is judged by (Paykit spec
-    /// 7.1, No automatic payment of doubtful claims).
-    pub(crate) fn leave_wait(&mut self) {
-        let confirmed = std::mem::take(&mut self.staged_doubt_confirmed);
-        self.clear_staged_commit();
-        self.staged_doubt_confirmed = confirmed;
+    /// Move the entry to `stage`, dropping the staged marks that stage can't hold
+    /// ([`JournalEntry::state_holds`]). Every change of stage goes through here, so none
+    /// leaves an entry the journal refuses: an attempt before its handoff (`Attempted`) keeps
+    /// them all; one handed off (`Paying`) keeps only the doubt the user confirmed when it was
+    /// opened, which a repeat of the handoff is judged by (Paykit spec 7.1, No automatic
+    /// payment of doubtful claims); any other stage keeps none.
+    pub(crate) fn enter_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        match stage {
+            Stage::Attempted => {}
+            Stage::Paying => {
+                let confirmed = std::mem::take(&mut self.staged_doubt_confirmed);
+                self.clear_staged_commit();
+                self.staged_doubt_confirmed = confirmed;
+            }
+            Stage::Recorded
+            | Stage::RailPaid
+            | Stage::RailFailed
+            | Stage::AcceptanceOwed
+            | Stage::Finished
+            | Stage::Abandoned => self.clear_staged_commit(),
+        }
     }
 
     /// Whether the entry's stage and flags hold together as the journal's writers leave
@@ -1761,15 +1773,16 @@ impl JournalEntry {
     }
 
     /// Whether this entry's attempt is past its wait before the handoff, so a payment the
-    /// method shows running for it may be its handoff: not waiting (`commit_pending`), not
-    /// ended unfunded, refused before the call or never dispatched, and handed off or ended
-    /// after a stage that may have handed it off. A staged attempt a host's funding record
-    /// lists is none of them (Paykit spec 7.2 step 1, "Waiting before the handoff").
+    /// method shows running for it may be its handoff: not ended unfunded, refused before the
+    /// call or never dispatched, and handed off or ended after a stage that may have handed it
+    /// off. A staged attempt a host's funding record lists is none of them (Paykit spec 7.2
+    /// step 1, "Waiting before the handoff"), unless a restore brought it back: the
+    /// installation the backup is of may have handed it off since (Paykit spec 7.2, "What a
+    /// restore loses").
     pub(crate) fn past_staging(&self) -> bool {
         let before_handoff =
             matches!(self.stage, Stage::Recorded | Stage::Attempted) && !self.restored;
-        !(self.commit_pending
-            || self.ended_unfunded
+        !(self.ended_unfunded
             || self.failed_before_call
             || self.never_dispatched
             || before_handoff
@@ -2912,6 +2925,65 @@ pub(crate) mod tests {
             entry.staged_doubt_confirmed = confirmed.clone();
             assert!(!entry.state_holds(), "{stage:?}");
         }
+    }
+
+    /// Whatever stage an entry waiting before its handoff moves to, it is one the journal
+    /// accepts: the staged marks go but for the confirmed doubt, which a payment handed off
+    /// keeps for its repeat.
+    #[test]
+    fn test_journal_enter_stage_keeps_what_the_stage_holds() {
+        let confirmed = vec![paykit_lib::AttemptId::from_bytes([9; 16]).to_text()];
+        for stage in [
+            Stage::Recorded,
+            Stage::Attempted,
+            Stage::Paying,
+            Stage::RailPaid,
+            Stage::RailFailed,
+            Stage::AcceptanceOwed,
+            Stage::Finished,
+            Stage::Abandoned,
+        ] {
+            let mut entry = an_entry(Stage::Attempted);
+            entry.transfer_bound = Some(TransferBound::Asked {});
+            entry.acceptance_owed = stage == Stage::AcceptanceOwed;
+            entry.commit_pending = true;
+            entry.staged_blocked_confirmed = true;
+            entry.staged_unconfirmed_identity = Some("identity".into());
+            entry.staged_doubt_confirmed = confirmed.clone();
+            assert!(entry.state_holds(), "{stage:?}");
+            entry.enter_stage(stage);
+            assert_eq!(entry.stage, stage);
+            // The proof both of these stages stand on, which none of the staged marks is.
+            if matches!(stage, Stage::RailPaid | Stage::AcceptanceOwed) {
+                entry.rail_proof = Some(Map::new());
+            }
+            assert!(entry.state_holds(), "{stage:?}");
+            assert_eq!(entry.commit_pending, stage == Stage::Attempted, "{stage:?}");
+            let kept = matches!(stage, Stage::Attempted | Stage::Paying);
+            assert_eq!(
+                entry.staged_doubt_confirmed,
+                if kept { confirmed.clone() } else { Vec::new() },
+                "{stage:?}"
+            );
+        }
+    }
+
+    /// A payment the method lists as running may be the handoff of an attempt journaled
+    /// before one only where another installation may have made it: a restored entry, waiting
+    /// or not, never one this installation still holds back or ended before its handoff.
+    #[test]
+    fn test_journal_past_staging_of_a_waiting_entry_only_once_restored() {
+        for commit_pending in [false, true] {
+            let mut entry = an_entry(Stage::Attempted);
+            entry.commit_pending = commit_pending;
+            assert!(!entry.past_staging(), "{commit_pending}");
+            entry.restored = true;
+            assert!(entry.past_staging(), "{commit_pending}");
+            entry.enter_stage(Stage::Finished);
+            entry.ended_unfunded = true;
+            assert!(!entry.past_staging(), "{commit_pending}");
+        }
+        assert!(an_entry(Stage::Paying).past_staging());
     }
 
     /// A confirmed doubt that doesn't name an attempt ID refuses the entry as corrupt.
