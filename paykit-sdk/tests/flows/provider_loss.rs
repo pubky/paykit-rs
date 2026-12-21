@@ -4680,9 +4680,10 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
 
 #[tokio::test]
 async fn test_provider_loss_confirmed_end_waits_for_the_evidence_upload() {
-    // While the loss's evidence upload is owed, the confirmed end passes the client's
-    // refusal for now on and ends nothing; once the upload went, it ends reconcile mode
-    // (Dispatch spec 12.6 step 3).
+    // While the loss's evidence upload is owed, the end for every protocol passes the
+    // client's refusal for now on, and Paykit's confirmed end fails as the unanswered upload
+    // does; neither ends anything. Once the upload went, it ends reconcile mode (Dispatch
+    // spec 12.6 step 3).
     use paykit_sdk::AppScopes;
     use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
     for stays in [true, false] {
@@ -4695,15 +4696,24 @@ async fn test_provider_loss_confirmed_end_waits_for_the_evidence_upload() {
                 recovery_step(&app).await,
                 pubky_dispatch_client::app::RecoveryStep::Upload
             );
-            let refused =
-                paykit_sdk::end_reconcile_confirmed(app.app_mut(), "paykit", UserConfirmed::new())
-                    .await
-                    .unwrap_err();
+            let refused = app
+                .end_reconcile_every_protocol(UserConfirmed::new())
+                .await
+                .unwrap_err();
             assert!(
-                matches!(refused, AppError::Refused(ClientRefusal::NotNow(_))),
+                matches!(
+                    refused,
+                    PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
+                ),
                 "{refused:?}"
             );
-            assert!(app.end_reconcile(UserConfirmed::new()).await.is_err());
+            // Paykit's end reads first, which tries the owed upload, the first write: it
+            // fails as the unanswered upload does.
+            let refused = app.end_reconcile(UserConfirmed::new()).await.unwrap_err();
+            assert!(
+                matches!(refused, PaykitError::Client(AppError::Transport(_))),
+                "{refused:?}"
+            );
             assert!(app.app().reconcile_mode());
         } else {
             assert!(recovery_step(&app).await > pubky_dispatch_client::app::RecoveryStep::Upload);

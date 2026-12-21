@@ -507,9 +507,14 @@ Paykit's part ends first (`App::end_reconcile_for`). Where the client refuses
 that for now, while the continuity is unverified (`App::chain_gap`) or after a
 restore whose own checks aren't done yet (the receive key check, then a read to
 the end of the feed), the user's confirmation ends reconcile mode for every
-protocol at once (`App::end_reconcile`). A host that runs another protocol
-beside Paykit ends it the same way, with `paykit_sdk::end_reconcile_confirmed`
-once that protocol's own steps ran.
+protocol at once (`App::end_reconcile`). So in an app that runs another
+protocol beside Paykit, `end_reconcile` ends Paykit's part only, and passes
+that refusal on: the host's confirmed end runs every protocol's own steps,
+Paykit's through `Paykit::prepare_end_reconcile`, then makes the end for every
+protocol its last step, through `Paykit::end_reconcile_every_protocol`. Each
+step is safe to run again, so a confirmed end stopped before its last write
+leaves reconcile mode on and is made again. Paykit's own restore-held messages
+aren't settled by these steps: a later `receive` decides them.
 A missing receipt or an unavailable provider can leave the outcome unresolved.
 Read `Paykit::notices()` after the first receive and on subsequent loads. A
 `PossiblyDelivered` notice identifies an outgoing message whose recipient may
