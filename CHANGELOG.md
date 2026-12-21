@@ -7,7 +7,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- Wallet bindings, breaking for Swift and Kotlin callers: `WalletHost::restore`
+- Wallet bindings, breaking for Swift, Kotlin and React Native callers: `WalletHost::restore`
   no longer takes a `source_device` argument, so it is `restore(app_id, bytes)`.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
