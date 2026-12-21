@@ -383,7 +383,7 @@ impl PendingConflict {
     /// Their original inbox receipt and pending source survive alongside the stop.
     fn restore_acceptances(
         &self,
-        restoring: &pubky_dispatch_client::app::RestoreContext<'_>,
+        restoring: &crate::protocol::Restoring<'_, '_>,
         binder: &Binder<'_>,
         replies: &mut BTreeMap<String, KeptMessage>,
     ) -> Result<()> {
@@ -1517,7 +1517,7 @@ impl Paykit {
 /// Install the later live stop from an in-place restore and retain the original Q if
 /// its placement was still owed. A fresh installation has no destination state to merge.
 pub(crate) fn restore_conflicts(
-    restoring: &pubky_dispatch_client::app::RestoreContext<'_>,
+    restoring: &crate::protocol::Restoring<'_, '_>,
     binder: &Binder<'_>,
     (mut imported, mut unresolved): (
         BTreeMap<[u8; 32], PendingConflict>,

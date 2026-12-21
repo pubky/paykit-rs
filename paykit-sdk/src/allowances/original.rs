@@ -10,9 +10,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::records::KeptMessage;
 use crate::state::{self, key, Binder, StateKey, Tx};
 use paykit_lib::{bodies::ProposerRole, AllowanceId, Collection};
-use pubky_dispatch_client::app::{
-    KeptOp, LocalWrite, RecordApplication, RestoreContext, SharedRecord,
-};
+use pubky_dispatch_client::app::{KeptOp, LocalWrite, RecordApplication, SharedRecord};
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion, SignedOp};
@@ -278,7 +276,7 @@ impl OriginalAllowance {
 }
 
 pub(crate) fn restore_originals(
-    restoring: &RestoreContext<'_>,
+    restoring: &crate::protocol::Restoring<'_, '_>,
     binder: &Binder<'_>,
     mut kept: BTreeMap<[u8; 32], OriginalAllowance>,
     writes: &mut Vec<LocalWrite>,

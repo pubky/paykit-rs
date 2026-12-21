@@ -4841,6 +4841,83 @@ mod tests {
     }
 
     #[test]
+    fn test_local_version_reads_a_receipt_batch_by_its_length() {
+        let msg_id = "123e4567-e89b-42d3-a456-426614174000";
+        for imported in [false, true] {
+            let at = key::receipt_batch(&[1; 32], &[2; 32], msg_id, imported);
+            let at = at.as_bytes();
+            assert!(matches!(
+                StateKey::parse(at),
+                Some(StateKey::ReceiptBatch { imported: i, .. }) if i == imported
+            ));
+            // Sixteen bytes are the batch's raw ID, whatever they read as.
+            assert!(!other_version_held([(at, [7; 16].as_slice())]));
+            let id = br#"{"v":3,"d":1234}"#;
+            assert_eq!(id.len(), 16);
+            assert!(!other_version_held([(at, id.as_slice())]));
+            // Any other length is the applied record, judged by its envelope.
+            assert!(!other_version_held([(
+                at,
+                br#"{"v":4,"d":{"applied":1}}"#.as_slice()
+            )]));
+            for other in [
+                br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
+                br#"{"v":5,"d":{"applied":1}}"#,
+            ] {
+                assert!(other_version_held([(at, other)]));
+            }
+        }
+    }
+
+    #[test]
+    fn test_local_version_leaves_batch_ids_of_any_length_to_their_reads() {
+        // Two IDs' worth of bytes that also read as an envelope of another version.
+        let ids = br#"{"v":9,"d":"abcdefghijklmnopqr"}"#;
+        assert_eq!(ids.len(), 32);
+        let publication = PublicationKey {
+            recipient: [1; 32],
+            generation: 3,
+            hash: [2; 32],
+        }
+        .key();
+        let ledger = format!(
+            "{}{}",
+            key::ledger_batches(&[3; 32]),
+            pubky_dispatch_core::enc::b64(&[4; 32])
+        );
+        for at in [publication.as_bytes(), ledger.as_bytes()] {
+            assert!(matches!(
+                StateKey::parse(at),
+                Some(StateKey::Publication(_) | StateKey::LedgerBatch { .. })
+            ));
+            assert!(!other_version_held([(at, ids.as_slice())]));
+            assert!(!other_version_held([(at, [7; 48].as_slice())]));
+        }
+        assert!(other_version_held([(
+            key::CURSOR_TIME.as_bytes(),
+            ids.as_slice()
+        )]));
+    }
+
+    #[test]
+    fn test_local_version_installation_reads_at_restore_keep_store_failures() {
+        // Paykit's layer reads the installation only through `Restoring`, which keeps a store
+        // failure for the refused restore to answer: the client's context is taken in one
+        // place, the restore step, and wrapped there.
+        for (path, code) in sources() {
+            if path.ends_with("src/protocol.rs") {
+                assert_eq!(code.matches("restoring: &RestoreContext<'_>").count(), 1);
+                assert_eq!(code.matches("Restoring::new(").count(), 1);
+            } else if !path.ends_with("src/state.rs") {
+                assert!(
+                    !code.contains("RestoreContext"),
+                    "{path}: the client's context"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
         assert!(decode::<u64>(br#"{"v":4,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }

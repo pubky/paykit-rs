@@ -1,7 +1,8 @@
 //! Paykit's local state of another version (`state::LOCAL_VERSION` in the SDK): a store or a
 //! backup holding state an earlier build wrote is refused at every way in. A load or an
-//! attach refuses it before Paykit reads or writes any of its own state; the client's load
-//! may have settled its own saved record edits by then, in its own state. A restore, into an
+//! attach refuses it before Paykit interprets any record's contents or writes any of its own
+//! state; the client's own load housekeeping may have written its own state by then. A
+//! restore, into an
 //! empty store or in place, refuses it before anything at all is written. A store of this
 //! version passes all four.
 //!
@@ -12,7 +13,9 @@ use std::sync::Arc;
 
 use paykit_lib::PaymentEndpointPayload;
 use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail};
-use pubky_dispatch_client::app::{App, AppConfig, AppError, LocalWrite, PROTOCOL_PREFIX};
+use pubky_dispatch_client::app::{
+    App, AppBackup, AppConfig, AppError, LocalWrite, PROTOCOL_PREFIX,
+};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
@@ -178,6 +181,38 @@ async fn restore(
     .await
 }
 
+/// The client's restore of `backup` with Paykit's protocol registered, as a host that
+/// registers the protocol itself restores: Paykit's layer is the only check of its state.
+async fn restore_app(
+    w: &World,
+    storage: Arc<dyn StateStore>,
+    backup: &PaykitBackup,
+) -> Result<App, AppError> {
+    let config = PaykitConfig::default();
+    let protocol = config.protocol(Arc::clone(&w.rail) as Arc<dyn Rail>);
+    let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    App::restore(
+        w.env(&w.alice, storage),
+        protocol,
+        config.app.clone(),
+        &backup,
+    )
+    .await
+}
+
+/// Put `value` at `key` of Paykit's own state, as the store holds it.
+fn put_paykit(store: &Arc<dyn StateStore>, app_id: [u8; 16], key: &[u8], value: &[u8]) {
+    let mut batch = WriteBatch::new();
+    batch
+        .put(
+            &client_namespace(&app_id),
+            [paykit_prefix().as_slice(), key].concat(),
+            value.to_vec(),
+        )
+        .unwrap();
+    store.commit(batch).unwrap();
+}
+
 fn is_corrupt(result: &paykit_sdk::Result<Paykit>) -> bool {
     matches!(
         result,
@@ -294,6 +329,62 @@ async fn test_local_version_restore_in_place_refuses_over_an_earlier_store_writi
     // A restore of the same backup into an empty store, which reads none of it, is the way on.
     let fresh = restore(&w, store(), &backup).await;
     assert!(fresh.is_ok(), "{:?}", fresh.err());
+}
+
+#[tokio::test]
+async fn test_local_version_restore_in_place_refuses_an_earlier_backup_before_its_other_checks() {
+    let w = World::new();
+    let storage = store();
+    let (backup, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
+    // Retained state of this version that the restore's later checks refuse.
+    put_paykit(&storage, app_id, b"sb/x", b"not a bucket history");
+    let refused = restore(&w, Arc::clone(&storage), &backup).await;
+    let retained_refused = matches!(
+        &refused,
+        Err(PaykitError::Client(AppError::InvalidData(why))) if why.contains("settlement bucket")
+    );
+    assert!(retained_refused, "{:?}", refused.err());
+    // An earlier backup answers its own version first, in the layer as before it.
+    let earlier = rewrite_backup(&backup, EARLIER);
+    let before = snapshot(&storage, app_id);
+    let restored = restore_app(&w, Arc::clone(&storage), &earlier).await;
+    let backup_refused = matches!(
+        &restored,
+        Err(AppError::InvalidData(why)) if why.contains("the backup holds Paykit state")
+    );
+    assert!(backup_refused, "{:?}", restored.err());
+    let restored = restore(&w, Arc::clone(&storage), &earlier).await;
+    assert!(refused_for_version(&restored), "{:?}", restored.err());
+    assert_eq!(snapshot(&storage, app_id), before);
+}
+
+#[tokio::test]
+async fn test_local_version_restore_answers_a_store_failure_as_the_stores() {
+    // The installation's first read, the whole of Paykit's state, and a later one, its
+    // journal: a store failure in either answers as the store's, writing nothing.
+    for prefix in [b"p/paykit/".as_slice(), b"p/paykit/j/"] {
+        let w = World::new();
+        let failing = Arc::new(crate::common::FailingRecordReads::default());
+        let storage: Arc<dyn StateStore> = Arc::clone(&failing) as Arc<dyn StateStore>;
+        let (backup, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
+        let before = snapshot(&storage, app_id);
+        failing.fail_next_scan(prefix);
+        let restored = restore(&w, Arc::clone(&storage), &backup).await;
+        assert!(
+            matches!(
+                restored,
+                Err(PaykitError::Client(AppError::Store(
+                    StoreError::Unavailable
+                )))
+            ),
+            "{:?}",
+            restored.err()
+        );
+        assert_eq!(snapshot(&storage, app_id), before);
+        // The failure was the store's: the same restore, retried, goes in.
+        let retried = restore(&w, Arc::clone(&storage), &backup).await;
+        assert!(retried.is_ok(), "{:?}", retried.err());
+    }
 }
 
 #[tokio::test]
