@@ -534,7 +534,7 @@ The publishing app keeps what each version of its Private Payment Lists offered 
 
 ### Returning single-use payloads
 
-A publishing app gives a single-use payload back to its payment method only when no payer can pay it, never one of a version a restore brought back before it was seen delivered short of the app's removal, and owes a change of its list to every counterparty that gets it from the commit that makes it until its message is queued, a version that fails to go for another reason tried again hourly for a day, then daily (Section 8.4, Giving payloads back, Publishing).
+A publishing app gives a single-use payload back to its payment method only when no payer can pay it, never one of a version a restore brought back before it was seen delivered short of the app's removal, and owes a change of a counterparty's list to that counterparty from the commit that makes it until its message is queued, a version that fails to go for another reason tried again hourly for a day, then daily (Section 8.4, Giving payloads back, Publishing).
 
 ### Clean restore
 
