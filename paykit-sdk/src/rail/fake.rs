@@ -122,6 +122,8 @@ struct Inner {
     stated_from: BTreeMap<AttemptId, ([u8; 32], usize)>,
     /// By attempt: how many times who paid was asked.
     paid_by_asked: BTreeMap<AttemptId, usize>,
+    /// How many times who paid was asked of each sender the rail can't answer for now.
+    unanswered_asked: BTreeMap<[u8; 32], usize>,
     states_no_payer: bool,
     /// Run when the next history lookup is made, before it answers.
     during_next_lookup: Option<Box<dyn FnOnce() + Send>>,
@@ -242,6 +244,16 @@ impl FakeRail {
     /// How many times who paid the payment of `key` was asked ([`Rail::paid_by`]).
     pub fn paid_by_asked(&self, key: &AttemptId) -> usize {
         self.lock().paid_by_asked.get(key).copied().unwrap_or(0)
+    }
+
+    /// How many times whether `sender` paid was asked while the rail couldn't answer
+    /// ([`FakeRail::set_paid_by_unanswered`]).
+    pub fn unanswered_asked(&self, sender: [u8; 32]) -> usize {
+        self.lock()
+            .unanswered_asked
+            .get(&sender)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Stop stating who paid the payment of `key` ([`FakeRail::state_payer`]): it is
@@ -1101,6 +1113,8 @@ impl Rail for FakeRail {
         // rail was told it states no one ([`FakeRail::state_no_payer`]).
         let mut inner = self.lock();
         if inner.unanswered_payers.contains(&sender) {
+            let asked = inner.unanswered_asked.entry(sender).or_insert(0);
+            *asked = asked.saturating_add(1);
             drop(inner);
             return Box::pin(async {
                 Err(RailError::Unavailable(

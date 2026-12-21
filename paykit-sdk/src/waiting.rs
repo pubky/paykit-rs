@@ -255,7 +255,10 @@ impl std::ops::Deref for Pending {
 }
 
 /// The method's answers about the kept proofs of payments without a request, kept for one
-/// receive or one credit: every judgement and credit in it asks the method once per proof. Errors aren't kept: they are asked again.
+/// receive or one credit: every judgement and credit in it asks the method once per proof,
+/// an answer it can't give now included, so every pass of one receive or credit goes by the
+/// same answer. The next receive or credit, and a credit's retry after a conflict
+/// ([`Paykit::prepare_again`]), start from none.
 #[derive(Default)]
 pub(crate) struct MethodAnswers {
     /// Kept for a receive, not for a credit outside one: the proofs kept with no record yet
@@ -265,8 +268,9 @@ pub(crate) struct MethodAnswers {
     settlements: std::collections::BTreeMap<[u8; 32], crate::rail::SettlementAnswer>,
     /// By proof hash: whether the method confirms the payment.
     confirmed: std::collections::BTreeMap<[u8; 32], bool>,
-    /// By proof hash and sender: whether the method states that sender paid.
-    paid_by: std::collections::BTreeMap<([u8; 32], [u8; 32]), bool>,
+    /// By proof hash and sender: whether the method states that sender paid, `None` when it
+    /// can't say now.
+    paid_by: std::collections::BTreeMap<([u8; 32], [u8; 32]), Option<bool>>,
     /// By settlement: who it stands for ([`Standing`]), cleared whenever this app opens a
     /// record.
     standing: std::collections::BTreeMap<Vec<u8>, Standing>,
@@ -844,7 +848,8 @@ impl Paykit {
     /// Every place that keeps, opens, credits, marks, receipts or tells of a proof of a
     /// payment without a request goes by this answer. A method that doesn't declare it is
     /// asked nothing; one that does is asked once per proof and sender in a receive or a
-    /// credit ([`MethodAnswers`]), an answer it can't give now asked again at the next.
+    /// credit ([`MethodAnswers`]), an answer it can't give now kept for the rest of it too,
+    /// and asked again at the next.
     pub(crate) async fn who_paid(
         &self,
         stored: &StoredMessage,
@@ -857,13 +862,14 @@ impl Paykit {
         let at = (stored.hash(), sender);
         let paid = match self.with_answers(|a| a.paid_by.get(&at).copied()) {
             Some(Some(known)) => known,
-            _ => match self.rail.paid_by(check, sender).await {
-                Ok(paid) => {
-                    self.with_answers(|a| a.paid_by.insert(at, paid));
-                    paid
-                }
-                Err(_) => return WhoPaid::NotNow,
-            },
+            _ => {
+                let paid = self.rail.paid_by(check, sender).await.ok();
+                self.with_answers(|a| a.paid_by.insert(at, paid));
+                paid
+            }
+        };
+        let Some(paid) = paid else {
+            return WhoPaid::NotNow;
         };
         if paid {
             WhoPaid::Sender

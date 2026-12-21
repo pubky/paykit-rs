@@ -3108,6 +3108,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// While the method can't say who paid a stored entry's proof, it is asked once in a
+    /// receive, whichever passes judge the proof, its placement and the opening of waiting
+    /// proofs, so both go by one answer; the next receive asks again (Paykit spec 8.4, "Who
+    /// paid").
+    #[tokio::test]
+    async fn test_stored_unrequested_proof_unanswered_is_asked_once_per_receive() {
+        let (mut wallet, rail, _) = Box::pin(unrequested_proof_noted()).await;
+        let bob = wallet
+            .local_scan::<BoundNote>(key::STORED_NOTES)
+            .await
+            .unwrap()[0]
+            .1
+            .message
+            .sender();
+        rail.set_paid_by_unanswered(bob, true);
+        for receive in 1..=2 {
+            let _answers = wallet.begin_method_answers(true);
+            Box::pin(wallet.place_stored(None)).await.unwrap();
+            Box::pin(wallet.open_waiting_proofs()).await.unwrap();
+            assert_eq!(rail.unanswered_asked(bob), receive);
+            assert!(!no_notes(&wallet).await);
+        }
+    }
+
     /// A stored entry's proof of a payment without a request, kept while the method can't
     /// say who paid, goes at once when a call outside a receive learns that its sender didn't
     /// pay: listing the waiting proofs, or a check or credit of its record. Its note and its
