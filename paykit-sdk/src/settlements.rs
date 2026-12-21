@@ -220,11 +220,24 @@ impl Paykit {
                 key,
                 version: RecordVersion::NONE,
             }],
-            _ => bucket_conditions(
-                key,
-                version.ok_or(Refusal::MaybeCredited)?,
-                self.app.record_condition(&key).await?,
-            )?,
+            _ => {
+                let conditions = match version {
+                    Some(version) => {
+                        bucket_conditions(key, version, self.app.record_condition(&key).await?)
+                    }
+                    None => Err(Refusal::MaybeCredited.into()),
+                };
+                match conditions {
+                    Ok(conditions) => conditions,
+                    // A mark that can't be written on what was read: a payment without a
+                    // request, never credited by hand, credits nothing now and is credited
+                    // once the bucket reads again (Paykit spec 8.1 step 4).
+                    Err(_) if kind == OccurrenceKind::PaymentWithoutRequest => {
+                        return Ok(SettlementCredit::Uncredited)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         };
         Ok(SettlementCredit::Write(Box::new(SettlementWrite {
             number,

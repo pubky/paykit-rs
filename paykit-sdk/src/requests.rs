@@ -1451,11 +1451,9 @@ impl Paykit {
             // A payment without a request is never credited by hand and raises no
             // `CreditNeedsUser`: while its credit can't be made with its mark it credits
             // nothing, and is credited once the barrier clears, if it can (Paykit spec 8.1
-            // step 4).
+            // step 4). Its bucket is read all the same, so a mark already there decides
+            // first (Paykit wire 5.7, "Reading").
             let by_hand = binding != RecordBinding::Unrequested;
-            if !by_hand && (other_uncertain || uncertain) {
-                return Ok(None);
-            }
             let decision = if let Some(id) = &settlement_id {
                 match on_heap(|| {
                     self.settlement_credit(
@@ -1504,6 +1502,10 @@ impl Paykit {
                 None
             };
             if other_uncertain || uncertain || settlement_id.is_none() {
+                // No mark decided it, and the user can't credit it by hand: it waits.
+                if !by_hand {
+                    return Ok(None);
+                }
                 let subject = match &settlement_id {
                     Some(id) => crate::SettlementSubject::Tag(paykit_lib::derive::settlement_tag(
                         self.app.naming_key(),

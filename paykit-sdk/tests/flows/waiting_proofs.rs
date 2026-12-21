@@ -577,9 +577,23 @@ async fn assert_no_credit_notice(shop: &Paykit, case: &str) {
 /// Fill the shop's settlement bucket of `attempt`'s payment with 9,000 marks of other
 /// settlements: the bucket can take no new mark (Paykit wire 5.7).
 async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
+    write_bucket(w, shop, attempt, None, 9000).await;
+}
+
+/// Write the shop's settlement bucket of `attempt`'s payment, a bucket of its own
+/// identity, as another own app would: `others` marks of other settlements, and, with
+/// `marked`, a mark of the payment's settlement for that occurrence kind and tag. Returns
+/// the bucket's record key.
+async fn write_bucket(
+    w: &World,
+    shop: &mut Paykit,
+    attempt: paykit_lib::AttemptId,
+    marked: Option<(paykit_lib::records::OccurrenceKind, [u8; 8])>,
+    others: usize,
+) -> [u8; 32] {
     use paykit_lib::collections::Collection;
     use paykit_lib::derive::{mark_settlement_tag, natural_key, settlement_bucket, settlement_tag};
-    use paykit_lib::records::{OccurrenceKind, SettlementMark, SETTLEMENT_MARK_LEN};
+    use paykit_lib::records::{OccurrenceKind, SettlementMark};
     use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
     let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
         paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
@@ -596,22 +610,31 @@ async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptI
     .unwrap();
     let tag = settlement_tag(shop.app().naming_key(), &id);
     let number = settlement_bucket(&tag);
-    let mut bytes = Vec::new();
+    let mut marks = Vec::new();
     let mut n = 0u64;
-    while bytes.len() < 9000 * SETTLEMENT_MARK_LEN {
+    while marks.len() < others {
         let mut settlement = [0; 12];
         settlement[4..].copy_from_slice(&n.to_be_bytes());
         n += 1;
         if settlement == mark_settlement_tag(&tag) {
             continue;
         }
-        let mark = SettlementMark {
+        marks.push(SettlementMark {
             settlement,
             kind: OccurrenceKind::OneTimeRequest,
             occurrence: [0; 8],
-        };
-        bytes.extend_from_slice(&mark.to_bytes());
+        });
     }
+    if let Some((kind, occurrence)) = marked {
+        marks.push(SettlementMark {
+            settlement: mark_settlement_tag(&tag),
+            kind,
+            occurrence,
+        });
+    }
+    let mut marks: Vec<_> = marks.iter().map(SettlementMark::to_bytes).collect();
+    marks.sort();
+    let bytes = marks.concat();
     let collection = Collection::Settlements;
     let target = RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.fixed_policy()),
@@ -630,6 +653,7 @@ async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptI
         .submit_batch(OpBatch::for_protocol("paykit").entry(put))
         .await
         .unwrap();
+    shop.app().record_key(&target).unwrap()
 }
 
 #[tokio::test]
@@ -3786,6 +3810,15 @@ async fn test_waiting_proofs_unmarked_request_credit_unnamed_holds_a_copy_kept_u
 /// Alice pays bob's shop again, without a request, a payment of its own settlement, which
 /// the method states she made: the shop's record of it.
 async fn unrequested_after(w: &World, wallet: &mut Paykit, shop: &mut Paykit) -> [u8; 32] {
+    unrequested_paid_after(w, wallet, shop).await.0
+}
+
+/// [`unrequested_after`], with the payment's attempt.
+async fn unrequested_paid_after(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> ([u8; 32], paykit_lib::AttemptId) {
     let before: Vec<_> = shop
         .payee_activity()
         .await
@@ -3793,7 +3826,7 @@ async fn unrequested_after(w: &World, wallet: &mut Paykit, shop: &mut Paykit) ->
         .iter()
         .map(|s| s.record)
         .collect();
-    paid(w, wallet, shop).await;
+    let attempt = paid(w, wallet, shop).await;
     for _ in 0..2 {
         shop.receive(None).await.unwrap();
     }
@@ -3803,7 +3836,7 @@ async fn unrequested_after(w: &World, wallet: &mut Paykit, shop: &mut Paykit) ->
         .filter(|s| !before.contains(&s.record))
         .collect();
     assert_eq!(opened.len(), 1, "{sales:?}");
-    opened[0].record
+    (opened[0].record, attempt)
 }
 
 #[tokio::test]
@@ -3822,6 +3855,86 @@ async fn test_waiting_proofs_unmarked_credit_unnamed_holds_another_credit_until_
     assert!(no_credit_needs_user(&shop).await);
     w.rail.settlement_not_now_on("btc-lightning-bolt11", false);
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unrequested_credit_while_uncertain_reads_its_bucket() {
+    // While another record's credit can't be told, a payment without a request isn't
+    // credited, but its bucket is read first (Paykit wire 5.7, "Reading"): a mark of its
+    // settlement for another occurrence, written by another own app, refuses it as credited
+    // elsewhere, the host told, with no receipt and nothing asked of the user (Paykit spec
+    // 8.1 step 4).
+    let w = World::new();
+    let (mut wallet, mut shop, _, _) = request_credit(&w, false).await;
+    let (record, attempt) = unrequested_paid_after(&w, &mut wallet, &mut shop).await;
+    write_bucket(
+        &w,
+        &mut shop,
+        attempt,
+        Some((paykit_lib::records::OccurrenceKind::OneTimeRequest, [9; 8])),
+        0,
+    )
+    .await;
+    w.rail.settlement_not_now_on("btc-lightning-bolt11", true);
+    let credited = shop.confirm_payment(&record).await;
+    assert!(matches!(credited, Ok(None)), "{credited:?}");
+    assert!(credited_elsewhere_told(&shop, &record).await);
+    assert!(no_credit_needs_user(&shop).await);
+    assert_eq!(receipted(&shop).await, vec![w.alice_id()]);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unrequested_credit_while_uncertain_returns_another_apps_receipt() {
+    // Another own app of the shop credits the payment without a request, its receipt and
+    // mark in one batch, while this app's copy is behind. This app's credit, while another
+    // record's credit can't be told, reads the bucket, finds the mark of this occurrence and
+    // returns that receipt (Paykit wire 5.7, "Reading"; Paykit spec 8.1 step 4).
+    let w = World::new();
+    let (mut wallet, mut shop, _, _) = request_credit(&w, false).await;
+    let record = unrequested_after(&w, &mut wallet, &mut shop).await;
+    let mut till = w
+        .join(&w.bob, "till", AppScopes::new().request().build().unwrap())
+        .await;
+    for _ in 0..2 {
+        till.receive(None).await.unwrap();
+    }
+    let msg_id = till.confirm_payment(&record).await.unwrap().unwrap();
+    w.rail.settlement_not_now_on("btc-lightning-bolt11", true);
+    let credited = shop.confirm_payment(&record).await.unwrap();
+    assert_eq!(credited, Some(msg_id));
+    assert!(no_credit_needs_user(&shop).await);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unrequested_credit_while_uncertain_alarms_on_a_lost_bucket() {
+    // The shop saw the bucket of a payment without a request live; the service then answers
+    // that it holds no such bucket, with no provider loss to explain it. A credit read while
+    // another record's credit can't be told still reads the bucket, so the app stops on the
+    // rollback alarm rather than taking the bucket as never written (Paykit spec 6;
+    // Paykit wire 5.7, "Reading").
+    let w = World::new();
+    let (mut wallet, mut shop, _, _) = request_credit(&w, false).await;
+    let (record, attempt) = unrequested_paid_after(&w, &mut wallet, &mut shop).await;
+    let key = write_bucket(&w, &mut shop, attempt, None, 1).await;
+    // A read of the live bucket, by a credit refused for its size.
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::TooLarge,
+            current: serde_json::Value::Null,
+        });
+    assert!(matches!(shop.confirm_payment(&record).await, Ok(None)));
+    w.bob.dispatch().drop_record(&key).unwrap();
+    w.rail.settlement_not_now_on("btc-lightning-bolt11", true);
+    let refused = shop.confirm_payment(&record).await.unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Alarm(_))
+        ),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
