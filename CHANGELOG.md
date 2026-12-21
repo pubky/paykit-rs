@@ -116,6 +116,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   its obligation is never paid automatically again, and the executor's own
   lookups answer for the attempts it makes afterwards. `paykit_lib::allowances`
   gains `resume_usage` and `unsettled_attempts`.
+- `Paykit::allowance_resume` beside a complete history offers a resume only
+  where the read after the confirmation establishes usage, judged at the
+  service time after its last reads. Where the offer also confirms the
+  Allowance, it refuses with `RecoveryReason::PayerPassOwed` until the first
+  reconcile after the restore, before anything is offered or kept (Paykit
+  spec 8.3, Resuming on confirmation).
 - A proof of a payment without a request opens its payee record only once
   the payment method confirms the payment and who paid is settled (Paykit
   spec 8.4). Until then it is kept and listed by `waiting_proofs`, and

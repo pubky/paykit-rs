@@ -16,6 +16,8 @@ use super::{
 };
 use crate::common::{draft, request_from, store, World};
 
+mod trial;
+
 /// A wallet restored from `backup` into a new store, its reconciliation after the restore
 /// finished.
 async fn restored_from(world: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
@@ -2169,8 +2171,8 @@ async fn test_allowance_resume_needed_again_once_the_continuation_no_longer_veri
     // A restore with a complete history resumes under Resuming the same executor, and the
     // view names no resume needed. The other installation then moves the ledger more than one
     // write past what this one can follow: the read no longer verifies, so the view names a
-    // resume needed again, and the confirmation resumes it (Paykit spec 8.3, Resuming the
-    // same executor; Resuming on confirmation).
+    // resume needed again, and, once this copy has the payments' proofs, the confirmation
+    // resumes it (Paykit spec 8.3, Resuming the same executor; Resuming on confirmation).
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     world.rail.set_history_payer(payer.identity());
     Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
@@ -2187,6 +2189,7 @@ async fn test_allowance_resume_needed_again_once_the_continuation_no_longer_veri
     }
     assert_held_for_resume(&mut restored, &key).await;
     assert!(restored.allowance(&key).await.unwrap().resume_needed);
+    Box::pin(crate::common::finish_listing(&mut restored)).await;
     let offer = offered(&mut restored, &key).await;
     assert_eq!(offer.usage.lifetime().as_str(), "12");
     assert_eq!(

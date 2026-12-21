@@ -202,7 +202,24 @@ impl ReceiptEvidence {
         record_key: impl Fn(&pubky_dispatch_client::app::RecordTarget) -> Result<[u8; 32]>,
         imported: bool,
     ) -> Result<(SourceDecision, ActivityRecord)> {
-        let activity = ActivityRecord::read(&self.value, own, ActivitySide::Payee)?;
+        let activity = self.activity(own)?;
+        self.resolve_read(activity, own, settlement, record_key, imported)
+    }
+
+    /// The receipt's signed roles, read.
+    fn activity(&self, own: &[u8; 32]) -> Result<ActivityRecord> {
+        Ok(ActivityRecord::read(&self.value, own, ActivitySide::Payee)?)
+    }
+
+    /// [`ReceiptEvidence::resolve`] on `activity`, the receipt's signed roles already read.
+    fn resolve_read(
+        &mut self,
+        activity: ActivityRecord,
+        own: &[u8; 32],
+        settlement: Settlement<'_>,
+        record_key: impl Fn(&pubky_dispatch_client::app::RecordTarget) -> Result<[u8; 32]>,
+        imported: bool,
+    ) -> Result<(SourceDecision, ActivityRecord)> {
         let Some(natural_key) = payee_natural_key(&activity, own, settlement)? else {
             if imported {
                 if let Some(key) = self.source.bound() {
@@ -493,9 +510,14 @@ impl Paykit {
         &self,
         evidence: &mut ReceiptEvidence,
     ) -> Result<Option<(ActivityRecord, ReceiptBinding)>> {
-        let (decision, activity) = evidence.resolve(
+        // The receipt's proof is asked about through the call's answers, as a live record's
+        // ([`Paykit::settlement_answer_of`]).
+        let activity = evidence.activity(&self.identity())?;
+        let stored = activity.proof.clone();
+        let (decision, activity) = evidence.resolve_read(
+            activity,
             &self.identity(),
-            &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
+            &|endpoint, proof| self.settlement_id_of(stored.as_ref(), endpoint, proof),
             |t| Ok(self.app.record_key(t)?),
             false,
         )?;

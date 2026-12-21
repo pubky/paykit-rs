@@ -203,7 +203,16 @@ impl NativeWallet {
     /// Whether this restored app can resume automatic payment under the Allowance at
     /// `record` on its user's confirmation, with the figures to show, or why not. Reads its
     /// own `identity.json`, the Allowance record and its ledger afresh (Paykit spec 8.3,
-    /// Resuming on confirmation).
+    /// Resuming on confirmation). It writes only what any read of the Allowance writes: the
+    /// clean-up of ledger preparations found refused or never sent, a rollback alarm, and the
+    /// end of a resume confirmed since the restore that it finds behind the ledger, so the
+    /// Allowance's view names a resume needed again. Beside a complete history with no resume
+    /// confirmed since the restore, it first checks Resuming the same executor: an ordinary
+    /// recording read of the ledger, which can change the stored executor checkpoint and keep
+    /// the payments it sees made. The read of the checkpoint a confirmation would keep keeps
+    /// nothing. Where the offer would also confirm the Allowance, it refuses as
+    /// `confirm_allowance_executor` refuses from local state, such as `PayerPassOwed` before
+    /// the first reconcile after the restore.
     pub async fn allowance_resume(&self, record: Vec<u8>) -> Result<AllowanceResume, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| {

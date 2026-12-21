@@ -900,9 +900,12 @@ impl Paykit {
         let bound = self
             .bind_held(held, ActivitySide::Payee, label.as_ref())
             .ok_or(Refusal::NotFound)?;
+        // The record's own proof is asked about through the call's answers, once per receive
+        // or credit, as every other reader of it (`Paykit::settlement_answer_of`).
+        let own = bound.proof.clone();
         let target = ActivityTarget::payee(
             bound.natural_key_with(&self.identity(), &|endpoint, proof| {
-                self.rail.settlement_id(endpoint, proof)
+                self.settlement_id_of(own.as_ref(), endpoint, proof)
             })?,
             label.as_ref(),
         );
@@ -1310,9 +1313,18 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
-        let settlement_id = self
-            .rail
-            .settlement_id(&proof.payment_endpoint_identifier, &proof.proof);
+        // A method that can't say now which settlement the proof names hasn't named none:
+        // nothing is credited by the proof until it answers, and the user isn't asked to
+        // credit it by hand meanwhile (Paykit wire 1.5).
+        let settlement_id = match self.settlement_answer_of(
+            proof_stored,
+            &proof.payment_endpoint_identifier,
+            &proof.proof,
+        ) {
+            crate::rail::SettlementAnswer::Named(id) => Some(id),
+            crate::rail::SettlementAnswer::NotNow => return Ok(None),
+            _ => None,
+        };
         // The settlement this proof names is credited to another occurrence: the record keeps
         // the proof without a receipt, and the user is told, once per record and proof
         // (Paykit spec 8.1 step 4). Before the method's check, this tells only where the
@@ -1788,7 +1800,8 @@ impl Paykit {
                 };
                 let mut tx = Tx::default();
                 tx.delete(kept_key);
-                self.end_pick(&mut tx, record, &one.stored).await?;
+                self.end_pick(&mut tx, record, &one.stored, &one.settlement)
+                    .await?;
                 batch = batch.locals(tx.into_writes());
                 let held = crate::stored::held_write(&one.stored);
                 match &delivery_marker {
@@ -3224,12 +3237,16 @@ impl OtherAsked {
     /// Whether a credit waits for the user, shown both senders, on `verdict`: with the
     /// copy's record side not fully listed (`side_unlisted`), another record whose credit
     /// can't be told, or, for a payment without a request, a record of the settlement open
-    /// for another sender or the method stating another kept proof's sender paid (Paykit
-    /// spec 8.4, "Who paid"). A request's credit is held by neither of the last two.
+    /// for another sender, the method stating another kept proof's sender paid, or another
+    /// record's receipt whose proof the method can't name now (Paykit spec 8.4, "Who paid").
+    /// A request's credit is held by none of the last three.
     fn leaves_to_user(self, side_unlisted: bool, verdict: &crate::waiting::Verdict) -> bool {
         side_unlisted
             || verdict.uncertain
-            || (self.unrequested && (verdict.open_for_other_sender || self.stated_other))
+            || (self.unrequested
+                && (verdict.open_for_other_sender
+                    || self.stated_other
+                    || verdict.unnamed_elsewhere))
     }
 }
 

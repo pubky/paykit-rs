@@ -372,6 +372,40 @@ fn test_method_settlement_id_gets_the_endpoint_through_the_host_callback() {
     assert_eq!(rail.settlement_id(&first, &none), None);
 }
 
+#[test]
+fn test_method_settlement_answer_tells_none_from_not_now() {
+    use paykit_sdk::{Rail, SettlementAnswer};
+    let directory = tempfile::tempdir().unwrap();
+    let account = Arc::new(Account::open(
+        directory.path(),
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(0)),
+    ));
+    let rail = account.rail();
+    let (endpoint, _) = Account::endpoints().remove(0);
+    let proof = serde_json::Map::from_iter([("payment".into(), serde_json::json!("a1"))]);
+    let none = serde_json::Map::from_iter([("other".into(), serde_json::json!("a1"))]);
+    // An ID the callback returns names that settlement.
+    assert_eq!(
+        rail.settlement_answer(&endpoint, &proof),
+        SettlementAnswer::Named(format!("{}/a1", endpoint.as_str()).into_bytes())
+    );
+    // Null names no settlement.
+    assert_eq!(
+        rail.settlement_answer(&endpoint, &none),
+        SettlementAnswer::NoSettlement
+    );
+    // A thrown callback is a method that can't say now, never "names none".
+    account.throw_callbacks.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rail.settlement_answer(&endpoint, &proof),
+        SettlementAnswer::NotNow
+    );
+    assert_eq!(
+        rail.settlement_answer(&endpoint, &none),
+        SettlementAnswer::NotNow
+    );
+}
+
 #[tokio::test]
 async fn test_method_history_distinguishes_complete_empty_from_missing_and_unavailable() {
     use paykit_sdk::{Rail, RailError};
