@@ -5,7 +5,6 @@ import Paykit
 func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let recipient = fixture.payee()
     let endpoint = ListEndpoint(identifier: "btc-lightning-bolt11", payload: "lnbc1example")
-    try await wallet.setListEndpoints(endpoints: [endpoint])
     try await wallet.withdrawListFrom(recipient: recipient)
     let lists = try await wallet.heldLists()
     let conflicts = try await wallet.publicationConflicts()
@@ -38,7 +37,7 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let payer = try await wallet.identity()
     let original: String
     do {
-        try await seller.publishListTo(recipient: payer)
+        try await seller.publishListTo(recipient: payer, endpoints: [endpoint])
         preconditionFailure("sent a replacement without confirmation")
     } catch let WalletError.NeedsUser(failure) {
         guard let refusal = failure.refusal(),

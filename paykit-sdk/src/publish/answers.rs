@@ -1,8 +1,7 @@
 //! A publisher's bounded replies to one chosen recipient (Paykit spec 8.4).
 
 use super::{
-    counter_unavailable, target, ListRecipient, ListReservation, ListSettings, COLLECTION, DAY,
-    HOUR, SCOPE,
+    counter_unavailable, target, ListRecipient, ListReservation, COLLECTION, DAY, HOUR, SCOPE,
 };
 use crate::error::{PaykitError, Result};
 use crate::receive::{keep_local, local, Fail};
@@ -578,9 +577,11 @@ pub(crate) fn note(
     let at = key::list_recipient(&sender);
     let mut recipient = match state::cx_get::<ListRecipient>(cx, &at)? {
         Some(recipient) if recipient.chosen => recipient,
+        // The restored state holds nothing of this counterparty, so the host hasn't set its
+        // list since: its request causes a withdrawal, whatever the lists of others (Paykit
+        // spec 8.4, "Withdrawing a list").
         None if request.held_version.is_some()
-            && state::cx_get::<crate::hold::RestoreHold>(cx, key::RESTORE_HOLD)?.is_some()
-            && state::cx_get::<ListSettings>(cx, key::LIST_SETTINGS)?.is_none() =>
+            && state::cx_get::<crate::hold::RestoreHold>(cx, key::RESTORE_HOLD)?.is_some() =>
         {
             let recipient = ListRecipient::restored(sender).map_err(|_| Fail::corrupt())?;
             keep_local(cx, local(&at, &recipient)?);

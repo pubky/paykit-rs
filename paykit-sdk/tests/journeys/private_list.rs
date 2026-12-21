@@ -41,16 +41,15 @@ fn expected(rail: &FakeRail, value: &str) -> TestResult<Expected> {
 /// The seller sets `text` as its list's endpoints and chooses the payer as a contact to
 /// publish the list to; the payer's wallet receives it.
 async fn shared(wallet: &mut Paykit, shop: &mut Paykit, text: &str) -> TestResult {
-    Box::pin(shop.set_list_endpoints(offer(text)?)).await?;
-    Box::pin(shop.publish_list_to(wallet.identity())).await?;
+    Box::pin(shop.publish_list_to(wallet.identity(), offer(text)?)).await?;
     Box::pin(wallet.receive(None)).await?;
     Ok(())
 }
 
-/// The seller changes its list's endpoints to `text`, and only that: the changed list is
-/// owed to each contact already chosen. The payer's wallet receives it.
+/// The seller changes the payer's list's endpoints to `text`: the changed list is owed to
+/// that contact. The payer's wallet receives it.
 async fn updated(wallet: &mut Paykit, shop: &mut Paykit, text: &str) -> TestResult {
-    Box::pin(shop.set_list_endpoints(offer(text)?)).await?;
+    Box::pin(shop.publish_list_to(wallet.identity(), offer(text)?)).await?;
     Box::pin(wallet.receive(None)).await?;
     Ok(())
 }

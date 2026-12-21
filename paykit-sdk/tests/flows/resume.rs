@@ -4226,7 +4226,8 @@ async fn test_resolved_outcome_survives_wallet_wide_stop_on_later_entry_in_resum
         let mut other = w.wallet("other").await;
         let [first, second] = if unrequested {
             let mut shop = w.shop().await;
-            shop.set_list_endpoints(
+            shop.publish_list_to(
+                w.alice_id(),
                 [(
                     crate::common::endpoint("btc-lightning-bolt12"),
                     paykit_lib::PaymentEndpointPayload::new("lno1test").unwrap(),
@@ -4236,7 +4237,6 @@ async fn test_resolved_outcome_survives_wallet_wide_stop_on_later_entry_in_resum
             )
             .await
             .unwrap();
-            shop.publish_list_to(w.alice_id()).await.unwrap();
             wallet.receive(None).await.unwrap();
             for amount in ["0.001", "0.002"] {
                 w.rail.next(Behaviour::Hang);

@@ -622,10 +622,12 @@ async fn private_list(lab: &Lab) -> TestResult {
     let mut checkout = Box::pin(lab.checkout(true)).await?;
     let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
     Box::pin(warm_up(wallet, shop)).await?;
-    Box::pin(shop.set_list_endpoints(endpoints("btc-lightning-bolt12", "lno1shop")?)).await?;
     let payer = wallet.identity();
     Box::pin(lab.measure(&PUBLISH_LIST_TO, async {
-        Ok(Box::pin(shop.publish_list_to(payer)).await?)
+        Ok(
+            Box::pin(shop.publish_list_to(payer, endpoints("btc-lightning-bolt12", "lno1shop")?))
+                .await?,
+        )
     }))
     .await?;
     let read = Box::pin(wallet.receive(None)).await?;

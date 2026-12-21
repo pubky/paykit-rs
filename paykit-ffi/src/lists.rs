@@ -28,7 +28,7 @@ impl fmt::Debug for ListEndpoint {
     }
 }
 
-/// Validate the endpoint pairs before installing the reusable list (Paykit wire 1.4, 4.13).
+/// Validate the endpoint pairs of a counterparty's list (Paykit wire 1.4, 4.13).
 pub(crate) fn list_endpoints(
     endpoints: Vec<ListEndpoint>,
 ) -> Result<BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>, WalletError> {
@@ -179,23 +179,21 @@ impl TryFrom<ListPublicationConflict> for PublicationConflict {
 
 #[uniffi::export]
 impl NativeWallet {
-    /// Set the reusable endpoints shared with chosen recipients (Paykit spec 8.4.1).
-    pub async fn set_list_endpoints(
+    /// Set this recipient's Private Payment List to `endpoints` and share it; the same
+    /// endpoints again send nothing new, and no other recipient's list changes. No endpoints
+    /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
+    pub async fn publish_list_to(
         &self,
+        recipient: Vec<u8>,
         endpoints: Vec<ListEndpoint>,
     ) -> Result<(), WalletError> {
-        let endpoints = list_endpoints(endpoints)?;
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.set_list_endpoints(endpoints).await?) })
-        })
-        .await
-    }
-
-    /// Share the reusable Private Payment List with the chosen recipient (Paykit spec 8.4.1).
-    pub async fn publish_list_to(&self, recipient: Vec<u8>) -> Result<(), WalletError> {
         let recipient = fixed(recipient, "recipient")?;
+        let endpoints = list_endpoints(endpoints)?;
+        if endpoints.is_empty() {
+            return Err(WalletError::invalid("endpoints"));
+        }
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.publish_list_to(recipient).await?) })
+            Box::pin(async move { Ok(app.publish_list_to(recipient, endpoints).await?) })
         })
         .await
     }
@@ -332,14 +330,16 @@ pub(crate) async fn restored_list_seller(
         return Err(WalletError::invalid("restored test seller reconciliation"));
     }
     seller.end_confirmed_reconciliation().await?;
-    seller
-        .set_list_endpoints(vec![ListEndpoint {
-            identifier: "btc-lightning-bolt11".into(),
-            payload: "lnbc1example".into(),
-        }])
-        .await?;
     world.lose_answer("POST", "/inbox");
-    seller.publish_list_to(recipient.into()).await?;
+    seller
+        .publish_list_to(
+            recipient.into(),
+            vec![ListEndpoint {
+                identifier: "btc-lightning-bolt11".into(),
+                payload: "lnbc1example".into(),
+            }],
+        )
+        .await?;
     seller
         .with_wallet(move |app| {
             Box::pin(async move {
