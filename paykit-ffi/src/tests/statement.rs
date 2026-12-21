@@ -26,7 +26,7 @@ fn fields() -> Vec<Vec<u8>> {
     vec![[[0u8, 7]; 16].concat(), vec![0; 32], last]
 }
 
-fn refused_as(result: Result<crate::SignedStatement, WalletError>, code: &str) -> TestResult {
+fn refused_as<T>(result: Result<T, WalletError>, code: &str) -> TestResult {
     let (case, failure) = result
         .err()
         .and_then(categorized)
@@ -159,9 +159,15 @@ async fn removed(world: &World) -> TestResult {
         pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
     ))
     .await?;
+    // The read that learns of the removal can fail as `not_current`: it keeps the
+    // `identity.json` that removes the app, then its fetch of that version's keys is refused.
+    // The next one stops on the document kept.
     let mut stopped = false;
     for _ in 0..8 {
-        stopped = Box::pin(wallet.receive()).await?.stopped;
+        match Box::pin(wallet.receive()).await {
+            Ok(report) => stopped = report.stopped,
+            refused => refused_as(refused, "dispatch_not_current")?,
+        }
         if stopped {
             break;
         }

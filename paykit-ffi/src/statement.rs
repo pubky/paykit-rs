@@ -40,8 +40,9 @@ impl NativeWallet {
     ///
     /// The verifier checks the certificate before the signature: that the identity it expects
     /// signed it, that it hasn't expired, that the identity's current `identity.json` lists
-    /// it (Dispatch wire 3.8), and its scopes. An app removed since its last `receive` doesn't
-    /// know it yet and still signs.
+    /// it (Dispatch wire 3.8), and its scopes. A removed app still signs until a `receive`
+    /// returns a report with `stopped` set, which can take more than one call: on `Recovery`
+    /// with the code `dispatch_not_current` the host calls `receive` again.
     ///
     /// Any app of the identity can sign a statement, a hosted selling server included, so the
     /// verifier requires a scope that only the intended app holds. For a wallet that sells,
