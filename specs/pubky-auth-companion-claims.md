@@ -138,9 +138,9 @@ together. Honor that time across restarts and retry only acknowledgment.
 Never repeat installation, enrollment, renewal or the grant for cleanup.
 Delete the link and receipt after acknowledgment, expiry or abandonment.
 
-[request]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#39-app-request
-[approval]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#310-approval
-[inbox]: https://github.com/pubky/pubky-dispatch/blob/e913b6b966f60dd1a4451e995ac10ac4df4b11ad/spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox
+[request]: https://github.com/pubky/pubky-dispatch/blob/a3483273ac9b09e792c84626b4424f3a20bcf634/spec/wire-format.md#39-app-request
+[approval]: https://github.com/pubky/pubky-dispatch/blob/a3483273ac9b09e792c84626b4424f3a20bcf634/spec/wire-format.md#310-approval
+[inbox]: https://github.com/pubky/pubky-dispatch/blob/a3483273ac9b09e792c84626b4424f3a20bcf634/spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox
 
 ## Approval Ordering And Errors
 
