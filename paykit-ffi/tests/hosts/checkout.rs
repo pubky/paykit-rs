@@ -738,6 +738,8 @@ pub async fn test_callback_answers(
             },
             attempt_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             payment_reference: None,
+            user_started: true,
+            allowance_record_key: None,
         };
         // A `pay` that fails is possibly sent: the wallet keeps the attempt open and asks
         // the lookup later (Paykit spec 7.2).
