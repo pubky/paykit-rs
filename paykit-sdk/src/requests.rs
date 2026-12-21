@@ -2385,8 +2385,9 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut periods = crate::periods::period_views(periods, record);
-        // A period of a fixed price has no record before its proof: the request record lists
-        // it from its attempt on (Paykit spec 8.2), and it is shown while it may be paid.
+        // A period paid automatically at the request's amount has no record before its proof:
+        // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
+        // while it may be paid.
         let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
         for start in &record.attempted_periods {
             let recurrence = request.recurrence.as_ref();
