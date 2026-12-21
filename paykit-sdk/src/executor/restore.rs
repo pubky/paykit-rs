@@ -1156,18 +1156,15 @@ impl Paykit {
                         claims.insert(entry.attempt_id, opening);
                         reads.keep(entry.obligation, Some(claim));
                     }
-                    // A failure written for an attempt a confirmation counted spent for good,
+                    // An outcome written for an attempt a confirmation counted spent for good,
                     // in a successor that passed the checks above, needs no claim; a successor
                     // changing several entries is judged entry by entry in the copy below
                     // ([`super::outcomes::needs_no_claim`]).
                     Some(LedgerChange::Outcome(entry))
-                        if entry.outcome.is_some_and(|outcome| {
-                            super::outcomes::needs_no_claim(
-                                outcome,
-                                &entry.attempt_id,
-                                &counted_attempts,
-                            )
-                        }) => {}
+                        if super::outcomes::needs_no_claim(
+                            &entry.attempt_id,
+                            &counted_attempts,
+                        ) => {}
                     Some(LedgerChange::Outcome(entry)) => {
                         // An unreachable claim of an attempt a confirmation counted spent
                         // reads as no read, as everywhere else in this read: the copy below

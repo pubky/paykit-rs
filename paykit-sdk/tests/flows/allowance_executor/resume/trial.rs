@@ -104,7 +104,17 @@ async fn restored_through(
     backup: &paykit_sdk::PaykitBackup,
     transport: Arc<dyn Transport>,
 ) -> Paykit {
-    let mut env = world.env(&world.alice, store());
+    Box::pin(restored_through_on(world, backup, transport, store())).await
+}
+
+/// [`restored_through`], into `into`.
+async fn restored_through_on(
+    world: &World,
+    backup: &paykit_sdk::PaykitBackup,
+    transport: Arc<dyn Transport>,
+    into: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> Paykit {
+    let mut env = world.env(&world.alice, into);
     env.transport = transport;
     let mut wallet = Box::pin(Paykit::restore(
         env,
@@ -724,22 +734,24 @@ async fn test_allowance_resume_counted_failure_read_once_its_claim_is_deleted() 
     world
         .clock
         .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + 24 * HOUR_MS);
-    // Gone at the service, as the payee's own Dispatch client reads it.
-    assert!(shop
+    // Gone at the payer's service: an own app that never read it finds none.
+    let mut probe = world.wallet("probe").await;
+    assert!(probe
         .app_mut()
         .read_claim(&obligation)
         .await
         .unwrap()
         .is_none());
+    drop(probe);
     // The restored copy's executor state is still the confirmation's: the ledger write with
     // the failure is first read below, after the claim is gone.
     assert!(!changed(&confirmed, &kept_state(&restored).await)
         .iter()
         .any(|key| key.starts_with("lv/")),);
-    let calls = world.rail.pay_calls(&open);
+    let calls = world.rail.all_pay_calls();
     let executions = world.rail.all_executions();
     assert_eq!(lifetime(&mut restored, &key).await, "12");
-    assert_eq!(world.rail.pay_calls(&open), calls);
+    assert_eq!(world.rail.all_pay_calls(), calls);
     assert_eq!(world.rail.all_executions(), executions);
     Box::pin(restored.resume_payments()).await.unwrap();
     if let Some(held) = restored.request(&request).await.unwrap().held {
@@ -755,9 +767,10 @@ async fn test_allowance_resume_counted_failure_read_once_its_claim_is_deleted() 
         ),
         "{again:?}"
     );
-    assert_eq!(world.rail.pay_calls(&open), calls);
-    assert_eq!(world.rail.all_executions(), executions);
     assert_eq!(lifetime(&mut restored, &key).await, "12");
+    // Nothing reached the method under any attempt, through the last usage read.
+    assert_eq!(world.rail.all_pay_calls(), calls);
+    assert_eq!(world.rail.all_executions(), executions);
 }
 
 #[tokio::test]
@@ -823,9 +836,11 @@ async fn test_allowance_resume_offered_again_once_counted_failures_move_the_ledg
     );
     assert_eq!(lifetime(&mut restored, &key).await, "15");
     // The counted obligation is never paid automatically, and nothing reaches the method.
+    let calls = world.rail.all_pay_calls();
     let executions = world.rail.all_executions();
     let again = Box::pin(restored.pay_under_allowance(&request, &key)).await;
     assert!(again.outcome.is_err(), "{again:?}");
+    assert_eq!(world.rail.all_pay_calls(), calls);
     assert_eq!(world.rail.all_executions(), executions);
     assert_eq!(world.rail.pay_calls(&first), 1);
 }
@@ -992,4 +1007,47 @@ async fn test_allowance_resume_kept_when_the_allowance_confirmation_fails_after_
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_allowance_resume_returns_a_store_failure_of_its_trial_while_the_heads_move() {
+    // The store fails a commit the read of the checkpoint the confirmation would keep makes,
+    // while an end of the Allowance lands: the failure is the store's, which no later remote
+    // state changes, so it is returned as itself rather than read again as a read that
+    // moved, and nothing is kept (Paykit spec 8.3, Resuming on confirmation).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
+    let hold = HoldRead::new(&world);
+    let fault = Arc::new(FaultStore::new(store(), Fault::None));
+    let mut restored = Box::pin(restored_through_on(
+        &world,
+        &backup,
+        Arc::clone(&hold) as Arc<dyn Transport>,
+        Arc::clone(&fault) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+    ))
+    .await;
+    Box::pin(crate::common::finish_listing(&mut restored)).await;
+    let offer = offered(&mut restored, &key).await;
+    let before = kept_state(&restored).await;
+    let outcome = confirm_with_a_change_during_the_trial(&mut restored, &hold, &offer, || async {
+        Box::pin(payer.end_allowance(&key)).await.unwrap();
+        fault.fail_put_once(b"");
+    })
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(paykit_sdk::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::Store(_)
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert!(!changed(&before, &kept_state(&restored).await)
+        .iter()
+        .any(|key| key.starts_with("lv/")));
 }
