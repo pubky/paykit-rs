@@ -1618,7 +1618,10 @@ async fn test_mixed_protocols_finish_reconcile_in_either_order() {
             app.receive(None).await.unwrap();
             finish = app.finish_reconcile().await.unwrap();
         }
-        assert_eq!(finish, paykit_sdk::ReconcileFinish::Done);
+        assert!(
+            matches!(finish, paykit_sdk::ReconcileFinish::Done(_)),
+            "{finish:?}"
+        );
         assert_eq!(app.app().reconcile_mode(), paykit_first, "{paykit_first}");
         if paykit_first {
             assert!(app.app_mut().end_reconcile_for("chat").await.unwrap());

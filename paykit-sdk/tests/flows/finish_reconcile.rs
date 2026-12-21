@@ -7,7 +7,7 @@ use std::sync::Arc;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, ReconcileFinish,
-    ReconcileNeeds, RequestStatus,
+    ReconcileNeeds, ReconcileReport, RequestStatus, Resolution,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -41,6 +41,14 @@ async fn finish_after_receives(app: &mut Paykit) -> ReconcileFinish {
     panic!("the finish never got past Later");
 }
 
+/// The report a `Done` carries, or a panic naming the answer.
+fn done(finish: ReconcileFinish) -> Option<ReconcileReport> {
+    match finish {
+        ReconcileFinish::Done(report) => report,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// What `finish` asks the user, or a panic naming it.
 fn needs(finish: ReconcileFinish) -> ReconcileNeeds {
     match finish {
@@ -58,7 +66,7 @@ async fn test_finish_reconcile_clean_restore_ends_with_no_user_step() {
     let mut app = restore_on(&w, &backup, store()).await;
     app.receive(None).await.unwrap();
     assert!(app.app().reconcile_mode());
-    assert_eq!(finish_after_receives(&mut app).await, ReconcileFinish::Done);
+    done(finish_after_receives(&mut app).await);
     assert!(!app.app().reconcile_mode());
     assert_eq!(restore_verdict(&app).await, "clean");
     let view = app.request(&first).await.unwrap();
@@ -104,7 +112,7 @@ async fn test_finish_reconcile_records_still_listing_waits_and_leaves_the_restor
                 assert_ne!(restore_verdict(&app).await, "not_clean");
                 app.receive(None).await.unwrap();
             }
-            ReconcileFinish::Done => break,
+            ReconcileFinish::Done(_) => break,
             other => panic!("{other:?}"),
         }
     }
@@ -114,9 +122,11 @@ async fn test_finish_reconcile_records_still_listing_waits_and_leaves_the_restor
 }
 
 #[tokio::test]
-async fn test_finish_reconcile_doubtful_payment_needs_the_user() {
-    // An attempt the method's history can't decide is the user's: the finish reports it and
-    // ends nothing, again and again, until the user's confirmed end.
+async fn test_finish_reconcile_doubtful_payment_ends_and_stays_held() {
+    // An attempt made after the backup that the method's history can't decide holds no end:
+    // the finish ends reconcile mode, its report lists the attempt, and the obligation stays
+    // held on its own row, "may be paid", until the user resolves it there (Dispatch spec
+    // 12.4 step 2.4; Paykit spec 7.3).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -136,18 +146,105 @@ async fn test_finish_reconcile_doubtful_payment_needs_the_user() {
     w.rail.forget_history(&attempt_id);
     let mut app = restore_on(&w, &backup, store()).await;
     app.receive(None).await.unwrap();
-    for _ in 0..2 {
-        let asked = needs(finish_after_receives(&mut app).await);
-        let report = asked.report.expect("the report of the reconciliation");
-        assert_eq!(report.doubtful.len(), 1, "{report:?}");
-        assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
-        assert!(!asked.restore_question);
-        assert!(!asked.continuity_unverified);
-        assert!(app.app().reconcile_mode());
-    }
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let report = done(finish_after_receives(&mut app).await).expect("the report");
+    assert_eq!(report.doubtful.len(), 1, "{report:?}");
+    assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
     assert!(!app.app().reconcile_mode());
+    stays_held(&w, &mut app, &request, attempt_id).await;
+    // The user resolves it on its row, after the end.
+    app.resolve_attempt(
+        &report.doubtful[0].obligation,
+        attempt_id,
+        Resolution::Done,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.request(&request).await.unwrap().status,
+        RequestStatus::Paid
+    );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+/// After the end, `attempt` on `request` shows "may be paid", a resume repeats nothing and a
+/// payment by hand is refused before anything is handed off.
+async fn stays_held(
+    w: &World,
+    app: &mut Paykit,
+    request: &paykit_sdk::RequestRef,
+    attempt: paykit_lib::AttemptId,
+) {
+    assert_eq!(
+        app.request(request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let _ = app.resume_payments().await.unwrap();
+    assert!(app
+        .pay_request(request, PayOptions::default())
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(w.rail.pay_calls(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_open_payment_from_before_the_backup_ends_and_stays_held() {
+    // A payment open at the backup that is still running at the method, whose history
+    // survives a restore: the finish ends, reporting its outcome, and the payment stays held
+    // on its row; nothing pays it again (Paykit spec 7.2).
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = done(finish_after_receives(&mut app).await).expect("the report");
+    assert!(
+        report
+            .resolved
+            .iter()
+            .any(|outcome| outcome.attempt_id() == attempt_id),
+        "{report:?}"
+    );
+    assert!(!app.app().reconcile_mode());
+    stays_held(&w, &mut app, &request, attempt_id).await;
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_clock_behind_the_restore_ends_not_clean() {
+    // The device clock steps back between the restore and its first read: no read brings
+    // the held cursor's verdict, so the finish ends as the confirmed end does, counting the
+    // restore as not clean (Dispatch spec 12.4, "The held cursor"; Paykit spec 7.2).
+    let w = World::new();
+    let (_shop, _requests, backup, ..) = backed_up_with_requests(&w).await;
+    let mut app = restore_on(&w, &backup, store()).await;
+    w.clock.set_ms(w.clock.now_ms() - 60_000);
+    app.receive(None).await.unwrap();
+    done(finish_after_receives(&mut app).await);
+    assert!(!app.app().reconcile_mode());
+    assert_eq!(restore_verdict(&app).await, "not_clean");
 }
 
 #[tokio::test]
@@ -247,15 +344,11 @@ async fn test_finish_reconcile_evidence_upload_unanswered_is_an_error() {
                 assert!(app.app().reconcile_mode());
             }
         } else {
-            // Once it went, the request open before the loss is in doubt of that loss: the
-            // user's to decide, so the finish asks and ends nothing (Paykit spec 7.3).
-            let asked = needs(finish_after_receives(&mut app).await);
-            let report = asked.report.expect("the report of the reconciliation");
+            // Once it went, the request open before the loss is in doubt of that loss, on its
+            // own obligation: the finish ends and reports it (Paykit spec 7.3).
+            let report = done(finish_after_receives(&mut app).await).expect("the report");
             assert_eq!(report.doubtful.len(), 1, "{report:?}");
             assert!(report.doubtful[0].before_loss.is_some());
-            assert!(!asked.continuity_unverified && !asked.restore_question);
-            assert!(app.app().reconcile_mode());
-            app.end_reconcile(UserConfirmed::new()).await.unwrap();
             assert!(!app.app().reconcile_mode());
         }
     }
@@ -272,7 +365,7 @@ async fn test_finish_reconcile_service_unreachable_is_an_error() {
     assert!(app.finish_reconcile().await.is_err());
     assert!(app.app().reconcile_mode());
     w.router.add_dispatch(ALICE_ORIGIN, w.alice.dispatch());
-    assert_eq!(finish_after_receives(&mut app).await, ReconcileFinish::Done);
+    done(finish_after_receives(&mut app).await);
 }
 
 #[tokio::test]
@@ -287,7 +380,7 @@ async fn test_finish_reconcile_store_failure_is_an_error() {
     faulty.fail_put_once(b"");
     assert!(app.finish_reconcile().await.is_err());
     assert!(app.app().reconcile_mode());
-    assert_eq!(finish_after_receives(&mut app).await, ReconcileFinish::Done);
+    done(finish_after_receives(&mut app).await);
     assert!(!app.app().reconcile_mode());
 }
 
@@ -299,9 +392,9 @@ async fn test_finish_reconcile_after_done_does_nothing() {
     let faulty = Arc::new(FaultStore::new(store(), Fault::None));
     let mut app = restore_on(&w, &backup, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
     app.receive(None).await.unwrap();
-    assert_eq!(finish_after_receives(&mut app).await, ReconcileFinish::Done);
+    done(finish_after_receives(&mut app).await);
     let (requests, commits) = (w.router.log().len(), faulty.commits());
-    assert_eq!(app.finish_reconcile().await.unwrap(), ReconcileFinish::Done);
+    assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
     assert_eq!(w.router.log().len(), requests);
     assert_eq!(faulty.commits(), commits);
 }
@@ -325,6 +418,6 @@ async fn test_finish_reconcile_payee_only_app_ends_with_no_user_step() {
     .unwrap();
     app.receive(None).await.unwrap();
     assert!(app.reconcile().await.unwrap().payer_skipped);
-    assert_eq!(finish_after_receives(&mut app).await, ReconcileFinish::Done);
+    done(finish_after_receives(&mut app).await);
     assert!(!app.app().reconcile_mode());
 }

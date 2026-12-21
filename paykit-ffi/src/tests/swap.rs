@@ -1314,7 +1314,7 @@ async fn finish_paykit(wallet: &NativeWallet) -> Res<()> {
             ReconciliationFinish::Later => {
                 wallet.receive().await?;
             }
-            ReconciliationFinish::Done => return Ok(()),
+            ReconciliationFinish::Done { .. } => return Ok(()),
             ReconciliationFinish::NeedsUser { .. } => panic!("Paykit's finish asked"),
         }
     }
@@ -1335,7 +1335,7 @@ async fn finishes_in_either_order(world: &World, swap_first: bool) -> TestResult
     }
     assert!(matches!(
         restored.finish_swap_reconciliation().await?,
-        ReconciliationFinish::Done
+        ReconciliationFinish::Done { report: None }
     ));
     if swap_first {
         assert!(
@@ -1368,6 +1368,52 @@ fn test_swap_finish_before_paykit_with_no_user_step() {
     });
 }
 
+/// One protocol's finish, then a stop and a reopen, then the other's: the reopened wallet
+/// finishes the other part and the mode, with nothing held and each request queued once.
+async fn finishes_across_a_reopen(world: &World, swap_first: bool) -> TestResult {
+    let ((restored, (restored_host, _dir)), phone, commit, requests) =
+        restored_swap_wallet(world, false).await?;
+    let app_id = restored.app_id().await?;
+    if swap_first {
+        assert!(matches!(
+            restored.finish_swap_reconciliation().await?,
+            ReconciliationFinish::Done { .. }
+        ));
+    } else {
+        finish_paykit(&restored).await?;
+    }
+    restored.shutdown().await?;
+    let reopened = restored_host.load(app_id).await?;
+    assert!(reopened.restore_state().await?.reconciling);
+    if !swap_first {
+        reopened.receive().await?;
+        assert!(matches!(
+            reopened.finish_swap_reconciliation().await?,
+            ReconciliationFinish::Done { .. }
+        ));
+    } else {
+        finish_paykit(&reopened).await?;
+    }
+    assert_finished(&reopened, &commit, &requests).await?;
+    reopened.shutdown().await?;
+    phone.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_swap_finish_paykit_first_across_a_reopen() {
+    run(Backend::Scripted, async |world: &World| {
+        finishes_across_a_reopen(world, false).await
+    });
+}
+
+#[test]
+fn test_swap_finish_swap_first_across_a_reopen() {
+    run(Backend::Scripted, async |world: &World| {
+        finishes_across_a_reopen(world, true).await
+    });
+}
+
 #[test]
 fn test_swap_finish_with_continuity_unverified_needs_the_user() {
     // Neither finish ends reconcile mode while the continuity is unverified: each asks the
@@ -1384,7 +1430,7 @@ fn test_swap_finish_with_continuity_unverified_needs_the_user() {
                     asked = Some(needs);
                     break;
                 }
-                ReconciliationFinish::Done => panic!("Paykit's finish ended the mode"),
+                ReconciliationFinish::Done { .. } => panic!("Paykit's finish ended the mode"),
             }
         }
         let asked = asked.expect("Paykit's finish asked the user");
@@ -1396,8 +1442,8 @@ fn test_swap_finish_with_continuity_unverified_needs_the_user() {
         };
         assert!(needs.continuity_unverified && needs.report.is_none());
         assert!(restored.restore_state().await?.reconciling);
-        // The swap's finish settled the requests the restore held, as its own steps do.
-        assert!(swap_queue(&restored).await?.0.is_empty());
+        // The swap's finish changed nothing: the requests the restore held stay held.
+        assert_eq!(swap_queue(&restored).await?.0, requests);
         // One confirmed call finishes both.
         restored.end_confirmed_reconciliation().await?;
         assert!(!restored.restore_state().await?.reconciling);

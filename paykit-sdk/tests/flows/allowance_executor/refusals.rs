@@ -1757,3 +1757,71 @@ async fn test_allowance_refusals_stale_subscription_copy_waits_for_a_read() {
     );
     assert!(w.rail.all_executions().is_empty());
 }
+
+#[tokio::test]
+async fn test_allowance_refusals_finish_over_doubtful_payments_pays_nothing_automatically() {
+    // A one-time request and a Billing Period paid under the Allowance after the backup,
+    // their method's history silent: the restore's finish ends reconcile mode over them,
+    // and neither is paid again, automatically or by a resume (Dispatch spec 12.4 step 2.4;
+    // Paykit spec 7.3, 8.3).
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    Box::pin(confirm_hold(&mut payer, &request)).await;
+    let (subscription, periods) = Box::pin(subscribed(&w, &mut shop, &mut payer, &key)).await;
+    let backup = payer.backup().await.unwrap();
+    let mut attempts = Vec::new();
+    for period in [None, Some(&periods[0])] {
+        w.rail.next(Behaviour::Hang);
+        let result = match period {
+            None => Box::pin(payer.pay_under_allowance(&request, &key)).await,
+            Some(period) => Box::pin(payer.pay_period_under_allowance(&subscription, period)).await,
+        };
+        let PayOutcome::Pending { attempt_id, .. } = result.outcome.unwrap() else {
+            panic!("pending");
+        };
+        attempts.push(attempt_id);
+    }
+    drop(payer);
+    for attempt in &attempts {
+        w.rail.forget_history(attempt);
+    }
+    let mut payer = Box::pin(Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let mut finish = paykit_sdk::ReconcileFinish::Later;
+    for _ in 0..8 {
+        Box::pin(payer.receive(None)).await.unwrap();
+        finish = Box::pin(payer.finish_reconcile()).await.unwrap();
+        if finish != paykit_sdk::ReconcileFinish::Later {
+            break;
+        }
+    }
+    assert!(
+        matches!(&finish, paykit_sdk::ReconcileFinish::Done(Some(report)) if report.doubtful.len() == 2),
+        "{finish:?}"
+    );
+    assert!(!payer.app().reconcile_mode());
+    let executed = w.rail.all_executions().len();
+    assert!(Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .is_err());
+    assert!(
+        Box::pin(payer.pay_period_under_allowance(&subscription, &periods[0]))
+            .await
+            .outcome
+            .is_err()
+    );
+    let _ = Box::pin(payer.resume_payments()).await.unwrap();
+    assert_eq!(w.rail.all_executions().len(), executed);
+    for attempt in &attempts {
+        assert_eq!(w.rail.pay_calls(attempt), 1);
+    }
+}
