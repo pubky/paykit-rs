@@ -192,7 +192,8 @@ impl NativeWallet {
     /// [`Self::end_swap_reconciliation`]: Paykit's steps, then the swap's, then the end of
     /// reconcile mode for both, so either call alone finishes both, and the host's own swap
     /// steps come before either. A call stopped before its last write leaves reconcile mode
-    /// on: make it again.
+    /// on: make it again. While the restore question is open it is refused
+    /// (`RestoreQuestionOpen`), even once reconcile mode ended.
     pub async fn end_confirmed_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {

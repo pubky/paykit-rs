@@ -1495,6 +1495,116 @@ async fn test_mixed_protocols_confirmed_end_before_the_restore_checks() {
     app.app().may_attempt(false).unwrap();
 }
 
+/// Whether `error` is the client's refusal while the restore question is open.
+fn question_open(error: &paykit_sdk::PaykitError) -> bool {
+    matches!(
+        error,
+        paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen))
+    )
+}
+
+#[tokio::test]
+async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_opens() {
+    // Backed up at key 0, then three rotations, each after own writes on the feed, and
+    // restored to read one item a page: the key check asks about key 3 at the first read,
+    // and the registrations of keys 1 and 2 come pages later. The user confirms the end
+    // before the feed reaches them, so reconcile mode ends with the restore's checks still
+    // to run; the later page opens the restore question outside reconcile mode. Every
+    // confirmed end then refuses with the question open, as an attempt does, until the user
+    // answers it (Dispatch spec 12.4 step 2.4). Paykit alone, then beside `chat`.
+    use pubky_dispatch_client::app::AppConfig;
+    for with_chat in [false, true] {
+        let w = world();
+        let mut original = if with_chat {
+            mixed(&w, "mixed", store()).await
+        } else {
+            w.join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())
+                .await
+        };
+        let mut phone = w
+            .join(
+                &w.alice,
+                "phone",
+                AppScopes::new().pay().manage_contacts().build().unwrap(),
+            )
+            .await;
+        original.receive(None).await.unwrap();
+        let backup = original.backup().await.unwrap();
+        for n in 1..=9u8 {
+            phone.app_mut().deny(&[n; 32]).await.unwrap();
+            if n > 6 {
+                original.receive(None).await.unwrap();
+                assert!(original.app_mut().rotate().await.unwrap());
+            }
+        }
+        drop(original);
+        let config = PaykitConfig::default().with_app(AppConfig {
+            page_size: 1,
+            ..AppConfig::default()
+        });
+        let mut app = Paykit::restore_with_protocols(
+            w.env(&w.alice, store()),
+            config,
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+            move |p| if with_chat { register(p) } else { Ok(p.into()) },
+        )
+        .await
+        .unwrap();
+        assert!(app.receive(None).await.unwrap().report.more);
+        assert_eq!(app.app().restore_question(), vec![3]);
+        app.app_mut()
+            .confirm_restored_registrations(UserConfirmed::new())
+            .await
+            .unwrap();
+        if with_chat {
+            end_both(&mut app).await.unwrap();
+        } else {
+            app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        }
+        assert!(!app.app().reconcile_mode());
+        for _ in 0..12 {
+            if !app.app().restore_question().is_empty() {
+                break;
+            }
+            app.receive(None).await.unwrap();
+        }
+        assert!(!app.app().restore_question().is_empty());
+        assert!(!app.app().reconcile_mode());
+        assert!(matches!(
+            app.app().may_attempt(false),
+            Err(Refusal::RestoreQuestionOpen)
+        ));
+        for refused in [
+            app.end_reconcile(UserConfirmed::new()).await.unwrap_err(),
+            app.end_reconcile_every_protocol(UserConfirmed::new())
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(question_open(&refused), "{with_chat}: {refused:?}");
+        }
+        // Answered, to the end of the feed: the confirmed ends go through again.
+        for _ in 0..12 {
+            if !app.app().restore_question().is_empty() {
+                app.app_mut()
+                    .confirm_restored_registrations(UserConfirmed::new())
+                    .await
+                    .unwrap();
+            }
+            if !app.receive(None).await.unwrap().report.more
+                && app.app().restore_question().is_empty()
+            {
+                break;
+            }
+        }
+        assert!(app.app().restore_question().is_empty());
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        end_both(&mut app).await.unwrap();
+        app.app().may_attempt(false).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_mixed_protocols_confirmed_end_with_continuity_unverified() {
     // More than 30 days behind a checkpoint the app continues unverified: neither

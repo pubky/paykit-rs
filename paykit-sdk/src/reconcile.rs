@@ -1341,8 +1341,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// As [`Paykit::prepare_end_reconcile`]; then the client's: the restore question still
-    /// open, a provider loss's evidence upload still owed, and, in an app that runs other
+    /// As [`Paykit::prepare_end_reconcile`]; then the restore question still open
+    /// ([`ClientRefusal::RestoreQuestionOpen`]), in or out of reconcile mode; then the
+    /// client's: a provider loss's evidence upload still owed, and, in an app that runs other
     /// protocols, the refusal for now of Paykit's own end.
     pub async fn end_reconcile(&mut self, confirmed: UserConfirmed) -> Result<()> {
         self.prepare_end_reconcile().await?;
@@ -1355,9 +1356,24 @@ impl Paykit {
         {
             return self.end_reconcile_every_protocol(confirmed).await;
         }
+        self.refuse_while_restore_question_open().await?;
         Box::pin(self.app.end_reconcile_for(crate::protocol::BACKUP_NAME)).await?;
         self.sync_continuity();
         Ok(())
+    }
+
+    /// Every confirmed end refuses while the restore question is open, in or out of
+    /// reconcile mode, as an attempt does (Dispatch spec 12.4). The user may end the mode
+    /// before the restore's own checks finish; a later feed page can then open the question
+    /// with the mode already off, where a protocol's own end in the client answers success
+    /// without reading it. The question is read from the local state reloaded first, as a
+    /// failed commit may have left it stale.
+    async fn refuse_while_restore_question_open(&mut self) -> Result<()> {
+        self.app.pending_duty_events().await?;
+        if self.app.restore_question().is_empty() {
+            return Ok(());
+        }
+        Err(AppError::Refused(ClientRefusal::RestoreQuestionOpen).into())
     }
 
     /// Paykit's own steps before reconcile mode ends (Dispatch spec 12.4 step 2.4), ending
@@ -1408,11 +1424,14 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The client's: the restore question still open
-    /// ([`ClientRefusal::RestoreQuestionOpen`]), a provider loss's evidence upload still owed
-    /// ([`ClientRefusal::NotNow`]), a store failure. Reconcile mode stays on after any of
-    /// them.
+    /// The restore question still open ([`ClientRefusal::RestoreQuestionOpen`]), in or out
+    /// of reconcile mode; then the client's: a provider loss's evidence upload still owed
+    /// ([`ClientRefusal::NotNow`]), a store failure. A refusal, or a store failure known not
+    /// to have applied, leaves reconcile mode as it was. A store failure whose outcome is
+    /// unknown may have applied the last write and ended the mode: reload, and read the state
+    /// again.
     pub async fn end_reconcile_every_protocol(&mut self, confirmed: UserConfirmed) -> Result<()> {
+        self.refuse_while_restore_question_open().await?;
         let names = self.app.protocols().names();
         for name in &names {
             match Box::pin(self.app.end_reconcile_for(name)).await {
