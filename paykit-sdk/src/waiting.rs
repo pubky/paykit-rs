@@ -313,6 +313,17 @@ pub(crate) struct Pending {
     unnamed_kept: Vec<(StoredMessage, [u8; 32])>,
 }
 
+/// What [`Paykit::waiting`] notes beside the proofs it lists, as [`Pending`] keeps it.
+#[derive(Default)]
+struct Unread {
+    /// As [`Pending`]'s `seen`.
+    seen: Vec<StoredMessage>,
+    /// As [`Pending`]'s `in_doubt`.
+    in_doubt: bool,
+    /// As [`Pending`]'s `unnamed_kept`.
+    unnamed_kept: Vec<(StoredMessage, [u8; 32])>,
+}
+
 impl std::ops::Deref for Pending {
     type Target = [Waiting];
 
@@ -622,9 +633,7 @@ impl Paykit {
         let file = self.with_answers(|a| a.in_receive).unwrap_or(false);
         let own = self.identity();
         let mut out = Vec::new();
-        let mut seen = Vec::new();
-        let mut in_doubt = false;
-        let mut unnamed_kept = Vec::new();
+        let mut unread = Unread::default();
         for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
             let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
             let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(kept_key.as_bytes())
@@ -647,7 +656,7 @@ impl Paykit {
                     stored,
                     kept.order()?,
                     Some(record),
-                    (&mut seen, &mut in_doubt, &mut unnamed_kept),
+                    &mut unread,
                 )
                 .await?
             {
@@ -661,13 +670,7 @@ impl Paykit {
                 continue;
             }
             if let Some(one) = self
-                .waiting_one(
-                    None,
-                    message,
-                    note.message.order()?,
-                    None,
-                    (&mut seen, &mut in_doubt, &mut unnamed_kept),
-                )
+                .waiting_one(None, message, note.message.order()?, None, &mut unread)
                 .await?
             {
                 out.push(one);
@@ -678,28 +681,27 @@ impl Paykit {
         });
         Ok(Pending {
             proofs: out,
-            seen,
-            in_doubt,
-            unnamed_kept,
+            seen: unread.seen,
+            in_doubt: unread.in_doubt,
+            unnamed_kept: unread.unnamed_kept,
         })
     }
 
-    /// `stored` as a [`Waiting`] proof, noted in `seen` when it is a proof of a payment
-    /// without a request; `in_doubt` set when the method can't say now which settlement it
-    /// names, and a proof kept under a record key then noted in `unnamed_kept` with that key
-    /// (Paykit spec 8.4, "Opened once verified").
+    /// `stored` as a [`Waiting`] proof, noted in `unread` ([`Unread`]) when it is a proof of
+    /// a payment without a request (Paykit spec 8.4, "Opened once verified").
     async fn waiting_one(
         &self,
         kept_key: Option<String>,
         stored: StoredMessage,
         order: KeptOrder,
         kept_for: Option<[u8; 32]>,
-        (seen, in_doubt, unnamed_kept): (
-            &mut Vec<StoredMessage>,
-            &mut bool,
-            &mut Vec<(StoredMessage, [u8; 32])>,
-        ),
+        unread: &mut Unread,
     ) -> Result<Option<Waiting>> {
+        let Unread {
+            seen,
+            in_doubt,
+            unnamed_kept,
+        } = unread;
         if !crate::receive::is_unrequested_proof(&stored) {
             return Ok(None);
         }
