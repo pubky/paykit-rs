@@ -4634,8 +4634,9 @@ impl Paykit {
     /// automatic payment `by` whatever was confirmed. With [`MethodHistory::Ask`], the
     /// payment method is asked about earlier failed or `unknown` attempts, as a payment asks;
     /// with [`MethodHistory::AsKept`], as a preview judges it, it is asked nothing: another
-    /// own app's failed attempt holds as it holds a payment, and this app's own only as the
-    /// confirmation in `options` names it pending, which only the payment's question found.
+    /// own app's failed attempt holds as it holds a payment, and this app's own where the
+    /// doubt of a payment the method showed running is kept beside it
+    /// ([`AttemptFacts::running_seen`]), or the confirmation in `options` names it pending.
     // Each input is a separate part of the doubt.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn refuse_doubtful(
@@ -4828,10 +4829,16 @@ impl Paykit {
             if history == MethodHistory::AsKept {
                 if failed && other_app {
                     other_apps.push(attempt);
-                } else if failed
-                    && confirmed.is_some_and(|doubt| doubt.pending_at_method.contains(&attempt))
-                {
-                    pending.push(attempt);
+                } else if failed {
+                    let kept = self.attempt_facts(&attempt).await?;
+                    let running_seen = kept
+                        .and_then(|facts| facts.running_seen)
+                        .is_some_and(|seen| seen.obligation == *obligation);
+                    if running_seen
+                        || confirmed.is_some_and(|d| d.pending_at_method.contains(&attempt))
+                    {
+                        pending.push(attempt);
+                    }
                 }
                 continue;
             }

@@ -1081,10 +1081,14 @@ async fn test_request_destination_preview_shows_the_confirmed_transfer() {
     // confirms that transfer: the preview shows the 3 the payment moves, and pays it (Paykit
     // spec 7.2 step 1, 8.1).
     let w = World::new();
-    w.rail.set_transfer_amount(Some(btc("3")));
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let mut asked = draft("1", w.clock.now_ms());
+    asked.destination = RequestDestination::Endpoints(BTreeMap::from([(
+        endpoint("btc-lightning-bolt11"),
+        PaymentEndpointPayload::new("lnbc1?amount=3").unwrap(),
+    )]));
+    let request = request_from(&mut shop, w.alice_id(), asked).await;
     wallet.receive(None).await.unwrap();
     let refused = wallet
         .request_destination_preview(&request, PayOptions::default())
@@ -1103,6 +1107,10 @@ async fn test_request_destination_preview_shows_the_confirmed_transfer() {
         .outcome
         .unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(
+        w.rail.paid_amount(&outcome.attempt_id()),
+        Some(shown.amount)
+    );
 }
 
 #[tokio::test]
@@ -1702,4 +1710,95 @@ async fn test_request_destination_priced_amount_decided_by_its_rate_first() {
         w.rail.paid_amount(&outcome.attempt_id()),
         Some(shown.amount)
     );
+}
+
+#[tokio::test]
+async fn test_request_destination_same_endpoint_with_an_old_rate_not_reported_changed() {
+    // The account named fixes a transfer of 12 usd for the 10 asked, which the user confirmed
+    // and was shown. With the rate of an earlier endpoint still given, the payment is refused
+    // for that rate, not as changed: the account is the one offered (Paykit spec 8.4).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ACCOUNT)]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    let version = |n| list_version(1, n);
+    list_of(&w, &mut shop, &wallets, version(1), LIGHTNING, "lno1shop").await;
+    let request = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let rate = crate::conversion::priced_of(&refused);
+    list_of(
+        &w,
+        &mut shop,
+        &wallets,
+        version(2),
+        ACCOUNT,
+        "acct-1?amount=12",
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let transfer = quote_of(&refused);
+    let confirmed = PayOptions::default().with_transfer_confirmed(transfer.clone());
+    let shown = wallet
+        .request_destination_preview(&request, confirmed)
+        .await
+        .unwrap();
+    let named = naming(&shown).with_transfer_confirmed(transfer);
+    let refused = wallet
+        .pay_request(&request, named.clone().with_rate_authorized(rate))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
+        "{refused:?}"
+    );
+    let outcome = wallet.pay_request(&request, named).await.outcome.unwrap();
+    assert_eq!(
+        w.rail.paid_amount(&outcome.attempt_id()),
+        Some(shown.amount)
+    );
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_holds_for_a_kept_pending_attempt() {
+    // A payment learned that the method still reported an attempt marked failed as pending,
+    // and kept that. With the method's history and answer gone, the preview holds for the
+    // same doubt the payment does, asking the method nothing (Paykit spec 7.1, 8.1).
+    let w = World::new();
+    let (mut wallet, request, attempt) = crate::doubtful_retry::failed_while_pending(&w).await;
+    let pay = PayOptions::default;
+    let learned = wallet.pay_request(&request, pay()).await.outcome;
+    let doubt = crate::doubtful_retry::pending_doubt(learned, attempt);
+    w.rail.forget_history(&attempt);
+    w.rail.forget_handoff_answer(&attempt);
+    let lookups = w.rail.lookups_asked(&attempt);
+    let before = kept(&wallet).await;
+    let held = wallet
+        .request_destination_preview(&request, pay())
+        .await
+        .unwrap_err();
+    assert_eq!(doubt_of(&held), doubt);
+    assert_eq!(w.rail.lookups_asked(&attempt), lookups);
+    assert_eq!(kept(&wallet).await, before);
+    let held = wallet.pay_request(&request, pay()).await.outcome;
+    assert_eq!(
+        crate::doubtful_retry::pending_doubt(held, attempt),
+        doubt.clone()
+    );
+    let confirmed = pay().with_may_be_paid_confirmed(doubt);
+    let shown = wallet
+        .request_destination_preview(&request, confirmed)
+        .await
+        .unwrap();
+    assert_eq!(shown.payload.as_str(), "lnbc1invoice");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }

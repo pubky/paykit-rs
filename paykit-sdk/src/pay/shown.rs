@@ -132,6 +132,16 @@ impl Named {
         }))
     }
 
+    /// Whether the name is this app, identifier and payload.
+    fn is(
+        &self,
+        app_id: &[u8; 16],
+        endpoint_id: &PaymentEndpointIdentifier,
+        payload_hash: &[u8; 32],
+    ) -> bool {
+        self.is_of(app_id) && self.endpoint_id == *endpoint_id && self.payload_hash == *payload_hash
+    }
+
     /// Whether the name is of the payee app `app_id`.
     pub(crate) fn is_of(&self, app_id: &[u8; 16]) -> bool {
         self.app_id == *app_id
@@ -161,10 +171,8 @@ impl Named {
     /// (Paykit spec 8.4).
     pub(crate) fn refuse_other(&self, chosen: &Chosen) -> Result<()> {
         let destination = &chosen.destination;
-        let same = destination.app_id == self.app_id
-            && destination.endpoint_id()? == self.endpoint_id
-            && payload_hash(&destination.payload()?) == self.payload_hash;
-        if !same {
+        let hash = payload_hash(&destination.payload()?);
+        if !self.is(&destination.app_id, &destination.endpoint_id()?, &hash) {
             return Err(Self::changed());
         }
         Ok(())
@@ -198,20 +206,20 @@ impl Named {
     /// confirmed, ends with `current`. Another destination offered holds it as changed,
     /// also one that needs a confirmation or that the method couldn't judge: the user was
     /// shown neither. With no destination to pay at all, it is refused for that; and with the
-    /// one named itself offered, for what the lookup found (Paykit spec 8.4).
+    /// one named itself offered, also where its transfer needs confirming, for what the lookup found (Paykit spec 8.4).
     pub(crate) fn refusal_over(&self, lookup: PaykitError, current: Result<Chosen>) -> PaykitError {
         match current {
             Ok(chosen) if self.refuse_other(&chosen).is_ok() => lookup,
             Ok(_) | Err(PaykitError::Rail(_)) => Self::changed(),
-            Err(error)
-                if matches!(
-                    error.refusal(),
-                    Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. })
-                ) =>
-            {
-                Self::changed()
-            }
-            Err(error) => error,
+            Err(error) => match error.refusal() {
+                Some(Refusal::Transfer { quote: q, .. })
+                    if self.is(&q.app_id, &q.endpoint_id, &q.payload_hash) =>
+                {
+                    lookup
+                }
+                Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. }) => Self::changed(),
+                _ => error,
+            },
         }
     }
 
