@@ -789,10 +789,6 @@ pub struct Paykit {
     /// checks can't be done (Dispatch spec 12.4 step 2.4), and the next such read ends the
     /// wait.
     pub(crate) feed_end_read: bool,
-    /// Whether [`Paykit::finish_reconcile`] ran the payer pass outside reconcile mode in
-    /// this load and left its mark (`Paykit::payer_pass_owed`) for the end that answers it:
-    /// the user's confirmed end clears it then (Paykit spec 7.3).
-    pub(crate) pass_ran_unmarked: bool,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -940,7 +936,6 @@ impl Paykit {
             config,
             first_read_done: false,
             feed_end_read: false,
-            pass_ran_unmarked: false,
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,

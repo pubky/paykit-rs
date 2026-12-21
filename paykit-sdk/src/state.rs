@@ -1108,7 +1108,8 @@ impl Stored for crate::restore_held::HeldPass {
 }
 impl sealed::Sealed for bool {}
 
-/// A mark, which every writer sets `true`.
+/// A mark, which every writer sets `true`; the payer pass's is `false` once the host was
+/// handed its report (`Paykit::payer_pass_told`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1117,7 +1118,6 @@ impl Stored for bool {
             | StateKey::MissedUnlisted
             | StateKey::MissedEndUnknown
             | StateKey::MissedConsents
-            | StateKey::PayerPassOwed
             | StateKey::HoldConfirmed { .. }
             | StateKey::HoldConfirmedBefore { .. }
             | StateKey::RestoreConsent(_)
@@ -1134,6 +1134,7 @@ impl Stored for bool {
             {
                 Ok(())
             }
+            StateKey::PayerPassOwed => Ok(()),
             _ => corrupt(),
         }
     }
@@ -4623,7 +4624,7 @@ mod tests {
         assert!(reads::<u64>(&key::missed(5), serde_json::json!(5)));
         assert!(!reads::<u64>(&key::missed(5), serde_json::json!(7)));
         assert!(!reads::<u64>(key::RECORDS_UNLISTED, serde_json::json!(1)));
-        // Marks, set only `true`, at their families only.
+        // Marks, set only `true` but the payer pass's, at their families only.
         assert!(reads::<crate::restore_held::HeldPass>(
             key::HELD_MESSAGES_OWED,
             serde_json::json!("held_only")
@@ -4632,11 +4633,17 @@ mod tests {
             key::HELD_MESSAGES_OWED,
             serde_json::json!(false)
         ));
-        assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(true)));
+        assert!(reads::<bool>(
+            key::RECORDS_UNLISTED,
+            serde_json::json!(true)
+        ));
         assert!(!reads::<bool>(
-            key::PAYER_PASS_OWED,
+            key::RECORDS_UNLISTED,
             serde_json::json!(false)
         ));
+        for owed in [true, false] {
+            assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(owed)));
+        }
         assert!(!reads::<bool>(&key::peer(&pubky), serde_json::json!(true)));
         // The restored-record scan binds to its own key and keeps counterparties in order.
         let owed = |waiting: serde_json::Value| serde_json::json!({ "waiting": waiting, "restored_at_ms": null });

@@ -8248,7 +8248,7 @@ impl Paykit {
 
     /// The wallet-wide stop the Dispatch client holds now, if any: a recovery notice, an alarm,
     /// an app that left, or an open restore question (Dispatch spec 3.6, 12.3, 12.4).
-    fn held_stop(&self) -> Option<PaykitError> {
+    pub(crate) fn held_stop(&self) -> Option<PaykitError> {
         if let Some(notice) = self.app.recovery_required() {
             return Some(held_back(ClientRefusal::RecoveryRequired {
                 generation: notice.generation,

@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
-use paykit_sdk::{Paykit, PaykitError};
-use pubky_dispatch_client::app::{AppError, AppEvent, EventId, RecordBaseCause, Refusal};
+use paykit_sdk::{Paykit, PaykitError, ReconcileFinish, ReconcileWait};
+use pubky_dispatch_client::app::{
+    AppError, AppEvent, EventId, RecordBaseCause, Refusal, UserConfirmed,
+};
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use pubky_dispatch_core::enc::{b64, zbase32_encode};
@@ -167,6 +169,36 @@ fn app_puts(w: &World) -> usize {
         .iter()
         .filter(|op| matches!(op.body().kind, OpKind::AppPut { .. }))
         .count()
+}
+
+#[tokio::test]
+async fn test_own_record_unverified_entry_leaves_the_restore_to_the_confirmed_end() {
+    // The entry shows no receive key to check the restored one against, so the restore's own
+    // checks stay open, whatever the reads cover: once nothing of this app's is missing the
+    // finish asks, ends nothing by itself, and the user's confirmed end ends the mode
+    // (Dispatch spec 8.3, 12.4).
+    let w = World::new();
+    let mut shop = restored_through(&w).await;
+    let mut asked = None;
+    for _ in 0..8 {
+        match shop.finish_reconcile().await.unwrap() {
+            ReconcileFinish::Later => {
+                shop.receive(None).await.unwrap();
+                w.clock.advance_ms(1_000);
+            }
+            ReconcileFinish::NeedsUser(needs) => {
+                asked = Some(needs);
+                break;
+            }
+            ended => panic!("{ended:?}"),
+        }
+    }
+    let asked = asked.expect("the finish asked");
+    assert_eq!(asked.cause, ReconcileWait::ClientHolds);
+    assert!(!asked.restore_question && !asked.continuity_unverified);
+    assert!(shop.app().reconcile_mode());
+    shop.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!shop.app().reconcile_mode());
 }
 
 #[tokio::test]
