@@ -684,6 +684,18 @@ lookup that fails), leaves the request unpaid. Use the request and
 receipt views to show a completed payment. The user can still choose to pay
 a request by hand with `Paykit::pay_request`.
 
+Paykit adds no rule on when a request was created relative to the
+Allowance. A host that pays automatically only requests created after the
+Allowance was accepted reads two times: `RequestView::created_at_ms`, the
+request's signed `created_at` (bindings `OneTimeRequest.createdAtMs`), and
+`AllowanceView::acceptance_created_at_ms`, the signed `created_at` of the
+acceptance (bindings `AllowanceView.acceptanceCreatedAtMs`), which is `None`
+while the record holds no acceptance. Both are signed claims from two
+different clocks, the payee app's and the accepting app's, so a host
+comparing them chooses its own clock tolerance. A
+payee can always date its own request later, so the comparison keeps older
+requests out of automatic payment and is not a proof.
+
 | Case | What to show or do |
 |---|---|
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |

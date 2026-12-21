@@ -754,6 +754,58 @@ async fn test_allowances_proposal_viewed_on_both_sides() {
     assert_eq!(sent.allowance_id, view.allowance_id);
 }
 
+#[tokio::test]
+async fn test_allowances_view_carries_acceptance_created_at() {
+    // The acceptance's signed `created_at`, read from the Allowance record: the same at the
+    // app that accepted, at the counterparty and at another own app.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(paying_wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    w.clock.advance_ms(60_000);
+    wallet
+        .accept_executable_allowance(&mine, UserConfirmed::new())
+        .await
+        .unwrap();
+    let closed = wallet.app().shared_record(&mine).await.unwrap().unwrap();
+    let record = AllowanceRecord::read(closed.content.value().unwrap(), &w.alice_id()).unwrap();
+    let signed = record.response.as_ref().unwrap().message().created_at_ms;
+    assert_ne!(signed, record.proposal.message().created_at_ms);
+    let view = wallet.allowance(&mine).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Accepted);
+    assert_eq!(view.acceptance_created_at_ms, Some(signed));
+    shop.receive(None).await.unwrap();
+    let sent = shop.allowance(&theirs).await.unwrap();
+    assert_eq!(sent.status, AllowanceStatus::Accepted);
+    assert_eq!(sent.acceptance_created_at_ms, Some(signed));
+    let mut other = Box::pin(alice_app(
+        &w,
+        "other",
+        AppScopes::new().allowance().build().unwrap(),
+    ))
+    .await;
+    other.receive(None).await.unwrap();
+    let listed = other.allowances().await.unwrap();
+    let [seen] = listed.as_slice() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(seen.acceptance_created_at_ms, Some(signed));
+}
+
+#[tokio::test]
+async fn test_allowances_view_without_acceptance_has_no_acceptance_time() {
+    // A proposal not yet answered holds no acceptance, on either side.
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let view = wallet.allowance(&mine).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Proposed);
+    assert_eq!(view.acceptance_created_at_ms, None);
+    let sent = shop.allowance(&theirs).await.unwrap();
+    assert_eq!(sent.acceptance_created_at_ms, None);
+}
+
 async fn acceptance_refused(
     w: &World,
     app: &mut Paykit,
