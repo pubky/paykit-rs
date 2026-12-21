@@ -1415,6 +1415,77 @@ async fn test_period_payments_restore_an_orphan_then_confirm_the_owners_paid_pro
     assert_eq!(w.rail.executions(&attempt), 1);
 }
 
+#[tokio::test]
+async fn test_period_payments_finish_over_an_unresolved_period_keeps_it_held() {
+    // A period paid by policy before the wallet is lost, its payment not resolved, made
+    // before the backup or after it: the restore's finish ends reconcile mode over it, and
+    // no policy, resume or payment by hand pays the period again. Once the user says they
+    // can't tell, a payment by hand goes only over that doubt, and policy pays none (Dispatch
+    // spec 12.4 step 2.4; Paykit spec 7.1, 7.3, 8.2).
+    for case in crate::finish_reconcile::LeftOpen::ALL {
+        Box::pin(unresolved_period_stays_held(case)).await;
+    }
+}
+
+async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
+    use crate::finish_reconcile::{done, doubt_of, finish_after_receives, pending, reported};
+    let w = case.world();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    let before = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = pending(by_policy(&mut wallet, &request, january()).await);
+    let after = wallet.backup().await.unwrap();
+    drop(wallet);
+    case.lose(&w, &[attempt]);
+    let mut app = restored(&w, if case.journaled { &after } else { &before }).await;
+    let report = done(finish_after_receives(&mut app).await).expect("the report");
+    assert!(reported(&report, attempt), "{case:?}: {report:?}");
+    assert!(!app.app().reconcile_mode());
+
+    app.resume_payments().await.unwrap();
+    for refused in [
+        by_policy(&mut app, &request, january()).await,
+        by_user(&mut app, &request, january(), PayOptions::default()).await,
+    ] {
+        assert_eq!(
+            refusal(&refused.unwrap_err()),
+            Refusal::PaymentInProgress,
+            "{case:?}"
+        );
+    }
+    let again = app.reconcile().await.unwrap();
+    assert!(reported(&again, attempt), "{case:?}: {again:?}");
+
+    let obligation = paykit_lib::derive::request_obligation(
+        app.app().naming_key(),
+        &request.payee,
+        &request.request_hash,
+        january().start_secs(),
+    );
+    crate::finish_reconcile::orphan_attempts(&w);
+    assert!(by_policy(&mut app, &request, january()).await.is_err());
+    app.resolve_attempt(
+        &obligation,
+        attempt,
+        paykit_sdk::Resolution::Unknown,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    app.resume_payments().await.unwrap();
+    let policy = by_policy(&mut app, &request, january()).await.unwrap_err();
+    assert!(
+        matches!(refusal(&policy), Refusal::MayBePaid { .. }),
+        "{case:?}: {policy:?}"
+    );
+    let doubt = doubt_of(by_user(&mut app, &request, january(), PayOptions::default()).await);
+    assert_eq!(doubt.unknown, vec![attempt], "{case:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1, "{case:?}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{case:?}");
+}
+
 /// A backup taken after the rail paid can predate the original wallet's
 /// successful outcome batch. Its signed proof remains the same payment.
 async fn restore_before_original_completion(answered: bool, priced: bool) {
