@@ -617,3 +617,145 @@ async fn test_allowance_resume_needed_not_shown_while_the_confirmation_continues
     );
     assert!(!shown_resume_needed(&mut restored, &key).await);
 }
+
+#[tokio::test]
+async fn test_allowance_resume_counted_failure_read_once_its_claim_is_deleted() {
+    // An open attempt of an undated request, counted spent by a confirmed resume, failed by
+    // the installation that opened it, which writes that failure into the ledger as a direct
+    // successor. The claim, pinned to no deadline, is then deleted by the service. The
+    // attempt stays counted spent whether or not its claim is still there: the read accepts
+    // the successor and counts it, nothing reaches the method, and the obligation is never
+    // paid automatically (Paykit spec 8.3, Resuming on confirmation).
+    use crate::common::HOUR_MS;
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt11"),
+        paykit_lib::PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+    );
+    let undated = paykit_sdk::RequestDraft::new(
+        crate::common::btc("5"),
+        paykit_lib::PaymentReference::new("order-undated").unwrap(),
+        paykit_lib::bodies::RequestDestination::Endpoints(endpoints),
+    );
+    let request = Box::pin(crate::common::request_from(
+        &mut shop,
+        payer.identity(),
+        undated,
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Pending {
+        attempt_id: open, ..
+    } = pending
+    else {
+        panic!("{pending:?}");
+    };
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(shop.identity());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "12");
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    let obligation = obligation_of(&restored, &open).await;
+    let confirmed = kept_state(&restored).await;
+    world.rail.settle(&open, false);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    let (ledger, _) = super::super::only_ledger(&payer).await;
+    assert_eq!(
+        ledger
+            .entries
+            .iter()
+            .find(|e| e.attempt_id == open)
+            .and_then(|e| e.outcome),
+        Some(paykit_lib::allowances::EntryOutcome::Failed),
+        "{ledger:?}"
+    );
+    drop(payer);
+    // The restored copy's Dispatch client sees the claim finished, and so may see it go.
+    let finished = restored.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(finished.is_some());
+
+    // The certificates are renewed halfway, so the apps and the Allowance stay current past
+    // the 400 days after which the service deletes a claim pinned to no deadline. The
+    // restored copy only reads its own `identity.json` for that, never the Allowance, so
+    // its next read of the ledger comes once the claim is gone.
+    let start = world.clock.now_ms();
+    world.clock.set_ms(start + 200 * 24 * HOUR_MS);
+    let scopes = paykit_sdk::AppScopes::new()
+        .allowance_execute()
+        .build()
+        .unwrap();
+    let old = restored.app().cert().clone();
+    let renewed = crate::certificate::renew_for(
+        &world,
+        &world.alice,
+        "wallet",
+        restored.app_id(),
+        &scopes,
+        1_000,
+    );
+    crate::certificate::list_for(&world.alice, restored.app_id(), &old, &renewed);
+    restored.app_mut().refresh_identity().await.unwrap();
+    let scopes = paykit_sdk::AppScopes::new()
+        .allowance()
+        .request()
+        .build()
+        .unwrap();
+    let old = shop.app().cert().clone();
+    let renewed =
+        crate::certificate::renew_for(&world, &world.bob, "shop", shop.app_id(), &scopes, 1_000);
+    Box::pin(shop.receive(None)).await.unwrap();
+    crate::certificate::list_for(&world.bob, shop.app_id(), &old, &renewed);
+    Box::pin(shop.receive(None)).await.unwrap();
+    world
+        .clock
+        .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + 24 * HOUR_MS);
+    // Gone at the service, as the payee's own Dispatch client reads it.
+    assert!(shop
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    // The restored copy's executor state is still the confirmation's: the ledger write with
+    // the failure is first read below, after the claim is gone.
+    assert!(!changed(&confirmed, &kept_state(&restored).await)
+        .iter()
+        .any(|key| key.starts_with("lv/")),);
+    let calls = world.rail.pay_calls(&open);
+    let executions = world.rail.all_executions();
+    assert_eq!(lifetime(&mut restored, &key).await, "12");
+    assert_eq!(world.rail.pay_calls(&open), calls);
+    assert_eq!(world.rail.all_executions(), executions);
+    Box::pin(restored.resume_payments()).await.unwrap();
+    if let Some(held) = restored.request(&request).await.unwrap().held {
+        Box::pin(restored.confirm_possibly_cancelled(&request, &held, UserConfirmed::new()))
+            .await
+            .unwrap();
+    }
+    let again = Box::pin(restored.pay_under_allowance(&request, &key)).await;
+    assert!(
+        matches!(
+            again.outcome.as_ref().map_err(|e| e.refusal()),
+            Err(Some(paykit_sdk::Refusal::NotAutomatic(_)))
+        ),
+        "{again:?}"
+    );
+    assert_eq!(world.rail.pay_calls(&open), calls);
+    assert_eq!(world.rail.all_executions(), executions);
+    assert_eq!(lifetime(&mut restored, &key).await, "12");
+}

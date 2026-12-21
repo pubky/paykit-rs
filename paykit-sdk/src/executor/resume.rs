@@ -211,6 +211,12 @@ impl Paykit {
     /// spec 8.3, Resuming on confirmation). It reads the own `identity.json`, the Allowance
     /// record and its ledger afresh.
     ///
+    /// It keeps nothing about usage or payments: beside a complete history, the read of the
+    /// checkpoint a confirmation would keep, which judges as every later read does, writes
+    /// nothing. Like any read of the Allowance, it ends a resume confirmed since the restore
+    /// that it finds behind the ledger, so the Allowance's view names a resume needed again;
+    /// and it raises the rollback alarm on a rollback it sees.
+    ///
     /// # Errors
     ///
     /// [`Refusal::IdentityUnavailable`] when the own `identity.json` can't be confirmed
