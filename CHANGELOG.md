@@ -15,7 +15,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the user's decision ends; nothing ended). Payments in doubt don't hold the
   end: they stay held on their own obligations, and a one-time request whose
   own attempt a restore left in doubt now shows `RequestStatus::MayBePaid`
-  instead of `BeingPaidHere`, `Open` or `Expired`. Each cause and its answer is `ReconcileWait::answer`.
+  instead of `BeingPaidHere`, `Open` or `Expired`. A Billing Period shows its
+  doubt in the new `PeriodView::may_be_paid` (bindings `mayBePaid`), and the
+  payer's view lists one that has no period record yet while it may be paid.
+  The finish never reads the feed or lists records itself, and a stopped
+  wallet gets the client's own refusal. Each cause and its answer is
+  `ReconcileWait::answer`.
   `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
   host finish another protocol's part by the same judge. The wallet bindings
   add `finishReconciliation` and `finishSwapReconciliation`, returning

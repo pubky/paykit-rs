@@ -523,8 +523,10 @@ aren't settled by these steps: a later `receive` decides them.
 
 A host can instead let a restore finish by itself, with no user step: call
 `Paykit::finish_reconcile` after each `receive` while reconcile mode lasts
-(`finishReconciliation` in the wallet bindings). It reconciles as `reconcile`
-does, judges each cause in one place (`ReconcileWait::answer`), then answers:
+(`finishReconciliation` in the wallet bindings). It never reads the feed or
+lists the records itself: `receive` does. Once those reads are done it
+reconciles as `reconcile` does, judges each cause in one place
+(`ReconcileWait::answer`), then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
   finish. Ask nothing. Payments the restore left in doubt don't hold it: from
@@ -532,9 +534,10 @@ does, judges each cause in one place (`ReconcileWait::answer`), then answers:
   `Done` carries the reconciliation's report, which lists them. Each stays
   held from every automatic payment and repeat, and paid by hand only over its
   doubt, until the user decides it, when they choose to (`resolve_attempt`). A
-  one-time request's row shows its doubt (`RequestStatus::MayBePaid`). A
-  Billing Period's or an unrequested payment's is in the report, and
-  `Paykit::reconcile` lists every one again, after the end too. The finish
+  one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
+  Billing Period's view its own (`PeriodView::may_be_paid`). An unrequested
+  payment's is in the report. `Paykit::reconcile` lists the ones in doubt
+  again, after the end too. The finish
   decides, acknowledges or clears nothing of them. A restore whose first read
   gave no verdict counts as not clean, as at the confirmed end. Reconcile mode
   ends once every protocol has ended its part: the finish never ends another
@@ -542,9 +545,10 @@ does, judges each cause in one place (`ReconcileWait::answer`), then answers:
 - `Later`: only this app's own next reads are missing: the restore's first
   read, a read to the end of the feed, the records still listing (or a scope
   key the signer still has to store), or a provider loss's evidence upload.
-  Nothing ended. Show nothing and call again after the next `receive`. A
-  restore whose own checks can't finish by reading, as while the own directory
-  entry doesn't verify, stays in reconcile mode until the confirmed end.
+  Nothing ended, sent or changed. Show nothing and call again after the next
+  `receive`. A restore whose own checks can't finish by reading, as while the
+  own directory entry doesn't verify, stays in reconcile mode until the
+  confirmed end.
 - `NeedsUser`: the restore question still open (`restore_question`),
   continuity that can't be verified (`continuity_unverified`), a record sealed
   under a scope key the app doesn't hold, or checks the client says only the
@@ -556,13 +560,20 @@ does, judges each cause in one place (`ReconcileWait::answer`), then answers:
 
 Each call answers from state only: a `Later` or `NeedsUser` stays the answer
 until the state changes. A transport, store or service failure stays an error,
-never `Later`: retry as for `receive`. Never pass a `UserConfirmed` the user
-didn't give to end a `Later` sooner. A wallet that runs `swap` finishes it
+never `Later`: retry as for `receive`. So does a stopped wallet's refusal, as
+from any other call: an alarm, this app removed or having left, the account
+gone, or a recovery the provider requires. No read ends those, so handle them
+as elsewhere. Never pass a `UserConfirmed` the user didn't give to end a
+`Later` sooner: the payer pass then hasn't run, and payments stay refused
+(`RecoveryReason::PayerPassOwed`) until a finish answers `Done` or `reconcile`
+runs. A wallet that runs `swap` finishes it
 with `finishSwapReconciliation`, after the host's own swap steps. It judges
 the same causes, and also waits while a listing is owed and asks while the
 certificate lacks `swap` or its key, or a `swap.swaps` record is sealed under
-a key not held. It settles the swap's held messages only when nothing holds
-its end, and changes nothing otherwise. A `NeedsUser` from either is answered
+a key not held. When nothing holds its end, it ends the swap's part first and
+then settles the swap's held messages; otherwise it changes nothing. Call it
+until it has answered `Done`, also once reconcile mode is over: a call stopped
+after the end settles the messages then. A `NeedsUser` from either is answered
 by one confirmed call, which finishes both. The host's swap steps: it read
 `swap.swaps` and the swaps' claims and marked uncertain any own attempt
 missing from its journal (`specs/swap/spec.md` Section 9.3).
@@ -838,7 +849,8 @@ so no message can name any of its periods: `periods` then returns an error, as d
 `lookup` at any time from the first period's start, and `billing_period_at` returns none at
 every time. `first` returns an error only when the first period is out of range, and `last`
 only when the last one is, so a Rust host checks both before using either. The `periods` of
-either view list only the periods that already have a record.
+either view list only the periods that already have a record, and the payer's also one
+attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
