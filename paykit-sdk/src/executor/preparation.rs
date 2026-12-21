@@ -135,12 +135,17 @@ pub(super) struct AppliedProposals {
 impl Paykit {
     /// Only a native definitive refusal in uninterrupted history, or the original
     /// verified applied operation, resolves a submitted preparation (Paykit spec 8.3).
+    /// The preparations named in `resolved` are taken as resolved already: a resume read
+    /// matched them to the version it keeps, and the confirmation deletes them in the commit
+    /// that keeps it, so the read of the checkpoint that commit keeps leaves them out
+    /// ([`super::resume::Prepared`]).
     pub(super) async fn prepared_ledger(
         &mut self,
         record: &[u8; 32],
         installed: &AcceptedLedger,
         current: &AppliedRecord,
         grant: &Condition,
+        resolved: &[String],
     ) -> Result<Option<AppliedProposals>> {
         let prefix = format!("{}{}/", key::LEDGER_PROPOSALS, b64(record));
         let proposals = self.local_scan::<LedgerProposal>(&prefix).await?;
@@ -156,6 +161,9 @@ impl Paykit {
             let suffix = format!("{}/{}", b64(record), digest);
             let marker = format!("{}{suffix}", key::LEDGER_BATCHES);
             let ids = markers.remove(&digest);
+            if resolved.contains(&suffix) {
+                continue;
+            }
             let mut matched = false;
             if let Some(ids) = ids {
                 let revision = proposal.grant.revision();
