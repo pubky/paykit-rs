@@ -133,12 +133,7 @@ private func restoreCheckout(
 
     let store = EnrollmentStore()
     let host = fixture.hostForStore(store: store)
-    do {
-        _ = try await host.restore(appId: app, bytes: backup, sourceDevice: .unaccountedFor)
-        preconditionFailure("an unaccounted source device was restored")
-    } catch WalletError.SourceDeviceUnaccountedFor {}
-    precondition(store.untouched)
-    let restored = try await host.restore(appId: app, bytes: backup, sourceDevice: .inPossession)
+    let restored = try await host.restore(appId: app, bytes: backup)
     let restoredId = try await restored.appId()
     let initial = try await restored.restoreState()
     precondition(restoredId == app && initial.reconciling)

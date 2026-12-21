@@ -297,9 +297,7 @@ pub(crate) async fn restored_list_seller(
     backup: Vec<u8>,
     recipient: [u8; 32],
 ) -> Result<Arc<NativeWallet>, WalletError> {
-    let seller = host
-        .restore(app_id, backup, crate::BackupDevice::InPossession)
-        .await?;
+    let seller = host.restore(app_id, backup).await?;
     // Read until the feed is done and every record the restored scopes read is listed
     // (Paykit spec 6).
     let mut listed = false;

@@ -97,12 +97,7 @@ private suspend fun restoreCheckout(
     }
     val destination = EnrollmentStore()
     fixture.hostForStore(destination).use { host ->
-        try {
-            host.restore(app, backup, BackupDevice.UNACCOUNTED_FOR)
-            error("an unaccounted source device was restored")
-        } catch (_: WalletException.SourceDeviceUnaccountedFor) {}
-        check(destination.untouched())
-        host.restore(app, backup, BackupDevice.IN_POSSESSION).use { wallet ->
+        host.restore(app, backup).use { wallet ->
             check(wallet.appId().contentEquals(app))
             check(wallet.restoreState().reconciling)
             var asked = false

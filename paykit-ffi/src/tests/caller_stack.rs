@@ -9,7 +9,7 @@
 //! needs far less, and passes them with room to spare.
 
 use super::{method::Account, signer, storage::DeviceStore, wallet::host, TestResult};
-use crate::{BackupDevice, PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
+use crate::{PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{Backend, World};
 use std::future::Future;
@@ -232,7 +232,7 @@ async fn lifecycle(world: &World) -> TestResult {
     let moved = Arc::new(Account::open(device.path(), world.clock().clone()));
     let restoring = host(world, device.path(), moved);
     let restored = call("restore", move || {
-        block_on(restoring.restore(app_id, backup, BackupDevice::InPossession))
+        block_on(restoring.restore(app_id, backup))
     })
     .await?;
     restored.shutdown().await?;

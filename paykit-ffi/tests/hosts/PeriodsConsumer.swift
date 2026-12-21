@@ -48,7 +48,7 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
 
     // Read a restored copy before its first listing (Dispatch spec 12.4).
     let host = fixture.hostForStore(store: EnrollmentStore())
-    let restored = try await host.restore(appId: wallet.appId(), bytes: wallet.backup(), sourceDevice: .inPossession)
+    let restored = try await host.restore(appId: wallet.appId(), bytes: wallet.backup())
     do {
         _ = try await restored.recurringRequests()
         preconditionFailure("listed recurring requests before the restored records were read")
