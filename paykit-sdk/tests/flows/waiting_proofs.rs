@@ -515,7 +515,8 @@ async fn test_waiting_proofs_unrequested_credit_never_made_by_hand() {
     // The credit that opens the record, its receipt sent or only stored, is refused for its
     // size. A payment without a request is never credited by hand: the user's confirmation
     // of a credit without a mark, or of one maybe credited already, credits nothing, keeps no
-    // receipt and raises no `CreditNeedsUser` (Paykit spec 8.1 step 4; Paykit wire 5.7).
+    // receipt and raises neither `CreditNeedsUser` nor `SettlementBucketFull` (Paykit spec
+    // 8.1 step 4; Paykit wire 5.7).
     for store_only in [true, false] {
         for maybe in [false, true] {
             let w = World::new();
@@ -555,15 +556,109 @@ async fn test_waiting_proofs_unrequested_credit_never_made_by_hand() {
                 .unwrap()
                 .iter()
                 .all(|s| s.status != PayeeStatus::Receipted));
-            assert!(
-                shop.notices()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|n| n.kind != NoticeKind::CreditNeedsUser),
-                "{store_only} {maybe}"
-            );
+            assert_no_credit_notice(&shop, &format!("{store_only} {maybe}")).await;
         }
+    }
+}
+
+/// Neither notice asking the user about a credit was raised: a payment without a request
+/// is never credited by hand, so its user is never asked (Paykit spec 8.1 step 4).
+async fn assert_no_credit_notice(shop: &Paykit, case: &str) {
+    let notices = shop.notices().await.unwrap();
+    assert!(
+        notices.iter().all(|n| !matches!(
+            n.kind,
+            NoticeKind::CreditNeedsUser | NoticeKind::SettlementBucketFull
+        )),
+        "{case}: {notices:?}"
+    );
+}
+
+/// Fill the shop's settlement bucket of `attempt`'s payment with 9,000 marks of other
+/// settlements: the bucket can take no new mark (Paykit wire 5.7).
+async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
+    use paykit_lib::collections::Collection;
+    use paykit_lib::derive::{mark_settlement_tag, natural_key, settlement_bucket, settlement_tag};
+    use paykit_lib::records::{OccurrenceKind, SettlementMark, SETTLEMENT_MARK_LEN};
+    use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
+    let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
+        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
+            .await
+            .unwrap()
+    else {
+        panic!("not paid")
+    };
+    let id = paykit_sdk::rail::Rail::settlement_id(
+        &*w.rail,
+        &endpoint("btc-lightning-bolt12"),
+        &paid.proof,
+    )
+    .unwrap();
+    let tag = settlement_tag(shop.app().naming_key(), &id);
+    let number = settlement_bucket(&tag);
+    let mut bytes = Vec::new();
+    let mut n = 0u64;
+    while bytes.len() < 9000 * SETTLEMENT_MARK_LEN {
+        let mut settlement = [0; 12];
+        settlement[4..].copy_from_slice(&n.to_be_bytes());
+        n += 1;
+        if settlement == mark_settlement_tag(&tag) {
+            continue;
+        }
+        let mark = SettlementMark {
+            settlement,
+            kind: OccurrenceKind::OneTimeRequest,
+            occurrence: [0; 8],
+        };
+        bytes.extend_from_slice(&mark.to_bytes());
+    }
+    let collection = Collection::Settlements;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.fixed_policy()),
+        &natural_key::settlement_bucket(number),
+    );
+    let value = serde_json::to_vec(
+        &serde_json::json!({"v": 1, "marks": pubky_dispatch_core::enc::b64(&bytes)}),
+    )
+    .unwrap();
+    let put = shop
+        .app_mut()
+        .record_op(&target, Some(&value), Vec::new())
+        .await
+        .unwrap();
+    shop.app_mut()
+        .submit_batch(OpBatch::for_protocol("paykit").entry(put))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unrequested_full_bucket_raises_no_notice() {
+    // The settlement's bucket holds 9,000 marks of other settlements. The credit of a
+    // payment without a request credits nothing, keeps no receipt and asks the user
+    // nothing, also when the user confirms a credit without a mark (Paykit spec 8.1 step 4;
+    // Paykit wire 5.7).
+    for unmarked in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+        fill_bucket(&w, &mut shop, attempt).await;
+        let details = if unmarked {
+            paykit_sdk::ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new())
+        } else {
+            paykit_sdk::ReceiptDetails::new()
+        };
+        let credited = shop.confirm_payment_with(&alice.record, details).await;
+        assert!(matches!(credited, Ok(None)), "{unmarked}: {credited:?}");
+        assert!(shop.retained_payee_receipts().await.unwrap().is_empty());
+        assert!(shop
+            .payee_activity()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.status != PayeeStatus::Receipted));
+        assert_no_credit_notice(&shop, &format!("{unmarked}")).await;
     }
 }
 

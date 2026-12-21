@@ -27,6 +27,9 @@ pub(crate) struct SettlementWrite {
     target: RecordTarget,
     conditions: Vec<Condition>,
     bucket: Option<SettlementBucket>,
+    /// The occurrence credited, which decides whether a full bucket is told
+    /// ([`Paykit::bucket_full_notice`]).
+    kind: OccurrenceKind,
 }
 
 pub(crate) struct CreditConsent {
@@ -194,8 +197,7 @@ impl Paykit {
                 return Ok(SettlementCredit::Uncredited)
             }
             CreditDecision::Full => {
-                self.raise_settlement_notice(SettlementSubject::Bucket(number), payer)
-                    .await?;
+                self.bucket_full_notice(number, payer, kind).await?;
                 if !consent.unmarked {
                     return Err(Refusal::SettlementBucketFull { bucket: number }.into());
                 }
@@ -230,7 +232,27 @@ impl Paykit {
             conditions,
             target,
             bucket,
+            kind,
         })))
+    }
+
+    /// Tell the user that bucket `number` can't take a new mark, once per bucket
+    /// ([`crate::NoticeKind::SettlementBucketFull`]; Paykit wire 5.7), whichever barrier
+    /// found it full: its marks, or the service refusing its write for the value limit or
+    /// the bucket's record for the quota. Never for a payment without a request: its credit
+    /// is never made by hand, so there is nothing for its user to do (Paykit spec 8.1 step
+    /// 4).
+    async fn bucket_full_notice(
+        &mut self,
+        number: u16,
+        payer: [u8; 32],
+        kind: OccurrenceKind,
+    ) -> Result<()> {
+        if kind == OccurrenceKind::PaymentWithoutRequest {
+            return Ok(());
+        }
+        self.raise_settlement_notice(SettlementSubject::Bucket(number), payer)
+            .await
     }
 
     /// Apply the receipt and the requested delivery in one batch. After a definite
@@ -287,7 +309,7 @@ impl Paykit {
             // again once room frees (Dispatch spec 6.4).
             if creates_bucket && refused_record_key(cause) {
                 if let Err(storage) = self
-                    .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
+                    .bucket_full_notice(write.number, write.payer, write.kind)
                     .await
                 {
                     return Err(crate::PaykitError::SettlementNoticeUnavailable {
@@ -302,7 +324,7 @@ impl Paykit {
         {
             // Only a size refusal is dropped by the client and arrives bare, and only
             // it opens the receipt-only path (Paykit wire 5.7).
-            self.raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
+            self.bucket_full_notice(write.number, write.payer, write.kind)
                 .await?;
             if unmarked_confirmed {
                 // The refused batch's ID goes from where it was kept, so the receipt-only
