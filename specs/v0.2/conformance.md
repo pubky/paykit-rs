@@ -576,6 +576,9 @@ Required cases for the bound of the hold after a restore that isn't clean, and a
 - No time after the bound ends this. An old request that its payee dated 5 days ahead comes again alone 31 days after the bound, from a sender that ignores its replay deadline (Section 9). It isn't held and isn't paid automatically; the user can pay it by hand.
 - A report that ends a clean verdict sets a new hold. Its bound is taken from that report on: a request accepted between the restore and that report is held whatever its `created_at` says, a request accepted after the new bound and created at that bound plus the clock tolerance or later is not.
 - A backup that carries an earlier restore's hold is restored. The hold keeps the bound it had, also after a clean restore; without one, it covers every open request until a read completes after this restore.
+- A backup without a hold is restored in place over an installation that has one, from an earlier restore that wasn't clean or from a `missed` item. The hold stays with its bound, also after a clean restore: an open request it covers and an Allowance still to be confirmed wait for their user, and what the user let go on under it isn't asked again. Into a fresh store, the same backup brings no such hold.
+- The backup and the installation hold different bounds. The later one holds. An answer given under the later bound counts for both, one given under the earlier bound does not.
+- A `missed` item is followed by one with an earlier last acceptance time. The hold keeps the first item's bound.
 - An Allowance accepted after the restore is not held, and a request sent when it is made, past the bound plus the clock tolerance, is paid automatically under it. The same holds after a `missed` item. An Allowance the app had before waits for its user's confirmation.
 
 ### Older backup restored in place
