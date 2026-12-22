@@ -108,6 +108,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   reconcile mode before the restore's checks finished and a later feed page
   opened the question. The signer keeps
   removals through a recovery and an overwrite, and gains `holds_claim`.
+- `PayeeActivity` (bindings `PayeeRequest`) gains `payment_reference` and
+  `destination`, both from the signed request and `None` for a payment without
+  one. A selling host that stopped during `send_request` finds the request by
+  its reference: the host guide's section on selling with a request says how.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

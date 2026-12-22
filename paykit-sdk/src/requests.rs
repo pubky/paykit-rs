@@ -570,6 +570,12 @@ pub struct PayeeActivity {
     pub payer: [u8; 32],
     /// The request, `None` for a payment without one.
     pub request_hash: Option<[u8; 32]>,
+    /// The signed request's Payment Reference (Paykit wire 4.5), `None` for a payment
+    /// without a request.
+    pub payment_reference: Option<PaymentReference>,
+    /// Where the signed request is paid (Paykit wire 4.5), `None` for a payment without a
+    /// request.
+    pub destination: Option<RequestDestination>,
     /// The amount: the request's, or the proof's for a payment without a request.
     pub amount: Option<PaymentAmount>,
     /// The label the request was sent under.
@@ -723,6 +729,14 @@ impl Paykit {
     /// the copy of the deny list holds it, or while that copy isn't known, which a read of
     /// the lists is tried for first (Paykit spec 8.1, "Blocked counterparties"). An app
     /// without `paykit_contacts` reads no lists, and holds nothing.
+    ///
+    /// A host that stopped during the call finds the request by its Payment Reference, so it
+    /// gives each order a reference of its own. It loads the app again and calls
+    /// [`Paykit::receive`] until a read reaches the end of the feed and reports no
+    /// [`pubky_dispatch_client::app::AppEvent::KeptBatchesWaiting`]. A record in
+    /// [`Paykit::payee_activity`] with that reference then means the request is recorded: the
+    /// host doesn't send it again. No such record means the request never went out and won't,
+    /// unless this app holds a record it can't open, which that list leaves out.
     ///
     /// # Errors
     ///
@@ -922,11 +936,13 @@ impl Paykit {
 
     /// Every request this identity sent and payment without a request it received, from the
     /// `payee_activity` records this app holds (Paykit spec 6). A record that doesn't bind is
-    /// left out, as a reader doesn't act on it (Paykit wire 5.3).
+    /// left out, as a reader doesn't act on it (Paykit wire 5.3). An app that has just joined
+    /// calls [`Paykit::receive`] first, which lists the records.
     ///
     /// # Errors
     ///
-    /// A store failure: the list is never partial.
+    /// [`Refusal::NotNow`] while the records aren't listed yet; a store failure. The list is
+    /// never partial.
     pub async fn payee_activity(&self) -> Result<Vec<PayeeActivity>> {
         self.refuse_while_unlisted().await?;
         // Each record is read and bound once, under the label its policy gives it, and its
@@ -3378,6 +3394,8 @@ fn payee_view(
         request_hash: request
             .map(|(stored, _)| stored.hash())
             .or(record.request_hash),
+        payment_reference: request.map(|(_, r)| r.payment_reference.clone()),
+        destination: request.map(|(_, r)| r.destination.clone()),
         amount: request
             .map(|(_, r)| r.amount.clone())
             .or_else(|| proof.and_then(|p| p.amount.clone())),
