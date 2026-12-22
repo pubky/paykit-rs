@@ -737,7 +737,8 @@ impl NativeWallet {
     /// batch retries automatically. After a store failure, check activity after the next write
     /// before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
     /// `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
-    /// order's own Payment Reference in `payee_activity`: send again only if no record has it.
+    /// order's own Payment Reference in `payee_activity`: send again only if no record has it
+    /// and `payee_activity_left_out` is zero.
     /// A replacement for a cancelled request needs a fresh reference, saved before this call;
     /// keep the first request's hash for a late proof.
     pub async fn send_request(
@@ -756,7 +757,8 @@ impl NativeWallet {
     /// List all bound requests sent and payments received without a request. A failed read
     /// returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). A wallet that has
     /// just joined calls `receive` first, which lists the records; until then this fails with
-    /// `records_not_listed` (`RetryLater`).
+    /// `records_not_listed` (`RetryLater`). A record the wallet can't open or bind isn't in
+    /// the list; `payee_activity_left_out` counts those.
     pub async fn payee_activity(&self) -> Result<Vec<PayeeRequest>, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
@@ -765,6 +767,25 @@ impl NativeWallet {
                     .into_iter()
                     .map(TryInto::try_into)
                     .collect()
+            })
+        })
+        .await
+    }
+
+    /// How many `payee_activity` records this wallet holds that `payee_activity` leaves out
+    /// because it can't open or bind them (Paykit wire 5.3). One of them may be a request this
+    /// identity sent, so only while this is zero does a request's absence from that list show
+    /// that the wallet holds no record of it. Every record left out counts, whether it is a
+    /// request's, a Billing Period's or a payment's without a request: the count doesn't tell
+    /// which.
+    ///
+    /// A record held under a policy that isn't Paykit's doesn't count: it isn't the record of
+    /// any request this identity sent (Dispatch wire 1.5). Nor does a write the wallet didn't
+    /// take and keeps no record of. Fails as `payee_activity` does.
+    pub async fn payee_activity_left_out(&self) -> Result<u64, WalletError> {
+        self.with_wallet(|app| {
+            Box::pin(async move {
+                Ok(u64::try_from(app.payee_activity_left_out().await?).unwrap_or(u64::MAX))
             })
         })
         .await

@@ -15,12 +15,17 @@ use crate::{
 };
 use paykit_lib::{
     bodies::Conversion,
+    collections::Collection,
+    derive::natural_key,
     periods::{AnchoredRule, Recurrence, Unit},
     records::StoredMessage,
     Body,
 };
 use paykit_sdk::{self as sdk, AppScopes, Paykit, RequestRef};
-use pubky_dispatch_client::{app::LocalWrite, store::MemoryStore};
+use pubky_dispatch_client::{
+    app::{Collection as DispatchCollection, LocalWrite, OpBatch, RecordTarget},
+    store::MemoryStore,
+};
 use pubky_dispatch_core::{json::check_uuid_v4, message::MessagePlaintext, sig::SignedDoc};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{
@@ -938,4 +943,76 @@ async fn refusals(world: &World) -> TestResult {
 fn test_payee_refusals_and_invalid_keys() {
     run(Backend::Scripted, refusals);
     run(Backend::Service, refusals);
+}
+
+async fn left_out(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (_, wallet, _, _) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        WalletScopes {
+            request: true,
+            contacts: true,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    refused(
+        wallet.payee_activity_left_out().await,
+        "retry_later",
+        "records_not_listed",
+    )?;
+    while wallet.receive().await?.more {}
+    let peer = world.identity("shop")?.public();
+    let kept: RequestRef = wallet
+        .send_request(peer.into(), draft())
+        .await?
+        .request
+        .ok_or("missing request")?
+        .try_into()?;
+    let damaged: RequestRef = wallet
+        .send_request(peer.into(), draft())
+        .await?
+        .request
+        .ok_or("missing second request")?
+        .try_into()?;
+    assert_eq!(wallet.payee_activity().await?.len(), 2);
+    assert_eq!(wallet.payee_activity_left_out().await?, 0);
+
+    // A value the wallet can't bind, written over the second request's record.
+    let collection = Collection::PayeeActivity;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.policy(None)),
+        &natural_key::request_record(&damaged.payee, &damaged.request_hash),
+    );
+    wallet
+        .lend(async |app| -> Result<(), Box<dyn Error>> {
+            let write = app
+                .app_mut()
+                .record_op(&target, Some(br#"{"v":99}"#), Vec::new())
+                .await?;
+            app.app_mut()
+                .submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            Ok(())
+        })
+        .await??;
+
+    let rows = wallet.payee_activity().await?;
+    assert!(matches!(
+        rows.as_slice(),
+        [only] if only.request_hash.as_deref() == Some(kept.request_hash.as_slice())
+    ));
+    assert_eq!(wallet.payee_activity_left_out().await?, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_activity_left_out_counts_through_the_bindings() {
+    run(Backend::Scripted, left_out);
+    run(Backend::Service, left_out);
 }

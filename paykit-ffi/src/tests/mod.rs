@@ -22,6 +22,7 @@ mod public;
 mod push;
 mod reconcile;
 mod refusal;
+mod reject;
 mod self_enroll;
 use crate::fixture_signer as signer;
 mod statement;
