@@ -40,7 +40,7 @@
 //! record, or a record write that fails, never lifts it; the record's seen roles keep an own
 //! app from dropping a message another app recorded (Paykit wire 5.4, Dispatch spec 8.2).
 
-use paykit_lib::allowances::{AllowanceTerms, Ledger};
+use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::bodies::{
     AllowanceProposal, AllowanceReply, ExecutorNotice, NoticeReason, ProposerRole,
 };
@@ -59,6 +59,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
+use crate::executor::HeldWrites;
 use crate::heap::on_heap;
 use crate::hold::RecordSide;
 use crate::paykit::Paykit;
@@ -197,8 +198,10 @@ pub struct AllowanceView {
     pub resume_needed: bool,
     /// What the Allowance has paid, from its ledger as this app's copy shows it. `None` where
     /// no amount is known: on the Allowee's side, which holds no ledger, before an acceptance,
-    /// and for a ledger that is missing, can't be read or trusted, or whose sum overflows. It
-    /// is never a smaller amount instead.
+    /// and for a ledger that is missing, can't be read, or can't be believed, such as one
+    /// another app than the executor wrote, one older than the version this app last accepted
+    /// as the executor, or one paused until the user confirms it; and where the sum overflows.
+    /// It is never a smaller amount instead.
     pub totals: Option<AllowanceTotals>,
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
@@ -2595,15 +2598,16 @@ impl Paykit {
         if kind == Kind::AllowanceEnd {
             on_heap(|| self.retire_end_origins()).await?;
         }
-        if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
-            return Ok(msg_id);
-        }
         // An Allowance this app holds the permanent record of ends from that record alone: no
-        // pending proposal's record that can't be read, its own included, holds the end
-        // (Paykit spec 8.3, "Ending").
+        // pending proposal's record that can't be read, its own included, holds the end, and
+        // no earlier answer of this app to its proposal, sent or not, stands in for it (Paykit
+        // spec 8.3, "Ending").
         let from_record =
             kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
         if !from_record {
+            if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
+                return Ok(msg_id);
+            }
             if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
                 return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
             }
@@ -2866,9 +2870,10 @@ impl Paykit {
     /// failure, also one reading a single record: the list is never partial.
     pub async fn allowances(&self) -> Result<Vec<AllowanceView>> {
         let mut views = Box::pin(self.allowances_inner()).await?;
+        let mut writes = None;
         for view in &mut views {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
-            view.totals = Box::pin(self.allowance_totals(view)).await?;
+            view.totals = Box::pin(self.allowance_totals(view, &mut writes)).await?;
         }
         Ok(views)
     }
@@ -2902,48 +2907,34 @@ impl Paykit {
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
-        view.totals = Box::pin(self.allowance_totals(&view)).await?;
+        view.totals = Box::pin(self.allowance_totals(&view, &mut None)).await?;
         Ok(view)
     }
 
-    /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]): the ledger
-    /// held under its own policy, with nothing in doubt about its write, that names this
-    /// Allowance and its acceptance.
-    async fn allowance_totals(&self, view: &AllowanceView) -> Result<Option<AllowanceTotals>> {
-        let (Some(AllowanceRole::Allower), Some(terms)) = (view.role, &view.terms) else {
+    /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]), where this
+    /// app's copy of it may be believed ([`Paykit::believed_copy`]). `writes` keeps the writes
+    /// this app holds from one view of a list to the next.
+    async fn allowance_totals(
+        &self,
+        view: &AllowanceView,
+        writes: &mut Option<HeldWrites>,
+    ) -> Result<Option<AllowanceTotals>> {
+        let (Some(AllowanceRole::Allower), Some(terms), Some(_)) =
+            (view.role, &view.terms, view.acceptance_created_at_ms)
+        else {
             return Ok(None);
         };
-        let Some(record) = Box::pin(self.held_allowance(&view.record)).await? else {
-            return Ok(None);
+        let writes = match writes {
+            Some(writes) => writes,
+            None => writes.insert(HeldWrites::of(self.app.shared_evidence().await?.ops)),
         };
-        let Some(accepted) = acceptance(&record) else {
-            return Ok(None);
-        };
-        let target = allowance_record_target(
-            Collection::AllowanceLedgers,
-            &view.counterparty,
-            &view.allowance_id,
-        );
-        let ledger_key = self.app.record_key(&target)?;
-        let Some(held) = self.app.shared_record(&ledger_key).await? else {
-            return Ok(None);
-        };
-        if !replies::qualified_unless_unauthenticated(&held, &target, &ledger_key) {
-            return Ok(None);
-        }
+        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id, writes);
         let amount = |value| PaymentAmount {
             value,
             asset: terms.asset.clone(),
         };
-        Ok(held
-            .content
-            .value()
-            .and_then(|value| Ledger::from_json(value).ok())
-            .filter(|ledger| {
-                ledger.counterparty == view.counterparty
-                    && ledger.allowance_id == view.allowance_id
-                    && ledger.acceptance == accepted.hash()
-            })
+        Ok(Box::pin(ledger)
+            .await?
             .and_then(|ledger| ledger.totals(terms).ok())
             .map(|totals| AllowanceTotals {
                 paid: amount(totals.paid),

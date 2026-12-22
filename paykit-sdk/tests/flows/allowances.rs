@@ -7734,7 +7734,7 @@ fn kept_message(message: &StoredMessage) -> Value {
 
 /// Keep, in `app`'s state, `proposal` as conflict evidence that stands for another input too,
 /// over the record at `key`: an Allowance record, or a version of a pending one, `pending`.
-async fn keep_evidence(
+pub(crate) async fn keep_evidence(
     app: &mut Paykit,
     key: &[u8; 32],
     proposal: &StoredMessage,

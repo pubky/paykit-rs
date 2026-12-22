@@ -975,9 +975,9 @@ call takes it, and it is absent for a payment by hand:
 `AllowanceView::totals` holds what the Allowance has paid, in the asset of its
 terms and without fees: `paid`, and apart from it `reserved`, the payments whose
 outcome the ledger doesn't hold yet. It is absent where the amount isn't known,
-such as at the seller, before the acceptance or while the ledger can't be read:
-show no amount then, not zero. It is for display; `Paykit::reconcile_allowance`
-gives the usage the limits are checked against.
+such as on the Allowee's side, before the acceptance or while the ledger can't be
+read or believed: show no amount then, not zero. It is for display;
+`Paykit::reconcile_allowance` gives the usage the limits are checked against.
 
 | Case | What to show or do |
 |---|---|

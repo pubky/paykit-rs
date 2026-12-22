@@ -345,7 +345,8 @@ pub struct AllowanceView {
     pub resume_needed: bool,
     /// What the Allowance has paid, from its ledger as this app's copy shows it. Absent where
     /// no amount is known: on the Allowee's side, before an acceptance, and for a ledger that
-    /// can't be read or added up. Never a smaller amount instead (Paykit wire 5.5).
+    /// can't be read, believed or added up. Never a smaller amount instead (Paykit spec 8.3,
+    /// Paykit wire 5.5).
     pub totals: Option<AllowanceTotals>,
     /// Whether the counterparty is blocked, when the deny list is known (Paykit spec 8.1).
     pub blocked: Option<bool>,

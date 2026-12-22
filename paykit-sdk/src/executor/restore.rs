@@ -6,13 +6,14 @@ use paykit_lib::allowances::{
     check_successor, usage, AllowanceTerms, ClaimState, CompactedFailed, EntryOutcome, Ledger,
     LedgerEntry, Usage,
 };
-use paykit_lib::records::{bind_ledger, ActivityRecord, RecordBinding, StoredMessage};
+use paykit_lib::records::{ActivityRecord, RecordBinding, StoredMessage};
 use paykit_lib::{AllowanceId, Asset, Body, EndpointAmount, PaymentAmount};
 use pubky_dispatch_client::app::{Alarm, KeptOp, KeptReason, RecordRead};
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::approval::ApprovedOpening;
+use super::believed::{believed_ledger, Doubt};
 use super::checkpoint::{ledger_target, needs_resume_confirmation, ExecutorCheckpoint};
 use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
@@ -340,7 +341,8 @@ fn unverified_claim(
 /// where the service confirms the ledger absent; `kept` is the kept write's application. A
 /// confirmed absence, or a write other than the kept one built before it, means the service
 /// lost writes this executor accepted. Every read that compares the two takes this one
-/// judgement: the payment read ([`Paykit::restore_executor_ledger`]) and the resume read.
+/// judgement: the payment read ([`Paykit::restore_executor_ledger`]), the resume read and
+/// the amounts a view shows ([`believed_ledger`]).
 pub(super) fn ledger_behind_kept(
     shown: Option<(ApplicationRef, RecordVersion)>,
     kept: ApplicationRef,
@@ -1043,14 +1045,17 @@ impl Paykit {
             return Ok(None);
         };
         let mut claims = HashMap::new();
-        let Ok(ledger) = bind_ledger(
-            &current.value,
-            &self.identity(),
-            self.app.naming_key(),
-            &ledger_key,
+        let ledger = match believed_ledger(
+            &self.app,
+            &ledger_target,
+            permanent_key,
             &accepted.record,
-        ) else {
-            return Ok(None);
+            &current,
+            Some(accepted.application.revision),
+        ) {
+            Ok(ledger) => ledger,
+            Err(Doubt::Behind(reason)) => return Err(self.ledger_rollback(reason).await),
+            Err(Doubt::NotAccepted) => return Ok(None),
         };
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
             return Ok(None);
@@ -1060,12 +1065,6 @@ impl Paykit {
             revision: grant.revision,
             deleted: false,
         };
-        if let Some(reason) = ledger_behind_kept(
-            Some((current.revision, current.expected)),
-            accepted.application.revision,
-        ) {
-            return Err(self.ledger_rollback(reason).await);
-        }
         let Some(applied_proposals) = Box::pin(self.prepared_ledger(
             permanent_key,
             &accepted,
@@ -1093,7 +1092,6 @@ impl Paykit {
                 .into());
             }
             if !current.follows(&accepted.application)
-                || !current.cert.holds_scope("paykit_allowance_execute")
                 || current.op.body().app_id != Some(self.app_id())
                 || !current.op.body().conditions.contains(&exact_grant)
                 || current.at_ms < accepted.application.at_ms
@@ -1852,9 +1850,11 @@ impl Paykit {
             .into_iter()
             .map(|(id, _)| id)
             .filter(|id| {
-                handed_off
-                    .get(id)
-                    .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Pending))
+                // Listed pending on no word of the method's, one is held by its obligation.
+                !inventory.no_word.contains(id)
+                    && handed_off
+                        .get(id)
+                        .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Pending))
             })
             .collect();
         // The count and the outcomes copied into the ledger take the same verdicts.

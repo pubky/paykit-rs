@@ -2,13 +2,15 @@
 //! spec 8.3, Ending): an end needs only the Allowance's own permanent record, and nothing more
 //! is paid under it.
 
-use paykit_lib::records::PendingAllowanceRecord;
+use std::sync::Arc;
+
+use paykit_lib::records::{AllowanceRecord, PendingAllowanceRecord};
 use paykit_lib::Collection;
 use paykit_sdk::{AllowanceRole, AllowanceStatus, AppScopes, PayOutcome, Paykit, Refusal};
 use pubky_dispatch_client::app::{RecordContent, RecordTarget, Unopened, UserConfirmed};
 
 use super::{first_grant_in, pays_under, terms};
-use crate::common::{store, World};
+use crate::common::{kept_keys, store, FailNextKeep, World};
 
 /// The record of alice's pending proposal `id` with bob.
 fn pending_target(world: &World, id: &paykit_lib::AllowanceId) -> RecordTarget {
@@ -115,11 +117,7 @@ async fn test_allowance_ends_beside_its_own_proposal_written_again() {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     Box::pin(pays_once(&world, &mut payer, &mut shop, &key)).await;
     let held = payer.app().shared_record(&key).await.unwrap().unwrap();
-    let accepted = paykit_lib::records::AllowanceRecord::read(
-        held.content.value().unwrap(),
-        &payer.identity(),
-    )
-    .unwrap();
+    let accepted = AllowanceRecord::read(held.content.value().unwrap(), &payer.identity()).unwrap();
     let target = pending_target(&world, &accepted.allowance_id);
     let again = PendingAllowanceRecord::new(&payer.identity(), accepted.proposal).unwrap();
     let mut phone = Box::pin(phone(&world)).await;
@@ -131,4 +129,154 @@ async fn test_allowance_ends_beside_its_own_proposal_written_again() {
     let held = payer.app().shared_record(&pending).await.unwrap().unwrap();
     assert_eq!(held.content.value(), Some(again.as_slice()));
     Box::pin(ends(&world, &mut payer, &mut shop, &key)).await;
+}
+
+/// An earlier answer of the wallet's own to the proposal, signed and never sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Earlier {
+    /// Alice's phone accepted the proposal instead, and is its executor.
+    Acceptance,
+    /// Bob accepted the proposal the wallet meant to withdraw, and the wallet is its executor.
+    Withdrawal,
+}
+
+/// An accepted Allowance of alice's whose wallet still keeps `earlier`, and doesn't know the
+/// proposal's record deleted: the wallet, bob's shop, alice's phone and the Allowance's key.
+async fn beside_an_earlier_answer(
+    world: &World,
+    earlier: Earlier,
+) -> (Paykit, Paykit, Paykit, [u8; 32]) {
+    let storage = Arc::new(FailNextKeep::default());
+    let scopes = || AppScopes::new().allowance_execute().build().unwrap();
+    let config = Default::default();
+    let mut payer =
+        Box::pin(world.join_with(&world.alice, "wallet", scopes(), config, storage.clone())).await;
+    let mut phone = Box::pin(phone(world)).await;
+    let sells = AppScopes::new().allowance().request().build().unwrap();
+    let mut shop = Box::pin(world.join(&world.bob, "shop", sells)).await;
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    for own in [&mut payer, &mut phone] {
+        own.app_mut().invite(&world.bob_id()).await.unwrap();
+    }
+    let to = world.bob_id();
+    let key = if earlier == Earlier::Withdrawal {
+        let sent = Box::pin(payer.propose_executable_allowance(to, terms(), UserConfirmed::new()))
+            .await
+            .unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+        storage.fail_before_keep();
+        assert!(Box::pin(payer.end_allowance(&sent.record)).await.is_err());
+        let offer = shop.allowances().await.unwrap().pop().unwrap().record;
+        Box::pin(shop.accept_allowance(&offer)).await.unwrap();
+        Box::pin(payer.receive(None)).await.unwrap();
+        Box::pin(payer.resume_allowance_executor(&sent.record))
+            .await
+            .unwrap();
+        sent.record
+    } else {
+        let to = payer.identity();
+        Box::pin(shop.propose_allowance(to, AllowanceRole::Allowee, terms()))
+            .await
+            .unwrap();
+        for own in [&mut payer, &mut phone] {
+            Box::pin(own.receive(None)).await.unwrap();
+        }
+        let key = payer.allowances().await.unwrap().pop().unwrap().record;
+        storage.fail_before_keep();
+        let accepted = Box::pin(payer.accept_executable_allowance(&key, UserConfirmed::new()));
+        assert!(accepted.await.is_err());
+        Box::pin(phone.accept_executable_allowance(&key, UserConfirmed::new()))
+            .await
+            .unwrap();
+        Box::pin(phone.resume_allowance_executor(&key))
+            .await
+            .unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+        Box::pin(payer.receive(None)).await.unwrap();
+        key
+    };
+    for deleted in kept_keys(&payer, "pce/").await {
+        crate::local_state::delete(&mut payer, std::str::from_utf8(&deleted).unwrap()).await;
+    }
+    let kept = kept_keys(&payer, "ap/").await;
+    assert_eq!(kept.len(), 1, "{earlier:?}: {kept:?}");
+    (payer, shop, phone, key)
+}
+
+/// An earlier answer of the wallet's own to the proposal, never settled, holds no end: the end
+/// is recorded and sent, no consent stays, and the executor is told (Paykit spec 8.3, Ending,
+/// Ends reach the executor), also while a check over the proposal never settles.
+async fn ends_beside_an_earlier_answer(earlier: Earlier, unresolved: bool) {
+    let world = World::new();
+    let (mut payer, mut shop, mut phone, key) =
+        Box::pin(beside_an_earlier_answer(&world, earlier)).await;
+    let view = payer.allowance(&key).await.unwrap();
+    assert_eq!(view.status, AllowanceStatus::Accepted);
+    assert_eq!(view.consented, earlier == Earlier::Withdrawal);
+    if unresolved {
+        let held = payer.app().shared_record(&key).await.unwrap().unwrap();
+        let own = payer.identity();
+        let held = AllowanceRecord::read(held.content.value().unwrap(), &own).unwrap();
+        // Kept over what bob signed: his proposal, or his answer to the wallet's.
+        let (record, theirs, version) = if earlier == Earlier::Acceptance {
+            let target = pending_target(&world, &view.allowance_id);
+            let pending = payer.app().record_key(&target).unwrap();
+            let version = serde_json::json!({ "generation": 1, "version": 1 });
+            (pending, held.proposal, Some(version))
+        } else {
+            (key, held.response.unwrap(), None)
+        };
+        Box::pin(crate::allowances::keep_evidence(
+            &mut payer, &record, &theirs, version,
+        ))
+        .await;
+    }
+    Box::pin(ends(&world, &mut payer, &mut shop, &key)).await;
+    assert!(!payer.allowance(&key).await.unwrap().consented);
+    // The executor, told by the wallet's notice, or the wallet itself, pays no more.
+    let told = Box::pin(phone.receive(None)).await.unwrap();
+    assert_eq!(
+        crate::allowances::received(&told, "paykit.executor_notice"),
+        earlier == Earlier::Acceptance,
+        "{told:?}"
+    );
+    let theirs = phone.allowance(&key).await.unwrap();
+    assert_eq!(theirs.status, AllowanceStatus::Ended);
+    assert!(!theirs.consented);
+    // Whatever becomes of the earlier answer, the Allowance stays ended.
+    for _ in 0..2 {
+        Box::pin(payer.receive(None)).await.unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+    }
+    for (app, key) in [(&payer, key), (&shop, shop_key(&shop).await)] {
+        let ended = app.allowance(&key).await.unwrap();
+        assert_eq!(ended.status, AllowanceStatus::Ended, "{earlier:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_ends_beside_its_own_earlier_acceptance() {
+    Box::pin(ends_beside_an_earlier_answer(Earlier::Acceptance, false)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_ends_beside_its_own_earlier_acceptance_and_an_unresolved_proposal() {
+    Box::pin(ends_beside_an_earlier_answer(Earlier::Acceptance, true)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_ends_beside_its_own_earlier_withdrawal() {
+    Box::pin(ends_beside_an_earlier_answer(Earlier::Withdrawal, false)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_ends_beside_its_own_earlier_withdrawal_and_an_unresolved_answer() {
+    Box::pin(ends_beside_an_earlier_answer(Earlier::Withdrawal, true)).await;
+}
+
+/// The key of the one Allowance `shop` holds.
+async fn shop_key(shop: &Paykit) -> [u8; 32] {
+    let held = shop.allowances().await.unwrap();
+    assert_eq!(held.len(), 1);
+    held[0].record
 }

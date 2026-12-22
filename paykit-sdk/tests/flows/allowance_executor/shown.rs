@@ -6,12 +6,16 @@ use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::Collection;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{AllowanceRole, AppScopes, PayOptions, PayOutcome, Paykit, RequestStatus};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{OpBatch, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::WriteBatch;
+use pubky_dispatch_core::ops::Condition;
 use serde_json::json;
 
-use super::{first_grant, only_ledger, pays_under, restored_on_a_new_device, terms};
-use crate::common::{draft, request_from};
+use super::{
+    first_grant, first_grant_in, only_ledger, pays_under, restored_on_a_new_device, terms,
+};
+use crate::common::{draft, request_from, store};
 
 /// The amounts paid and reserved the Allowance at `key` shows at `wallet`, on its own and in
 /// the list.
@@ -176,25 +180,174 @@ async fn test_allowance_totals_are_unknown_without_a_ledger_that_reads() {
     assert_eq!(pending.role, Some(AllowanceRole::Allower));
     assert_eq!(pending.totals, None);
 
-    // One that names another acceptance, then one no reader reads.
-    let mut ledger = only_ledger(&payer).await.0;
-    ledger.acceptance = [8; 32];
-    let id = payer.allowance(&key).await.unwrap().allowance_id;
-    let family = Collection::AllowanceLedgers;
-    let target = RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(family.name(), family.fixed_policy()),
-        &paykit_lib::derive::natural_key::allowance(&shop.identity(), &id),
-    );
+    // The executor's own write is shown; one that names another acceptance, one no reader
+    // reads and one not conditioned on its grant aren't.
+    let ledger = only_ledger(&payer).await.0;
+    let allowance = allowance_target(&payer, &key).await;
+    let target = ledger_target(&payer, &key).await;
+    let mut other = ledger.clone();
+    other.acceptance = [8; 32];
+    let good = ledger.to_json().unwrap();
+    let unread = serde_json::to_vec(&json!({ "v": 99 })).unwrap();
+    for (value, shown) in [
+        (&good, Some(("2".into(), "0".into()))),
+        (&other.to_json().unwrap(), None),
+        (&unread, None),
+    ] {
+        Box::pin(writes_under(&mut payer, &allowance, &target, value)).await;
+        assert_eq!(held_value(&payer, &target).await, *value);
+        assert_eq!(totals(&payer, &key).await, shown);
+    }
+    Box::pin(crate::periods::writes_value(&mut payer, &target, &good)).await;
+    assert_eq!(held_value(&payer, &target).await, good);
+    assert_eq!(totals(&payer, &key).await, None);
+}
+
+/// The target of the Allowance at `key`, or of its ledger, in `collection`.
+async fn target_in(wallet: &Paykit, key: &[u8; 32], collection: Collection) -> RecordTarget {
+    let view = wallet.allowance(key).await.unwrap();
+    RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(collection.name(), collection.fixed_policy()),
+        &paykit_lib::derive::natural_key::allowance(&view.counterparty, &view.allowance_id),
+    )
+}
+
+async fn allowance_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
+    target_in(wallet, key, Collection::Allowances).await
+}
+
+async fn ledger_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
+    target_in(wallet, key, Collection::AllowanceLedgers).await
+}
+
+/// The value `wallet` holds of the record at `target`.
+async fn held_value(wallet: &Paykit, target: &RecordTarget) -> Vec<u8> {
+    let key = wallet.app().record_key(target).unwrap();
+    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
+    held.content.value().unwrap().to_vec()
+}
+
+/// `app` writes `value` as the ledger at `ledger`, conditioned on the Allowance record at
+/// `allowance` as its executor's writes are (Paykit spec 8.3, Who wrote it).
+async fn writes_under(
+    app: &mut Paykit,
+    allowance: &RecordTarget,
+    ledger: &RecordTarget,
+    value: &[u8],
+) {
+    let client = app.app_mut();
+    let current = client.read_record_application(allowance).await.unwrap();
+    let granted = Condition::RecordCurrent {
+        key: client.record_key(allowance).unwrap(),
+        revision: current.unwrap().application,
+        deleted: false,
+    };
+    let write = client.record_op(ledger, Some(value), vec![granted]).await;
+    client
+        .submit_batch(OpBatch::for_protocol("paykit").entry(write.unwrap()))
+        .await
+        .unwrap();
+}
+
+/// Another own app that isn't the executor writes the ledger, stating less paid: its amounts
+/// are shown nowhere (Paykit spec 8.3, Who wrote it).
+#[tokio::test]
+async fn test_allowance_totals_are_unknown_for_a_ledger_another_app_wrote() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let allowance = allowance_target(&payer, &key).await;
+    let target = ledger_target(&payer, &key).await;
+    let first = held_value(&payer, &target).await;
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    assert!(paid.outcome.is_ok(), "{paid:?}");
+    let mut fewer = only_ledger(&payer).await.0;
+    fewer.entries.clear();
     let scopes = AppScopes::new().allowance_execute().build().unwrap();
     let mut phone = Box::pin(world.join(&world.alice, "phone", scopes)).await;
-    let unread = serde_json::to_vec(&json!({ "v": 99 })).unwrap();
-    for value in [ledger.to_json().unwrap(), unread] {
-        Box::pin(phone.receive(None)).await.unwrap();
-        Box::pin(crate::periods::writes_value(&mut phone, &target, &value)).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    // The first ledger too, which only the acceptance writes.
+    for value in [fewer.to_json().unwrap(), first] {
+        Box::pin(writes_under(&mut phone, &allowance, &target, &value)).await;
         Box::pin(payer.receive(None)).await.unwrap();
-        let held = payer.app().record_key(&target).unwrap();
-        let held = payer.app().shared_record(&held).await.unwrap().unwrap();
-        assert_eq!(held.content.value(), Some(value.as_slice()));
-        assert_eq!(totals(&payer, &key).await, None);
+        for wallet in [&payer, &phone] {
+            assert_eq!(held_value(wallet, &target).await, value);
+            assert_eq!(totals(wallet, &key).await, None);
+        }
     }
+}
+
+/// Every own app that reads the ledger shows its amounts, one that joined after the payments
+/// too.
+#[tokio::test]
+async fn test_allowance_totals_show_in_an_app_that_joined_later() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let scopes = || AppScopes::new().allowance().build().unwrap();
+    let mut phone = Box::pin(world.join(&world.alice, "phone", scopes())).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    assert_eq!(totals(&phone, &key).await, Some(("0".into(), "0".into())));
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    assert!(paid.outcome.is_ok(), "{paid:?}");
+    Box::pin(phone.receive(None)).await.unwrap();
+    let mut later = Box::pin(world.join(&world.alice, "tablet", scopes())).await;
+    Box::pin(later.receive(None)).await.unwrap();
+    for wallet in [&phone, &later] {
+        assert_eq!(totals(wallet, &key).await, Some(("2".into(), "0".into())));
+    }
+}
+
+/// The executor holds an earlier ledger again than the one it last accepted: it shows no
+/// amount, never the smaller one (Paykit spec 8.3, Last ledger version).
+#[tokio::test]
+async fn test_allowance_totals_are_unknown_behind_the_ledger_last_accepted() {
+    let storage = store();
+    let (world, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(storage.clone(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let ledger = ledger_target(&payer, &key).await;
+    let ledger = payer.app().record_key(&ledger).unwrap();
+    let ns = pubky_dispatch_client::store::client_namespace(&payer.app_id());
+    let at = format!("rec/{}", pubky_dispatch_core::enc::b64(&ledger)).into_bytes();
+    let mut kept = Vec::new();
+    for value in ["2", "3"] {
+        kept.push(storage.get(&ns, &at).unwrap().unwrap());
+        let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, value)).await;
+        assert!(paid.outcome.is_ok(), "{paid:?}");
+    }
+    kept.push(storage.get(&ns, &at).unwrap().unwrap());
+    for (held, shown) in kept.into_iter().zip([None, None, Some("5")]) {
+        let mut batch = WriteBatch::new();
+        batch.put(&ns, at.clone(), held).unwrap();
+        storage.commit(batch).unwrap();
+        let shown = shown.map(|paid: &str| (paid.to_owned(), "0".to_owned()));
+        assert_eq!(totals(&payer, &key).await, shown);
+    }
+}
+
+/// While the Allowance's record or its ledger is seen divergent, and then until the user
+/// confirms it, no amount is shown (Paykit spec 6).
+#[tokio::test]
+async fn test_allowance_totals_are_unknown_while_a_record_is_paused() {
+    let storage = store();
+    let (world, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(storage.clone(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    assert!(paid.outcome.is_ok(), "{paid:?}");
+    let ledger = ledger_target(&payer, &key).await;
+    let ledger = payer.app().record_key(&ledger).unwrap();
+    for record in [key, ledger] {
+        assert_eq!(totals(&payer, &key).await, Some(("2".into(), "0".into())));
+        crate::divergent::set_divergent(&storage, &payer, &record, true);
+        assert_eq!(totals(&payer, &key).await, None);
+        // A payment tried takes the view, and its pause outlasts it.
+        let held = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+        assert!(held.outcome.is_err(), "{held:?}");
+        crate::divergent::set_divergent(&storage, &payer, &record, false);
+        assert_eq!(totals(&payer, &key).await, None);
+        crate::divergent::confirm(&mut payer, &record)
+            .await
+            .unwrap();
+    }
+    assert_eq!(totals(&payer, &key).await, Some(("2".into(), "0".into())));
 }
