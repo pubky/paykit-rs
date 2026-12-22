@@ -12,7 +12,7 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 /// One wallet command: it runs on the wallet's worker with the SDK value to itself and sends
 /// its own answer.
@@ -23,6 +23,8 @@ enum Command {
     /// Resume the payments, to record the late answers kept for this wallet.
     Settle,
     Shutdown(oneshot::Sender<Result<(), WalletError>>),
+    /// Leave the identity, then stop.
+    Leave,
     /// Hand the SDK value to a test and wait for it to come back.
     #[cfg(test)]
     Lend(oneshot::Sender<Paykit>, oneshot::Receiver<Paykit>),
@@ -37,6 +39,10 @@ enum Command {
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
+    /// When the worker stops whatever it is doing, once the user signs out.
+    leave_by: watch::Sender<Option<Instant>>,
+    /// How the leave ended, set once the worker has stopped and released the store.
+    left: watch::Receiver<Option<LeaveOutcome>>,
     rail: Arc<crate::HostRail>,
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
@@ -51,10 +57,19 @@ impl NativeWallet {
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
+        let (leave_by, cut) = watch::channel(None);
+        let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
-        runtime::spawn(work(app, flights, commands.downgrade(), queue, ownership))?;
+        let own = commands.downgrade();
+        runtime::spawn(async move {
+            if let Some(ended) = work(app, flights, own, queue, cut, ownership).await {
+                outcome.send_replace(Some(ended));
+            }
+        })?;
         Ok(Arc::new(Self {
             commands,
+            leave_by,
+            left,
             rail,
             pace: Arc::default(),
             transport,
@@ -162,17 +177,27 @@ async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     flights.late_of(id).is_empty()
 }
 
-/// The wallet's worker. It stops after a shutdown, or once every handle is gone and the
-/// calls already sent have run; then it drops the SDK value and releases the store. While it
-/// runs, a late answer from the host's `pay` for its App ID wakes it to settle, at most one
-/// settle queued at a time, and an unrecorded answer is retried with a growing wait.
+/// Why the wallet's worker stopped.
+enum Stopped {
+    /// Every handle is gone.
+    Dropped,
+    Shutdown(oneshot::Sender<Result<(), WalletError>>),
+    Left(LeaveOutcome),
+}
+
+/// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
+/// the calls already sent have run; then it drops the SDK value and releases the store. Once
+/// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
+/// dropped at any point, and a store call in progress ends before the store is released.
+/// Returns how the leave ended, if that is why it stopped.
 async fn work(
-    mut app: Paykit,
+    app: Paykit,
     flights: Flights,
     own: mpsc::WeakUnboundedSender<Command>,
-    mut queue: mpsc::UnboundedReceiver<Command>,
+    queue: mpsc::UnboundedReceiver<Command>,
+    cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
-) {
+) -> Option<LeaveOutcome> {
     let id: AppId = app.app_id();
     let queued = Arc::new(AtomicBool::new(false));
     let wake: Wake = {
@@ -187,14 +212,60 @@ async fn work(
         })
     };
     flights.open(id, wake.clone());
+    let mut serving = Box::pin(serve(app, id, &flights, &queued, queue));
+    let stopped = tokio::select! {
+        biased;
+        () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
+        stopped = &mut serving => stopped,
+    };
+    drop(serving);
+    flights.close(&id, &wake);
+    let released = match &ownership {
+        Some(owner) => owner.finish().await,
+        None => Ok(()),
+    };
+    match stopped {
+        Stopped::Dropped => None,
+        Stopped::Shutdown(done) => {
+            let _ = done.send(released);
+            None
+        }
+        Stopped::Left(outcome) => {
+            // The host deletes the store: nobody opens it again to retry its release.
+            if let Some(owner) = ownership {
+                owner.forget();
+            }
+            Some(outcome)
+        }
+    }
+}
+
+/// Wait until the time of a leave is over, forever while nobody asked for one.
+async fn passed(mut cut: watch::Receiver<Option<Instant>>) {
+    let by = cut.wait_for(Option::is_some).await.ok().and_then(|by| *by);
+    match by {
+        Some(by) => tokio::time::sleep_until(by.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run the wallet's commands in their order until one ends the wallet. In between, a late
+/// answer from the host's `pay` for its App ID wakes it to settle, at most one settle queued
+/// at a time, and an unrecorded answer is retried with a growing wait.
+async fn serve(
+    mut app: Paykit,
+    id: AppId,
+    flights: &Flights,
+    queued: &AtomicBool,
+    mut queue: mpsc::UnboundedReceiver<Command>,
+) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
     // host call runs.
     let mut retry = None;
-    if !flights.late_of(&id).is_empty() && !CURRENT.scope(id, settle(&mut app, &flights, &id)).await
+    if !flights.late_of(&id).is_empty() && !CURRENT.scope(id, settle(&mut app, flights, &id)).await
     {
         retry = Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2));
     }
-    let mut stopped = None;
     loop {
         let command = match retry {
             Some((at, _)) => tokio::select! {
@@ -203,12 +274,14 @@ async fn work(
             },
             None => queue.recv().await,
         };
-        let Some(command) = command else { break };
+        let Some(command) = command else {
+            return Stopped::Dropped;
+        };
         match command {
             Command::Run(job) => CURRENT.scope(id, job(&mut app)).await,
             Command::Settle => {
                 queued.store(false, Ordering::SeqCst);
-                let done = CURRENT.scope(id, settle(&mut app, &flights, &id)).await;
+                let done = CURRENT.scope(id, settle(&mut app, flights, &id)).await;
                 retry = match (done, retry) {
                     (true, _) => None,
                     (false, Some((_, wait))) => {
@@ -217,14 +290,16 @@ async fn work(
                     (false, None) => Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2)),
                 };
             }
-            Command::Shutdown(done) => {
-                // Calls sent after this one find the wallet closed.
-                queue.close();
-                while let Ok(late) = queue.try_recv() {
-                    drop(late);
-                }
-                stopped = Some(done);
-                break;
+            // Returning drops the queue: the calls still in it, and later ones, find the
+            // wallet closed.
+            Command::Shutdown(done) => return Stopped::Shutdown(done),
+            Command::Leave => {
+                let confirmed = LeaveMode::Immediate(UserConfirmed::new());
+                let left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
+                return Stopped::Left(match left {
+                    Ok(_) => LeaveOutcome::Left,
+                    Err(_) => LeaveOutcome::Pending,
+                });
             }
             #[cfg(test)]
             Command::Lend(lent, back) => {
@@ -233,30 +308,11 @@ async fn work(
                     Ok(()) => match back.await {
                         Ok(app) => app,
                         // The test kept the value: dropping it there released the store.
-                        Err(_) => {
-                            flights.close(&id, &wake);
-                            return finish(ownership, stopped).await;
-                        }
+                        Err(_) => return Stopped::Dropped,
                     },
                 };
             }
         }
-    }
-    flights.close(&id, &wake);
-    drop(app);
-    finish(ownership, stopped).await;
-}
-
-async fn finish(
-    ownership: Option<Arc<crate::LeaseOwner>>,
-    stopped: Option<oneshot::Sender<Result<(), WalletError>>>,
-) {
-    let released = match ownership {
-        Some(owner) => owner.finish().await,
-        None => Ok(()),
-    };
-    if let Some(done) = stopped {
-        let _ = done.send(released);
     }
 }
 
@@ -277,36 +333,42 @@ impl NativeWallet {
     /// sign-out is the confirmation: ask nothing more.
     ///
     /// Call it once, while the Homeserver session still works, since an app that publishes its
-    /// record deletes it first. It answers within `limit_ms`, 5 seconds at most, whatever the
-    /// wallet is doing. `Pending` is the answer when the leave takes longer, the Dispatch
-    /// couldn't be reached, or the leave failed otherwise.
+    /// record deletes it first. The leave takes its turn after the calls made before it. This
+    /// answers within `limit_ms`, 5 seconds at most, whatever the wallet is doing. `Pending` is
+    /// the answer when the time runs out, the Dispatch couldn't be reached, or the leave failed
+    /// otherwise.
     ///
-    /// Whatever it answered, let go of the wallet, then delete its store and keys. Don't wait
-    /// for `NativeWallet::shutdown`, which waits for a leave that still runs. Nothing is kept
-    /// or tried again later. The App ID is never approved again: signing in again is a new
-    /// enrollment.
+    /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
+    /// call, the leave included, and released its store. Delete the store and the keys. A
+    /// call the host was already given, such as `pay`, runs to its own end and its answer is
+    /// not used. A [`NativeWallet::feed_wait`] in progress touches neither the store nor the
+    /// keys, and ends by itself. Nothing is kept or tried again later. The App ID is never
+    /// approved again: signing in again is a new enrollment.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
     ) -> Result<LeaveOutcome, WalletError> {
         let limit = Duration::from_millis(limit_ms).min(runtime::LEAVE_LIMIT);
         runtime::run(move || async move {
-            let leave = self.with_wallet(|app| {
-                Box::pin(async move {
-                    let confirmed = LeaveMode::Immediate(UserConfirmed::new());
-                    Ok(app.app_mut().leave(confirmed).await.is_ok())
-                })
+            let asked = Instant::now();
+            // The last tenth of the time is for stopping and releasing the store.
+            let cut = asked + limit / 10 * 9;
+            // A second tap waits for the first one's leave, and gets the same answer.
+            self.leave_by.send_if_modified(|by| {
+                let first = by.is_none();
+                by.get_or_insert(cut);
+                first
             });
-            // Past the limit only this wait ends: the wallet's worker finishes the leave.
-            let left = match tokio::time::timeout(limit, leave).await {
-                Ok(answered) => answered?,
-                Err(_) => false,
-            };
-            Ok(if left {
-                LeaveOutcome::Left
-            } else {
-                LeaveOutcome::Pending
-            })
+            let _ = self.commands.send(Command::Leave);
+            let mut left = self.left.clone();
+            let ended = left.wait_for(Option::is_some);
+            match tokio::time::timeout_at((asked + limit).into(), ended).await {
+                Ok(Ok(outcome)) => (*outcome).ok_or(WalletError::Closed),
+                // The wallet was closed before without a leave.
+                Ok(Err(_)) => Err(WalletError::Closed),
+                // The host's own store still holds up its release.
+                Err(_) => Ok(LeaveOutcome::Pending),
+            }
         })
         .await
     }
