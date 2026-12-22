@@ -117,16 +117,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   new `WalletError::NotSigner` answers a device that isn't the identity's
   signer; exhaustive matches on `WalletError` need the new case.
 - `read_app_request` in the bindings tells which app asks to join from its
-  sign-in link alone, for a wallet that isn't its identity's signer.
+  sign-in link alone, for a wallet that isn't its identity's signer. It also
+  gives the request's hash (`AppRequestView::request_hash`), so that a
+  statement signed for exactly that request can be checked against it.
 - A wallet that is its identity's signer can approve the app it reviewed:
   `ReviewedApp::approve` in the bindings lists the app, delivers its approval
   over the link's relay and has the host's `GrantApprover` make the Homeserver
   grant, at most once for each approval. `WalletHost::resume_app_approvals`
   finishes what was interrupted and does the signer's periodic work, such as
-  renewing the apps' certificates: call it at every start of the app and when
-  it comes to the front. The calls that take the identity secret now wait up
-  to 5 seconds for each other instead of failing at once. On Apple platforms
-  the library links the system's Security framework; the packages name it.
+  renewing the apps' certificates: call it at every start of the app. The
+  calls that take the identity secret now wait up to 5 seconds for each other
+  instead of failing at once. On Apple platforms the library links the
+  system's Security framework; the packages name it.
 
 ## [0.2.0-rc2] - 2026-12-21
 

@@ -8,10 +8,11 @@ use super::{
 };
 use crate::{
     read_app_request, AppPermission, AppReviewView, AppScope, AppStandingView, NativeWallet,
-    SelfEnrollmentApproval, StorageError, WalletEnrollment, WalletError, WalletHost, WalletScopes,
+    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, WalletEnrollment, WalletError,
+    WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::HomeserverWriter,
     approval::ApprovalLink,
     testing::TestIdentity,
     transport::{BoxFuture, TransportError},
@@ -20,10 +21,10 @@ use pubky_dispatch_core::{
     enc::{b64, pubky_id, zbase32_encode},
     keys::{AppKeys, IdentityKey},
     labels,
-    records::{app_record_path, AuthRequest, IdentityDoc, IDENTITY_PATH},
+    records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use pubky_dispatch_signer::{Refusal, SignerError};
+use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError};
 use std::{
     error::Error,
     path::Path,
@@ -94,14 +95,13 @@ async fn approve(
     host: &WalletHost,
     id: &TestIdentity,
     asking: &Asking,
-) -> TestResult {
+) -> TestResult<ApprovedRequest> {
     let (request, auth) = (asking.request.signed().clone(), asking.auth.clone());
     Ok(host
         .with_signer(world.keyring(id)?, async |signer, _| {
             let refused = |_| WalletError::ApprovalRefused;
             let review = signer.review(&request, &auth).map_err(refused)?;
-            signer.approve(review).await.map_err(refused)?;
-            Ok(())
+            signer.approve(review).await.map_err(refused)
         })
         .await?)
 }
@@ -425,23 +425,65 @@ fn unpublished(host: &WalletHost, failure: TransportError) -> WalletHost {
     unpublished
 }
 
-/// A Homeserver that answers one read of `identity.json` and fails the later ones.
-struct ReadOnce {
-    files: Arc<dyn HomeserverReader>,
-    read: AtomicBool,
+/// A store that takes one commit and fails the later ones, as when the app is killed after it.
+struct OneCommit {
+    store: Arc<dyn WalletStore>,
+    taken: AtomicBool,
 }
 
-impl HomeserverReader for ReadOnce {
-    fn get(
-        &self,
-        identity: [u8; 32],
-        path: String,
-    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        if path == IDENTITY_PATH && self.read.swap(true, Ordering::SeqCst) {
-            return Box::pin(async { Err(TransportError::Connect("away".into())) });
-        }
-        self.files.get(identity, path)
+impl WalletStore for OneCommit {
+    fn get(&self, namespace: String, key: Vec<u8>) -> Result<Option<Vec<u8>>, StorageError> {
+        self.store.get(namespace, key)
     }
+
+    fn scan(
+        &self,
+        namespace: String,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<Vec<StoreEntry>, StorageError> {
+        self.store.scan(namespace, prefix, after, limit)
+    }
+
+    fn acquire(&self, namespace: String, owner: Vec<u8>) -> Result<bool, StorageError> {
+        self.store.acquire(namespace, owner)
+    }
+
+    fn release(&self, namespace: String, owner: Vec<u8>) -> Result<(), StorageError> {
+        self.store.release(namespace, owner)
+    }
+
+    fn commit_if(
+        &self,
+        namespace: String,
+        owner: Vec<u8>,
+        writes: Vec<StoreWrite>,
+    ) -> Result<bool, StorageError> {
+        if self.taken.swap(true, Ordering::SeqCst) {
+            return Err(StorageError::Unavailable);
+        }
+        self.store.commit_if(namespace, owner, writes)
+    }
+}
+
+async fn request_hash_is_the_approved_one(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let again = asking(world, &own.id, "books", LABELLED, 22)?;
+    let hash = read_app_request(asking_link(&books)?)?.request_hash;
+    let approved = approve(world, &own.host, &own.id, &books).await?;
+    // The claim is what the app receives, and it accepts it for this request only.
+    let claim = ApprovalClaim::from_plaintext(&approved.claim)?;
+    let approval: serde_json::Value =
+        serde_json::from_slice(claim.verify(&own.id.public(), &books.auth)?)?;
+    assert_eq!(approval["request"], b64(&hash));
+    // Another request of the same app is told apart.
+    let other = read_app_request(asking_link(&again)?)?;
+    assert_eq!(other.app_id, books.keys.app_id_bytes());
+    assert_ne!(other.request_hash, hash);
+    Ok(())
 }
 
 async fn removed_once_published(world: &World) -> TestResult {
@@ -563,9 +605,9 @@ async fn alarm_over_a_step_in_the_way(world: &World) -> TestResult {
 
     // The restore takes the backup's records, and stops before it signs the version it owes.
     let mut cut_off = WalletHost::clone(&own.host);
-    cut_off.home = Arc::new(ReadOnce {
-        files: own.host.home.clone(),
-        read: AtomicBool::new(false),
+    cut_off.store = Arc::new(OneCommit {
+        store: own.host.store.clone(),
+        taken: AtomicBool::new(false),
     });
     assert!(cut_off.restore_own_signer(own.secret()).await.is_err());
 
@@ -799,6 +841,11 @@ fn test_app_approval_refuses_during_an_unfinished_take_over() {
 #[test]
 fn test_app_approval_answers_a_failed_release() {
     run(Backend::Scripted, failed_release_is_answered);
+}
+
+#[test]
+fn test_app_request_hash_is_the_one_its_approval_names() {
+    run(Backend::Scripted, request_hash_is_the_approved_one);
 }
 
 /// A request read from its link alone, with no identity key and no signer.
