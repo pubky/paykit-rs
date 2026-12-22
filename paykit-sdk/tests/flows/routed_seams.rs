@@ -2014,9 +2014,20 @@ async fn waiting_under_allowance(
 ) -> (paykit_sdk::RequestRef, AttemptId) {
     let request = request_from(shop, payer.identity(), draft).await;
     payer.receive(None).await.unwrap();
+    let attempt_id = staged_under_allowance(payer, &request, key).await;
+    (request, attempt_id)
+}
+
+/// `payer`'s automatic payment of `request` under the Allowance at `key`, staged and waiting
+/// for its go-ahead.
+async fn staged_under_allowance(
+    payer: &mut paykit_sdk::Paykit,
+    request: &paykit_sdk::RequestRef,
+    key: &[u8; 32],
+) -> AttemptId {
     let PayOutcome::Pending { attempt_id, .. } = payer
         .pay_under_allowance_staged(
-            &request,
+            request,
             key,
             |_ctx| async {
                 ExecutorDecision::Allow(
@@ -2031,7 +2042,7 @@ async fn waiting_under_allowance(
     else {
         panic!("pending");
     };
-    (request, attempt_id)
+    attempt_id
 }
 
 #[tokio::test]
@@ -2076,6 +2087,58 @@ async fn test_handoff_window_manual_only_mark_fails_the_waiting_automatic_attemp
         "{resumed:?}"
     );
     assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_request_left_to_the_user_fails_the_waiting_automatic_attempt() {
+    // Bob's request is dated a day ahead, and its automatic payment waits when a `missed`
+    // item tells of entries that ended an hour before it was accepted. No hold covers it, but
+    // it may be an old one sent again: no automatic handoff ends the wait any more (Paykit
+    // spec 7.2), and the user may still pay it by hand.
+    let (w, mut payer, _shop, key) = setup_allowance(allowance_terms(None)).await;
+    let now = w.clock.now_ms();
+    w.clock.set_ms(now + 24 * HOUR_MS);
+    let body = json!({
+        "amount": { "asset": "btc", "value": "60" },
+        "payment_reference": "order-1",
+        "proposal_expires_at": null,
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+    });
+    let signed = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        "paykit.payment_request",
+        vec![],
+        body.as_object().cloned().unwrap(),
+    );
+    w.clock.set_ms(now);
+    w.deliver(&w.bob, "shop", &w.alice, &[payer.app_id()], &signed);
+    payer.receive(None).await.unwrap();
+    let request = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: signed.hash(),
+    };
+    let attempt_id = staged_under_allowance(&mut payer, &request, &key).await;
+    w.alice
+        .dispatch()
+        .push_missed(1, now - 2 * HOUR_MS, now - HOUR_MS);
+    crate::common::finish_listing(&mut payer).await;
+    let view = payer.request(&request).await.unwrap();
+    assert!(view.held.is_none(), "{view:?}");
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::AttemptFailed(why))
+            if crate::common::may_be_sent_again(why)),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let paid = payer
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
 
 #[tokio::test]

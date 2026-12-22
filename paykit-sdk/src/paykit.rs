@@ -782,6 +782,11 @@ pub struct Paykit {
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
+    /// Whether a restore's hold may still lack a bound, so only a read that may set one reads
+    /// the hold for it ([`Paykit::bound_holds`]). `true` until a load or a restore has read
+    /// the hold, and again once a verdict leaves this restore's own in force; `false` after a
+    /// join, which has none.
+    pub(crate) hold_bound_owed: bool,
     /// What this load's reads showed of the feed; judged through [`Paykit::feed_reads`].
     pub(crate) feed_reads: crate::feed_reads::FeedReads,
     /// A read made before a public write, to include in the host's next receive summary.
@@ -936,6 +941,7 @@ impl Paykit {
             resume_lookups: Default::default(),
             last_public_read: None,
             config,
+            hold_bound_owed: true,
             feed_reads: Default::default(),
             first_read_summary: None,
             own_record_read_owed: false,
@@ -1104,6 +1110,8 @@ impl Paykit {
             // `Paykit::unlisted`) and a call that reads them lists first or is refused.
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // A join restores nothing, so it holds no request.
+            paykit.hold_bound_owed = false;
             // An app added after a provider loss takes its window from the service time of
             // the first answer it verified, the join's, before any later answer raises it
             // (Paykit spec 7.3). A store failure here leaves it to the next keep, at a later
@@ -1597,9 +1605,9 @@ impl Paykit {
     /// A receive that returns an error shows no report. When the client's read returned
     /// before the error, the client counts the duty events the read raised as handed to the
     /// host, so no later report shows them: after an error, the host takes them from
-    /// [`App::unacknowledged_events`] (through [`Paykit::app_mut`]), and acknowledges them,
-    /// as above, only once a later receive has returned, up to the last event its report
-    /// shows, so the SDK has taken those about stored entries first.
+    /// [`Paykit::unacknowledged_events`], and acknowledges them, as above, only once a later
+    /// receive has returned, up to the last event its report shows, so the SDK has taken
+    /// those about stored entries first.
     ///
     /// # Errors
     ///
@@ -1629,6 +1637,19 @@ impl Paykit {
             Some(earlier) => summary.after(*earlier),
             None => summary,
         })
+    }
+
+    /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
+    /// and hands them over, without those a receive leaves out of its report: the ends of
+    /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
+    /// before delivery").
+    ///
+    /// # Errors
+    ///
+    /// The client's errors.
+    pub async fn unacknowledged_events(&mut self) -> Result<Vec<AppEvent>> {
+        let events = self.app.unacknowledged_events().await?;
+        self.shown_events(events).await
     }
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
@@ -1883,7 +1904,7 @@ impl Paykit {
     /// The steps of [`Paykit::after_read`].
     async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
         let ReadResult {
-            report,
+            mut report,
             paused_before,
             keys_held_before,
             blocks_after_read,
@@ -1905,6 +1926,7 @@ impl Paykit {
         // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
         // the Dispatch (`stored.rs`, `divergent.rs`).
         on_heap(|| self.take_stored_events(&duties)).await?;
+        report.events = on_heap(|| self.shown_events(report.events)).await?;
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
         // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
@@ -1990,10 +2012,13 @@ impl Paykit {
         let upkeep_tried = !report.stopped && !(for_record_edit && self.own_record_read_owed);
         if !report.stopped {
             on_heap(|| self.records_listed(keys_held_before)).await?;
-            // A `missed` item whose end isn't known holds every open request until a read
-            // completes: this one did, so the hold is bounded by the service time verified
-            // (`hold.rs`).
-            on_heap(|| self.bound_missed_hold()).await?;
+            // A restore's hold, and that of a `missed` item whose end isn't known, hold every
+            // open request until a read completes, which sets their bound (`hold.rs`). A read
+            // can end well without reaching a page, while a listing waits: the service time
+            // verified may then be one from before it, so it sets none.
+            if report.held_cursor.is_some() {
+                on_heap(|| self.bound_holds(report.cursor.generation)).await?;
+            }
         }
         if upkeep_tried {
             // The `accepts` this receive left for after its read (`Paykit::read_before_effects`),

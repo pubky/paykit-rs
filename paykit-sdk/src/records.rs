@@ -830,6 +830,22 @@ pub(crate) fn bind_activity(
     bind_read(record, own, side, label, key, record_key)
 }
 
+/// The value and label of `record`, a `payee_activity` record the client takes, for what is
+/// kept in the commit that takes it: `None` for one not taken or flagged, a delete, and a
+/// value that doesn't read under its policy's label. The caller binds it to its key.
+pub(crate) fn observed_payee(
+    record: &SharedRecord,
+    own: &[u8; 32],
+) -> Option<(ActivityRecord, Option<Label>)> {
+    if record.not_taken || record.flagged {
+        return None;
+    }
+    let label = Collection::PayeeActivity.policy_label(&record.policy)?;
+    let activity = ActivityRecord::read(record.content.value()?, own, ActivitySide::Payee).ok()?;
+    activity.check_label(label.as_ref()).ok()?;
+    Some((activity, label))
+}
+
 /// The binding of [`bind_activity`] for `record`, read already from the value held at `key`.
 fn bind_read(
     record: ActivityRecord,

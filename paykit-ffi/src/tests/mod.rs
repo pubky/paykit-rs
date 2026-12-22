@@ -11,6 +11,7 @@ mod caller_stack;
 mod contacts;
 mod executor;
 mod extensions;
+mod first_setup;
 mod host_calls;
 mod lists;
 mod method;
