@@ -90,18 +90,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `stop_reason` in a request's details gives the other side's reason only for the
   rejection or cancellation that the status shows. It could give the reason of a
   cancellation while the request showed as paid.
-- Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
-  `swap_request_status` or `swap_request_list` is queued offline and waits
-  until the next `NativeWallet::flush` has written the grant, also when the
-  wallet's copy of the lists shows one. No grant goes to a provider the user
-  blocked, and no new commit or request; `swap_release` withdraws a request
-  still queued. After a restore the swap's end withdraws the held requests the
-  swap no longer keeps open and writes the grant again only where a record read
-  then shows a swap that still needs the provider. `swap_request_list` takes
-  `user_chose`, the choice that grants a listing while the wallet reconciles;
-  `swap_take` refuses `Refusal`, as it does `Status`;
-  `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
-  new. `swap-protocol` moves to `cb40261`.
 - An accepted Allowance that waits for its conflict check
   (`AllowanceStatus::AwaitingConflictCheck`) can be ended (Paykit spec 8.3,
   Conflicted). That check may never settle, and until now it refused the user's
@@ -116,6 +104,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   send again too. Accepting or rejecting an Allowance that already ended or is
   conflicted returns `AllowanceEnded` or `AllowanceConflicted` while the check is
   pending, not `HeldForUser`.
+- Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
+  `swap_request_status` or `swap_request_list` is queued offline and waits
+  until the next `NativeWallet::flush` has written the grant, also when the
+  wallet's copy of the lists shows one. No grant goes to a provider the user
+  blocked, and no new commit or request; `swap_release` withdraws a request
+  still queued. After a restore the swap's end withdraws the held requests the
+  swap no longer keeps open and writes the grant again only where a record read
+  then shows a swap that still needs the provider. `swap_request_list` takes
+  `user_chose`, the choice that grants a listing while the wallet reconciles;
+  `swap_take` refuses `Refusal`, as it does `Status`;
+  `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
+  new. `swap-protocol` moves to `cb40261`.
 
 ## [0.2.0-rc3] - 2026-12-22
 
