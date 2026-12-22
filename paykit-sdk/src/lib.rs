@@ -161,8 +161,8 @@ pub use reconcile::{
 };
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
-    AcceptOptions, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft, RequestRef,
-    RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
+    AcceptOptions, ActivityList, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft,
+    RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
 pub use timer::Timer;

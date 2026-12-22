@@ -6,7 +6,7 @@ import com.synonym.paykit.*
 internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) {
     // Payer reads wait for the wallet's first full read (Paykit spec 6).
     wallet.finishReceive()
-    check(wallet.recurringRequests().isEmpty())
+    check(wallet.recurringRequests().entries.isEmpty())
     val key = ByteArray(32)
     val missing = RequestId(payee = fixture.payee(), requestHash = key)
     val period = BillingPeriod(startsAt = 0uL, endsAt = fixture.nowMs())
@@ -54,7 +54,7 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     // The shop's recurring checkout is listed, accepted once and cancelled again (Paykit spec 8.2).
     val id = fixture.sendRecurringCheckout()
     wallet.finishReceive()
-    val listed = wallet.recurringRequests().single { it.id.requestHash.contentEquals(id.requestHash) }
+    val listed = wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }
     check(listed.status == RecurringRequestStatus.OPEN && listed.amount == Amount("btc", "7"))
     check(listed.recurrence.every == 1uL && listed.recurrence.unit == RecurrenceUnit.DAY && listed.periods.isEmpty())
     check(listed.paymentReference == "checkout-7" && listed.record.size == 32 && !listed.manualOnly)
@@ -74,7 +74,7 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     val acceptance = wallet.acceptSubscription(id, null)
     check(java.util.UUID.fromString(acceptance.msgId).version() == 4)
     check(acceptance.delivery is MessageDelivery.Accepted && wallet.messageDelivery(acceptance.msgId) == acceptance.delivery)
-    check(wallet.recurringRequests().single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
+    check(wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
         RecurringRequestStatus.SUBSCRIBED)
     try {
         wallet.acceptSubscription(id, null)
@@ -83,6 +83,6 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
         error.failure.use { check(it.code() == "subscribed") }
     }
     wallet.cancelRequest(id, "test subscription")
-    check(wallet.recurringRequests().single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
+    check(wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
         RecurringRequestStatus.CANCELLED)
 }

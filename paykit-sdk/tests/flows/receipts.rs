@@ -174,16 +174,16 @@ async fn test_receipts_one_time_credit_is_shown_once_the_payee_holds_the_signed_
         ActivitySide::Payee,
     )
     .unwrap();
-    let initial = shop.payee_activity().await.unwrap().remove(0);
+    let initial = shop.payee_activity().await.unwrap().entries.remove(0);
     record.receipt = Some(signed_receipt(&w, &shop, &request, &proof));
     record.settlement = crate::common::recorded_settlement(&proof);
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
-    let before = shop.payee_activity().await.unwrap().remove(0);
+    let before = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(before.status, initial.status);
     assert!(before.attempt_id.is_none());
     record.proof = Some(proof);
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
-    let after = shop.payee_activity().await.unwrap().remove(0);
+    let after = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(after.status, PayeeStatus::Receipted);
     assert_eq!(after.attempt_id, Some(outcome.attempt_id()));
 }
@@ -347,7 +347,7 @@ async fn test_receipts_of_a_billing_period_carry_the_requests_reference() {
         body.as_object().cloned().unwrap(),
     );
     wallet.receive(None).await.unwrap();
-    let request = wallet.requests().await.unwrap().remove(0).request;
+    let request = wallet.requests().await.unwrap().entries.remove(0).request;
     let period = PeriodRef {
         starts_at: 1_769_817_600_000,
         ends_at: 1_772_236_800_000,

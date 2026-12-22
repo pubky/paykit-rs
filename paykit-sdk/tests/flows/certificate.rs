@@ -3156,7 +3156,12 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
         renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base)).await;
     let me = wallet.app_id();
     drop(wallet);
-    let sale = seller_wallet.payee_activity().await.unwrap().remove(0);
+    let sale = seller_wallet
+        .payee_activity()
+        .await
+        .unwrap()
+        .entries
+        .remove(0);
     let held = seller_wallet
         .app()
         .shared_record(&sale.record)

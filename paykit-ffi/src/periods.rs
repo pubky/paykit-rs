@@ -13,6 +13,18 @@ use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use std::sync::Arc;
 
+/// The recurring requests the payer holds, and how many payer records the wallet leaves out,
+/// from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct RecurringRequestList {
+    /// The recurring requests the wallet can show.
+    pub entries: Vec<RecurringRequest>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+    /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+    /// give the same one.
+    pub left_out: u64,
+}
+
 /// A recurring request as of the payer's last read (Paykit spec 8.2, 8.5).
 #[derive(uniffi::Record)]
 pub struct RecurringRequest {
@@ -398,19 +410,23 @@ impl From<paykit_sdk::SentMessage> for SentMessage {
 #[uniffi::export]
 impl NativeWallet {
     /// List recurring requests and their period records as of the last read. Receive brings
-    /// the local view up to date (Paykit spec 8.1, 8.2, 8.5).
-    pub async fn recurring_requests(&self) -> Result<Vec<RecurringRequest>, WalletError> {
+    /// the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
+    /// or bind isn't in the entries; `left_out` counts those, from the same read.
+    pub async fn recurring_requests(&self) -> Result<RecurringRequestList, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
-                app.requests()
-                    .await?
-                    .into_iter()
-                    .filter_map(|request| {
-                        request
-                            .recurrence
-                            .map(|rule| RecurringRequest::from_view(request, rule))
-                    })
-                    .collect()
+                let requests = app.requests().await?;
+                Ok(RecurringRequestList {
+                    left_out: crate::payee::count(requests.left_out),
+                    entries: requests
+                        .into_iter()
+                        .filter_map(|request| {
+                            request
+                                .recurrence
+                                .map(|rule| RecurringRequest::from_view(request, rule))
+                        })
+                        .collect::<Result<_, WalletError>>()?,
+                })
             })
         })
         .await

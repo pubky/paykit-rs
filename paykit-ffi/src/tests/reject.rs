@@ -22,6 +22,7 @@ async fn sale(
     seller
         .payee_activity()
         .await?
+        .entries
         .into_iter()
         .find(|row| row.request_hash.as_deref() == Some(id.request_hash.as_slice()))
         .ok_or_else(|| "missing payee activity".into())
@@ -35,6 +36,7 @@ async fn shown(
     Ok(payer
         .requests()
         .await?
+        .entries
         .into_iter()
         .find(|view| view.id.request_hash == id.request_hash)
         .ok_or("missing payer request")?
@@ -77,7 +79,7 @@ async fn rejects_requests(world: &World) -> TestResult {
         shown(&wallets.payer, &cancelled).await?,
         OneTimeRequestStatus::Cancelled
     ));
-    let subscriptions = wallets.payer.recurring_requests().await?;
+    let subscriptions = wallets.payer.recurring_requests().await?.entries;
     assert!(matches!(
         subscriptions.as_slice(),
         [only] if matches!(only.status, RecurringRequestStatus::Rejected)
@@ -98,7 +100,7 @@ async fn rejects_requests(world: &World) -> TestResult {
         shown(&restored, &dismissed).await?,
         OneTimeRequestStatus::Rejected
     ));
-    let subscriptions = restored.recurring_requests().await?;
+    let subscriptions = restored.recurring_requests().await?.entries;
     assert!(matches!(
         subscriptions.as_slice(),
         [only] if matches!(only.status, RecurringRequestStatus::Rejected)

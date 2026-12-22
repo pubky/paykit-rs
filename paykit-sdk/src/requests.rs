@@ -618,6 +618,53 @@ pub enum PayeeStatus {
     Receipted,
 }
 
+/// The entries of an activity collection this app holds, and how many of its records they
+/// leave out, both from one read: what [`Paykit::payee_activity`] and [`Paykit::requests`]
+/// return. It reads as the slice of its entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActivityList<T> {
+    /// The entries, one for each request, and on the payee's side for each payment without
+    /// one.
+    pub entries: Vec<T>,
+    /// How many records of the collection this app holds and can't open or bind (Paykit wire
+    /// 5.3), which no entry shows. One of them may be a request's, so only while this is zero
+    /// does a request's absence from the entries show that this app holds no record of it.
+    /// Every such record counts, whether it is a request's, a Billing Period's or a payment's
+    /// without a request: the count doesn't tell which.
+    ///
+    /// A record held under a policy that isn't Paykit's doesn't count. A record's key derives
+    /// from its policy (Dispatch wire 1.5), so it isn't the record of any request, and the
+    /// client doesn't read it. Nor does a write the client didn't take and keeps no record of.
+    pub left_out: usize,
+}
+
+impl<T> std::ops::Deref for ActivityList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.entries
+    }
+}
+
+impl<T> IntoIterator for ActivityList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a ActivityList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 /// The side of a request that stopped it, by a rejection or a cancellation (Paykit spec 8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoppedBy {
@@ -901,7 +948,7 @@ impl Paykit {
     /// [`pubky_dispatch_client::app::AppEvent::KeptBatchesWaiting`]. A record in
     /// [`Paykit::payee_activity`] with that reference then means the request is recorded: the
     /// host doesn't send it again. With no such record and
-    /// [`Paykit::payee_activity_left_out`] at zero, the request never went out and won't.
+    /// [`ActivityList::left_out`] at zero, the request never went out and won't.
     /// While that count isn't zero, the request's record may be one the list leaves out, so
     /// the host doesn't send it again.
     ///
@@ -924,7 +971,7 @@ impl Paykit {
     /// host may send it again. A store failure is returned bare when the client can't tell
     /// whether it kept the batch, which may still go out with the next write or read: a
     /// host that retries after one reads [`Paykit::payee_activity`] and
-    /// [`Paykit::payee_activity_left_out`] after its next write first.
+    /// [`ActivityList::left_out`] after its next write first.
     pub async fn send_request(&mut self, to: [u8; 32], draft: RequestDraft) -> Result<SentRequest> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1040,14 +1087,16 @@ impl Paykit {
     /// so the caller doesn't send a second message.
     pub(crate) async fn delivered(&mut self, msg_id: &str) -> Result<MessageDelivery> {
         let delivery = match self.send_message(msg_id).await {
-            Ok(Some(delivery)) => delivery,
-            _ => self
-                .app
-                .delivery(msg_id)
-                .await?
-                .ok_or_else(PaykitError::corrupt)?,
+            Ok(Some(delivery)) => Some(delivery),
+            _ => self.app.delivery(msg_id).await.ok().flatten(),
         };
-        Ok(MessageDelivery::of(delivery))
+        delivery.map_or(
+            MessageDelivery::Queued {
+                tries: 0,
+                last_error: None,
+            },
+            MessageDelivery::of,
+        )
     }
 
     /// Where the message this app sent as `msg_id` is now, such as a request after the
@@ -1100,16 +1149,16 @@ impl Paykit {
 
     /// Every request this identity sent and payment without a request it received, from the
     /// `payee_activity` records this app holds (Paykit spec 6). A record that doesn't bind is
-    /// left out, as a reader doesn't act on it (Paykit wire 5.3);
-    /// [`Paykit::payee_activity_left_out`] counts those. An app that has just joined calls
+    /// left out, as a reader doesn't act on it (Paykit wire 5.3), and counted in
+    /// [`ActivityList::left_out`]. An app that has just joined calls
     /// [`Paykit::receive`] first, which lists the records.
     ///
     /// # Errors
     ///
     /// [`Refusal::NotNow`] while the records aren't listed yet; a store failure. The list is
     /// never partial.
-    pub async fn payee_activity(&self) -> Result<Vec<PayeeActivity>> {
-        let (bound, _) = self.read_payee_records().await?;
+    pub async fn payee_activity(&self) -> Result<ActivityList<PayeeActivity>> {
+        let (bound, left_out) = self.read_payee_records().await?;
         // Each record was read and bound once, under the label its policy gives it, and its
         // period records are found among the same bound records, as `periods_of` finds them.
         let collection = Collection::PayeeActivity;
@@ -1146,31 +1195,14 @@ impl Paykit {
             view.divergent = divergent;
             out.push(view);
         }
-        Ok(out)
-    }
-
-    /// How many `payee_activity` records this app holds that [`Paykit::payee_activity`]
-    /// leaves out because it can't open or bind them (Paykit wire 5.3). One of them may be a
-    /// request this identity sent, so only while this is zero does a request's absence from
-    /// that list show that this app holds no record of it. Every record left out counts,
-    /// whether it is a request's, a Billing Period's or a payment's without a request: the
-    /// count doesn't tell which.
-    ///
-    /// A record held under a policy that isn't Paykit's doesn't count. A record's key derives
-    /// from its policy (Dispatch wire 1.5), so it isn't the record of any request this
-    /// identity sent, and the client doesn't read it. Nor does a write the client didn't take
-    /// and keeps no record of.
-    ///
-    /// # Errors
-    ///
-    /// As [`Paykit::payee_activity`].
-    pub async fn payee_activity_left_out(&self) -> Result<usize> {
-        Ok(self.read_payee_records().await?.1)
+        Ok(ActivityList {
+            entries: out,
+            left_out,
+        })
     }
 
     /// The `payee_activity` records this app holds that bind, each with what it holds, and
-    /// how many don't: the one reading of [`Paykit::payee_activity`] and
-    /// [`Paykit::payee_activity_left_out`], refused while the records aren't listed.
+    /// how many don't, refused while the records aren't listed.
     async fn read_payee_records(
         &self,
     ) -> Result<(
@@ -2508,30 +2540,34 @@ impl Paykit {
     /// brings it up to date. A request kept to write into its record later shows as
     /// [`RequestStatus::Unrecorded`]. It is for display: while the records aren't listed,
     /// after a restore or a certificate that reads more, the copy may lack records the
-    /// Dispatch holds; a payment of a request reads its record again first.
+    /// Dispatch holds; a payment of a request reads its record again first. A record this app
+    /// holds and can't open or bind is left out, and counted in [`ActivityList::left_out`].
     ///
     /// # Errors
     ///
     /// A store failure.
-    pub async fn requests(&self) -> Result<Vec<RequestView>> {
+    pub async fn requests(&self) -> Result<ActivityList<RequestView>> {
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.requests_inner()).await
     }
 
-    async fn requests_inner(&self) -> Result<Vec<RequestView>> {
+    async fn requests_inner(&self) -> Result<ActivityList<RequestView>> {
         self.refuse_while_unlisted().await?;
         // Each record is read and bound once, and its period records are found among the
         // same bound records: under the fixed policy, as `periods_of` finds them.
         let collection = Collection::PayerActivity;
         let mut bound = Vec::new();
         for held in self.app.records_of(collection.name()).await? {
-            if let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) {
-                bound.push((held, record));
+            match self.bind_held(&held, ActivitySide::Payer, None) {
+                Some(record) => bound.push((held, record)),
+                // A record that doesn't open or bind isn't acted on (Paykit wire 5.3).
+                None => left_out += 1,
             }
         }
         let mut periods = self.group_periods(
             bound
                 .iter()
+        let mut left_out = 0;
                 .filter(|(held, _)| collection.policy_label(&held.policy) == Some(None))
                 .map(|(held, record)| (held.key, None, record.clone())),
         )?;
@@ -2555,7 +2591,10 @@ impl Paykit {
                 out.push(view);
             }
         }
-        Ok(out)
+        Ok(ActivityList {
+            entries: out,
+            left_out,
+        })
     }
 
     /// One request, as [`Paykit::requests`] shows it.

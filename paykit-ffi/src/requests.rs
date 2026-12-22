@@ -8,6 +8,18 @@ use crate::{
 use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
 
+/// The one-time requests the payer holds, and how many payer records the wallet leaves out,
+/// from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct OneTimeRequestList {
+    /// The one-time requests the wallet can show.
+    pub entries: Vec<OneTimeRequest>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+    /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+    /// give the same one.
+    pub left_out: u64,
+}
+
 /// A request the payer holds.
 #[derive(uniffi::Record)]
 pub struct OneTimeRequest {
@@ -422,12 +434,14 @@ impl NativeWallet {
         .await
     }
 
-    /// List one-time payment requests and their verified current status.
-    pub async fn requests(&self) -> Result<Vec<OneTimeRequest>, WalletError> {
+    /// List one-time payment requests and their verified current status. A record the wallet
+    /// can't open or bind isn't in the entries; `left_out` counts those, from the same read.
+    pub async fn requests(&self) -> Result<OneTimeRequestList, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
-                app.requests()
-                    .await?
+                let requests = app.requests().await?;
+                let left_out = crate::payee::count(requests.left_out);
+                let entries = requests
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(|r| {
@@ -459,7 +473,8 @@ impl NativeWallet {
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                         })
                     })
-                    .collect()
+                    .collect::<Result<_, WalletError>>()?;
+                Ok(OneTimeRequestList { entries, left_out })
             })
         })
         .await

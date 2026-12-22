@@ -3,7 +3,7 @@
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, Refusal, RequestRef,
+    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, Refusal, RequestRef,
     RequestStatus, StoppedBy,
 };
 use pubky_dispatch_client::clock::Clock;
@@ -247,7 +247,7 @@ async fn test_requests_views_carry_the_signed_terms() {
             assert_eq!(view.metadata, draft.metadata);
 
             let sales = shop.payee_activity().await.unwrap();
-            let [sale] = sales.as_slice() else {
+            let [sale] = sales.entries.as_slice() else {
                 panic!("{sales:?}");
             };
             assert_eq!(sale.created_at_ms, Some(sent_at));
@@ -287,7 +287,7 @@ async fn test_requests_views_carry_who_stopped_and_the_other_sides_reason() {
                 wallet.receive(None).await.unwrap();
                 let view = wallet.request(&request).await.unwrap();
                 assert_eq!((view.stop_reason, view.stopped_by), (None, None));
-                let sale = shop.payee_activity().await.unwrap().remove(0);
+                let sale = shop.payee_activity().await.unwrap().entries.remove(0);
                 assert_eq!((sale.stop_reason, sale.stopped_by), (None, None));
 
                 match stop {
@@ -313,7 +313,7 @@ async fn test_requests_views_carry_who_stopped_and_the_other_sides_reason() {
                     }
                 }
                 let view = wallet.request(&request).await.unwrap();
-                let sale = shop.payee_activity().await.unwrap().remove(0);
+                let sale = shop.payee_activity().await.unwrap().entries.remove(0);
                 let (payer_status, payee_status) = match stop {
                     Stop::PayerRejects => (RequestStatus::Rejected, PayeeStatus::Rejected),
                     _ => (RequestStatus::Cancelled, PayeeStatus::Cancelled),
@@ -380,7 +380,7 @@ async fn test_requests_stop_reason_when_the_payees_cancellation_crosses_a_reject
         let view = wallet.request(&request).await.unwrap();
         assert_eq!((view.status, view.stopped_by), payer_status);
         assert_eq!(view.stop_reason, None);
-        let sale = shop.payee_activity().await.unwrap().remove(0);
+        let sale = shop.payee_activity().await.unwrap().entries.remove(0);
         assert_eq!((sale.status, sale.stopped_by), payee_status);
         assert_eq!(sale.stop_reason, None);
     }
@@ -405,7 +405,7 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
         .await
         .unwrap();
     shop.receive(None).await.unwrap();
-    let sale = shop.payee_activity().await.unwrap().remove(0);
+    let sale = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(sale.status, PayeeStatus::Cancelled);
     assert_eq!(sale.stop_reason.as_deref(), Some("payment failed"));
     assert_eq!(sale.stopped_by, Some(StoppedBy::Payer));
@@ -413,11 +413,11 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
     w.rail.complete_after_failure(&attempt);
     wallet.resume_payments().await.unwrap();
     shop.receive(None).await.unwrap();
-    let sale = shop.payee_activity().await.unwrap().remove(0);
+    let sale = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(sale.status, PayeeStatus::ProofReceived);
     assert_eq!(sale.stop_reason, None);
     assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
-    let sale = shop.payee_activity().await.unwrap().remove(0);
+    let sale = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(sale.status, PayeeStatus::Receipted);
     assert_eq!((sale.stop_reason, sale.stopped_by), (None, None));
 }
@@ -4074,13 +4074,13 @@ async fn listed(shop: &Paykit) -> Vec<[u8; 32]> {
 async fn test_payee_activity_left_out_zero_when_every_record_opens() {
     let w = World::new();
     let mut shop = w.shop().await;
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 0);
     let first = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let second = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     let mut both = [first.request_hash, second.request_hash];
     both.sort_unstable();
     assert_eq!(listed(&shop).await, both);
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 0);
 }
 
 #[tokio::test]
@@ -4100,7 +4100,29 @@ async fn test_payee_activity_left_out_counts_a_record_that_doesnt_bind() {
         .await;
     }
     assert_eq!(listed(&shop).await, [kept.request_hash]);
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 2);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 2);
+}
+
+#[tokio::test]
+async fn test_requests_left_out_counts_a_payer_record_that_doesnt_bind() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let kept = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let damaged = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let listed = wallet.requests().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (2, 0));
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+    crate::periods::writes_value(
+        &mut wallet,
+        &crate::periods::payer_request_at(&damaged),
+        &value,
+    )
+    .await;
+    let listed = wallet.requests().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (1, 1));
+    assert_eq!(listed[0].request, kept);
 }
 
 #[tokio::test]
@@ -4125,13 +4147,13 @@ async fn test_payee_activity_left_out_counts_a_record_awaiting_its_key_until_it_
     shop.receive(None).await.unwrap();
 
     assert!(listed(&shop).await.is_empty());
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 1);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
 
     crate::periods::store_bob_bundle(&w, shop.app_id(), &shop.app().cert().clone());
     shop.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
     assert_eq!(listed(&shop).await, [request.request_hash]);
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 0);
 }
 
 #[tokio::test]
@@ -4142,7 +4164,7 @@ async fn test_payee_activity_left_out_refused_while_records_are_unlisted() {
     let backup = shop.backup().await.unwrap();
     drop(shop);
     let mut shop = crate::periods::bob_restored(&w, &backup).await;
-    let refused = shop.payee_activity_left_out().await.unwrap_err();
+    let refused = shop.payee_activity().await.unwrap_err();
     assert!(
         matches!(
             refused.refusal(),
@@ -4151,5 +4173,5 @@ async fn test_payee_activity_left_out_refused_while_records_are_unlisted() {
         "{refused:?}"
     );
     shop.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+    assert_eq!(shop.payee_activity().await.unwrap().left_out, 0);
 }

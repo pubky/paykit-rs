@@ -37,7 +37,8 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
     val absent = ByteArray(32)
     missing { wallet.verifyPayment(absent) }
     missing { wallet.confirmPayment(absent, ReceiptDetails(storeOnly = true)) }
-    check(wallet.payeeActivity().none { it.record.contentEquals(absent) })
+    val listed = wallet.payeeActivity()
+    check(listed.leftOut == 0uL && listed.entries.none { it.record.contentEquals(absent) })
     check(wallet.retainedPayeeReceipts().none { it.record.contentEquals(absent) })
 
     // Sending and cancelling leave signed history. Give those calls their own checkout (Paykit spec 8.1).
@@ -97,14 +98,15 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     check(id.payee.contentEquals(fixture.identity()) && id.requestHash.size == 32)
     check(UUID.fromString(sent.msgId).version() == 4)
     check(sent.delivery == wallet.messageDelivery(sent.msgId))
-    val row = wallet.payeeActivity().single { it.requestHash?.contentEquals(id.requestHash) == true }
+    val row = wallet.payeeActivity().entries.single { it.requestHash?.contentEquals(id.requestHash) == true }
     check(row.record.size == 32 && row.payer.contentEquals(peer) && row.amount == draft.amount)
     check(row.status == PayeeStatus.REQUESTED && row.attemptId == null && row.label == null)
     check(!row.divergent && !row.recurring && row.periods.isEmpty())
 
     val cancellation = wallet.cancelSentRequest(row.record, "withdrawn")
     check(UUID.fromString(cancellation).version() == 4 && cancellation != sent.msgId)
-    check(wallet.payeeActivity().single { it.record.contentEquals(row.record) }.status == PayeeStatus.CANCELLED)
+    val stopped = wallet.payeeActivity().entries.single { it.record.contentEquals(row.record) }
+    check(stopped.status == PayeeStatus.CANCELLED && stopped.stoppedBy == StoppedBy.PAYEE)
     try {
         wallet.cancelSentRequest(row.record, null)
         error("cancelled a request twice")
@@ -122,13 +124,13 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     val paid = checkNotNull(wallet.sendRequest(peer, draft).request)
     fixture.payRequest(paid)
     wallet.finishReceive()
-    val proven = wallet.payeeActivity().single { it.requestHash?.contentEquals(paid.requestHash) == true }
+    val proven = wallet.payeeActivity().entries.single { it.requestHash?.contentEquals(paid.requestHash) == true }
     check(proven.status == PayeeStatus.PROOF_RECEIVED && proven.attemptId != null)
     check(wallet.verifyPayment(proven.record) != null)
     val receipt = checkNotNull(wallet.confirmPayment(proven.record, null))
     check(UUID.fromString(receipt).version() == 4)
     check(wallet.confirmPayment(proven.record, null) == receipt)
-    check(wallet.payeeActivity().single { it.record.contentEquals(proven.record) }.status == PayeeStatus.RECEIPTED)
+    check(wallet.payeeActivity().entries.single { it.record.contentEquals(proven.record) }.status == PayeeStatus.RECEIPTED)
 
     // The shop pays the first period of a recurring request. The period's own record key verifies
     // and confirms it (Paykit spec 8.2).
@@ -138,7 +140,7 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     val period = BillingPeriod(startsAt = start, endsAt = start + 86_400_000uL)
     fixture.payPeriod(recurring, period)
     wallet.finishReceive()
-    suspend fun subscription() = wallet.payeeActivity().single { it.requestHash?.contentEquals(recurring.requestHash) == true }
+    suspend fun subscription() = wallet.payeeActivity().entries.single { it.requestHash?.contentEquals(recurring.requestHash) == true }
     val accepted = subscription()
     check(accepted.recurring && accepted.status == PayeeStatus.ACCEPTED)
     val held = accepted.periods.single()

@@ -413,11 +413,16 @@ impl CheckoutFixture {
             let request: RequestRef = request.try_into()?;
             let mut seller = self.seller.lock().await;
             Box::pin(shop_listed(&mut seller)).await?;
-            let found = seller.payee_activity().await?.into_iter().find(|entry| {
-                entry.payer == self.buyer
-                    && entry.request_hash == Some(request.request_hash)
-                    && request.payee == self.payee
-            });
+            let found = seller
+                .payee_activity()
+                .await?
+                .entries
+                .into_iter()
+                .find(|entry| {
+                    entry.payer == self.buyer
+                        && entry.request_hash == Some(request.request_hash)
+                        && request.payee == self.payee
+                });
             let entry = found.ok_or(WalletError::invalid("original payer proof"))?;
             Box::pin(seller.confirm_payment(&entry.record))
                 .await?
@@ -634,6 +639,7 @@ async fn shop_holds(seller: &mut Paykit, request: &RequestRef) -> Result<(), Wal
         if seller
             .requests()
             .await?
+            .entries
             .iter()
             .any(|r| &r.request == request)
         {
