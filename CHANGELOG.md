@@ -124,6 +124,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- A payer app can show where a payment to a contact goes before the user
+  approves it, and pay only that (Paykit spec 8.1, 8.4).
+  `Paykit::contact_destination_preview(payment)` and
+  `NativeWallet::contact_destination_preview(payee, amount, options)` return
+  the `ShownDestination` a payment without a request would use, in private or
+  in public mode, and write no payment state. A private preview never shows a
+  public endpoint. `pay_without_request` to a Private Payment List may now
+  set `expected_payload_hash` with `list_app`, `endpoint` and
+  `expected_amount`, as a request payment may: it is made only to that payload
+  and for that amount, and refused with
+  `HeldForUserReason::DestinationChanged` before any write when that
+  destination is no longer offered or the method would transfer another
+  amount. Until now it was refused as a usage error. A payment to a public
+  endpoint may set `expected_amount` too.
 
 ## [0.2.0-rc2] - 2026-12-21
 

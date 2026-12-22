@@ -1,10 +1,11 @@
-//! Showing a request's destination before the user approves its payment, and paying only
-//! what was shown (Paykit spec 8.1, "Showing the destination"; 8.4, "The payload reviewed").
+//! Showing the destination of a payment, of a request or without one, before the user approves
+//! it, and paying only what was shown (Paykit spec 8.1, "Showing the destination"; 8.4, "The
+//! payload reviewed").
 
 use super::*;
 
-/// The destination a payment of a request would use now, as
-/// [`Paykit::request_destination_preview`] found it (Paykit spec 8.1, "Showing the
+/// The destination a payment would use now, as [`Paykit::request_destination_preview`] or
+/// [`Paykit::contact_destination_preview`] found it (Paykit spec 8.1, "Showing the
 /// destination"). The host shows it on its approval screen, and the payment the user approves
 /// names it: [`PayOptions::list_app`] set to `app_id`, [`PayOptions::endpoint`] to
 /// `endpoint_id`, [`PayOptions::expected_payload_hash`] to `payload_hash` and
@@ -60,7 +61,7 @@ fn payload_hash(payload: &PaymentEndpointPayload) -> [u8; 32] {
     pubky_dispatch_core::enc::hash(payload.as_str().as_bytes())
 }
 
-/// Whether planning a request's payment may write while it reads: a payment's reads do,
+/// Whether planning a payment may write while it reads: a payment's reads do,
 /// such as the first read after a restore, a listing, a kept cancellation placed, a claim
 /// read or a deny list acted on; a preview's write no payment state (Paykit spec 8.1,
 /// "Showing the destination").
@@ -78,8 +79,8 @@ pub(crate) enum Planned {
     Shown(ShownDestination),
 }
 
-/// The destination a request's payment names: the one its user was shown (Paykit spec 8.4,
-/// "The payload reviewed").
+/// The destination a payment names: the one its user was shown (Paykit spec 8.4, "The payload
+/// reviewed").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Named {
     app_id: [u8; 16],
@@ -88,16 +89,18 @@ pub(crate) struct Named {
 }
 
 impl Named {
-    /// The payload hash `options` name for a payment of a request with `destination`, taken
-    /// out of them; `list_app` and `endpoint` stay, and select as they always do. `None` when
-    /// they name none, and for public endpoints, whose reviewed payload binds the read itself
-    /// ([`PayOptions::expected_payload_hash`]). A hash without the app and identifier it was
-    /// shown under is the caller's mistake: another app or identifier offering the same
-    /// payload is never paid in its place (Paykit spec 8.4).
+    /// Take the payload hash `options` name into [`PayOptions::named`], and return the amount
+    /// they name with it, for [`Named::judge`]; `list_app` and `endpoint` stay, and select as
+    /// they always do. No hash is taken when they name none, or for public endpoints, whose
+    /// reviewed payload binds the read itself ([`PayOptions::expected_payload_hash`]);
+    /// `own_endpoints` says the payment is of a request paid to its own endpoints, whatever
+    /// the mode. A hash without the app, identifier and amount it was shown with is the
+    /// caller's mistake: another app or identifier offering the same payload is never paid in
+    /// its place (Paykit spec 8.4).
     pub(crate) fn take(
         options: &mut PayOptions,
-        destination: &RequestDestination,
-    ) -> Result<Option<Self>> {
+        own_endpoints: bool,
+    ) -> Result<Option<PaymentAmount>> {
         let Some(payload_hash) = options.expected_payload_hash else {
             if options.expected_amount.is_some() {
                 return Err(Refusal::Usage(
@@ -108,9 +111,8 @@ impl Named {
             }
             return Ok(None);
         };
-        let own = matches!(destination, RequestDestination::Endpoints(_));
-        if matches!(options.mode, PaymentMode::Public(_)) && !own {
-            return Ok(None);
+        if matches!(options.mode, PaymentMode::Public(_)) && !own_endpoints {
+            return Ok(options.expected_amount.take());
         }
         let (Some(app_id), Some(endpoint_id), Some(_)) = (
             options.list_app,
@@ -125,11 +127,51 @@ impl Named {
             .into());
         };
         options.expected_payload_hash = None;
-        Ok(Some(Self {
+        options.named = Some(Self {
             app_id,
             endpoint_id,
             payload_hash,
-        }))
+        });
+        Ok(options.expected_amount.take())
+    }
+
+    /// What a payment with `options` makes of the destination it `looked` up, the one rule of
+    /// every payment that can name one: the payment's own choice when it names none; the one
+    /// named, or refused when it is another ([`Named::refuse_other`]) or the method would
+    /// move another amount to it than the one `shown` ([`amount_changed`]); and
+    /// [`NotOffered`] when the name selects nothing offered now. The amount journaled is then
+    /// the one shown, which the check before the handoff holds the method to
+    /// ([`Paykit::transfer_holds`]).
+    pub(crate) fn judge(
+        options: &PayOptions,
+        shown: Option<&PaymentAmount>,
+        looked: Result<Chosen>,
+    ) -> Result<std::result::Result<Chosen, NotOffered>> {
+        if shown.is_some_and(|shown| amount_changed(&looked, shown)) {
+            return Err(Self::changed());
+        }
+        let Some(named) = &options.named else {
+            return looked.map(Ok);
+        };
+        match looked {
+            Ok(chosen) => {
+                named.refuse_other(&chosen)?;
+                Ok(Ok(chosen))
+            }
+            Err(lookup) if Self::offers_nothing(&lookup) => Ok(Err(NotOffered {
+                named: named.clone(),
+                lookup,
+                unnamed: PayOptions {
+                    list_app: None,
+                    endpoint: None,
+                    named: None,
+                    rate_authorized: None,
+                    transfer_confirmed: None,
+                    ..options.clone()
+                },
+            })),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the name is this app, identifier and payload.
@@ -179,7 +221,7 @@ impl Named {
     }
 
     /// The refusal of a named lookup that selects nothing offered now: what a payment
-    /// naming nothing finds then decides ([`Named::refusal_over`]). A named lookup never asks
+    /// naming nothing finds then decides ([`NotOffered::refusal`]). A named lookup never asks
     /// the payee for a list: only a payment naming nothing does, once (Paykit spec 8.4, "No
     /// usable list").
     pub(crate) fn not_offered() -> PaykitError {
@@ -189,7 +231,7 @@ impl Named {
 
     /// Whether `error` says the name selects nothing offered now: a used single-use endpoint,
     /// an expired or replaced list without it, or a name never offered.
-    pub(crate) fn offers_nothing(error: &PaykitError) -> bool {
+    fn offers_nothing(error: &PaykitError) -> bool {
         matches!(
             error.refusal(),
             Some(
@@ -201,40 +243,68 @@ impl Named {
         )
     }
 
-    /// The refusal of a payment whose named lookup ended with `lookup`, the name selecting
-    /// nothing offered now, where a payment naming nothing, with no rate or transfer
-    /// confirmed, ends with `current`. Another destination offered holds it as changed,
-    /// also one that needs a confirmation or that the method couldn't judge: the user was
-    /// shown neither. With no destination to pay at all, it is refused for that; and with the
-    /// one named itself offered, also where its transfer needs confirming, for what the
-    /// lookup found (Paykit spec 8.4).
-    pub(crate) fn refusal_over(&self, lookup: PaykitError, current: Result<Chosen>) -> PaykitError {
+    /// The refusal of a payment naming a destination it would no longer use.
+    fn changed() -> PaykitError {
+        Refusal::HeldForUser(crate::HeldForUserReason::DestinationChanged).into()
+    }
+}
+
+/// A payment whose name selects nothing offered now ([`Named::judge`]). What a payment naming
+/// nothing would use decides its refusal: the caller looks that up with `unnamed`, and is
+/// refused in every case.
+pub(crate) struct NotOffered {
+    named: Named,
+    /// What the named lookup ended with.
+    lookup: PaykitError,
+    /// The payment's options naming nothing. The user's rate and transfer confirmations are
+    /// for the destination named, so none counts for another (Paykit spec 7.2 step 1, 8.4).
+    pub(crate) unnamed: PayOptions,
+}
+
+impl NotOffered {
+    /// The refusal of the payment, where one naming nothing ends with `current`. Another
+    /// destination offered holds it as changed, also one that needs a confirmation or that
+    /// the method couldn't judge: the user was shown neither. With no destination to pay at
+    /// all, it is refused for that; and with the one named itself offered, also where its
+    /// transfer needs confirming, for what the lookup found (Paykit spec 8.4).
+    pub(crate) fn refusal(self, current: Result<Chosen>) -> PaykitError {
         match current {
-            Ok(chosen) if self.refuse_other(&chosen).is_ok() => lookup,
-            Ok(_) | Err(PaykitError::Rail(_)) => Self::changed(),
+            Ok(chosen) if self.named.refuse_other(&chosen).is_ok() => self.lookup,
+            Ok(_) | Err(PaykitError::Rail(_)) => Named::changed(),
             Err(error) => match error.refusal() {
                 Some(Refusal::Transfer { quote: q, .. })
-                    if self.is(&q.app_id, &q.endpoint_id, &q.payload_hash) =>
+                    if self.named.is(&q.app_id, &q.endpoint_id, &q.payload_hash) =>
                 {
-                    lookup
+                    self.lookup
                 }
-                Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. }) => Self::changed(),
+                Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. }) => Named::changed(),
                 _ => error,
             },
         }
     }
+}
 
-    /// The refusal of a payment naming a destination it would no longer use.
-    pub(crate) fn changed() -> PaykitError {
-        Refusal::HeldForUser(crate::HeldForUserReason::DestinationChanged).into()
+/// Refused when a preview's `options` name a destination: it shows the payment's own choice
+/// (Paykit spec 8.1, "Showing the destination").
+fn refuse_named_preview(options: &PayOptions) -> Result<()> {
+    if options.endpoint.is_some()
+        || options.list_app.is_some()
+        || options.expected_payload_hash.is_some()
+        || options.expected_amount.is_some()
+    {
+        return Err(Refusal::Usage(
+            "Paykit spec 8.1: a preview shows the payment's own choice of destination".into(),
+        )
+        .into());
     }
+    Ok(())
 }
 
 /// Whether the payment method would move another amount than `shown` to the destination a
 /// payment names, or one it can't say, whatever the user confirmed (Paykit spec 7.2 step 1,
 /// 8.1): judged on the one chosen, or on the transfer that refused it. An endpoint whose rate
 /// isn't authorized yet is refused for that first ([`Refusal::PricedByRate`]).
-pub(crate) fn amount_changed(chosen: &Result<Chosen>, shown: &PaymentAmount) -> bool {
+fn amount_changed(chosen: &Result<Chosen>, shown: &PaymentAmount) -> bool {
     match chosen {
         Ok(chosen) => chosen.paid.as_ref() != Some(shown),
         Err(error) => matches!(
@@ -282,16 +352,7 @@ impl Paykit {
         request: &RequestRef,
         options: PayOptions,
     ) -> Result<ShownDestination> {
-        if options.endpoint.is_some()
-            || options.list_app.is_some()
-            || options.expected_payload_hash.is_some()
-            || options.expected_amount.is_some()
-        {
-            return Err(Refusal::Usage(
-                "Paykit spec 8.1: a preview shows the payment's own choice of destination".into(),
-            )
-            .into());
-        }
+        refuse_named_preview(&options)?;
         // A delivery operation for the whole call, as the list request may be sent.
         let _delivery = self.delivery_operation();
         let mut public_failures = Vec::new();
@@ -311,5 +372,62 @@ impl Paykit {
             Planned::Shown(shown) => Ok(shown),
             Planned::Pay(_) => Err(PaykitError::corrupt()),
         }
+    }
+
+    /// The destination `payment`, one without a request, would use now, chosen as
+    /// [`Paykit::pay_without_request`] chooses it and under the same checks, for the host to
+    /// show before the user approves the payment (Paykit spec 8.1, "Showing the destination";
+    /// 8.4). The host then pays the same payment with what was shown added to its options
+    /// ([`PayOptions::with_list_app`], [`PayOptions::with_endpoint`],
+    /// [`PayOptions::with_expected_payload_hash`], [`PayOptions::with_expected_amount`]): the
+    /// payment is made only to it and for that amount, and refused before any write when it
+    /// would use another.
+    ///
+    /// The destination is one of the payment's own mode ([`PayOptions::mode`]): a payee's
+    /// Private Payment List, or its public endpoints in [`PaymentMode::Public`]. A private
+    /// preview never answers with a public endpoint: the host asks for one with a second
+    /// preview, whose mode only says which destination to show, and labels it public. The
+    /// user's approval of that review is what confirms the public payment.
+    ///
+    /// The preview writes and sends what [`Paykit::request_destination_preview`] does: no
+    /// attempt, claim, activity record or journal entry, and the payment method is asked only
+    /// to select. With a destination to show, it sends nothing. When no list is usable and a
+    /// list request is due, at most one a day for each app and version held, it sends that
+    /// request and is refused with [`Refusal::WaitingForList`]; with one outstanding it
+    /// answers so from what it keeps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::pay_without_request`] before it reads the payment's claim: a blocked payee
+    /// is refused with [`Refusal::Blocked`] as the copy of the deny list held names it.
+    /// [`Refusal::Usage`] when the options name a destination. Refused for now while a read a
+    /// payment would make first is still owed: by the client until the first read after a
+    /// restore ([`PaykitError::Client`]), and with [`Refusal::NotNow`] until the records are
+    /// listed.
+    pub async fn contact_destination_preview(
+        &mut self,
+        payment: &UnrequestedPayment,
+    ) -> Result<ShownDestination> {
+        refuse_named_preview(&payment.options)?;
+        // A delivery operation for the whole call, as the list request may be sent.
+        let _delivery = self.delivery_operation();
+        let mut options = payment.options.clone();
+        let mut public_failures = Vec::new();
+        let chosen = on_heap(|| {
+            self.unrequested_destination(
+                &payment.payee,
+                &payment.amount,
+                &mut options,
+                Reads::Only,
+                &mut public_failures,
+            )
+        })
+        .await?;
+        crate::paykit::check_orphan_window_override(
+            options.orphan_after_s,
+            &self.config,
+            self.rail.as_ref(),
+        )?;
+        ShownDestination::of(&chosen)
     }
 }

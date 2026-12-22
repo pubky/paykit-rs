@@ -1,7 +1,8 @@
 //! The one-time payer's remaining calls for Kotlin and Swift: one request, rejection, held confirmations, payment without a request, a payee's public endpoints, receipts, record repair, block and unblock (Paykit spec 7, 8.1).
 
 use crate::{
-    fixed, Amount, NativeWallet, PaymentOptions, PaymentResult, PublicEndpointFailure, WalletError,
+    fixed, Amount, NativeWallet, PaymentOptions, PaymentResult, PublicEndpointFailure,
+    ShownDestination, WalletError,
 };
 use paykit_lib::PaymentAmount;
 use paykit_sdk::{UnrequestedPayment, UserConfirmed};
@@ -80,6 +81,12 @@ impl NativeWallet {
     /// failed and nothing is handed off. A repeat after a handoff that may have paid stays
     /// open instead. On each of these, the host reads
     /// `payee_public_endpoints` again and asks the user again.
+    ///
+    /// To pay only the destination `contact_destination_preview` showed, set the same three and
+    /// `expected_amount` from its `ShownDestination`, and `public_endpoints_confirmed` as the
+    /// preview had it. A private one no longer offered, or either when the method would now
+    /// transfer another amount, is refused as `NeedsUser` with `destination_changed` before any
+    /// write, and a public one replaced as above; neither is ever paid in the other's place.
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
@@ -96,7 +103,7 @@ impl NativeWallet {
     ) -> Result<PaymentResult, WalletError> {
         let payee = fixed(payee, "payee identity")?;
         let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
-        let options = options.try_into()?;
+        let options = options.naming_shown()?;
         let payment = UnrequestedPayment::new(payee, amount).with_options(options);
         let rail = self.rail();
         self.with_wallet(move |app| {
@@ -106,6 +113,51 @@ impl NativeWallet {
                     return Err(WalletError::PaymentMethodWithoutLookup);
                 }
                 Ok(app.pay_without_request(payment).await.into())
+            })
+        })
+        .await
+    }
+
+    /// The destination a payment of `amount` to `payee` without a request would use now, for the
+    /// one review the user approves (Paykit spec 8.1, "Showing the destination"; 8.4). Show it,
+    /// then pay with `pay_without_request` and the same `options`, with `list_app`, `endpoint`,
+    /// `expected_payload_hash` and `expected_amount` set from what was shown: only that
+    /// destination is paid, and only that amount.
+    /// When that payment is refused with `destination_changed`, `public_endpoint_changed` or
+    /// `no_destination`, nothing was paid: preview again, without the transfer confirmed for
+    /// the old one, and show the review again.
+    ///
+    /// The preview answers in the mode asked for. Without `public_endpoints_confirmed` it shows
+    /// the payee's Private Payment List, never a public endpoint. With it, it shows a public
+    /// endpoint; here the flag only selects what to show, the review labels it public, and the
+    /// user's tap on Pay is the confirmation. A host previews in private mode first, and in
+    /// public mode when that finds nothing it can pay.
+    ///
+    /// It never calls the payment method to pay, and writes no payment state. With a
+    /// destination to show, it sends nothing. With no usable list it sends a list request only
+    /// when one is due, at most one a day for each app and version held, and answers
+    /// `waiting_for_list`; preview again after a `receive`. A payee the deny list held names as
+    /// blocked answers `blocked`, and a payment method without a history lookup is refused, as
+    /// `pay_without_request` refuses them. Invalid input with `list_app`, `endpoint`,
+    /// `expected_payload_hash` or `expected_amount` set.
+    pub async fn contact_destination_preview(
+        &self,
+        payee: Vec<u8>,
+        amount: Amount,
+        options: PaymentOptions,
+    ) -> Result<ShownDestination, WalletError> {
+        let payee = fixed(payee, "payee identity")?;
+        let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
+        let options = options.for_preview()?;
+        let payment = UnrequestedPayment::new(payee, amount).with_options(options);
+        let rail = self.rail();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
+                Ok(app.contact_destination_preview(&payment).await?.into())
             })
         })
         .await

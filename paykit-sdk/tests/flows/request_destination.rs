@@ -20,13 +20,13 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
 };
 
-const LIGHTNING: &str = "btc-lightning-bolt12";
-const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
+pub(crate) const LIGHTNING: &str = "btc-lightning-bolt12";
+pub(crate) const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
 const ACCOUNT: &str = "usd-ach-account";
 
 /// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
 /// reusable Lightning identifier.
-async fn lightning_list(
+pub(crate) async fn lightning_list(
     w: &World,
     shop: &mut Paykit,
     wallets: &[[u8; 16]],
@@ -38,7 +38,7 @@ async fn lightning_list(
 
 /// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
 /// reusable identifier `id`.
-async fn list_of(
+pub(crate) async fn list_of(
     w: &World,
     shop: &mut Paykit,
     wallets: &[[u8; 16]],
@@ -68,7 +68,7 @@ async fn any_list_request(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> 
 }
 
 /// The payment options naming `shown`, as a host builds them once the user approved it.
-fn naming(shown: &ShownDestination) -> PayOptions {
+pub(crate) fn naming(shown: &ShownDestination) -> PayOptions {
     PayOptions::default()
         .with_list_app(shown.app_id)
         .with_endpoint(shown.endpoint_id.clone())
@@ -76,11 +76,11 @@ fn naming(shown: &ShownDestination) -> PayOptions {
         .with_expected_amount(shown.amount.clone())
 }
 
-fn hash(payload: &str) -> [u8; 32] {
+pub(crate) fn hash(payload: &str) -> [u8; 32] {
     pubky_dispatch_core::enc::hash(payload.as_bytes())
 }
 
-fn held_changed(error: &PaykitError) -> bool {
+pub(crate) fn held_changed(error: &PaykitError) -> bool {
     matches!(
         error.refusal(),
         Some(paykit_sdk::Refusal::HeldForUser(
@@ -102,7 +102,7 @@ async fn nothing_written(w: &World, wallet: &Paykit, request: &RequestRef, appli
 }
 
 /// The Paykit keys of `wallet`'s store, with their values.
-async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
+pub(crate) async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
     wallet
         .app()
         .protocol_scan("paykit", b"")
@@ -114,7 +114,10 @@ async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The Paykit keys written or deleted between `before` and `after`.
-fn changed(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+pub(crate) fn changed(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
     let mut keys: Vec<String> = after
         .iter()
         .filter(|(key, value)| before.get(*key) != Some(*value))
@@ -133,7 +136,7 @@ fn changed(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>
 /// What a preview may keep (Paykit spec 8.1, "Showing the destination"): the public records
 /// it saw and a divergence it found; when one is due, a list request, its mark and what its
 /// delivery's read of the lists keeps (the copy, its time and the service time observed).
-fn kept_by_preview(keys: &[String], list_request: bool) {
+pub(crate) fn kept_by_preview(keys: &[String], list_request: bool) {
     let request_keys = ["lq/", "qs/"];
     let lists_read = ["lf", "lr", "lu", "lt", "sv", "fg", "dl"];
     for key in keys {
@@ -147,7 +150,7 @@ fn kept_by_preview(keys: &[String], list_request: bool) {
 }
 
 /// Bob's shop publishes `endpoints` as its public endpoints.
-fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
+pub(crate) fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
     let ids: Vec<&str> = endpoints.iter().map(|(id, _)| *id).collect();
     let offered: serde_json::Map<String, serde_json::Value> = endpoints
         .iter()
@@ -165,19 +168,19 @@ fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
     );
 }
 
-fn public() -> PayOptions {
+pub(crate) fn public() -> PayOptions {
     PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()))
 }
 
 /// [`nothing_written`], for a request whose view shows its payee blocked.
-async fn unpaid(w: &World, wallet: &Paykit, applied: usize) {
+pub(crate) async fn unpaid(w: &World, wallet: &Paykit, applied: usize) {
     assert!(wallet.payments().await.unwrap().is_empty());
     assert_eq!(w.alice.dispatch().applied().len(), applied);
     assert!(w.rail.all_executions().is_empty());
 }
 
 /// The payload money moved to for the wallet's only payment.
-async fn paid_payload(w: &World, wallet: &Paykit) -> String {
+pub(crate) async fn paid_payload(w: &World, wallet: &Paykit) -> String {
     let payments = wallet.payments().await.unwrap();
     assert_eq!(payments.len(), 1);
     w.rail.paid_payload(&payments[0].attempt_id).unwrap()
@@ -630,7 +633,7 @@ async fn test_request_destination_required_app_names_only_that_app() {
 
 /// Alice's wallet, holding `paykit_contacts`, with a request from bob's shop that its list
 /// pays.
-async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
+pub(crate) async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
     let mut wallet = w
         .join_with(
             &w.alice,
@@ -659,7 +662,7 @@ async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
 }
 
 /// The blocked payment `error` refuses.
-fn blocked_payment(error: &PaykitError) -> paykit_sdk::BlockedPayment {
+pub(crate) fn blocked_payment(error: &PaykitError) -> paykit_sdk::BlockedPayment {
     match error.refusal() {
         Some(Refusal::Blocked { payment }) => (**payment).clone(),
         _ => panic!("{error:?}"),
@@ -1059,7 +1062,7 @@ async fn test_request_destination_outstanding_list_request_reads_nothing_more() 
 }
 
 /// The transfer a refusal by the transfer check shows the user.
-fn quote_of(refused: &PaykitError) -> paykit_sdk::TransferQuote {
+pub(crate) fn quote_of(refused: &PaykitError) -> paykit_sdk::TransferQuote {
     match refused.refusal() {
         Some(Refusal::Transfer { quote, .. }) => (**quote).clone(),
         _ => panic!("not a transfer refusal: {refused:?}"),

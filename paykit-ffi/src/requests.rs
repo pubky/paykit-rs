@@ -134,10 +134,10 @@ pub struct PaymentOptions {
     /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
     /// `list_app` or `endpoint`.
     ///
-    /// For `pay_request` to a Private Payment List or to the request's own endpoints, without
-    /// `public_endpoints_confirmed`, the `payload_hash` of the `ShownDestination` the user was
-    /// shown, with `list_app` and `endpoint` set to its `app_id` and `identifier`, which
-    /// select as they always do: the payment is made only to that payload, and refused before
+    /// For `pay_request` or `pay_without_request` to a Private Payment List, or to the request's
+    /// own endpoints, without `public_endpoints_confirmed`, the `payload_hash` of the
+    /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
+    /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
     /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
     /// the one offered, whatever the new one needs, or, when no destination can be paid at
     /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
@@ -146,8 +146,9 @@ pub struct PaymentOptions {
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
     /// The `amount` of the `ShownDestination` the user was shown, as `request_destination_preview`
-    /// gave it: the amount and asset the payment method transfers, excluding its fee. For
-    /// `pay_request` with `expected_payload_hash`: when the method would now transfer another
+    /// or `contact_destination_preview` gave it: the amount and asset the payment method
+    /// transfers, excluding its fee. For `pay_request` and `pay_without_request` with
+    /// `expected_payload_hash`: when the method would now transfer another
     /// amount, or one it can't say, the payment is refused before any write as `NeedsUser`
     /// with `destination_changed` (Paykit spec 7.2, 8.1). An endpoint a rate prices asks for
     /// its rate first. Refused as invalid input when it is missing beside a hash without
@@ -164,13 +165,25 @@ impl TryFrom<PaymentOptions> for PayOptions {
     }
 }
 impl PaymentOptions {
-    /// The options of a payment of a one-time request, which may name the destination its
-    /// user was shown in either mode (Paykit spec 8.1, 8.4).
-    pub(crate) fn for_request(self) -> Result<PayOptions, WalletError> {
+    /// The options of a payment of a one-time request or without a request, which may name the
+    /// destination its user was shown in either mode (Paykit spec 8.1, 8.4).
+    pub(crate) fn naming_shown(self) -> Result<PayOptions, WalletError> {
         pay_options(self, true)
     }
+    /// The options of a preview, which shows the payment's own choice of destination and so
+    /// takes none that names one (Paykit spec 8.1, "Showing the destination").
+    pub(crate) fn for_preview(self) -> Result<PayOptions, WalletError> {
+        if self.list_app.is_some()
+            || self.endpoint.is_some()
+            || self.expected_payload_hash.is_some()
+            || self.expected_amount.is_some()
+        {
+            return Err(WalletError::invalid("preview options"));
+        }
+        self.naming_shown()
+    }
 }
-fn pay_options(o: PaymentOptions, for_request: bool) -> Result<PayOptions, WalletError> {
+fn pay_options(o: PaymentOptions, names_shown: bool) -> Result<PayOptions, WalletError> {
     let mut p = PayOptions::default();
     p.endpoint = o
         .endpoint
@@ -180,9 +193,9 @@ fn pay_options(o: PaymentOptions, for_request: bool) -> Result<PayOptions, Walle
         .map_err(|_| WalletError::invalid("endpoint identifier"))?;
     p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
     if let Some(hash) = o.expected_payload_hash {
-        // A reviewed payload is one app's under one identifier (Paykit spec 8.4); outside
-        // a request's payment, only a public endpoint's.
-        if !(o.public_endpoints_confirmed || for_request)
+        // A reviewed payload is one app's under one identifier (Paykit spec 8.4); of a
+        // Billing Period's payment, only a public endpoint's.
+        if !(o.public_endpoints_confirmed || names_shown)
             || p.list_app.is_none()
             || p.endpoint.is_none()
         {
@@ -190,9 +203,9 @@ fn pay_options(o: PaymentOptions, for_request: bool) -> Result<PayOptions, Walle
         }
         p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
     }
-    // The amount shown goes with the hash it was shown with, in a request's payment; only a
+    // The amount shown goes with the hash it was shown with, never for a Billing Period; only a
     // public endpoint may be named without one, chosen without a preview (Paykit spec 8.1).
-    let named = for_request && p.expected_payload_hash.is_some();
+    let named = names_shown && p.expected_payload_hash.is_some();
     let fits = match &o.expected_amount {
         Some(_) => named,
         None => !named || o.public_endpoints_confirmed,
@@ -228,10 +241,11 @@ fn pay_options(o: PaymentOptions, for_request: bool) -> Result<PayOptions, Walle
     Ok(p)
 }
 
-/// The destination a payment of a request would use now (Paykit spec 8.1, "Showing the
-/// destination"), from `request_destination_preview`. To pay only it, pass `PaymentOptions`
-/// with `list_app` set to `app_id`, `endpoint` to `identifier`, `expected_payload_hash` to
-/// `payload_hash` and `expected_amount` to `amount` (Paykit spec 8.4).
+/// The destination a payment would use now (Paykit spec 8.1, "Showing the destination"), from
+/// `request_destination_preview` or `contact_destination_preview`. To pay only it, pass
+/// `PaymentOptions` with `list_app` set to `app_id`, `endpoint` to `identifier`,
+/// `expected_payload_hash` to `payload_hash` and `expected_amount` to `amount` (Paykit spec
+/// 8.4).
 #[derive(uniffi::Record)]
 pub struct ShownDestination {
     /// The payee app whose endpoint it is, for `PaymentOptions.list_app`.
@@ -437,15 +451,8 @@ impl NativeWallet {
         id: RequestId,
         options: PaymentOptions,
     ) -> Result<ShownDestination, WalletError> {
-        if options.list_app.is_some()
-            || options.endpoint.is_some()
-            || options.expected_payload_hash.is_some()
-            || options.expected_amount.is_some()
-        {
-            return Err(WalletError::invalid("preview options"));
-        }
+        let options = options.for_preview()?;
         let request = id.try_into()?;
-        let options = options.for_request()?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -468,7 +475,7 @@ impl NativeWallet {
         options: PaymentOptions,
     ) -> Result<PaymentResult, WalletError> {
         let request = id.try_into()?;
-        let options = options.for_request()?;
+        let options = options.naming_shown()?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {

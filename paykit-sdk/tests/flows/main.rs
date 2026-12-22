@@ -12,6 +12,7 @@ mod blocked;
 mod blocked_return;
 mod certificate;
 mod common;
+mod contact_destination;
 mod conversion;
 mod crash;
 mod custom_rail;
