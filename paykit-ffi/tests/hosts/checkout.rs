@@ -1,7 +1,7 @@
 //! An enrolled shop for exercising the native host clients on the local Dispatch harness.
 use crate::{
-    Amount, EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, RequestId, RuntimeTimer,
-    WalletConfig, WalletError, WalletHost, WalletStore,
+    relay::Relays, Amount, EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, RequestId,
+    RuntimeTimer, WalletConfig, WalletError, WalletHost, WalletStore,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -124,6 +124,8 @@ impl CheckoutFixture {
             store,
             rail: rail.clone(),
             timer: Arc::new(RuntimeTimer),
+            relays: Relays::Loopback,
+            signer_turn: Arc::default(),
         });
         // The shop sells, pays the requests a payee wallet sends it, and proposes Allowances
         // in either role (Paykit spec 3.1).
@@ -268,6 +270,8 @@ impl CheckoutFixture {
             // Another device: the host's calls in progress on this one are not its own.
             rail: Arc::new(device_rail(&self.method)),
             timer: self.host.timer.clone(),
+            relays: self.host.relays,
+            signer_turn: Arc::default(),
             store,
         })
     }

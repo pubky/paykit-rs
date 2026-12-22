@@ -227,6 +227,8 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 walletError to "WalletException",
                 AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
                 RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
+                ResumedAppApproval(app, AppApprovalOutcome.PENDING) to "ResumedAppApproval",
+                ResumedAppApprovals(listOf(), walletError) to "ResumedAppApprovals",
             )
             for ((value, name) in descriptions) check(value.toString() == "$name(<redacted>)")
             check(entry.amount.value == "7" && entry.attemptId == values[4])
@@ -239,6 +241,13 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
         try {
             device.apps(ByteArray(32) { 1 })
             error("listed apps without a signer")
+        } catch (_: WalletException.NotSigner) { }
+        try {
+            device.resumeAppApprovals(ByteArray(32) { 1 }, object : GrantApprover {
+                override suspend fun approveGrant(link: String, clientId: String, capabilities: String) =
+                    error("granted without a signer")
+            })
+            error("resumed approvals without a signer")
         } catch (_: WalletException.NotSigner) { }
         try {
             readAppRequest("pubkyauth://signin_grant")

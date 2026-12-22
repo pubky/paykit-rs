@@ -25,6 +25,8 @@ use pubky_dispatch_core::{
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{error::Error, path::Path, sync::Arc};
 
+pub(super) mod by_link;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The scopes of an app that receives payments under one label, with those they require.
@@ -73,13 +75,13 @@ fn asking(
 }
 
 /// The link of a request, naming no identity and proposing no origin.
-pub(super) fn asking_link(asking: &Asking) -> TestResult<String> {
+fn asking_link(asking: &Asking) -> TestResult<String> {
     let signed = serde_json::to_vec(asking.request.signed())?;
     link(&asking.auth, &signed, None, None)
 }
 
 /// Approve the request with the signer the wallet holds.
-pub(super) async fn approve(
+async fn approve(
     world: &World,
     host: &WalletHost,
     id: &TestIdentity,

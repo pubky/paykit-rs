@@ -23,6 +23,7 @@ mod fixture_service;
 #[path = "../tests/hosts/signer.rs"]
 mod fixture_signer;
 mod flights;
+mod link_approval;
 mod lists;
 mod method;
 mod notices;
@@ -35,6 +36,7 @@ mod public;
 mod push;
 mod receive;
 mod reconcile;
+mod relay;
 mod requests;
 mod restore;
 mod review;
@@ -61,6 +63,7 @@ pub use executor::*;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use extensions::*;
+pub use link_approval::*;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use lists::*;

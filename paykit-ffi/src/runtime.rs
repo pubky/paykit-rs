@@ -20,6 +20,10 @@ pub(crate) const PAY_LIMIT: Duration = Duration::from_secs(30);
 /// Allowance history, a proof check or a Homeserver call.
 pub(crate) const HOST_CALL_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a call that uses the identity's signer waits for another one to end. Dispatch and
+/// Homeserver calls can take longer, and the user waits for some of these calls.
+pub(crate) const SIGNER_TURN_LIMIT: Duration = Duration::from_secs(5);
+
 const WORKER_THREADS: usize = 2;
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, WalletError> {
@@ -98,6 +102,28 @@ where
     let task = self::start(start)?;
     let _stop = Stop(task.abort_handle());
     task.await.map_err(|_| WalletError::Closed)?
+}
+
+/// Make the asynchronous host call `call` as a task of its own and wait for its answer until
+/// `until`: `None` when none came by then, or when the call ended without one. The call is
+/// never dropped before it ends, whoever stops waiting: dropping it would cancel the host's
+/// work on this thread, inside whatever library that work is waiting in, and on Android that
+/// can end the process. An answer that comes after the wait is thrown away. The task holds
+/// only what `call` does, so a call that outlives its wallet keeps neither the wallet nor its
+/// store open.
+///
+/// A call that never ends keeps its task until the process ends. A command makes its host
+/// calls one after another and waits out the limit for each, so each running command leaves
+/// at most one more behind per limit; the host bounds its own calls. `pay` has its own task
+/// ([`crate::flights`]), which keeps the late answer.
+pub(crate) async fn host_call<F>(until: tokio::time::Instant, call: F) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Commands run on the bindings' runtime, so the task does too.
+    let answer = tokio::spawn(call);
+    tokio::time::timeout_at(until, answer).await.ok()?.ok()
 }
 
 thread_local! {

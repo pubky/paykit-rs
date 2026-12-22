@@ -9,7 +9,7 @@
 //! needs far less, and passes them with room to spare.
 
 use super::{
-    app_approval::{approve, asking_link},
+    app_approval::by_link::{Grants, Relay},
     method::Account,
     signer,
     storage::DeviceStore,
@@ -60,6 +60,8 @@ const EXPORTS: &[&str] = &[
     "restore_own_signer",
     "approve_own_enrollment",
     "review_app",
+    "approve_app",
+    "resume_app_approvals",
     "apps",
     "revoke_app",
 ];
@@ -123,7 +125,7 @@ async fn call<T: Send + 'static>(name: &str, call: impl FnOnce() -> T + Send + '
 
 /// A wallet's life through the exports, from a process whose runtime isn't built yet:
 /// enrolled, used, shut down, loaded, let go and restored on a new device; then another
-/// identity enrolls its own wallet with its key, reviews, lists and revokes another app, and
+/// identity enrolls its own wallet with its key, reviews, approves, lists and revokes another app, and
 /// restores its signer on a third device.
 /// Each call ends as the test expects it to.
 async fn lifecycle(world: &World) -> TestResult {
@@ -299,12 +301,21 @@ async fn own_key(world: &World) -> TestResult {
     assert_eq!(approved.identity, id.public().to_vec());
     // Another app joins the identity, then is revoked.
     let books = Asking::for_scopes(world.app_keys(&id, "books")?, &["paykit_contacts"])?;
-    let (reviewing, key, link) = (signing.clone(), secret.clone(), asking_link(&books)?);
-    call("review_app", move || {
+    let link = Relay::start()?.link(&books)?;
+    let (reviewing, key, grants) = (signing.clone(), secret.clone(), Grants::new());
+    let app = call("review_app", move || {
         block_on(reviewing.review_app(key, link))
     })
     .await?;
-    approve(world, &signing, &id, &books).await?;
+    let (key, granting) = (secret.clone(), grants.clone());
+    let approved = call("approve_app", move || block_on(app.approve(key, granting))).await?;
+    assert_eq!(approved, crate::AppApprovalOutcome::Completed);
+    let (resuming, key) = (signing.clone(), secret.clone());
+    let resumed = call("resume_app_approvals", move || {
+        block_on(resuming.resume_app_approvals(key, grants))
+    })
+    .await?;
+    assert!(resumed.approvals.is_empty() && resumed.periodic_work_error.is_none());
     let (listing, key) = (signing.clone(), secret.clone());
     let apps = call("apps", move || block_on(listing.apps(key))).await?;
     assert_eq!(apps.len(), 2);

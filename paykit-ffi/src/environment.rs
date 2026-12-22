@@ -1,6 +1,6 @@
 use crate::{
-    EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, WalletConfig, WalletError,
-    WalletStore,
+    relay::Relays, EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, WalletConfig,
+    WalletError, WalletStore,
 };
 use paykit_sdk::{PaykitConfig, PaymentEndpointIdentifier, Timer};
 use pubky_dispatch_client::app::{HomeserverReader, HomeserverWriter};
@@ -11,6 +11,7 @@ use pubky_dispatch_client::transport::{
     BoxFuture, HttpConfig, HttpTransport, Transport, TransportError,
 };
 use std::{sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 
 /// Failure reading or writing a Pubky Homeserver path.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -122,6 +123,9 @@ pub struct WalletHost {
     pub(crate) store: Arc<dyn WalletStore>,
     pub(crate) rail: Arc<HostRail>,
     pub(crate) timer: Arc<dyn Timer>,
+    pub(crate) relays: Relays,
+    /// Held by the one call that uses the signer's records (`WalletHost::signer_turn`).
+    pub(crate) signer_turn: Arc<Mutex<()>>,
 }
 #[uniffi::export]
 impl WalletHost {
@@ -155,6 +159,8 @@ impl WalletHost {
             store,
             rail: Arc::new(HostRail::new(method, declaration, endpoints)),
             timer: Arc::new(RuntimeTimer),
+            relays: Relays::Public,
+            signer_turn: Arc::default(),
         }))
     }
 }

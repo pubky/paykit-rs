@@ -21,8 +21,8 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
-    AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError, SignerStatus,
-    UserConfirmed,
+    AppReview, AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError,
+    SignerStatus, UserConfirmed,
 };
 use std::sync::Arc;
 use swap_protocol::SwapScope;
@@ -155,7 +155,7 @@ pub struct AppRequestView {
 /// the sign-in secret: keep it out of logs.
 #[uniffi::export]
 pub fn read_app_request(link: String) -> Result<AppRequestView, WalletError> {
-    let link = parse_link(link)?;
+    let link = parse_link(&Zeroizing::new(link))?;
     let request = link.request().body();
     Ok(AppRequestView {
         app_id: request.app_id.into(),
@@ -165,10 +165,9 @@ pub fn read_app_request(link: String) -> Result<AppRequestView, WalletError> {
     })
 }
 
-/// The verified request of a sign-in link, whose text, which holds the secret, is wiped.
-fn parse_link(link: String) -> Result<ApprovalLink, WalletError> {
-    let link = Zeroizing::new(link);
-    ApprovalLink::parse(&link).map_err(|_| WalletError::invalid("sign-in link"))
+/// The verified request of a sign-in link. Its text holds the secret, so callers wipe it.
+fn parse_link(link: &str) -> Result<ApprovalLink, WalletError> {
+    ApprovalLink::parse(link).map_err(|_| WalletError::invalid("sign-in link"))
 }
 
 /// What to show the user about an app that asks to join the identity (Dispatch spec 12.1 step
@@ -197,10 +196,13 @@ pub struct AppReviewView {
 }
 
 /// An app's request to join the identity, checked by the identity's signer
-/// (`WalletHost::review_app`). Nothing is signed or sent for it.
+/// (`WalletHost::review_app`). Nothing is signed or sent for it before `ReviewedApp::approve`.
+/// It keeps the sign-in secret: let it go once the user has decided.
 #[derive(uniffi::Object)]
 pub struct ReviewedApp {
     summary: AppReviewView,
+    pub(crate) review: AppReview,
+    pub(crate) host: WalletHost,
 }
 
 #[uniffi::export]
@@ -288,7 +290,7 @@ pub struct RevokedApp {
 
 /// A signer's failure in these calls. A device that isn't the identity's signer is told apart
 /// and never asked to restore: another app or device may sign, and stays the signer.
-fn call_error(error: SignerError) -> WalletError {
+pub(crate) fn call_error(error: SignerError) -> WalletError {
     match error {
         SignerError::NotNamed { .. }
         | SignerError::HandedOver { .. }
@@ -387,6 +389,7 @@ impl WalletHost {
         keyring: IdentityKeyring,
         work: impl AsyncFnOnce(&mut Signer, &Arc<SignerStore>) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
+        let _turn = self.signer_turn().await?;
         let store = SignerStore::new(self.store.clone());
         let env = self.signer_env(keyring.public_key(), &store, paykit_protocols()?);
         let answer = match Signer::open(env, keyring).await {
@@ -499,9 +502,8 @@ impl WalletHost {
         identity_secret: Vec<u8>,
         link: String,
     ) -> Result<Arc<ReviewedApp>, WalletError> {
-        // Both are taken before either is refused, so both secrets are wiped.
-        let (keyring, link) = (own_keyring(identity_secret), parse_link(link));
-        let (keyring, link) = (keyring?, link?);
+        let text = Zeroizing::new(link);
+        let (keyring, link) = (own_keyring(identity_secret)?, parse_link(&text)?);
         if link
             .expected_signer()
             .is_some_and(|named| *named != keyring.public_key())
@@ -512,9 +514,7 @@ impl WalletHost {
         crate::runtime::run(move || async move {
             this.with_signer(keyring, async |signer, store| {
                 refuse_own_app(store, &link.request().body().app_id).await?;
-                let review = signer
-                    .review(link.request().signed(), link.auth())
-                    .map_err(call_error)?;
+                let review = signer.review_link(&text).map_err(call_error)?;
                 let dispatch_origin = stored_origin(signer)
                     .map_err(call_error)?
                     .ok_or(WalletError::NotSigner)?;
@@ -528,6 +528,8 @@ impl WalletHost {
                         dispatch_origin,
                         renews: review.renews,
                     },
+                    review,
+                    host: this.clone(),
                 }))
             })
             .await

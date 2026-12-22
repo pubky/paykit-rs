@@ -7,7 +7,11 @@ let package = Package(
     products: [.library(name: "Paykit", targets: ["Paykit"])],
     targets: [
         .binaryTarget(name: "PaykitFFI", path: "PaykitFFI.xcframework"),
-        .target(name: "Paykit", dependencies: ["PaykitFFI"])
+        .target(
+            name: "Paykit",
+            dependencies: ["PaykitFFI"],
+            linkerSettings: [.linkedFramework("Security")]
+        )
     ],
     swiftLanguageVersions: [.v5]
 )
