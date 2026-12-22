@@ -64,6 +64,7 @@ mod divergent;
 mod error;
 mod executor;
 mod extensions;
+mod feed_reads;
 mod floor;
 mod heap;
 mod hold;
@@ -153,7 +154,10 @@ pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
     HeldList, KEPT_MESSAGE_MS, LISTS_REFRESH_MS, MAX_KEPT_REPLIES, MAX_KEPT_REPLIES_PER_SENDER,
 };
-pub use reconcile::{Doubtful, ReconcileReport, Resolution};
+pub use reconcile::{
+    Doubtful, ReconcileAnswer, ReconcileFinish, ReconcileNeeds, ReconcileReport, ReconcileWait,
+    Resolution,
+};
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
     AcceptOptions, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft, RequestRef,
@@ -281,6 +285,14 @@ mod tests {
                     created_at_ms: 0,
                     recurring: false,
                     recurrence: None,
+                    destination: draft.destination.clone(),
+                    per_period_endpoints: false,
+                    acceptance_created_at_ms: None,
+                    stop_reason: Some(SECRET.into()),
+                    payment_deadline: None,
+                    accepted_endpoint_identifiers: None,
+                    conversion: None,
+                    metadata: Some(proof()),
                     status: RequestStatus::Open,
                     held: None,
                     divergent: false,
@@ -296,6 +308,33 @@ mod tests {
                         payment_reference: Some(SECRET.into()),
                     }),
                     manual_only: false,
+                    periods: Vec::new(),
+                }
+            ),
+            format!(
+                "{:?}",
+                PayeeActivity {
+                    record: [5; 32],
+                    payer: [1; 32],
+                    request_hash: Some([4; 32]),
+                    payment_reference: Some(PaymentReference::new(SECRET).unwrap()),
+                    destination: Some(draft.destination.clone()),
+                    amount: Some(btc()),
+                    label: None,
+                    attempt_id: None,
+                    status: PayeeStatus::Requested,
+                    divergent: false,
+                    recurring: false,
+                    recurrence: None,
+                    per_period_endpoints: false,
+                    created_at_ms: Some(0),
+                    proposal_expires_at_ms: None,
+                    acceptance_created_at_ms: None,
+                    stop_reason: Some(SECRET.into()),
+                    payment_deadline: None,
+                    accepted_endpoint_identifiers: None,
+                    conversion: None,
+                    metadata: Some(proof()),
                     periods: Vec::new(),
                 }
             ),

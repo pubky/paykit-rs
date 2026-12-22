@@ -77,7 +77,9 @@ pub(super) struct ReconciledLedger {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnkeptReads {
     pub(super) sightings: HashMap<paykit_lib::AttemptId, crate::pay::KeptSighting>,
-    pub(super) listed: Vec<(paykit_lib::AttemptId, [u8; 32])>,
+    /// The attempts the complete history listed, each with its claim and whether the
+    /// history showed it running.
+    pub(super) listed: Vec<(paykit_lib::AttemptId, [u8; 32], bool)>,
 }
 
 fn compacted_transfer_matches(
@@ -731,8 +733,8 @@ pub(super) fn ledger_change<'a>(
 
 impl Paykit {
     /// The Dispatch alarm that stopped this wallet after an Allowance ledger rollback
-    /// (Paykit spec 8.3, Dispatch spec 10.1). Show its reason until the signer resolves
-    /// the provider move or loss. The alarm survives reopening the wallet.
+    /// (Paykit spec 8.3, Dispatch spec 10.1). Show that payments are paused and why.
+    /// Don't offer a provider move. The alarm survives reopening the wallet.
     pub fn ledger_alarm(&self) -> Option<Alarm> {
         self.app
             .alarm()
@@ -1441,15 +1443,27 @@ impl Paykit {
         // A trial keeps nothing, and hands them to its caller ([`ReconciledLedger::unkept`]).
         let mut unkept = UnkeptReads::default();
         if !own_lookups {
-            let listed: HashSet<_> = inventory.iter().map(|d| d.attempt_id).collect();
+            // Each with whether the history shows it running, which keeps the doubt it
+            // leaves as the verdict on the same answer would (Paykit spec 8.3, Pending holds
+            // a failure).
+            // And whether it shows it made, whose sighting is kept after it.
+            let listed: HashMap<_, _> = inventory
+                .iter()
+                .map(|d| {
+                    let pending = d.outcome == crate::rail::RailOutcome::Pending;
+                    let paid = matches!(d.outcome, crate::rail::RailOutcome::Paid(_));
+                    (d.attempt_id, (pending, paid))
+                })
+                .collect();
             for (id, obligation) in ledger_attempts(&ledger) {
-                if !listed.contains(&id) {
+                let Some(&(pending, paid)) = listed.get(&id) else {
                     continue;
-                }
+                };
                 if recording {
-                    self.keep_history_listed(&id, &obligation).await?;
+                    self.keep_history_listed(&id, &obligation, pending, paid)
+                        .await?;
                 } else {
-                    unkept.listed.push((id, obligation));
+                    unkept.listed.push((id, obligation, pending));
                 }
             }
         }

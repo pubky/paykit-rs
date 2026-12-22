@@ -23,6 +23,7 @@ mod doubtful_retry;
 mod erasure;
 mod extensions;
 mod final_check;
+mod finish_reconcile;
 mod held_back;
 mod hold_confirmation;
 mod labels;

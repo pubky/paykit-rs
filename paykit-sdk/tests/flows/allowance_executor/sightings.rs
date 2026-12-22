@@ -57,10 +57,12 @@ async fn commit(wallet: &mut Paykit, write: LocalWrite) {
 /// this installation accepts. The inventory that builds the reservation names the
 /// obligation paid (`ps/`) with the payment's signed `done`. Where `named`, the facts hold a
 /// sighting from the method's history and that record names the attempt with no deadline;
-/// otherwise the record is gone, as once pruned past its deadline.
+/// otherwise the record is gone, as once pruned past its deadline. Where `running`, the facts
+/// hold instead only the doubt a payment the method showed running left (`running_seen`).
 async fn facts_once_the_ledger_drops_the_attempt(
     journaled: bool,
     named: bool,
+    running: bool,
 ) -> [Option<Value>; 3] {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     let identity = payer.identity();
@@ -138,6 +140,20 @@ async fn facts_once_the_ledger_drops_the_attempt(
         )
         .await;
     }
+    if running {
+        facts["d"] = json!({
+            "attempt_id": attempt.to_text(),
+            "proof": null,
+            "paid_at_ms": null,
+            "proof_msg_id": null,
+            "method_failed": false,
+            "failed_on_claim": false,
+            "ask_again": false,
+            "paid_seen": null,
+            "ledger_dropped": false,
+            "running_seen": {"obligation": b64(&obligation)},
+        });
+    }
     put(&mut payer, &facts_key, &facts).await;
     if !journaled {
         commit(
@@ -182,7 +198,7 @@ async fn facts_once_the_ledger_drops_the_attempt(
 async fn test_attempt_facts_keep_what_grew_after_a_dropping_write_was_staged() {
     paykit_sdk::with_early_ledger_compaction(async {
         let [grown, answered, read] =
-            Box::pin(facts_once_the_ledger_drops_the_attempt(true, false)).await;
+            Box::pin(facts_once_the_ledger_drops_the_attempt(true, false, false)).await;
         // The kept batch carries none of them: what grew while it was kept stays, and the
         // accepted read that no longer lists the attempt marks the facts, keeping all they
         // held, so they go with the journal entry. The read that answers the batch accepts
@@ -199,7 +215,8 @@ async fn test_attempt_facts_keep_what_grew_after_a_dropping_write_was_staged() {
 #[tokio::test]
 async fn test_attempt_facts_of_an_unjournaled_sighting_stay_while_their_obligation_is_named_paid() {
     paykit_sdk::with_early_ledger_compaction(async {
-        let [grown, _, read] = Box::pin(facts_once_the_ledger_drops_the_attempt(false, true)).await;
+        let [grown, _, read] =
+            Box::pin(facts_once_the_ledger_drops_the_attempt(false, true, false)).await;
         // The record of the obligation seen paid names the attempt: its
         // facts stay, marked, so the record never names an attempt with no facts, and go
         // with the record once it is pruned.
@@ -214,11 +231,29 @@ async fn test_attempt_facts_of_an_unjournaled_sighting_stay_while_their_obligati
 async fn test_attempt_facts_of_an_unjournaled_sighting_go_once_the_ledger_drops_the_attempt() {
     paykit_sdk::with_early_ledger_compaction(async {
         let [grown, _, read] =
-            Box::pin(facts_once_the_ledger_drops_the_attempt(false, false)).await;
+            Box::pin(facts_once_the_ledger_drops_the_attempt(false, false, false)).await;
         assert!(grown.is_some());
         // With no journal entry beside them, the facts go at the accepted read that no
         // longer lists the attempt, whichever installation's write dropped it.
         assert_eq!(read, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_attempt_facts_of_an_unjournaled_running_payment_stay_once_the_ledger_drops_the_attempt(
+) {
+    paykit_sdk::with_early_ledger_compaction(async {
+        let [grown, _, read] =
+            Box::pin(facts_once_the_ledger_drops_the_attempt(false, false, true)).await;
+        // With no journal entry beside them, facts that keep the doubt a running payment
+        // left stay, marked, at the accepted read that no longer lists the attempt: the
+        // ledger's drop says nothing of whether the money moved (Paykit spec 8.3, Pending
+        // holds a failure).
+        let mut expected = grown.unwrap();
+        assert!(expected["d"]["running_seen"].is_object(), "{expected}");
+        expected["d"]["ledger_dropped"] = json!(true);
+        assert_eq!(read, Some(expected));
     })
     .await;
 }

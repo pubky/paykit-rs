@@ -225,6 +225,8 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 selection to "SelectedEndpoints", failure to "EndpointFailure", unavailable to "MethodException",
                 testDeclaration to "MethodDeclaration", testEndpoints.single() to "EndpointSupport",
                 walletError to "WalletException",
+                AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
+                RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
             )
             for ((value, name) in descriptions) check(value.toString() == "$name(<redacted>)")
             check(entry.amount.value == "7" && entry.attemptId == values[4])
@@ -233,6 +235,15 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
             check(receipt.paymentReference == "checkout-7" && method.transfers == 0)
             wallet.shutdown()
         }
+        // This device holds no signer records, so it isn't the identity's signer.
+        try {
+            device.apps(ByteArray(32) { 1 })
+            error("listed apps without a signer")
+        } catch (_: WalletException.NotSigner) { }
+        try {
+            readAppRequest("pubkyauth://signin_grant")
+            error("read an app request from a link without one")
+        } catch (error: WalletException.InvalidInput) { check(error.field == "sign-in link") }
         coroutineScope {
             original.failReadAndHoldRelease(values[6])
             val failed = async {
@@ -340,6 +351,19 @@ fun main() = runBlocking {
         check(resumed.requestHash.contentEquals(original.requestHash))
         check(resumed.signedRequest.contentEquals(original.signedRequest))
         check(resumed.toString() == "EnrollmentRequest(<redacted>)")
+        // The test client key in z-base-32 (Dispatch wire 1.3). A zero wait verifies the link offline.
+        val cpk = "byryonyebyryonyebyryonyebyryonyebyryonyebyryonyebyry"
+        val encodedSecret = Base64.getUrlEncoder().withoutPadding().encodeToString(secret)
+        val grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=$cpk&caps=$caps" +
+            "&secret=$encodedSecret&relay=https://relay.example/inbox"
+        val link = dispatchAuthUrl(grant, resumed.signedRequest, null)
+        check(dispatchAwaitApproval(link, 0u) == null)
+        val damaged = DispatchApprovalReceipt(ByteArray(0), null)
+        check(damaged.toString() == "DispatchApprovalReceipt(<redacted>)")
+        try {
+            dispatchAckApproval(link, damaged)
+            error("damaged receipt accepted")
+        } catch (_: DispatchApprovalException.InvalidReceipt) { }
         try {
             wallet.prepareEnrollment(reference, "wallet.example", clientKey, caps, ByteArray(32) { 10 }, WalletScopes(pay = true))
             error("changed secret accepted")

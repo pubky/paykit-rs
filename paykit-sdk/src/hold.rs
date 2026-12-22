@@ -1108,8 +1108,11 @@ impl Paykit {
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the
-    /// mark in its own commit, and only a [`Paykit::reconcile`] that ran the payer pass,
-    /// under `paykit_pay`, clears it. The backup doesn't hold the attempts made after it, and only
+    /// mark in its own commit. A [`Paykit::reconcile`] that ran the payer pass, under
+    /// `paykit_pay`, clears it, and so does the end that follows the pass of a
+    /// [`Paykit::finish_reconcile`]: its own, or the user's confirmed end once the host was
+    /// handed the report (`false`, [`Paykit::payer_pass_told`]), in this load or a later one.
+    /// The backup doesn't hold the attempts made after it, and only
     /// that pass finds them on the payer's obligations (Paykit spec 7.3), so until then no
     /// new attempt is made and nothing is handed off, whatever the host does meanwhile, such
     /// as [`Paykit::end_reconcile`] after a reconcile without `paykit_pay` skipped the pass.
@@ -1137,6 +1140,28 @@ impl Paykit {
         Ok(())
     }
 
+    /// A finish that ended nothing hands the host the payer pass's report, for the user: the
+    /// mark stays, and says so for the confirmed end that answers it
+    /// ([`Paykit::payer_pass_answered`]).
+    pub(crate) async fn payer_pass_told(&mut self) -> Result<()> {
+        if self.payer_pass_owed().await? {
+            self.local_put(key::PAYER_PASS_OWED, &false).await?;
+        }
+        Ok(())
+    }
+
+    /// The user's confirmed end: it answers a payer pass whose report the host was handed,
+    /// so the mark goes. One no pass ran for, or whose report nobody saw, stays. It goes
+    /// before reconcile mode ends, so the mode's end is the confirmed end's last write:
+    /// stopped before it, the mode still refuses payments, as after a [`Paykit::reconcile`],
+    /// and the end is made again; stopped after it, nothing is left to ask or finish.
+    pub(crate) async fn payer_pass_answered(&mut self) -> Result<()> {
+        if self.local_get::<bool>(key::PAYER_PASS_OWED).await? == Some(false) {
+            self.local_delete(key::PAYER_PASS_OWED).await?;
+        }
+        Ok(())
+    }
+
     /// Whether an activity or Allowance record in the copy holds a value sealed under
     /// a scope key the app doesn't hold yet ([`awaits_key`]): its counterparty and status
     /// can't be read, so the re-sends a restore or a `missed` item asks for wait for it.
@@ -1146,13 +1171,32 @@ impl Paykit {
             Collection::PayeeActivity,
             Collection::Allowances,
         ] {
-            for held in self.app.records_of(collection.name()).await? {
-                if awaits_key(&held.content) {
-                    return Ok(true);
-                }
+            if self.collection_awaits_key(collection.name()).await? {
+                return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether a record of any collection Paykit registers and the certificate reads holds
+    /// a value sealed under a scope key the app doesn't hold ([`awaits_key`]).
+    pub(crate) async fn read_records_await_key(&self) -> Result<bool> {
+        let scopes = self.app.cert().scopes();
+        for collection in self.protocol.collections() {
+            if scopes.iter().any(|scope| read_by_scope(&collection, scope))
+                && self.collection_awaits_key(&collection.name).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the copy holds a record of the collection `name` that waits for its key
+    /// ([`awaits_key`]).
+    pub(crate) async fn collection_awaits_key(&self, name: &str) -> Result<bool> {
+        let held = self.app.records_of(name).await?;
+        Ok(held.iter().any(|held| awaits_key(&held.content)))
     }
 
     /// Deliver locally held answers once their record and counterparty permit it. After a
@@ -1951,7 +1995,7 @@ pub(crate) fn unlisted() -> crate::error::PaykitError {
 }
 
 /// The refusal while a wider certificate's scope keys are missing.
-fn keys_awaited() -> crate::error::PaykitError {
+pub(crate) fn keys_awaited() -> crate::error::PaykitError {
     Refusal::NotNow(crate::NotNowReason::ScopeKeysAwaited).into()
 }
 
@@ -1999,7 +2043,7 @@ pub(crate) struct HoldReads {
 }
 
 impl HoldReads {
-    async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
+    pub(crate) async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
         if self.restore_hold.is_none() {
             self.restore_hold = Some(app.local_get::<RestoreHold>(key::RESTORE_HOLD).await?);
         }

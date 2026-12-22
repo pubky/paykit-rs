@@ -214,6 +214,62 @@ async fn test_unrequested_claim_restored_payment_to_a_public_endpoint_finishes_o
     restored(Mode::Public).await;
 }
 
+async fn finished_over_an_unresolved_payment(mode: Mode, case: crate::finish_reconcile::LeftOpen) {
+    // A payment without a request not resolved when the wallet is lost, made before the backup
+    // or after it: the restore's finish ends reconcile mode over it and reports it, and
+    // nothing calls the method for it again. Its claim is of its own attempt ID, so a later
+    // payment to the payee is another payment, which settles nothing of it (Dispatch spec 12.4
+    // step 2.4; Paykit spec 7.1, 7.3, 8.4).
+    use crate::finish_reconcile::{done, finish_after_receives, pending, reported, restore_on};
+    let w = case.world();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = shop_for(&w, mode, &mut wallet).await;
+    let before = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = pending(wallet.pay_without_request(to_bob(&w, mode)).await.outcome);
+    let after = wallet.backup().await.unwrap();
+    let key = claim_key(&wallet, &attempt);
+    drop(wallet);
+    case.lose(&w, &[attempt]);
+    let backup = if case.journaled { after } else { before };
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = done(finish_after_receives(&mut app).await).expect("the report");
+    assert!(reported(&report, attempt), "{case:?}: {report:?}");
+    assert!(!app.app().reconcile_mode());
+    app.resume_payments().await.unwrap();
+    let again = app.reconcile().await.unwrap();
+    assert!(reported(&again, attempt), "{case:?}: {again:?}");
+    only_attempt(&mut app, &key, &attempt, Outcome::Open).await;
+
+    let paid = app
+        .pay_without_request(to_bob(&w, mode))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_ne!(paid.attempt_id(), attempt);
+    app.resume_payments().await.unwrap();
+    only_attempt(&mut app, &key, &attempt, Outcome::Open).await;
+    crate::finish_reconcile::orphan_attempts(&w);
+    app.resolve_attempt(&key, attempt, Resolution::Unknown, UserConfirmed::new())
+        .await
+        .unwrap();
+    app.resume_payments().await.unwrap();
+    only_attempt(&mut app, &key, &attempt, Outcome::Unknown).await;
+    assert_eq!(w.rail.pay_calls(&attempt), 1, "{case:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 2, "{case:?}");
+}
+
+#[tokio::test]
+async fn test_unrequested_claim_finish_over_an_unresolved_payment_never_pays_it_again() {
+    for mode in [Mode::List, Mode::Public] {
+        for case in crate::finish_reconcile::LeftOpen::ALL {
+            Box::pin(finished_over_an_unresolved_payment(mode, case)).await;
+        }
+    }
+}
+
 /// `sender`'s receipt for alice's `wallet` of `attempt`, naming the proof `proof`.
 fn receipt_from(
     w: &World,

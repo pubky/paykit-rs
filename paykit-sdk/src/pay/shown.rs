@@ -148,9 +148,9 @@ impl Named {
     /// every payment that can name one: the payment's own choice when it names none; the one
     /// named, or refused when it is another ([`Named::refuse_other`]) or the method would
     /// move another amount to it than the one `shown` ([`amount_changed`]); and
-    /// [`NotOffered`] when the name selects nothing offered now. The amount journaled is then
-    /// the one shown, which the check before the handoff holds the method to
-    /// ([`Paykit::transfer_holds`]).
+    /// [`NotOffered`] when the name selects nothing the payment can use now
+    /// ([`Named::selecting_nothing`]). The amount journaled is then the one shown, which the
+    /// check before the handoff holds the method to ([`Paykit::transfer_holds`]).
     pub(crate) fn judge(
         options: &PayOptions,
         shown: Option<&PaymentAmount>,
@@ -159,28 +159,55 @@ impl Named {
         if shown.is_some_and(|shown| amount_changed(options, &looked, shown)) {
             return Err(Self::changed());
         }
-        let Some(named) = &options.named else {
-            return looked.map(Ok);
-        };
-        match looked {
+        let lookup = match looked {
             Ok(found) => {
-                named.refuse_other(&found.first)?;
-                Ok(Ok(found))
+                if let Some(named) = &options.named {
+                    named.refuse_other(&found.first)?;
+                }
+                return Ok(Ok(found));
             }
-            Err(lookup) if Self::offers_nothing(&lookup) => Ok(Err(NotOffered {
-                named: named.clone(),
-                lookup,
-                unnamed: PayOptions {
-                    list_app: None,
-                    endpoint: None,
-                    named: None,
-                    rate_authorized: None,
-                    transfer_confirmed: None,
-                    ..options.clone()
-                },
-            })),
-            Err(error) => Err(error),
+            Err(error) => error,
+        };
+        let Some(named) = Self::selecting_nothing(options, shown, &lookup) else {
+            return Err(lookup);
+        };
+        Ok(Err(NotOffered {
+            named,
+            lookup,
+            unnamed: PayOptions {
+                list_app: None,
+                endpoint: None,
+                expected_payload_hash: None,
+                named: None,
+                rate_authorized: None,
+                transfer_confirmed: None,
+                ..options.clone()
+            },
+        }))
+    }
+
+    /// The name of the payment, when its `lookup` says it selects nothing the payment can use
+    /// now ([`Named::offers_nothing`]). In public mode the read itself answers for a payload
+    /// replaced or withdrawn ([`PayOptions::expected_payload_hash`]), so only an endpoint the
+    /// payment method no longer pays counts, and only for one a preview showed, which has its
+    /// amount `shown`: one the user picked without a preview keeps its own refusal.
+    fn selecting_nothing(
+        options: &PayOptions,
+        shown: Option<&PaymentAmount>,
+        lookup: &PaykitError,
+    ) -> Option<Self> {
+        if let Some(named) = &options.named {
+            return Self::offers_nothing(lookup).then(|| named.clone());
         }
+        shown?;
+        if !matches!(lookup.refusal(), Some(Refusal::UnsupportedEndpoint(_))) {
+            return None;
+        }
+        Some(Self {
+            app_id: options.list_app?,
+            endpoint_id: options.endpoint.clone()?,
+            payload_hash: options.expected_payload_hash?,
+        })
     }
 
     /// Whether the name is this app, identifier and payload.
@@ -258,7 +285,7 @@ impl Named {
     }
 }
 
-/// A payment whose name selects nothing offered now ([`Named::judge`]). What a payment naming
+/// A payment whose name selects nothing it can use now ([`Named::judge`]). What a payment naming
 /// nothing would use decides its refusal: the caller looks that up with `unnamed`, and is
 /// refused in every case.
 pub(crate) struct NotOffered {
@@ -354,15 +381,16 @@ impl Paykit {
     /// (Paykit spec 4) and a divergence it found (Paykit spec 6). When no list is usable and a
     /// list request is due under the rule for asking again, it sends one as any list request
     /// is sent, reading the deny list first, and is refused with [`Refusal::WaitingForList`];
-    /// with a request already outstanding it sends nothing and reads nothing more.
+    /// with a request already outstanding it sends nothing and reads nothing more. A payee the
+    /// deny list names as blocked is asked for no list, and the preview is refused with
+    /// [`crate::HeldForUserReason::CounterpartyBlocked`] as the payment is.
     ///
     /// What holds the payment itself, wherever it goes, refuses the preview as it refuses the
     /// payment, and passes with the same confirmation in `options`: an earlier payment that may
     /// have been made, a request held after a restore. The preview reads no deny list, which a
     /// read may act on by writing: when the copy held names the payee as blocked, every
     /// destination carries [`Refusal::Blocked`] with its own amount, which the host must show
-    /// before the user pays, and the payment reads the list again. A blocked payee is never
-    /// asked for a list.
+    /// before the user pays, and the payment reads the list again.
     ///
     /// # Errors
     ///
@@ -414,11 +442,12 @@ impl Paykit {
     /// user's approval of that review is what confirms the public payment.
     ///
     /// The preview writes and sends what [`Paykit::request_destination_preview`] does: no
-    /// attempt, claim, activity record or journal entry, and the payment method is asked only
-    /// to select. With a destination to show, it sends nothing. When no list is usable and a
-    /// list request is due, at most one a day for each app and version held, it sends that
-    /// request and is refused with [`Refusal::WaitingForList`]; with one outstanding it
-    /// answers so from what it keeps.
+    /// attempt, claim, activity record or journal entry. It asks the payment method to select
+    /// and for the amount it would transfer, and never calls it to pay or to look a payment
+    /// up. With a destination to show, it sends nothing. When no list is usable and a list
+    /// request is due, at most one a day for each app and version held, it sends that request
+    /// and is refused with [`Refusal::WaitingForList`]; with one outstanding it answers so
+    /// from what it keeps.
     ///
     /// # Errors
     ///

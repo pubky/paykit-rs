@@ -84,11 +84,17 @@ impl NativeWallet {
     ///
     /// To pay only a destination `contact_destination_preview` listed, set the same three and
     /// `expected_amount` from its `ShownDestination`, add its `confirmations` to
-    /// `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it. A
-    /// payment naming none is made to the first that needs no confirmation. A private one no longer offered, or either when the method would now
-    /// transfer another amount, is refused as `NeedsUser` with `destination_changed` before any
-    /// write, and a public one replaced as above; neither is ever paid in the other's place.
-    /// The result carries the outcome or refusal as `pay_request`'s does.
+    /// `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it: a
+    /// `ShownDestination` doesn't say which it is, and the payment pays in the mode it is
+    /// given, never the other. When that destination can't be paid any more and another can, or
+    /// the method would transfer another amount, it is refused as `NeedsUser` with
+    /// `destination_changed` before any write, and for a public one replaced or withdrawn as
+    /// above. When nothing can be paid any more, it is refused as a payment naming nothing is,
+    /// such as with `waiting_for_list` once the payee was asked for a list, `no_destination`,
+    /// `unsupported_endpoint` or `divergent`. A change found after the attempt is recorded
+    /// comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
+    /// the first destination that needs no confirmation. The result carries the outcome or
+    /// refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
     /// when the caller stops waiting. The host guards against duplicate submits. After an
@@ -134,7 +140,8 @@ impl NativeWallet {
     /// the user's tap on Pay is the confirmation. A host previews in private mode first, and in
     /// public mode when that finds nothing it can pay.
     ///
-    /// It never calls the payment method to pay, and writes no payment state. With a
+    /// It asks the payment method to select and for the amount it would transfer, never to pay
+    /// or to look a payment up, and writes no payment state. With a
     /// destination to show, it sends nothing. With no usable list it sends a list request only
     /// when one is due, at most one a day for each app and version held, and answers
     /// `waiting_for_list`; preview again after a `receive`. Blocked payees, a payment method
