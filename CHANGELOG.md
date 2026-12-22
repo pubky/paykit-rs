@@ -7,35 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A wallet that is its identity's signer can approve the app it reviewed:
-  `ReviewedApp::approve` in the bindings lists the app, delivers its approval
-  over the link's relay and has the host's `GrantApprover` make the Homeserver
-  grant, at most once for each approval. `WalletHost::resume_app_approvals`
-  finishes what was interrupted and does the signer's periodic work, such as
-  renewing the apps' certificates: call it at every start of the app.
-- `WalletHost::review_app` refuses a sign-in link whose relay isn't public HTTPS,
-  as `InvalidInput` with the field `sign-in link relay`. The calls that take the
-  identity secret now wait up to 5 seconds for each other instead of failing at
-  once.
-- The Dispatch crates are pinned at `b1d14c5`. Two things change for a host that
-  holds the identity key. `WalletHost::approve_own_enrollment` goes on by itself
-  with a first enrollment that failed on an answer the signer couldn't check,
-  such as a proxy's error page, on a refusal by the service, or because its
-  request expired: each call sends it once and returns the service's own failure
-  while that lasts. Before, every later call answered `EnrollmentConflict`. And
-  where another installation finished the identity's first enrollment before this
-  one, the call now returns `SignerRestoreRequired`, as for any identity that is
-  set up already, so `take_over_signing` goes on from there; `review_app`,
-  `apps` and `revoke_app` answer `NotSigner` there.
-- Paykit's local state is at schema version 7, and the Dispatch client's own at
-  3, whose records are now indexed by collection. A store or backup of another
-  version, such as one release candidate 4 wrote, is refused at every way in, as
-  before. Discard such a store and start from an empty one; the host guide's
-  section on stores and backups of another version has the details.
-- The events `ListsUnverified` and `ListsDiffer` are for the log only: the host
-  records their counts, acknowledges them and asks the user nothing. Kept peers
-  they count stay in place until the user removes them.
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
