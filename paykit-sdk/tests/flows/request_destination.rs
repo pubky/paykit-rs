@@ -978,6 +978,53 @@ async fn test_request_destination_preview_after_a_failure_later_paid_asks_no_met
 }
 
 #[tokio::test]
+async fn test_request_destination_preview_of_an_attempt_its_gone_claim_held_asks_no_method() {
+    // The user marked an attempt failed, the Dispatch no longer keeps its claim, and the
+    // method now has it paid. The preview asks the method nothing about it and writes
+    // nothing; the payment asks, and learns it was paid (Paykit spec 7.1, 8.1).
+    const DAY_MS: u64 = pubky_dispatch_core::records::DAY_MS;
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let sent = crate::paid_after_failure::undated();
+    let (request, attempt) =
+        crate::paid_after_failure::handed_off_with(&w, &mut wallet, &mut shop, sent).await;
+    crate::paid_after_failure::user_resolved_failed(&mut wallet, attempt).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // Renewed halfway, so the certificates are still current once the claim is gone.
+    let start = w.clock.now_ms();
+    w.clock.set_ms(start + 200 * DAY_MS);
+    crate::paid_after_failure::renew_all(&w, &mut [("wallet", &mut wallet)], &mut shop).await;
+    w.clock
+        .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+    let gone = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(gone.is_none());
+    w.rail.settle(&attempt, true);
+    let lookups = w.rail.lookups_asked(&attempt);
+    let before = kept(&wallet).await;
+
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.payload.as_str(), "lnbc1invoice");
+    assert_eq!(w.rail.lookups_asked(&attempt), lookups);
+    assert_eq!(kept(&wallet).await, before);
+
+    let refused = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn test_request_destination_name_matching_nothing_answers_as_unnamed() {
     // No list is held: a payment naming a destination answers as one naming nothing, which
     // waits for the payee's list, asked for once (Paykit spec 8.4, No usable list).
