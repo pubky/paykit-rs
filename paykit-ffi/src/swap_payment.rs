@@ -98,7 +98,7 @@ pub struct SwapLockup {
 #[derive(uniffi::Enum)]
 pub enum SwapFunding {
     /// The payment method was called to fund the swap: `outcome` is the payment's, `Pending`
-    /// until the swap completes.
+    /// until the swap completes, and also when the wallet stopped before it could tell.
     Funded {
         /// The payment's outcome.
         outcome: PaymentOutcome,
@@ -369,32 +369,33 @@ impl NativeWallet {
                     Ok(PayOutcome::Resolved { .. }) => {
                         ended(app, &attempt, Some(&link), resolved(&attempt)).await
                     }
-                    Ok(outcome) => {
-                        let view = payment(app, &attempt).await?;
-                        if view.never_started {
-                            return ended(app, &attempt, Some(&link), outcome.into()).await;
+                    // The journal may be out of reach once a stop of the wallet met the call:
+                    // only what it shows takes back that the method was called.
+                    Ok(outcome) => match payment(app, &attempt).await {
+                        Ok(view) if view.never_started => {
+                            ended(app, &attempt, Some(&link), outcome.into()).await
                         }
                         // `Pending` comes from a hold before the handoff too: the method was
                         // never called, and the attempt still waits.
-                        if view.commit_pending {
-                            return Err(not_now("the payment is held before its handoff"));
+                        Ok(view) if view.commit_pending => {
+                            Err(not_now("the payment is held before its handoff"))
                         }
-                        Ok(SwapFunding::Funded {
+                        _ => Ok(SwapFunding::Funded {
                             outcome: outcome.into(),
-                        })
-                    }
+                        }),
+                    },
                     // A check that ended the attempt before the handoff comes as an error, and
                     // so does a hold, which leaves it waiting.
-                    Err(error) => {
-                        if !payment(app, &attempt).await?.never_started {
-                            return Err(error.into());
+                    Err(error) => match payment(app, &attempt).await {
+                        Ok(view) if view.never_started => {
+                            let outcome = PaymentOutcome::Failed {
+                                attempt_id: attempt.to_text(),
+                                reason: error.to_string(),
+                            };
+                            ended(app, &attempt, Some(&link), outcome).await
                         }
-                        let outcome = PaymentOutcome::Failed {
-                            attempt_id: attempt.to_text(),
-                            reason: error.to_string(),
-                        };
-                        ended(app, &attempt, Some(&link), outcome).await
-                    }
+                        _ => Err(error.into()),
+                    },
                 }
             })
         })

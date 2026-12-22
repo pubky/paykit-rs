@@ -3,6 +3,7 @@
 use super::{
     method::Account,
     reconcile::{receive, shop},
+    storage::DeviceStore,
     swap::{hash_of, local, record_with, refused_not_now, Res, KEY, PAYMENT_HASH, QID},
     wallet::{enrolled_wallet, run},
     TestResult,
@@ -60,6 +61,8 @@ struct Buyer {
     dir: Dir,
     /// The swap's record before its commit, naming no attempt.
     record: Value,
+    /// Where the wallet's store is.
+    root: tempfile::TempDir,
 }
 
 async fn buyer(world: &World, dir: Dir) -> Res<Buyer> {
@@ -82,8 +85,6 @@ async fn buyer(world: &World, dir: Dir) -> Res<Buyer> {
         None,
     ))
     .await?;
-    // The store lives as long as the test's world.
-    std::mem::forget(root);
     receive(&wallet, 0).await?;
     let mut shop = Box::pin(shop(world, &wallet)).await?;
     let owner = world.identity("buyer")?.public();
@@ -118,6 +119,7 @@ async fn buyer(world: &World, dir: Dir) -> Res<Buyer> {
         provider,
         dir,
         record: serde_json::from_str(&record)?,
+        root,
     })
 }
 
@@ -675,6 +677,32 @@ fn test_swap_payment_held_before_its_handoff_is_not_called_funded() {
             ended(buyer.fund(world, &attempt).await)?,
             ("funded", "paid")
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_made_as_the_wallet_stops_is_told_funded() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer.account.park.store(true, Ordering::SeqCst);
+        // The store is taken from the wallet while the method pays: the journal can't be read
+        // after the call.
+        let stop = async {
+            buyer.account.entered.notified().await;
+            DeviceStore::hold_installation(buyer.root.path(), true);
+            buyer.account.park.store(false, Ordering::SeqCst);
+            buyer.account.finish.notify_one();
+        };
+        let (funding, ()) = tokio::join!(buyer.fund(world, &attempt), stop);
+        DeviceStore::hold_installation(buyer.root.path(), false);
+        assert_eq!(ended(funding)?, ("funded", "pending"));
+        assert!(buyer.fund(world, &attempt).await.is_err());
+        buyer.wallet.resume_payments().await?;
+        assert!(buyer.payment(&attempt).await?.paid_by_method);
+        assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 1);
+        assert!(!buyer.read().await?.unfunded);
         Ok(())
     });
 }
