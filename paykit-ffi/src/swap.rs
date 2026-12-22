@@ -186,7 +186,20 @@ impl NativeWallet {
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &provider)?;
-                refuse_blocked(app, &provider).await?;
+                // Its batch writes the grant at once, so a block made on another own app must
+                // be known first.
+                match app.counterparty_blocked_now(&provider).await? {
+                    Some(false) => {}
+                    Some(true) => return Err(provider_blocked()),
+                    None => {
+                        return Err(paykit_sdk::PaykitError::from(paykit_sdk::Refusal::NotNow(
+                            paykit_sdk::NotNowReason::ReadAgain(
+                                "the wallet's copy of the deny list isn't known now",
+                            ),
+                        ))
+                        .into())
+                    }
+                }
                 let body: Map<String, Value> =
                     serde_json::from_str(&body).map_err(|_| WalletError::invalid("body"))?;
                 kinds::check_body(Kind::Commit, &body, 0)
@@ -283,17 +296,16 @@ impl NativeWallet {
                     .await;
                 // Its grant is in that batch: the outbox adds none later, when the user may
                 // have blocked the provider. A batch kept unanswered still sends the commit.
-                if !matches!(&submitted, Err(error) if error.kept_batch().is_none()) {
-                    let released = app
+                let queued = !matches!(&submitted, Err(error) if error.kept_batch().is_none());
+                let released = !queued
+                    || app
                         .app_mut()
                         .release_message(PROTOCOL, &msg_id, ReplyGrantOnRelease::Withheld)
-                        .await;
-                    // The submit's own error says more, as an alarm that stops the release.
-                    if submitted.is_ok() {
-                        released?;
-                    }
-                }
-                if submitted.is_err() {
+                        .await
+                        .is_ok();
+                // The commit is queued also when that failed, which the next flush makes good
+                // before it sends anything.
+                if submitted.is_err() || !released {
                     crate::swap_requests::recover_queued(app).await;
                 }
                 submitted?;
@@ -313,7 +325,7 @@ impl NativeWallet {
     /// that lets the provider answer, then sends it (Section 4.4). While the wallet
     /// reconciles, the grant is written only when the swap's record, read then, shows it still
     /// needs the provider (Section 9.3). Refused with `counterparty_blocked` for a provider the
-    /// user blocked; one blocked later keeps the request waiting.
+    /// user blocked; one blocked before the request was let go keeps it waiting.
     pub async fn swap_request_status(
         &self,
         provider: String,
@@ -664,8 +676,13 @@ impl NativeWallet {
                     value: serde_json::to_vec(&own_kept(app, signed.plaintext())?)
                         .map_err(|_| WalletError::invalid(kind))?,
                 };
-                let waiting = crate::swap_requests::wait(app, &hash);
+                let waiting = crate::swap_requests::wait(app, &hash).await?;
                 let mut writes = vec![hold, kept, waiting];
+                if let Some(quote_id) = body.get("quote_id").and_then(Value::as_str) {
+                    writes.extend(
+                        crate::swap_requests::after_final(app, &provider, quote_id, &hash).await?,
+                    );
+                }
                 if user_chose {
                     writes.push(LocalWrite::Put {
                         key: crate::swap_requests::asked_key(&hash),
@@ -796,14 +813,16 @@ fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError>
 /// grant (Section 4.4), so nothing it answers would arrive.
 async fn refuse_blocked(app: &Paykit, provider: &[u8; 32]) -> Result<(), WalletError> {
     if app.counterparty_blocked(provider).await? {
-        return Err(
-            paykit_sdk::PaykitError::from(paykit_sdk::Refusal::HeldForUser(
-                paykit_sdk::HeldForUserReason::CounterpartyBlocked("the provider is blocked"),
-            ))
-            .into(),
-        );
+        return Err(provider_blocked());
     }
     Ok(())
+}
+
+fn provider_blocked() -> WalletError {
+    paykit_sdk::PaykitError::from(paykit_sdk::Refusal::HeldForUser(
+        paykit_sdk::HeldForUserReason::CounterpartyBlocked("the provider is blocked"),
+    ))
+    .into()
 }
 
 /// The error of a read that didn't show the Dispatch's record, for `reason`.

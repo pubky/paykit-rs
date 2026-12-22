@@ -650,7 +650,7 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
     let sent = wallet
         .swap_request_list(pubky_id(&provider), None, None, false)
         .await?;
-    for _ in 0..4 {
+    for _ in 0..2 {
         world.unreachable("POST", "/ops");
     }
     for _ in 0..2 {
@@ -1892,17 +1892,22 @@ fn test_swap_calls_refused_without_swap() {
 /// that and finishes. Returns whether the request is still queued, and whether the provider
 /// holds a grant again.
 async fn settled_request(world: &World, change: fn(&mut Value)) -> Res<(bool, bool)> {
-    settled_after(world, change, false, false).await
+    settled_after(world, change, Case::default()).await
 }
 
-/// [`settled_request`], with the request answered before the backup when `answered`, and the
-/// provider blocked after the restore when `blocked`.
-async fn settled_after(
-    world: &World,
-    change: fn(&mut Value),
+/// What [`settled_after`] does besides.
+#[derive(Default)]
+struct Case {
+    /// The request was answered before the backup.
     answered: bool,
+    /// The user blocks the provider after the restore.
     blocked: bool,
-) -> Res<(bool, bool)> {
+    /// The wallet asks again once the record is written.
+    asked_again: bool,
+}
+
+/// [`settled_request`], as `case` says.
+async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res<(bool, bool)> {
     let scopes = WalletScopes {
         pay: true,
         swap: true,
@@ -1915,6 +1920,9 @@ async fn settled_after(
     wallet
         .swap_commit(pubky_id(&provider), commit_body(), first, None)
         .await?;
+    let mut sent = wallet
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
     let read = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await?
@@ -1925,10 +1933,12 @@ async fn settled_after(
     wallet
         .swap_write_record(Some(read), mine.to_string(), None)
         .await?;
-    let sent = wallet
-        .swap_request_status(pubky_id(&provider), QID.into())
-        .await?;
-    if answered {
+    if case.asked_again {
+        sent = wallet
+            .swap_request_status(pubky_id(&provider), QID.into())
+            .await?;
+    }
+    if case.answered {
         // The slot of an answer the host has taken stays, empty.
         wallet
             .swap_take(sent.hash.clone(), SwapRole::Answer)
@@ -1945,7 +1955,7 @@ async fn settled_after(
     let restored = restored_host.restore(app_id, backup).await?;
     restored.receive().await?;
     assert!(swap_queue(&restored).await?.0.contains(&sent.msg_id));
-    if blocked {
+    if case.blocked {
         restored.block(provider.into()).await?;
     }
     assert!(matches!(
@@ -2019,10 +2029,32 @@ fn test_swap_finish_withdraws_a_request_from_before_the_swap_became_final() {
 }
 
 #[test]
+fn test_swap_finish_keeps_a_request_made_once_the_swap_was_seen_final() {
+    // `finished` ends the swap at a time no clock has reached: what counts is that the wallet
+    // had seen the end.
+    run(Backend::Scripted, async |world: &World| {
+        let case = Case {
+            asked_again: true,
+            ..Default::default()
+        };
+        assert_eq!(settled_after(world, finished, case).await?, (true, false));
+        Ok(())
+    });
+}
+
+#[test]
 fn test_swap_finish_withdraws_a_request_already_answered() {
     run(Backend::Scripted, async |world: &World| {
         assert_eq!(
-            settled_after(world, funded, true, false).await?,
+            settled_after(
+                world,
+                funded,
+                Case {
+                    answered: true,
+                    ..Default::default()
+                }
+            )
+            .await?,
             (false, false)
         );
         Ok(())
@@ -2033,7 +2065,15 @@ fn test_swap_finish_withdraws_a_request_already_answered() {
 fn test_swap_finish_releases_a_blocked_providers_request_without_a_grant() {
     run(Backend::Scripted, async |world: &World| {
         assert_eq!(
-            settled_after(world, funded, false, true).await?,
+            settled_after(
+                world,
+                funded,
+                Case {
+                    blocked: true,
+                    ..Default::default()
+                }
+            )
+            .await?,
             (true, false)
         );
         Ok(())
@@ -2138,11 +2178,16 @@ fn test_swap_request_made_while_reconciling_needs_evidence_after_it_too() {
             .swap_request_status(pubky_id(&other), QID2.into())
             .await?;
         // It waits past the end: the first record read is the restored request's, to keep it
-        // open, and the next, for a grant, fails.
+        // open, and the ones for the grants fail.
         world.unreachable_after("GET", "/records/", 1);
+        for _ in 0..2 {
+            world.unreachable("GET", "/records/");
+        }
         restored.end_swap_reconciliation().await?;
         assert!(!restored.restore_state().await?.reconciling);
         assert!(waits(&restored, &sent.msg_id).await?);
+        // The reads that still fail hold up no more than their own request.
+        restored.flush().await?;
         restored.flush().await?;
         assert!(!waits(&restored, &sent.msg_id).await?);
         assert!(!reply_granted(&phone, other).await?);
@@ -2180,5 +2225,116 @@ fn test_swap_listing_the_user_chose_is_granted_while_reconciling() {
 fn test_swap_listing_no_one_chose_is_sent_without_a_grant_while_reconciling() {
     run(Backend::Scripted, async |world: &World| {
         listing_while_reconciling(world, false).await
+    });
+}
+
+/// The user blocks the provider on another own app: once the wallet's copy of the lists is due
+/// and while it can't be read, nothing here writes the provider a grant.
+async fn blocked_on_another_app(world: &World) -> TestResult {
+    let scopes = || WalletScopes {
+        pay: true,
+        swap: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (wallet, owner) = wallet_with(world, "blocker", scopes(), true).await?;
+    let (phone, _) = wallet_with(world, "blocker", scopes(), false).await?;
+    let provider = world.identity("provider")?.public();
+    let sent = wallet
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
+    phone.block(provider.into()).await?;
+    world.advance_ms(paykit_sdk::LISTS_REFRESH_MS + 1);
+
+    // The read of the lists fails: the copy can't tell.
+    let first = record_for(&wallet, provider, owner, world.now_ms(), QID).await?;
+    for _ in 0..4 {
+        world.unreachable("GET", "/allow");
+    }
+    let refused = wallet
+        .swap_commit(pubky_id(&provider), commit_for(QID), first.clone(), None)
+        .await
+        .err()
+        .ok_or("a commit with an unknown deny list")?;
+    assert!(
+        matches!(&refused, WalletError::RetryLater { failure } if failure.code() == "read_again"),
+        "{refused:?}"
+    );
+    wallet.flush().await?;
+    assert!(waits(&wallet, &sent.msg_id).await?);
+
+    // Once it is read, it names the provider.
+    let mut reads = 0;
+    let refused = loop {
+        let refused = wallet
+            .swap_commit(pubky_id(&provider), commit_for(QID), first.clone(), None)
+            .await;
+        if refused_blocked(&refused) || reads == 4 {
+            break refused;
+        }
+        reads += 1;
+    };
+    assert!(refused_blocked(&refused), "{refused:?}");
+    wallet.flush().await?;
+    assert!(waits(&wallet, &sent.msg_id).await?);
+    assert!(!reply_granted(&phone, provider).await?);
+    Ok(())
+}
+
+#[test]
+fn test_swap_provider_blocked_on_another_app_gets_no_grant() {
+    run(Backend::Scripted, blocked_on_another_app);
+}
+
+/// A request made while the wallet reconciles after a feed gap or a provider loss, with no
+/// restore, is granted as any other is (Section 4.4).
+#[test]
+fn test_swap_request_made_after_a_provider_loss_needs_no_evidence() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, ..) = lost_wallet(world, None).await?;
+        upload(&wallet).await;
+        assert!(wallet.restore_state().await?.reconciling);
+        let other = world.identity("other-provider")?.public();
+        let sent = wallet
+            .swap_request_status(pubky_id(&other), QID2.into())
+            .await?;
+        wallet.flush().await?;
+        assert!(!waits(&wallet, &sent.msg_id).await?);
+        assert!(reply_granted(&wallet, other).await?);
+        Ok(())
+    });
+}
+
+/// A stop between the steps that settle a restored request leaves it the restore's, so it is
+/// settled again and still goes only on evidence.
+#[test]
+fn test_swap_restored_request_half_settled_is_settled_again() {
+    run(Backend::Scripted, async |world: &World| {
+        let ((restored, _host), phone, _, requests) = restored_swap_wallet(world, false).await?;
+        let ids = requests.clone();
+        restored
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let swap = app.app_mut();
+                    for id in &ids {
+                        swap.hold_message(PROTOCOL, id).await?;
+                        swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
+                            .await?;
+                    }
+                    assert!(!crate::swap_requests::release_requests(app).await?);
+                    Ok(())
+                })
+            })
+            .await?;
+        for id in &requests {
+            assert!(waits(&restored, id).await?);
+        }
+        restored.end_swap_reconciliation().await?;
+        for id in &requests {
+            assert!(!waits(&restored, id).await?);
+        }
+        let provider = world.identity("provider")?.public();
+        assert!(!reply_granted(&phone, provider).await?);
+        Ok(())
     });
 }

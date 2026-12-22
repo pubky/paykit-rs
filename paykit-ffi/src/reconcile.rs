@@ -351,7 +351,9 @@ async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), Wal
 /// swap's messages, so they run again harmlessly.
 pub(crate) async fn settle_swap_held(app: &mut paykit_sdk::Paykit) -> Result<(), WalletError> {
     withdraw_swap_commits(app).await?;
-    crate::swap_requests::settle_requests(app).await
+    crate::swap_requests::settle_requests(app).await?;
+    crate::swap_requests::end_restored(app).await?;
+    Ok(())
 }
 
 /// A wallet that doesn't run `swap` refuses the swap's calls as invalid input.

@@ -5312,6 +5312,25 @@ impl Paykit {
         self.denied_as_last_read(pubky).await
     }
 
+    /// As [`Paykit::counterparty_blocked`], on a copy of the deny list read again first when it
+    /// is due: `None` while the copy can't tell, as after a read that failed, when nothing that
+    /// admits `pubky` may be written (Paykit spec 8.1, "Blocked counterparties"). An app that
+    /// doesn't read the lists knows of no block.
+    ///
+    /// # Errors
+    ///
+    /// A store failure or an alarm.
+    pub async fn counterparty_blocked_now(
+        &mut self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<Option<bool>> {
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(Some(false));
+        }
+        self.refresh_lists_when_due().await?;
+        self.deny_decides(pubky).await
+    }
+
     /// [`Paykit::denied_as_last_read`], with the copy of the deny list taken from `denied`,
     /// read into it once when first needed: a list read shares it across its records.
     pub(crate) async fn denied_with(

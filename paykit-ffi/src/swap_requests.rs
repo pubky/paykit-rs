@@ -37,26 +37,85 @@ const CARRIED_PREFIX: &[u8] = b"carried/";
 /// keeps with that grant, if it keeps one.
 const WAITING_PREFIX: &[u8] = b"waiting/";
 
+/// The local keys of the status requests made after the wallet saw their swap final,
+/// `after_final/<hash>`, which Section 6 keeps open past that end.
+const AFTER_FINAL_PREFIX: &[u8] = b"after_final/";
+
+/// The local key held from a restore until the wallet reconciles no more: only a restored app
+/// needs Section 9.3's evidence for the requests it makes, not one that reconciles after a
+/// feed gap or a provider loss (Section 4.4).
+const RESTORING_KEY: &[u8] = b"restoring";
+
 /// A request that gets its grant whatever the records show (Section 4.4).
 const WAITS: u8 = 0;
-/// One made while the wallet reconciled, so granted only on Section 9.3's evidence, also once
-/// reconcile mode is over.
+/// One made while the wallet reconciled after a restore, so granted only on Section 9.3's
+/// evidence, also once reconcile mode is over.
 const WAITS_ON_EVIDENCE: u8 = 1;
 /// One a restore brought back and [`settle_requests`] kept open: granted on that evidence too,
 /// and released with no grant for a provider the user blocked, as Section 9.3 releases it.
 const RESTORED: u8 = 2;
 
 /// The local write that has the request `hash` made now wait for its reply grant.
-pub(crate) fn wait(app: &Paykit, hash: &[u8; 32]) -> LocalWrite {
-    let mark = if app.app().reconcile_mode() {
+pub(crate) async fn wait(app: &Paykit, hash: &[u8; 32]) -> Result<LocalWrite, AppError> {
+    let mark = if restoring(app).await? {
         WAITS_ON_EVIDENCE
     } else {
         WAITS
     };
-    LocalWrite::Put {
+    Ok(LocalWrite::Put {
         key: waiting_key(hash),
         value: vec![mark],
+    })
+}
+
+/// Whether the wallet reconciles after a restore.
+async fn restoring(app: &Paykit) -> Result<bool, AppError> {
+    Ok(app.app().reconcile_mode()
+        && app
+            .app()
+            .protocol_get(PROTOCOL, RESTORING_KEY)
+            .await?
+            .is_some())
+}
+
+/// Forget the restore once the wallet reconciles no more.
+pub(crate) async fn end_restored(app: &mut Paykit) -> Result<(), AppError> {
+    let swap = app.app_mut();
+    if !swap.reconcile_mode() && swap.protocol_get(PROTOCOL, RESTORING_KEY).await?.is_some() {
+        let ended = LocalWrite::Delete {
+            key: RESTORING_KEY.to_vec(),
+        };
+        swap.protocol_commit(PROTOCOL, &[ended]).await?;
     }
+    Ok(())
+}
+
+/// The local write that marks the status request `hash` made now as one made after the wallet
+/// saw the swap of `quote_id` final, when the record it holds shows that.
+pub(crate) async fn after_final(
+    app: &Paykit,
+    provider: &[u8; 32],
+    quote_id: &str,
+    hash: &[u8; 32],
+) -> Result<Option<LocalWrite>, WalletError> {
+    let key = app.app().record_key(&target(provider, quote_id)?)?;
+    let Some(held) = app.app().shared_record(&key).await? else {
+        return Ok(None);
+    };
+    let Some(record) = trusted_record(&held) else {
+        return Ok(None);
+    };
+    let upload = held.divergent || upload_current(app, &held).await?;
+    Ok(ReadNow { record, upload }
+        .is_final()
+        .then(|| LocalWrite::Put {
+            key: after_final_key(hash),
+            value: Vec::new(),
+        }))
+}
+
+fn after_final_key(hash: &[u8; 32]) -> Vec<u8> {
+    [AFTER_FINAL_PREFIX, crate::swap::hex(hash).as_bytes()].concat()
 }
 
 /// The local key of the request `hash` waiting for its reply grant.
@@ -84,7 +143,12 @@ pub(crate) fn forget(hash: &[u8; 32]) -> Vec<LocalWrite> {
     writes.push(LocalWrite::Delete {
         key: sent_key(hash),
     });
-    for key in [asked_key(hash), carried_key(hash), waiting_key(hash)] {
+    for key in [
+        asked_key(hash),
+        carried_key(hash),
+        waiting_key(hash),
+        after_final_key(hash),
+    ] {
         writes.push(LocalWrite::Delete { key });
     }
     writes
@@ -93,9 +157,15 @@ pub(crate) fn forget(hash: &[u8; 32]) -> Vec<LocalWrite> {
 /// What a restore changes for the requests it brought back: each is marked for
 /// [`settle_requests`], and the user's choices to ask for a listing end, to be made again.
 pub(crate) async fn restored_writes(app: &Paykit) -> Result<Vec<LocalWrite>, AppError> {
-    let mut writes = vec![LocalWrite::DeletePrefix {
-        prefix: ASKED_PREFIX.to_vec(),
-    }];
+    let mut writes = vec![
+        LocalWrite::DeletePrefix {
+            prefix: ASKED_PREFIX.to_vec(),
+        },
+        LocalWrite::Put {
+            key: RESTORING_KEY.to_vec(),
+            value: Vec::new(),
+        },
+    ];
     for queued in app.app().queued_messages(PROTOCOL).await? {
         let waits = app
             .app()
@@ -131,6 +201,7 @@ pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
     let ready = async {
         crate::reconcile::withdraw_swap_commits(app).await?;
         finish_queued(app).await?;
+        end_restored(app).await?;
         Ok(())
     }
     .await;
@@ -237,36 +308,25 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 }
 
 /// Before a flush: write the grant of each request waiting for it, then let the request go
-/// (Section 4.4). One to a provider the wallet's copy of the deny list names waits. While the
-/// wallet reconciles, and for a request made then, the grant needs Section 9.3's evidence, and a request without it goes
-/// with no grant. What a restore brought back is [`settle_requests`]'s. Returns whether one
-/// was let go.
+/// (Section 4.4). One whose grant can't be written now waits for the next flush and holds up
+/// no other, nor does one that fails for another reason, which is the error only when none was
+/// let go. What a restore brought back is [`settle_requests`]'s. Returns whether one was let go.
 pub(crate) async fn release_requests(app: &mut Paykit) -> Result<bool, WalletError> {
     let mut released = false;
+    let mut failed = None;
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if !is_request(&queued.kind) || !queued.held || from_restore(app, &queued).await? {
             continue;
         }
-        let mark = app
-            .app()
-            .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
-            .await?
-            .and_then(|mark| mark.first().copied());
-        let blocked = app.counterparty_blocked(&queued.to).await?;
-        if blocked && mark != Some(RESTORED) {
-            continue;
-        }
-        let on_evidence = app.app().reconcile_mode() || mark != Some(WAITS);
-        let grants = !blocked
-            && (!on_evidence
-                || app
-                    .app()
-                    .protocol_get(PROTOCOL, &asked_key(&queued.hash))
-                    .await?
-                    .is_some()
-                || shows_need(app, &queued.to, &queued.hash).await?);
-        if grants && !grant(app, &queued).await? {
-            continue;
+        match may_go(app, &queued).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                if !waits_after(&error) {
+                    failed.get_or_insert(error);
+                }
+                continue;
+            }
         }
         let swap = app.app_mut();
         swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
@@ -277,7 +337,34 @@ pub(crate) async fn release_requests(app: &mut Paykit) -> Result<bool, WalletErr
         swap.protocol_commit(PROTOCOL, &[gone]).await?;
         released = true;
     }
-    Ok(released)
+    match failed {
+        Some(error) if !released => Err(error),
+        _ => Ok(released),
+    }
+}
+
+/// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
+/// One to a provider the user blocked waits, and so does any while the wallet's copy of the
+/// deny list can't tell. While the wallet reconciles after a restore, and for a request made
+/// then, the grant needs Section 9.3's evidence, and a request without it goes with no grant.
+async fn may_go(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, WalletError> {
+    let mark = app
+        .app()
+        .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
+        .await?
+        .and_then(|mark| mark.first().copied());
+    match app.counterparty_blocked_now(&queued.to).await? {
+        Some(false) => {}
+        blocked => return Ok(blocked.is_some() && mark == Some(RESTORED)),
+    }
+    let grants = (mark == Some(WAITS) && !restoring(app).await?)
+        || app
+            .app()
+            .protocol_get(PROTOCOL, &asked_key(&queued.hash))
+            .await?
+            .is_some()
+        || shows_need(app, queued).await?;
+    Ok(!grants || grant(app, queued).await?)
 }
 
 /// Settle the requests a restore brought back (Section 9.3): withdraw each one Section 6 doesn't keep
@@ -293,30 +380,34 @@ pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError>
             continue;
         }
         // It waits as one made here does, so a grant that can't be written now holds up
-        // nothing but the request.
+        // nothing but the request. Both marks go first: a stop at any step after leaves it
+        // the restore's, to be settled again.
         let swap = app.app_mut();
-        swap.hold_message(PROTOCOL, &queued.msg_id).await?;
-        swap.release_restore_hold(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
-            .await?;
-        let settled = [
+        let marks = [
             LocalWrite::Put {
                 key: waiting_key(&queued.hash),
                 value: vec![RESTORED],
             },
-            LocalWrite::Delete {
+            LocalWrite::Put {
                 key: carried_key(&queued.hash),
+                value: Vec::new(),
             },
         ];
-        swap.protocol_commit(PROTOCOL, &settled).await?;
+        swap.protocol_commit(PROTOCOL, &marks).await?;
+        swap.hold_message(PROTOCOL, &queued.msg_id).await?;
+        swap.release_restore_hold(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
+            .await?;
+        let settled = LocalWrite::Delete {
+            key: carried_key(&queued.hash),
+        };
+        swap.protocol_commit(PROTOCOL, &[settled]).await?;
     }
-    match release_requests(app).await {
-        Err(error) if !waits_after(&error) => Err(error),
-        _ => Ok(()),
-    }
+    release_requests(app).await?;
+    Ok(())
 }
 
 /// Whether a request whose grant failed with `error` waits for the next flush.
-pub(crate) fn waits_after(error: &WalletError) -> bool {
+fn waits_after(error: &WalletError) -> bool {
     matches!(
         error,
         WalletError::RetryLater { .. }
@@ -406,20 +497,26 @@ async fn still_open(
         }
     }
     let now_ms = app.app().highest_service_time().unwrap_or(0);
-    Ok(keeps_open(&read, request.created_at_ms, newest, now_ms))
+    let after_final = app
+        .app()
+        .protocol_get(PROTOCOL, &after_final_key(hash))
+        .await?
+        .is_some();
+    Ok(keeps_open(&read, after_final, newest, now_ms))
 }
 
-/// Whether a record read now shows a swap that still needs `provider`, for the request `hash`:
-/// the status request's own swap, or any with the provider for a listing.
-async fn shows_need(
-    app: &mut Paykit,
-    provider: &[u8; 32],
-    hash: &[u8; 32],
-) -> Result<bool, WalletError> {
-    let quotes = match kept_status_request(app, hash).await? {
-        Some(request) => vec![request.quote_id],
-        None => app
-            .app()
+/// Whether a record read now shows a swap that still needs the provider `queued` goes to: the
+/// status request's own swap, or any with the provider for a listing.
+async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, WalletError> {
+    let provider = &queued.to;
+    let quotes = if queued.kind == "swap.status_request" {
+        kept_status_request(app, &queued.hash)
+            .await?
+            .map(|request| request.quote_id)
+            .into_iter()
+            .collect()
+    } else {
+        app.app()
             .records_of(collection::SWAPS)
             .await?
             .iter()
@@ -427,9 +524,11 @@ async fn shows_need(
                 RecordContent::Value(json) => serde_json::from_slice::<SwapRecord>(json).ok(),
                 _ => None,
             })
-            .filter(|record| pubky_key(&record.provider).ok() == Some(*provider))
+            .filter(|record| {
+                record.compacted.is_none() && pubky_key(&record.provider).ok() == Some(*provider)
+            })
             .map(|record| record.quote_id)
-            .collect(),
+            .collect::<Vec<_>>()
     };
     for quote_id in quotes {
         let Some(read) = read_now(app, provider, &quote_id).await? else {
@@ -477,9 +576,21 @@ async fn claim_now(
         _ => return Ok(Claim::Quiet),
     };
     let open = |outcome: &Outcome| matches!(outcome, Outcome::Open | Outcome::Unknown);
-    Ok(if view.status == ClaimStatus::Settled {
+    // An entry a removed app wrote once it was distrusted proves neither an end nor a failure
+    // (Dispatch spec 12.2 step 3).
+    let distrusted = app
+        .app()
+        .claim_doubt(&key)
+        .await?
+        .is_some_and(|doubt| doubt.after_distrust);
+    Ok(if distrusted {
+        Claim::MaybeSpent
+    } else if view.status == ClaimStatus::Settled {
         Claim::Done
-    } else if view.divergent || view.attempts.iter().any(|a| open(&a.outcome)) {
+    } else if view.divergent
+        || view.next_possibly_duplicate
+        || view.attempts.iter().any(|a| open(&a.outcome))
+    {
         Claim::MaybeSpent
     } else {
         Claim::Quiet
@@ -513,6 +624,15 @@ async fn read_now(
             reason: reason @ (KeptReason::Unreachable(_) | KeptReason::DispatchRefused { .. }),
             ..
         } => return Err(crate::swap::unread(reason)),
+        // An answer from before the write held says nothing of the record now.
+        RecordRead::Kept {
+            reason: KeptReason::Overtaken { .. },
+            ..
+        } => {
+            return Err(crate::swap::unread(KeptReason::Unreachable(
+                "the Dispatch's answer is older than the record held".into(),
+            )))
+        }
         _ => return Ok(None),
     };
     let Some(record) = trusted_record(&held) else {
@@ -542,16 +662,9 @@ impl ReadNow {
         self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
     }
 
-    /// When the swap became final, in Unix milliseconds.
-    fn final_ms(&self) -> Option<u64> {
-        if self.pair_undone() {
-            return None;
-        }
-        // One that doesn't read is final at no known time, so after any request.
-        self.record
-            .final_at
-            .as_deref()
-            .map(|at| parse_rfc3339(at).unwrap_or(u64::MAX))
+    /// Whether the swap is final.
+    fn is_final(&self) -> bool {
+        self.record.final_at.is_some() && !self.pair_undone()
     }
 
     /// Whether the time to fund the recorded contract has passed (Section 5): from its
@@ -575,17 +688,17 @@ impl ReadNow {
     }
 }
 
-/// Whether Section 6 keeps a status request made at `created_at_ms` open, `newest` of those
-/// the wallet keeps for the swap.
-fn keeps_open(read: &ReadNow, created_at_ms: u64, newest: bool, now_ms: u64) -> bool {
+/// Whether Section 6 keeps a status request open, made `after_final` when the wallet had seen
+/// the swap final, and `newest` of those the wallet keeps for the swap.
+fn keeps_open(read: &ReadNow, after_final: bool, newest: bool, now_ms: u64) -> bool {
     let record = &read.record;
     if record.compacted.is_some() {
         return false;
     }
-    if let Some(final_ms) = read.final_ms() {
+    if read.is_final() {
         // Such a record can still take a recovered contract, so its request outlives the end.
         let recoverable = record.user_resolved && !record.holds_contract();
-        return newest && (recoverable || created_at_ms >= final_ms);
+        return newest && (recoverable || after_final);
     }
     let expired = record
         .quote
@@ -606,7 +719,7 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
     if !record.holds_contract() {
         return !record.holds_refusal() && (read.upload || record.user_resolved);
     }
-    let is_final = read.final_ms().is_some();
+    let is_final = read.is_final();
     // Evidence of a funding reopens a swap with the timeout pair, whose flags stay. With none,
     // only its Paykit attempt keeps it from being final.
     let seen = &record.observed;
@@ -637,7 +750,8 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
         && matches!(claim, Claim::Quiet)
         && record.observed.claim_txid.is_none()
         && !read.upload
-        && !record.uploaded;
+        && !record.uploaded
+        && record.recovered != Some(true);
     let never_funded =
         !record.funding_may_have_started(read.upload) && read.funding_deadline_passed(now_ms);
     !(is_final || unfunded || failed_back || claim_done || never_funded)
@@ -764,21 +878,20 @@ mod tests {
 
     #[test]
     fn test_keeps_open_follows_the_record() {
-        let final_ms = parse_rfc3339("2026-12-18T12:00:00.000Z").unwrap();
         let end = json!({"final_at": "2026-12-18T12:00:00.000Z"});
         let resolved =
             json!({"final_at": end["final_at"], "user_resolved": true, "contract": null});
-        for (change, created_at_ms, newest, open) in [
-            (json!({}), final_ms, false, true),
-            (json!({"compacted": compacted()}), final_ms, true, false),
-            (end.clone(), final_ms - 1, true, false),
-            (end.clone(), final_ms + 1, true, true),
-            (end, final_ms + 1, false, false),
-            (resolved.clone(), final_ms - 1, true, true),
-            (resolved, final_ms - 1, false, false),
+        for (change, after_final, newest, open) in [
+            (json!({}), false, false, true),
+            (json!({"compacted": compacted()}), true, true, false),
+            (end.clone(), false, true, false),
+            (end.clone(), true, true, true),
+            (end, true, false, false),
+            (resolved.clone(), false, true, true),
+            (resolved, false, false, false),
         ] {
-            let kept = keeps_open(&read(change.clone()), created_at_ms, newest, NOW_MS);
-            assert_eq!(kept, open, "{change} at {created_at_ms}");
+            let kept = keeps_open(&read(change.clone()), after_final, newest, NOW_MS);
+            assert_eq!(kept, open, "{change} after the end: {after_final}");
         }
     }
 }

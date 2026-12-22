@@ -303,15 +303,10 @@ impl NativeWallet {
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
                 app.flush().await?;
-                match crate::swap_requests::release_requests(app).await {
-                    Ok(false) => Ok(()),
-                    Ok(true) => Ok(app.flush().await?),
-                    // A grant that can't be written now leaves its request waiting.
-                    Err(error) if crate::swap_requests::waits_after(&error) => {
-                        Ok(app.flush().await?)
-                    }
-                    Err(error) => Err(error),
+                if crate::swap_requests::release_requests(app).await? {
+                    app.flush().await?;
                 }
+                Ok(())
             })
         })
         .await
