@@ -19,9 +19,10 @@
     "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
     "other_payee": "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
     "payee_address": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+    "payee_second_address": "0xd41c057fd1c78805AAC12B0A94a405c0461A6FBb",
     "note": "payer and payee are alice and bob of specs/v0.2/vectors/keys.json; the other two are the public keys of tests 1 and 2 of RFC 8032 section 7.1"
   },
-  "note": "of a payment_proof the profile reads only from, to, payment_endpoint_identifier, amount and proof; the other members are placeholders",
+  "note": "of a payment_proof the profile reads only from, to, payment_endpoint_identifier, list_version, amount, proof and whether refs names a request; the other members are placeholders",
   "payloads": [
     {
       "name": "checksum",
@@ -387,6 +388,20 @@
               "blockHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
               "logIndex": "0x7",
               "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000d41c057fd1c78805aac12b0a94a405c0461a6fbb"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000986f70",
+              "transactionHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+              "blockNumber": "0x17e00000",
+              "blockHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+              "logIndex": "0x8",
+              "removed": false
             }
           ]
         },
@@ -408,6 +423,34 @@
               "blockNumber": "0x17e90000",
               "blockHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
               "logIndex": "0x0",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000d41c057fd1c78805aac12b0a94a405c0461a6fbb"
+              ],
+              "data": "0x00000000000000000000000000000000000000000000000000000000004c4b40",
+              "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+              "blockNumber": "0x17e90000",
+              "blockHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+              "logIndex": "0x1",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000001eff47bc3a10a45d4b230b5d10e37751fe6aa718"
+              ],
+              "data": "0x00000000000000000000000000000000000000000000000000000000004c4b40",
+              "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+              "blockNumber": "0x17e90000",
+              "blockHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+              "logIndex": "0x2",
               "removed": false
             }
           ]
@@ -1124,13 +1167,13 @@
       "proof": {
         "type": "erc20-transfer-eip712",
         "chain_id": "42161",
-        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "receipt_log_index": "5",
-        "signature": "0x532c3aab3405876c56564ee94f4992a868ddf923060c9211d7d42057b80d3e447b4d324b9e52e2bc48413244f53d22f9f083450bdd4640e8c86baab915c0d0e31b"
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "2",
+        "signature": "0xad653148833ddaabc51d64bb262ad2eca037fdd35007356b1cc9bfcba0c36bff531c81e05e4e038b802739b30fcfcc7a86c6d8276bd6f84cca01100d199edd471c"
       },
       "result": "refused",
       "check": 7,
-      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:5",
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:2",
       "why": "no payload is handed over, and the payee never offered the address the transfer paid"
     },
     {
@@ -1203,6 +1246,152 @@
       "why": "no payload is handed over, and the method can't read now which addresses the payee offered"
     },
     {
+      "name": "billing_period_details_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "1",
+        "signature": "0x5d8cbca68816228fd60bbc3fb9f0c4752efd74c6809870befa6ed0066e0a78040f7a538e733de6e0a5ebdc2c00f950e6671d283309b74a3e5ca37a1d9d42cba31c"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1772237400000,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:1",
+      "why": "the period details the proof names give this address, so the SDK hands it over"
+    },
+    {
+      "name": "billing_period_earlier_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "0",
+        "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+      },
+      "result": "refused",
+      "check": 7,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "why": "the payee offered this address for an earlier period, but the details the proof names give another"
+    },
+    {
+      "name": "without_request_list_address",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": null,
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "list_version": {"generation": 1, "counter": 12},
+      "list_offer": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "1",
+        "signature": "0x6624803410a2aa58ad954c8158c63d348cf6e79c9db2dbec8b2f49eb495383a22ecacb803edc6743c75f21c7aa20cc4ec4630de9a88012a04a91f23fcca34d011b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1772712000000,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:1",
+      "why": "the address the payer was offered in the list version the proof names"
+    },
+    {
+      "name": "without_request_list_another_address",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": null,
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "list_version": {"generation": 1, "counter": 12},
+      "list_offer": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 7,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the payee offered this address, but not to this payer in the list version the proof names"
+    },
+    {
+      "name": "without_request_list_version_never_offered",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": null,
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "list_version": {"generation": 1, "counter": 12},
+      "list_offer": "never_offered",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 7,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the payer was never offered the list version the proof names"
+    },
+    {
+      "name": "without_request_list_not_kept",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": null,
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
+      "list_version": {"generation": 1, "counter": 12},
+      "list_offer": "not_kept",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1772712000000,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the app no longer keeps the offer, or another app of the payee made it: any address the payee offered counts"
+    },
+    {
       "name": "one_time_request_zero",
       "payment": "one_time_request",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
@@ -1267,6 +1456,29 @@
       "check": 9,
       "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
       "why": "less than the period's amount"
+    },
+    {
+      "name": "without_request_amount_understated",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": null,
+      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69"],
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "4"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 9,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the proof message states less than was transferred, and the payee would record that"
     },
     {
       "name": "without_request_amount_overstated",
@@ -2021,7 +2233,7 @@
         }
       ],
       "results": ["confirmed", "confirmed"],
-      "why": "both checks confirm it with one settlement ID, and Paykit credits the settlement once",
+      "why": "both checks confirm it with one settlement ID, and only one credit with a settlement mark can apply (Paykit spec 13)",
       "settlement_ids": [
         "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
         "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2"
@@ -2188,6 +2400,37 @@
       "paid_at_ms": 1772323200000,
       "in_time": false,
       "why": "the destination has expired: the tolerance doesn't widen it"
+    }
+  ],
+  "payer_offers": [
+    {"name": "same_asset", "requested_asset": "usdt", "rates": null, "offered": true, "why": "the payee expects usdt"},
+    {
+      "name": "another_asset_without_rates",
+      "requested_asset": "usd",
+      "rates": null,
+      "offered": false,
+      "why": "no agreed rate: the payee could never credit it, also when paid by hand"
+    },
+    {
+      "name": "another_asset_with_rate",
+      "requested_asset": "usd",
+      "rates": [{"asset": "usdt", "value": "1.001"}],
+      "offered": true,
+      "why": "the agreed rate gives an amount in usdt"
+    },
+    {
+      "name": "another_asset_with_rail_rate",
+      "requested_asset": "usd",
+      "rates": [{"asset": "btc", "value": "1.001"}, {"asset": "usdt-arbitrum", "value": "1.001"}],
+      "offered": true,
+      "why": "the rate for this rail does too"
+    },
+    {
+      "name": "another_asset_with_other_rates",
+      "requested_asset": "usd",
+      "rates": [{"asset": "btc", "value": "1.001"}, {"asset": "usdt-ethereum", "value": "1.001"}],
+      "offered": false,
+      "why": "neither rate prices this endpoint"
     }
   ]
 }

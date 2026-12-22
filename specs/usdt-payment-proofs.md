@@ -145,18 +145,25 @@ or the method **can't say yet**, and is asked again later.
 | 4 | The receipt's block is on the current chain, and as final as the payee requires | can't say yet |
 | 5 | The transaction succeeded | refused |
 | 6 | The receipt has a log at `receipt_log_index`, the token contract emitted it, and it is a `Transfer(address,address,uint256)` event | refused |
-| 7 | The event's recipient is the address the payee offered | refused; can't say yet while the method can't read which addresses it offered |
+| 7 | The event's recipient is the address the payee offered for this payment | refused; can't say yet while the method can't read which addresses it offered |
 | 8 | The event's sender is the signer. The transaction's own sender doesn't matter: it can be a bundler | refused |
-| 9 | The expected amount's asset is exactly `usdt`, and the event's amount is above zero and at least the expected amount | refused |
+| 9 | The expected amount's asset is exactly `usdt`, and the event's amount is above zero and at least the expected amount. For a payment without a request, it equals that amount | refused |
 
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
 
-- **The recipient (check 7)** is the payload the SDK hands over. It hands over none for
-  a payment without a request, and for a request that names no endpoints. The
-  recipient must then be an address that this payee offered for USDT, by the method's
-  own record. The check is never skipped: the payer could otherwise prove a transfer to
-  an address of its own. If the method can't read its record now, it can't say yet.
+- **The recipient (check 7):** the first of these that applies decides alone. An address
+  that only a later one would allow is refused.
+  1. The payload, where the SDK hands one over. It comes from the request, or from the
+     period details that the proof message names (Paykit spec 8.2).
+  2. The address that this app offered this payer in the Private Payment List version
+     that the proof message names, while the app keeps that offer (Paykit spec 8.4). If
+     it never offered this payer that version, the proof is refused.
+  3. Any address that this payee offered for USDT, by the method's own record. This is
+     for a public endpoint, or a list whose offer the app doesn't keep.
+
+  The check is never skipped: the payer could otherwise prove a transfer to an address
+  of its own. If the method can't read its record now, it can't say yet.
 - **The expected amount** is the one the SDK hands over: the request's or the period's
   amount for this endpoint, or the `amount` the proof message states for a payment
   without a request.
@@ -169,8 +176,12 @@ milliseconds.
 - **Amounts are compared exactly** (Paykit wire 1.2). The event counts millionths of a
   `usdt`, while a stated `amount` can have up to 18 fraction digits. No digit is cut
   off or rounded: a transfer of 5 doesn't pay 5.0000001.
-- **More than expected** is confirmed. A transfer of less, or one refused for its
-  asset, remains money the payee received, and the app shows it as such.
+- **A request or a Billing Period** needs at least its amount. More is confirmed.
+- **A payment without a request** needs exactly the `amount` the payer stated, since the
+  payee records that as the amount paid (Paykit wire 4.10). 5 and 5.0000000 are equal,
+  but a transfer of 5 stated as 4 is refused.
+- **A transfer refused for its amount or its asset** remains money the payee received,
+  and the app shows it as such.
 - **Who paid:** the method declares that it states who paid (Paykit spec 7.2, 8.4).
   Checks 2 and 8 show it: the account that sent the transfer signed the Pubky ID of
   the identity that sent the proof message. So for every payment it confirms, the
@@ -204,8 +215,11 @@ that too.
 
 ### One transfer, one payee
 
-**A transfer is credited to one payee identity.** Within one identity, Paykit credits
-a settlement once, whatever requests its proofs name (Paykit spec 8.1, 8.4).
+**A transfer is credited to one payee identity.** Within one identity, only one credit
+with a settlement mark can apply to a settlement, whatever requests its proofs name
+(Paykit spec 13, which names the exceptions). A credit the user confirms by hand, while
+the mark can't be written or after a provider loss, can be a second one (Paykit spec 8.1
+step 4).
 
 Between identities the signature doesn't ensure it: the payer holds the key and can
 sign for two payees with the same address. An address should therefore belong to one
@@ -219,6 +233,18 @@ one address at separate services, one transfer can be credited by both.
 
 ## The payer's side
 
+Before any money moves:
+
+- **Another asset:** the app offers this endpoint for a request or a Billing Period in
+  another asset only if an agreed rate prices it in `usdt`: one of the request's fixed
+  rates, or one in the period details (Paykit spec 7.2 step 1). Without such a rate it
+  doesn't pay here by hand either. The payee could never credit that payment (check 9).
+- **Without a request,** the app transfers exactly the `amount` its proof message will
+  state.
+- **Size:** the app checks that the whole proof message will fit ([Size](#size)).
+
+Then:
+
 1. The app saves the payer's and the payee's identity with the attempt before it
    sends the transfer.
 2. It signs once the transfer is confirmed on the chain, when the transaction hash and
@@ -227,13 +253,15 @@ one address at separate services, one transfer can be credited by both.
    transfer is never sent again.
 
 Signing again gives a proof with the same settlement ID, and so does sending a proof
-again: neither pays again, and neither is credited twice.
+again. Neither pays again, and neither leads to a second credit with a settlement mark
+([One transfer, one payee](#one-transfer-one-payee)).
 
 ## Size
 
 With the five members above and no others, the object is at most 319 bytes as compact
-JSON. A Payment Proof message may have 16 KiB (Paykit spec 5), so no size check is
-needed before paying.
+JSON. The whole Payment Proof message may have 16 KiB (Paykit spec 5). An app counts 319
+bytes for the proof when it checks the size of the whole message before paying. The
+spelling of a stated `amount` counts too, and leading zeros can make it long.
 
 ## Trust
 
@@ -250,8 +278,9 @@ test keys, and made-up receipts and blocks. It isn't evidence of a live transfer
 | `payloads` | endpoint payloads, with the address of each accepted one and `null` for a refused one |
 | `signed` | for each kind of payment, the proof message's members, the typed data, the domain separator, the struct hash, the digest, the signer and the settlement ID |
 | `chains` | what the chain source answers |
-| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is `null` where the SDK hands over no payload; `offered_addresses` then holds the method's own record, or `null` while it can't be read |
+| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is `null` where the SDK hands over no payload; `offered_addresses` then holds the method's own record, or `null` while it can't be read. `list_version` is the one the proof message names, and `list_offer` is what the app finds for it: the address it offered this payer, `never_offered` or `not_kept` |
 | `one_credit` | one transfer proved twice, to one payee and to two payees of one service |
+| `payer_offers` | whether the payer's app offers this endpoint for a request or a Billing Period, by the asset requested and the agreed rates |
 | `times` | confirmed times against a request's time, its deadline, the expiry of its destination and its rates |
 
 Signatures are deterministic (RFC 6979), so an implementation that signs that way
