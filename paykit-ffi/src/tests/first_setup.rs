@@ -273,3 +273,20 @@ fn test_first_setup_names_a_refusal_that_lasts() {
         WalletError::Recovery { failure } if failure.code() == "stopped"
     ));
 }
+
+/// An approval signed with the device's clock too far off waits for the user to set it, not
+/// for time.
+#[test]
+fn test_approval_names_a_device_clock_off() {
+    let refused = map_signer_error(
+        Refusal::ClockOff {
+            device_ms: 0,
+            dispatch_ms: 1,
+        }
+        .into(),
+    );
+    assert!(
+        matches!(&refused, WalletError::NeedsUser { failure } if failure.code() == "device_clock_off"),
+        "{refused:?}"
+    );
+}

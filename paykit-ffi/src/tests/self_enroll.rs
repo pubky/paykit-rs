@@ -350,7 +350,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
         .swap_commit("provider".into(), "{}".into(), "{}".into(), None)
         .await;
     assert!(
-        matches!(&refused, Err(error) if format!("{error:?}").contains("client_not_now")),
+        matches!(&refused, Err(error) if format!("{error:?}").contains("dispatch_client_hold")),
         "{refused:?}"
     );
     // A load while the app reconciles withdraws only the commits the restore held: one

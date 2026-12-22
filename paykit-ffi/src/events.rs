@@ -1167,7 +1167,8 @@ project_event_families! {
         /// `client_not_now`; each receive looks again. While the base is still unread, it can
         /// be reported again with a new ID, for example when the cause changes or when a read
         /// shows another entry that doesn't verify. An older report stays among the
-        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID.
+        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID
+        /// (`record_report_outdated`).
         /// Show the user the newest report, the last in the order the events are reported; for
         /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
         /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section

@@ -245,6 +245,28 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
+/// `rotate_push_key` without a registration at the current service: `register_push` first.
+pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
+/// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
+pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
+    (Category::NeedsUser, "record_report_outdated");
+/// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
+pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
+/// A backup older than what the installed wallet keeps of a provider loss.
+pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "backup_outdated");
+/// A swap quote the wallet committed to before: one commit per quote.
+pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
+
+/// The answers one call gives of its own ([`not_now_as`]), for the host guide's table.
+#[cfg(test)]
+pub(crate) const OF_ONE_CALL: [(Category, &str); 5] = [
+    PUSH_NOT_REGISTERED,
+    RECORD_REPORT_OUTDATED,
+    DEVICE_CLOCK_OFF,
+    BACKUP_OUTDATED,
+    SWAP_QUOTE_USED,
+];
+
 /// The action a failure calls for: the `WalletError` case it comes as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -314,6 +336,19 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
         Category::NotSent => WalletError::NotSent { failure },
         Category::Permanent => WalletError::Permanent { failure },
         Category::Recovery => WalletError::Recovery { failure },
+    }
+}
+
+/// `error` as the host gets it, with `own` for the Dispatch client's refusal for now
+/// (`NotNow`): for a call where the client gives it for something no wait clears.
+pub(crate) fn not_now_as(error: PaykitError, own: (Category, &str)) -> WalletError {
+    match &error {
+        PaykitError::Client(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
+            let (_, mut failure) = client_failure(refused);
+            failure.code = own.1.into();
+            into_error((own.0, failure))
+        }
+        _ => error.into(),
     }
 }
 
@@ -643,8 +678,10 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
         AppRefusal::Certificate { .. } => (Recovery, "certificate_refused"),
         AppRefusal::Approval(_) => (Permanent, "approval_refused"),
         AppRefusal::BackupNamingKey => (Recovery, "backup_naming_key"),
-        // Text only, from reconcile mode to the clocks: shown, never retried by itself.
-        AppRefusal::NotNow(_) => (NeedsUser, "client_not_now"),
+        // A read or an answer still owed: it clears with no one acting. What doesn't is told
+        // apart where it is known: an attempt this app may not make comes as `HeldForUser`,
+        // and the answers of `OF_ONE_CALL` from their own calls.
+        AppRefusal::NotNow(_) => (RetryLater, "client_not_now"),
         AppRefusal::KeptBatchesAhead(_) => KEPT_BATCHES_AHEAD,
         AppRefusal::Usage(_) => (NotSent, "client_usage"),
         AppRefusal::CarriedTooLarge { .. } => (NotSent, "carried_too_large"),
@@ -802,8 +839,9 @@ impl From<PaykitError> for WalletError {
             },
             // The edit is saved and published once what stopped its signing clears. The SDK
             // builds this from a refusal of the Dispatch client: a recovery stays one, kept
-            // batches ahead keep their doubt, and anything else needs the user or a sibling
-            // app to act, since the saved edit means "not sent" or "final" is untrue.
+            // batches ahead keep their doubt, a wait stays one, and anything else needs the
+            // user or a sibling app to act, since the saved edit means "not sent" or "final"
+            // is untrue.
             PaykitError::PublicEndpointChangePending(error) => {
                 let (category, mut failure) = client_failure(error);
                 failure.code = "public_endpoint_change_pending".into();

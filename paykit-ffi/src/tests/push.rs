@@ -243,8 +243,8 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
     }
 }
 
-/// A push call's contention comes as the Dispatch client's other text-only refusals do, as
-/// `client_not_now` under `NeedsUser`: the bindings can't tell it apart yet. This checks the
+/// A push call's contention comes as the Dispatch client's other waits do, as
+/// `client_not_now` under `RetryLater`. This checks the
 /// mapping of the client's refusal only, built here; the three starts that end in it are the
 /// client's own, and aren't driven here.
 #[test]
@@ -256,7 +256,7 @@ fn test_push_contention_comes_as_the_client_refusal() {
         categorized(PaykitError::Client(contention).into()).expect("a categorized refusal");
     assert_eq!(
         (case, failure.code().as_str()),
-        ("needs_user", "client_not_now")
+        ("retry_later", "client_not_now")
     );
 }
 
@@ -304,8 +304,8 @@ async fn rotation(world: &World) -> TestResult {
     // Without a registration at the current service there is no push key to replace.
     refused(
         wallet.rotate_push_key(relay()).await,
-        "needs_user",
-        "client_not_now",
+        "not_sent",
+        "push_not_registered",
     )?;
     assert_eq!(scripted.calls(), 0);
 
@@ -489,7 +489,7 @@ async fn push_call_after_restore(world: &World, call: PushCall) -> TestResult {
             let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
             assert_eq!(
                 (case, failure.code().as_str()),
-                ("needs_user", "client_not_now")
+                ("not_sent", "push_not_registered")
             );
         }
         PushCall::Reregister | PushCall::Unregister => answer?,

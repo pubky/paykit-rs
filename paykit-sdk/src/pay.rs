@@ -1332,9 +1332,9 @@ fn first_handoff_hold(held: Held) -> FirstHold {
     match held {
         // Writes still go on in reconcile mode and with the clocks apart: the attempt is
         // closed, so a later payment of the obligation isn't held behind it.
-        Held::Client(refusal @ ClientRefusal::NotNow(_)) => FirstHold::Fail(Refusal::HeldForUser(
-            crate::HeldForUserReason::DispatchClient(refusal.to_string()),
-        )),
+        Held::Client(refusal @ ClientRefusal::NotNow(_)) => {
+            FirstHold::Fail(attempt_not_now(&refusal))
+        }
         Held::Client(refusal) => FirstHold::Return(held_back(refusal)),
         Held::Check(refusal @ Refusal::NotCurrent(_)) => FirstHold::Return(refusal.into()),
         Held::OwnIdentity(refusal) | Held::Check(refusal) => FirstHold::Fail(refusal),
@@ -1589,10 +1589,11 @@ fn judged_at_resume(error: &PaykitError) -> bool {
 /// doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
 /// which the client handles as a rollback; a refused origin, an answer too large, a request
 /// that can't be built; a body over its cap, no pinned
-/// key, a client usage error; data that doesn't verify or read; the client's refusal for
-/// now (`NotNow`), whose text alone tells reconcile mode, which the user ends, or a display
-/// read the host owes (`DisplayReadPending`, which the client turns into one) from the
-/// clocks apart; and the client's other refusals. A wallet-wide stop is decided first ([`stops_resume`]): the store, the
+/// key, a client usage error; data that doesn't verify or read; a display read the host owes
+/// (`DisplayReadPending`); and the client's refusals but for two. Its refusal for now
+/// (`NotNow`) and a batch behind kept ones are waits: the refusal that waits for the user, of
+/// an attempt in reconcile mode, is [`may_not_attempt`]'s before anything is written, and it
+/// is no wait. A wallet-wide stop is decided first ([`stops_resume`]): the store, the
 /// protocol's store, an alarm, and the client's word that the app stopped, left, is gone,
 /// holds a recovery notice (its own `OwnRecoveryRequired` included, which the client turns
 /// into one) or has a restore question open.
@@ -1628,7 +1629,7 @@ pub(crate) fn client_waits(error: &AppError) -> bool {
             // named above, and one a later pin adds is no wait until it is classified here.
             _ => false,
         },
-        AppError::Refused(ClientRefusal::KeptBatchesAhead(_)) => true,
+        AppError::Refused(ClientRefusal::KeptBatchesAhead(_) | ClientRefusal::NotNow(_)) => true,
         AppError::Refused(_)
         | AppError::Store(_)
         | AppError::Protocol(_)
@@ -2044,6 +2045,26 @@ pub(crate) fn kept_read_stop(
 /// the caller tells them apart by the refusal.
 pub(crate) fn held_back(refusal: ClientRefusal) -> PaykitError {
     PaykitError::Client(AppError::Refused(refusal))
+}
+
+/// The Dispatch client's refusal for now of an attempt: reconcile mode, a display read still
+/// open, or for an automatic attempt the clocks apart (Dispatch spec 10.1, 12.4). It waits for
+/// the user or the host, not for time.
+fn attempt_not_now(refusal: &ClientRefusal) -> Refusal {
+    Refusal::HeldForUser(crate::HeldForUserReason::DispatchClient(
+        refusal.to_string(),
+    ))
+}
+
+/// The Dispatch client's refusal of an attempt this app would make now
+/// ([`pubky_dispatch_client::app::App::may_attempt`]), before anything of it is written: held
+/// for the user where the client refuses it for now, as at the first handoff, and
+/// [`held_back`] otherwise.
+pub(crate) fn may_not_attempt(refusal: ClientRefusal) -> PaykitError {
+    match refusal {
+        ClientRefusal::NotNow(_) => attempt_not_now(&refusal).into(),
+        refusal => held_back(refusal),
+    }
 }
 
 /// How old, on the device clock, the highest service time verified may be and still be
@@ -2980,7 +3001,7 @@ impl Paykit {
         self.require_pay()?;
         self.app
             .may_attempt(by == Initiator::Automatic)
-            .map_err(held_back)?;
+            .map_err(may_not_attempt)?;
         self.refuse_while_payer_pass_owed().await
     }
 
@@ -7079,7 +7100,7 @@ impl Paykit {
         };
         self.app
             .may_attempt(by == Initiator::Automatic)
-            .map_err(held_back)?;
+            .map_err(may_not_attempt)?;
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.app.read_claim(&entry.obligation).await? else {
@@ -8858,7 +8879,7 @@ impl Paykit {
     /// [`PayOutcome::PaidOutcomeUnwritten`] when the method reported it paid and
     /// [`PayOutcome::Pending`] otherwise, and the next entry goes on. Such a failure that is
     /// a wait, which may pass by itself, such as the network, the Dispatch's answer that a
-    /// retry may pass, this SDK's own [`Refusal::NotNow`], a method that can't tell now, or
+    /// retry may pass, a `NotNow` of the client or this SDK, a method that can't tell now, or
     /// [`Refusal::IdentityUnavailable`] when a repeat is due and the own `identity.json`
     /// isn't confirmed in the last 60 s, says nothing more, and every outcome reached is in
     /// the result.
@@ -12749,6 +12770,8 @@ mod tests {
             answer(E::Staged),
             transport(TransportError::Timeout),
             transport(TransportError::UnreadableSignedHeader { status: 504 }),
+            held_back(ClientRefusal::NotNow("not opened yet".into())),
+            kept(ClientRefusal::NotNow("not opened yet".into())),
         ] {
             assert!(!stops_resume(&waits), "{waits:?}");
             assert!(entry_waits(&waits), "{waits:?}");
@@ -12772,8 +12795,7 @@ mod tests {
                 "member".into(),
             ))),
             transport(TransportError::InvalidRequest("header".into())),
-            held_back(ClientRefusal::NotNow("reconcile mode".into())),
-            kept(ClientRefusal::NotNow("reconcile mode".into())),
+            may_not_attempt(ClientRefusal::NotNow("reconcile mode".into())),
             PaykitError::Client(AppError::Kept {
                 batch_id: [1; 16],
                 error: Box::new(AppError::Dispatch(ClientError::Dispatch {

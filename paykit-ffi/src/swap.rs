@@ -166,9 +166,9 @@ impl NativeWallet {
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
-    /// record for the quote exists already, since only one commit goes to a quote; with
-    /// `counterparty_blocked` for a provider the user blocked; and with `NotNow`
+    /// `dispatch_client_hold` while the wallet reconciles, which the user ends
+    /// (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
+    /// exists already, since only one commit goes to a quote; with `counterparty_blocked` for a provider the user blocked; and with `NotNow`
     /// (`read_again`) while the wallet can't read whether they did.
     pub async fn swap_commit(
         &self,
@@ -183,7 +183,12 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 if app.app().reconcile_mode() {
-                    return Err(not_now("a wallet that reconciles commits to no new swap"));
+                    // Held for the user, who ends the reconcile, as a payment then is.
+                    return Err(refused(paykit_sdk::Refusal::HeldForUser(
+                        paykit_sdk::HeldForUserReason::DispatchClient(
+                            "a wallet that reconciles commits to no new swap".into(),
+                        ),
+                    )));
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &provider)?;
@@ -266,7 +271,11 @@ impl NativeWallet {
                     .await?
                     .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
                 {
-                    return Err(not_now("a record for this quote exists"));
+                    return Err(crate::error::not_now_as(
+                        AppError::Refused(Refusal::NotNow("a record for this quote exists".into()))
+                            .into(),
+                        crate::error::SWAP_QUOTE_USED,
+                    ));
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
@@ -796,7 +805,7 @@ fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
     }
     // An app swaps only under a certificate holding `swap` (Section 2).
     if !app.app().cert().holds_scope("swap") {
-        return Err(not_now("the certificate doesn't hold swap yet"));
+        return Err(refused(paykit_sdk::Refusal::ScopeMissing("swap".into())));
     }
     Ok(())
 }
@@ -876,6 +885,11 @@ async fn fresh(
 /// A held or answer slot that doesn't parse: the store is corrupt.
 fn corrupt() -> WalletError {
     AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt).into()
+}
+
+/// One of Paykit's refusals, as a payment gives it.
+fn refused(refusal: paykit_sdk::Refusal) -> WalletError {
+    paykit_sdk::PaykitError::from(refusal).into()
 }
 
 fn not_now(reason: &str) -> WalletError {

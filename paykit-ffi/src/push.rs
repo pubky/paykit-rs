@@ -166,9 +166,7 @@ impl NativeWallet {
     ///
     /// The push calls are also refused with `client_not_now` when the registration at the
     /// service kept changing through each of its three starts, such as when another device
-    /// of the same App ID registers or a rotation runs at the same time. It comes as
-    /// `NeedsUser`, as the Dispatch client's other refusals for now do: the client gives
-    /// them as text only, so the bindings can't tell this one apart yet. The same push call
+    /// of the same App ID registers or a rotation runs at the same time. The same push call
     /// made again may pass.
     ///
     /// The relay's requests go through this wallet's own transport. Fails, before any call
@@ -229,8 +227,9 @@ impl NativeWallet {
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
     /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-    /// `client_not_now` without a registration at the current service, or when the
-    /// registration kept changing, as for `register_push`. After a
+    /// `push_not_registered`, with nothing sent, without a registration at the current
+    /// service: call `register_push`. Refused as `client_not_now` when the registration kept
+    /// changing, as for `register_push`. After a
     /// `push_relay_refused` the old push key may no longer be active and the saved setting
     /// holds the refused inputs: call `register_push` again with correct ones. When a first
     /// read is owed, the call makes it first, as `register_push` does. Fails
@@ -249,10 +248,20 @@ impl NativeWallet {
                 app.read_first_after_restore().await?;
                 // The rotation sends the saved relay URL to this relay: one on another host
                 // would be refused only after the new key replaced the working one.
-                if let Some(current) = app.app().push_registration().await? {
+                let current = app.app().push_registration().await?;
+                if let Some(current) = &current {
                     check_relay_url(&host, &current.relay_url, "push relay origin")?;
                 }
-                Ok(app.app_mut().rotate_push_key(&relay).await?.into())
+                match app.app_mut().rotate_push_key(&relay).await {
+                    Ok(rotated) => Ok(rotated.into()),
+                    // The client's one other refusal for now, a registration that kept
+                    // changing, needs one to rotate.
+                    Err(error) if current.is_none() => Err(crate::error::not_now_as(
+                        error.into(),
+                        crate::error::PUSH_NOT_REGISTERED,
+                    )),
+                    Err(error) => Err(error.into()),
+                }
             })
         })
         .await

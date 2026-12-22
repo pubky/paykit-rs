@@ -704,7 +704,16 @@ async fn test_contact_destination_preview_refused_in_reconcile_mode() {
     let previewed = preview_refused(&w, &mut wallet, PayOptions::default()).await;
     assert_eq!(kept(&wallet).await, before);
     let paid = payment_refused(&w, &mut wallet, PayOptions::default()).await;
-    assert!(refused_by_the_client(&previewed), "{previewed:?}");
+    // Reconcile mode waits for the user, and is told apart from a wait for a read.
+    assert!(
+        matches!(
+            previewed.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::DispatchClient(_)
+            ))
+        ),
+        "{previewed:?}"
+    );
     assert_eq!(previewed.to_string(), paid.to_string());
 
     wallet.reconcile().await.unwrap();

@@ -304,7 +304,10 @@ async fn commit_and_record(world: &World) -> TestResult {
     let again = wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
         .await;
-    assert!(matches!(&again, Err(e) if refused_not_now(e)), "{again:?}");
+    assert!(
+        matches!(&again, Err(WalletError::Permanent { failure }) if failure.code() == "swap_quote_used"),
+        "{again:?}"
+    );
 
     // A kept answer is listed in its slot until taken.
     let hash = hash_of(&sent.hash)?;
@@ -547,8 +550,9 @@ async fn refusals(world: &World) -> TestResult {
     let commit = wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
         .await;
+    // Only one commit goes to a quote, and such a record may be of one.
     assert!(
-        matches!(&commit, Err(e) if refused_not_now(e)),
+        matches!(&commit, Err(WalletError::Permanent { failure }) if failure.code == "swap_quote_used"),
         "{commit:?}"
     );
     Ok(())
@@ -1429,7 +1433,7 @@ async fn stopped_at_the_first_release(world: &World, swap_call: bool) -> TestRes
         .swap_commit(pubky_id(&provider), commit_body(), "{}".into(), None)
         .await;
     assert!(
-        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "client_not_now"),
+        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "dispatch_client_hold"),
         "{refused:?}"
     );
     if swap_call {
@@ -1629,7 +1633,7 @@ async fn stopped_between_the_steps(world: &World, paykit_steps: bool) -> TestRes
         .swap_commit(pubky_id(&provider), commit_body(), "{}".into(), None)
         .await;
     assert!(
-        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "client_not_now"),
+        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "dispatch_client_hold"),
         "{refused:?}"
     );
     if paykit_steps {
