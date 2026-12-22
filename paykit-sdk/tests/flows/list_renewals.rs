@@ -22,7 +22,11 @@ use pubky_dispatch_core::records::Inbox;
 use std::sync::{Arc, Mutex};
 
 /// Bob's account moved from `service` to its next service, in `generation`.
-fn moved(w: &World, service: &ScriptedDispatch, generation: u64) -> Arc<ScriptedDispatch> {
+pub(crate) fn moved(
+    w: &World,
+    service: &ScriptedDispatch,
+    generation: u64,
+) -> Arc<ScriptedDispatch> {
     let next = service.change_key_into([70 + generation as u8; 32]);
     w.router.add_dispatch(BOB_ORIGIN, &next);
     let doc = w
@@ -36,7 +40,7 @@ fn moved(w: &World, service: &ScriptedDispatch, generation: u64) -> Arc<Scripted
     next
 }
 
-async fn follow(shop: &mut Paykit) {
+pub(crate) async fn follow(shop: &mut Paykit) {
     shop.app_mut().refresh_identity().await.unwrap();
     shop.app_mut().follow_provider().await.unwrap();
 }
