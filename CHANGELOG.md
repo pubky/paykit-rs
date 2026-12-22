@@ -85,6 +85,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   payment it confirms, that the record's payer paid it. `ProofWait` is now
   `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
   `OpeningPending`.
+- Specs: `specs/usdt-payment-proofs.md` defines USDT payments on Arbitrum One for
+  v0.2: the endpoint payload, the payment proof, its settlement ID and the payee's
+  checks, with vectors in `specs/fixtures/usdt-payment-proofs.json`. A proof names
+  the payer's and the payee's identity, and section 7.2 says that the payment method
+  is handed both. The SDK doesn't hand them over yet.
 - A payment without a request is never credited by hand and raises no
   `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
   and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
