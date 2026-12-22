@@ -369,6 +369,8 @@ async fn check_credit(case: Case, expected: bool) {
                 } else {
                     "request-btc"
                 })
+            } else if matches!(case.destination, Destination::List) {
+                Some("list-endpoint")
             } else {
                 None
             }

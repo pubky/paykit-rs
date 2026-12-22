@@ -8,6 +8,7 @@
 
 pub(crate) mod answers;
 pub(crate) mod history;
+pub(crate) mod offers;
 mod withdrawal;
 
 use history::PublicationHistory;
@@ -409,6 +410,7 @@ pub(crate) struct RestoredPublications {
     observed: BTreeMap<Vec<u8>, PublicationHistory>,
     recipients: BTreeSet<[u8; 32]>,
     answers: BTreeMap<[u8; 32], answers::Answers>,
+    offers: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl RestoredPublications {
@@ -519,8 +521,24 @@ impl RestoredPublications {
         Ok(())
     }
 
+    /// What a version offered, from either side: only the commit that reserves a version
+    /// writes it, so both hold the same.
+    pub(crate) fn offered(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        binder: &state::Binder<'_>,
+    ) -> Result<()> {
+        state::restored::<offers::ListOffer>(&key, &value, binder)?;
+        self.offers.insert(key, value);
+        Ok(())
+    }
+
     pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
         let mut writes = Vec::new();
+        for (key, value) in self.offers {
+            writes.push(LocalWrite::Put { key, value });
+        }
         for (original, ids) in self.batches {
             if !self.applied.contains(&original) {
                 writes.push(original.write(&ids)?);
@@ -1155,6 +1173,7 @@ impl Paykit {
             }
         }
         self.renew_lists(due, report).await?;
+        self.prune_list_offers().await?;
         self.prune_list_notices().await
     }
 
@@ -1632,7 +1651,18 @@ impl Paykit {
         };
         let marker = reservation.original().key();
         let mut applied = Tx::default();
-        applied.put(&at, &reservation)?.delete(&marker);
+        applied
+            .put(&at, &reservation)?
+            .put(
+                &key::list_offer(&recipient, version),
+                &offers::ListOffer::new(
+                    recipient,
+                    version,
+                    list.expires_at,
+                    chosen_endpoints(endpoints),
+                ),
+            )?
+            .delete(&marker);
         // The new version supersedes an earlier one whose delivery was unknown: its notice
         // no longer stands for a list any call reports.
         if let Some(prior) = previous {

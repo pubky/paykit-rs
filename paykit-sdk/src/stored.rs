@@ -3061,7 +3061,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(wallet.app_id(), payee);
         let rail = std::sync::Arc::new(crate::rail::FakeRail::new());
-        rail.confirm_payment(&attempt, &endpoint, amount, proof);
+        rail.confirm_payment(&attempt, None, amount, proof);
         wallet.rail = std::sync::Arc::clone(&rail) as std::sync::Arc<dyn crate::rail::Rail>;
         assert_eq!(
             Box::pin(note_committed(&mut wallet, stored_id)).await,

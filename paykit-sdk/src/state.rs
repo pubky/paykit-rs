@@ -55,6 +55,7 @@
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
 //! | `lp/<recipient>/<generation>/<message hash>` | outstanding original publication batch IDs, kept atomically before submission and retained across restore | yes |
 //! | `lres/<recipient>` | the applied list, its publisher and original signed message, its first delivery outcome (open, undelivered or unknown) and any kept confirmation of another version, prior offers' latest possible expiry, and the interval of an outstanding withdrawal | yes |
+//! | `lof/<recipient>/<generation>/<counter>` | what that version of the recipient's list offered it: each endpoint with its payload, none for a withdrawal, and the version's expiry; written in the commit that reserves the version, whatever becomes of its delivery, and gone 30 days after that expiry (`publish/offers.rs`, Paykit spec 8.4, "Only what it offered"); an in-place restore keeps the versions of both copies | yes |
 //! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind: never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
@@ -1545,6 +1546,18 @@ impl Stored for crate::publish::ListReservation {
     }
 }
 
+impl sealed::Sealed for crate::publish::offers::ListOffer {}
+impl Stored for crate::publish::offers::ListOffer {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::ListOffer { recipient, version } if recipient != binder.identity() => {
+                self.check(recipient, *version)
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for ListAsk {}
 
 /// A list request asked: of the payee, and the app or none, its key names.
@@ -2668,6 +2681,7 @@ pub(crate) mod key {
     pub(crate) const LIST_RESERVATIONS: &str = "lres/";
     pub(crate) const PUBLICATION_HISTORY: &str = "lhi/";
     pub(crate) const LIST_RECIPIENTS: &str = "lrec/";
+    pub(crate) const LIST_OFFERS: &str = "lof/";
     pub(crate) const LIST_DISCOVERY: &str = "ld";
     pub(crate) const LISTS_READ: &str = "lr";
     /// The provider loss the lists were last read under: its lost generation plus one, or 0
@@ -3210,6 +3224,15 @@ pub(crate) mod key {
         format!("{LIST_RESERVATIONS}{}", b64(recipient))
     }
 
+    pub(crate) fn list_offer(recipient: &[u8; 32], version: paykit_lib::ListVersion) -> String {
+        format!(
+            "{LIST_OFFERS}{}/{}/{}",
+            b64(recipient),
+            num(version.generation()),
+            num(version.counter())
+        )
+    }
+
     pub(crate) fn own_block(pubky: &[u8; 32]) -> String {
         format!("{OWN_BLOCKS}{}", b64(pubky))
     }
@@ -3286,6 +3309,11 @@ pub(crate) enum StateKey {
     ListRecipient([u8; 32]),
     ListReservation([u8; 32]),
     PublicationHistory([u8; 32]),
+    /// `lof/<recipient>/<generation>/<counter>`: what a version of its list offered it.
+    ListOffer {
+        recipient: [u8; 32],
+        version: paykit_lib::ListVersion,
+    },
     Publication(PublicationKey),
     ListDiscovery,
     /// A warning once per bucket or settlement.
@@ -3730,6 +3758,18 @@ impl StateKey {
                     }
                     "lres" => Self::ListReservation(b64_32(rest)?),
                     "lhi" => Self::PublicationHistory(b64_32(rest)?),
+                    "lof" => {
+                        let (recipient, rest) = rest.split_once('/')?;
+                        let (generation, counter) = rest.split_once('/')?;
+                        Self::ListOffer {
+                            recipient: b64_32(recipient)?,
+                            version: paykit_lib::ListVersion::new(
+                                number(generation)?,
+                                number(counter)?,
+                            )
+                            .ok()?,
+                        }
+                    }
                     "sb" => Self::SettlementBucket(b64_32(rest)?),
                     "sm" => {
                         let (record, mark) = rest.split_once('/')?;
@@ -5102,6 +5142,13 @@ mod tests {
             (
                 key::publication_history(&pubky),
                 StateKey::PublicationHistory(pubky),
+            ),
+            (
+                key::list_offer(&pubky, paykit_lib::ListVersion::new(2, 7).unwrap()),
+                StateKey::ListOffer {
+                    recipient: pubky,
+                    version: paykit_lib::ListVersion::new(2, 7).unwrap(),
+                },
             ),
             (key::journal(&attempt), StateKey::Journal(attempt)),
             (

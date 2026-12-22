@@ -46,6 +46,7 @@ use crate::heap::on_heap;
 use crate::pay::{BlockedPayment, WriteStamp};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
+use crate::publish::offers::OfferNamed;
 use crate::rail::ProofCheck;
 use crate::receipts::{displayed_receipt, received_receipt, ReceiptDetails, ReceivedReceipt};
 use crate::receive::KEPT_MESSAGE_MS;
@@ -1505,6 +1506,23 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
+        // A proof naming a version of this app's own list is credited only for the payload
+        // that version offered its sender, while the app keeps the offer, and the method is
+        // handed that payload. A receipt the record holds already stands: another own app
+        // checks such a proof by its method alone (Paykit spec 8.4, "Only what it offered").
+        let payload = if bound.receipt.is_some() {
+            payload
+        } else {
+            match self.list_offer_of(proof_stored, proof).await? {
+                OfferNamed::None => payload,
+                OfferNamed::Payload(offered)
+                    if payload.as_ref().is_none_or(|named| *named == offered) =>
+                {
+                    Some(offered)
+                }
+                OfferNamed::Payload(_) | OfferNamed::NotOffered => return Ok(None),
+            }
+        };
         let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to

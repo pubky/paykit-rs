@@ -338,7 +338,7 @@ async fn test_custom_rail_proof_credited_once_per_settlement() {
         let attempt = AttemptId::generate().unwrap();
         let proof = proof.as_object().cloned().unwrap();
         w.rail
-            .confirm_payment(&attempt, &endpoint(at), btc("0.0015"), rail.to_fake(&proof));
+            .confirm_payment(&attempt, None, btc("0.0015"), rail.to_fake(&proof));
         w.inject(
             &w.alice,
             "wallet",
@@ -521,7 +521,7 @@ async fn test_custom_rail_wrapper_hands_on_who_paid_for_each_endpoint() {
         let proof = json!({ "type": "x-ledger", "entry": entry });
         let proof = proof.as_object().cloned().unwrap();
         w.rail
-            .confirm_payment(&attempt, &endpoint(at), btc("0.0015"), rail.to_fake(&proof));
+            .confirm_payment(&attempt, None, btc("0.0015"), rail.to_fake(&proof));
         let body = proof_body_of(shop_id, version, at, attempt, proof);
         let kind = "paykit.payment_proof";
         w.inject(

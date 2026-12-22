@@ -1199,7 +1199,7 @@ impl World {
     pub fn confirm_proof(&self, proof: &paykit_lib::bodies::PaymentProof) {
         self.rail.confirm_payment(
             &proof.attempt_id,
-            &proof.payment_endpoint_identifier,
+            None,
             proof.amount.clone().unwrap(),
             proof.proof.clone(),
         );
@@ -1246,6 +1246,44 @@ impl World {
             .unwrap();
     }
 
+    /// Keep in `shop` that `version` of its list offered alice `endpoints` until
+    /// `expires_at`, as the write that reserves a version does (Paykit spec 8.4, "Only what it
+    /// offered"), for a list a test signs itself.
+    pub async fn offered_to_alice(
+        &self,
+        shop: &mut Paykit,
+        version: paykit_lib::ListVersion,
+        endpoints: &std::collections::BTreeMap<
+            PaymentEndpointIdentifier,
+            paykit_lib::bodies::ListEndpoint,
+        >,
+        expires_at: u64,
+    ) {
+        let endpoints: serde_json::Map<String, Value> = endpoints
+            .iter()
+            .map(|(id, endpoint)| {
+                let offered = serde_json::json!({
+                    "payload": endpoint.payload.as_str(), "single_use": endpoint.single_use
+                });
+                (id.as_str().to_owned(), offered)
+            })
+            .collect();
+        let offer = serde_json::json!({ "v": 7, "d": {
+            "recipient": self.alice_id(), "version": version, "expires": expires_at,
+            "endpoints": endpoints,
+        }});
+        shop.app_mut()
+            .protocol_commit(
+                "paykit",
+                &[pubky_dispatch_client::app::LocalWrite::Put {
+                    key: offer_key(&self.alice_id(), version).into_bytes(),
+                    value: serde_json::to_vec(&offer).unwrap(),
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
     /// Bob's `shop` sends alice's apps `targets` a Private Payment List of `version`, with a
     /// single-use on-chain endpoint and a reusable Lightning offer, for 30 days. Bob shares
     /// his list with alice, a conversation he starts: his Dispatch admits her proofs.
@@ -1275,7 +1313,8 @@ impl World {
     }
 
     /// Bob's `shop` sends alice's apps `targets` a Private Payment List of `version` with
-    /// `endpoints`, for 30 days, as [`World::list_to_alice`].
+    /// `endpoints`, for 30 days, as [`World::list_to_alice`]. The shop keeps what it offered,
+    /// as its own publication does.
     pub async fn list_to_alice_with(
         &self,
         shop: &mut Paykit,
@@ -1287,10 +1326,13 @@ impl World {
         >,
     ) -> String {
         shop.app_mut().invite(&self.alice_id()).await.unwrap();
+        let expires_at = self.clock.now_ms() + 30 * 24 * HOUR_MS;
+        self.offered_to_alice(shop, version, &endpoints, expires_at)
+            .await;
         let body = paykit_lib::bodies::PrivatePaymentList {
             version,
             payment_endpoints: endpoints,
-            expires_at: self.clock.now_ms() + 30 * 24 * HOUR_MS,
+            expires_at,
         }
         .to_body()
         .unwrap();
@@ -1755,6 +1797,16 @@ pub async fn over_hold(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit
 /// The Private Payment List version `(generation, counter)` (Paykit wire 4.13).
 pub fn list_version(generation: u64, counter: u64) -> paykit_lib::ListVersion {
     paykit_lib::ListVersion::new(generation, counter).unwrap()
+}
+
+/// The key a shop keeps what `version` of its list offered `recipient` at.
+pub fn offer_key(recipient: &[u8; 32], version: paykit_lib::ListVersion) -> String {
+    format!(
+        "lof/{}/{:020}/{:020}",
+        pubky_dispatch_core::enc::b64(recipient),
+        version.generation(),
+        version.counter()
+    )
 }
 
 /// The single-use on-chain payload of [`World::list_to_alice`]'s list of `version`.
