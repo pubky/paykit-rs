@@ -168,10 +168,10 @@ impl NativeWallet {
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
-    /// record for the quote exists already, since only one commit goes to a quote; with
-    /// `counterparty_blocked` for a provider the user blocked; and with `NotNow`
-    /// (`read_again`) while the wallet can't read whether they did.
+    /// `NeedsUser` (`client_not_now`) while the wallet reconciles (`specs/swap/spec.md`
+    /// Section 9.3) or when a record for the quote exists already, since only one commit goes
+    /// to a quote; with `counterparty_blocked` for a provider the user blocked; and with
+    /// `RetryLater` while the wallet can't read whether they did.
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
@@ -555,6 +555,10 @@ impl NativeWallet {
     /// swap, `observed.funding_txid` on a submarine one) at the contract's funding deadline.
     /// Funding evidence without a contract is invalid input, and so is the first one of a swap
     /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes.
+    ///
+    /// `recovered` is written with the contract and never after it: `true` only for a contract
+    /// rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
+    /// may have overtaken or the user resolved. Anything else is invalid input.
     pub async fn swap_write_record(
         &self,
         read: Option<String>,
@@ -637,6 +641,9 @@ pub(crate) async fn write_record(
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
         }
+        if !recovery_fits(stored.as_ref(), &mine, over_upload) {
+            return Err(WalletError::invalid("recovered"));
+        }
         read = stored.clone();
         let value = serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
         let fence = fence_of(stored.as_ref(), &mine, funds)?;
@@ -662,6 +669,21 @@ pub(crate) async fn write_record(
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
 
+/// Whether `mine` may replace `stored` as far as `recovered` goes (Section 6): it comes with the
+/// contract and stays, and is `true` only where the contract's absence proved nothing. On a
+/// live record it would lift the fences and make a late contract count.
+fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bool) -> bool {
+    let kept = |stored: &SwapRecord| {
+        stored.recovered == mine.recovered && stored.holds_contract() == mine.holds_contract()
+    };
+    let recoverable = |stored: &SwapRecord| {
+        !stored.holds_contract() && (over_upload || stored.uploaded || stored.user_resolved)
+    };
+    stored.is_some_and(kept)
+        || mine.recovered.is_some() == mine.holds_contract()
+            && (mine.recovered != Some(true) || stored.is_none_or(recoverable))
+}
+
 /// The fence of a write of `mine` over `stored` (Section 6): the first contract's ends at the
 /// quote's `valid_until`, the first funding evidence's at the funding deadline. A recovered
 /// contract and an uploaded record, whose missing members prove nothing, carry none: nobody
@@ -677,7 +699,13 @@ fn fence_of(
     if funding && funds && ![Some(mine), stored].into_iter().flatten().all(fundable) {
         return Err(not_now("the swap's record can't be funded on"));
     }
-    if mine.uploaded || mine.recovered == Some(true) {
+    // A recovery may bring a lockup seen on chain, never a payment this app starts.
+    let recovery = mine.uploaded || mine.recovered == Some(true);
+    let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
+    if funding && pays && !funds && !(recovery && mine.dir == Dir::Submarine) {
+        return Err(WalletError::invalid("funding evidence"));
+    }
+    if recovery {
         return Ok(None);
     }
     let mut fence = None;
@@ -687,10 +715,6 @@ fn fence_of(
         fence = Some(quote.body.valid_until.saturating_mul(1000));
     }
     if funding {
-        let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
-        if pays && !funds {
-            return Err(WalletError::invalid("funding evidence"));
-        }
         let deadline = funding_deadline_ms(mine).ok_or_else(|| WalletError::invalid("contract"))?;
         fence = Some(fence.map_or(deadline, |end: u64| end.min(deadline)));
     }

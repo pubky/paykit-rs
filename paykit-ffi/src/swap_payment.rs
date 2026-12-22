@@ -179,8 +179,8 @@ impl NativeWallet {
     /// commit was made for is ended with `swap_fail_payment`.
     ///
     /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-    /// expired; with `NotNow` while the wallet reconciles or when a record for the quote
-    /// exists; with `counterparty_blocked` for a provider the user blocked.
+    /// expired; with `NeedsUser` (`client_not_now`) while the wallet reconciles or when a
+    /// record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
     pub async fn swap_open_payment(
         &self,
         quote: String,
@@ -610,6 +610,7 @@ fn delivered(dir: Dir, amount_sat: kinds::Sats, paid: Option<&PaymentAmount>) ->
     let quoted = u128::from(amount_sat.0).saturating_mul(SAT_SCALED);
     let paid = amount.value.scaled();
     amount.asset.as_str() == "btc"
+        && paid > 0
         && paid % SAT_SCALED == 0
         && match dir {
             Dir::Submarine => quoted == paid,
@@ -1025,7 +1026,8 @@ mod tests {
         assert!(is(Dir::Submarine, Some(&exact)) && !is(Dir::Submarine, Some(&less)));
         assert!(is(Dir::Reverse, Some(&less)) && !is(Dir::Reverse, Some(&exact)));
         for dir in [Dir::Submarine, Dir::Reverse] {
-            // A part of a satoshi, another asset, and an amount the method couldn't tell.
+            // Nothing, a part of a satoshi, another asset, and an amount the method couldn't tell.
+            assert!(!is(dir, Some(&amount("btc", "0"))));
             assert!(!is(dir, Some(&amount("btc", "0.000199995"))));
             assert!(!is(dir, Some(&amount("usdt", "0.0002"))));
             assert!(!is(dir, None));

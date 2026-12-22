@@ -1235,6 +1235,61 @@ fn test_swap_payment_evidence_is_written_only_by_its_funding() {
 }
 
 #[test]
+fn test_swap_write_record_takes_no_recovered_mark_on_a_live_record() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let contract = buyer.contract(world, &commit).await?;
+        // It comes with the contract, never alone, and the contract never without it.
+        let alone = |record: &mut Value| record["recovered"] = json!(true);
+        assert!(buyer.write(alone).await.is_err());
+        let unmarked = contract.clone();
+        assert!(buyer
+            .write(|record| record["contract"] = unmarked)
+            .await
+            .is_err());
+        // A late contract stays late.
+        let late = contract.clone();
+        world.advance_ms(VALID_MS + 1000);
+        assert!(buyer
+            .write(|record| {
+                record["contract"] = late;
+                record["recovered"] = json!(true);
+            })
+            .await
+            .is_err());
+        let record = buyer.read().await?;
+        assert!(record.contract.is_none() && record.recovered.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let contract = buyer.contract(world, &commit).await?;
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        world.advance_ms(VALID_MS + 1000);
+        let written = buyer
+            .write(|record| {
+                record["contract"] = contract;
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        assert!(matches!(written, SwapWrite::Written { .. }));
+        let funding = |record: &mut Value| record["funding_started"] = json!(true);
+        assert!(buyer.write(funding).await.is_err());
+        let record = buyer.read().await?;
+        assert!(record.recovered == Some(true) && !record.funding_started);
+        Ok(())
+    });
+}
+
+#[test]
 fn test_swap_payment_opens_only_what_the_quote_delivers() {
     run(Backend::Scripted, async |world: &World| {
         let mut buyer = buyer(world, Dir::Reverse).await?;
