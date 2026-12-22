@@ -49,6 +49,9 @@ pub struct OneTimeRequest {
     /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
     /// take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+    /// (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+    pub stopped_by: Option<crate::StoppedBy>,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
@@ -451,6 +454,7 @@ impl NativeWallet {
                             manual_only: r.manual_only,
                             status: r.status.into(),
                             stop_reason: r.stop_reason,
+                            stopped_by: r.stopped_by.map(Into::into),
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                         })

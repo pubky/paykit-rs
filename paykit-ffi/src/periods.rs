@@ -56,6 +56,10 @@ pub struct RecurringRequest {
     /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
     /// take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request or subscription, when it is `Rejected`, always by the payer,
+    /// or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
+    /// otherwise.
+    pub stopped_by: Option<crate::StoppedBy>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,
     /// Whether the request can only be accepted by hand: it may be an old one sent again after
@@ -280,6 +284,7 @@ impl RecurringRequest {
             metadata_json: request.metadata.map(crate::opaque::text),
             status: request.status.into(),
             stop_reason: request.stop_reason,
+            stopped_by: request.stopped_by.map(Into::into),
             held: request.held.map(|held| {
                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                     held: Box::new(held),

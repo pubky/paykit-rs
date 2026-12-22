@@ -4,7 +4,7 @@
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, Refusal, RequestRef,
-    RequestStatus,
+    RequestStatus, StoppedBy,
 };
 use pubky_dispatch_client::clock::Clock;
 
@@ -267,9 +267,9 @@ async fn test_requests_views_carry_the_signed_terms() {
 }
 
 #[tokio::test]
-async fn test_requests_views_carry_the_other_sides_stop_reason() {
-    // Each side's view carries the reason the other side gave when it stopped the request, and
-    // none when no reason was given or its own side stopped it.
+async fn test_requests_views_carry_who_stopped_and_the_other_sides_reason() {
+    // Each side's view says who stopped the request, whichever side did. It carries the reason
+    // the other side gave, and none when no reason was given or its own side stopped it.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Stop {
         PayeeCancels,
@@ -285,9 +285,10 @@ async fn test_requests_views_carry_the_other_sides_stop_reason() {
                 let mut shop = w.shop().await;
                 let request = request_from(&mut shop, w.alice_id(), draft.clone()).await;
                 wallet.receive(None).await.unwrap();
-                assert_eq!(wallet.request(&request).await.unwrap().stop_reason, None);
+                let view = wallet.request(&request).await.unwrap();
+                assert_eq!((view.stop_reason, view.stopped_by), (None, None));
                 let sale = shop.payee_activity().await.unwrap().remove(0);
-                assert_eq!(sale.stop_reason, None);
+                assert_eq!((sale.stop_reason, sale.stopped_by), (None, None));
 
                 match stop {
                     Stop::PayeeCancels => {
@@ -325,6 +326,12 @@ async fn test_requests_views_carry_the_other_sides_stop_reason() {
                 };
                 assert_eq!(view.stop_reason, to_payer, "{stop:?}");
                 assert_eq!(sale.stop_reason, to_payee, "{stop:?}");
+                let by = match stop {
+                    Stop::PayeeCancels => StoppedBy::Payee,
+                    Stop::PayerRejects | Stop::PayerCancels => StoppedBy::Payer,
+                };
+                assert_eq!(view.stopped_by, Some(by), "{stop:?}");
+                assert_eq!(sale.stopped_by, Some(by), "{stop:?}");
             }
         }
     }
@@ -347,13 +354,20 @@ async fn test_requests_stop_reason_when_the_payees_cancellation_crosses_a_reject
                 .outcome
                 .unwrap();
             assert!(matches!(outcome, PayOutcome::Paid { .. }));
-            (RequestStatus::Paid, PayeeStatus::ProofReceived)
+            (
+                (RequestStatus::Paid, None),
+                (PayeeStatus::ProofReceived, None),
+            )
         } else {
             wallet
                 .reject_request(&request, Some("too expensive".into()))
                 .await
                 .unwrap();
-            (RequestStatus::Rejected, PayeeStatus::Cancelled)
+            // Each view names who sent the message its own status comes from.
+            (
+                (RequestStatus::Rejected, Some(StoppedBy::Payer)),
+                (PayeeStatus::Cancelled, Some(StoppedBy::Payee)),
+            )
         };
         let cancellation = shop
             .cancel_sent_request(&record, Some("sold out".into()))
@@ -364,10 +378,10 @@ async fn test_requests_stop_reason_when_the_payees_cancellation_crosses_a_reject
         shop.receive(None).await.unwrap();
 
         let view = wallet.request(&request).await.unwrap();
-        assert_eq!(view.status, payer_status);
+        assert_eq!((view.status, view.stopped_by), payer_status);
         assert_eq!(view.stop_reason, None);
         let sale = shop.payee_activity().await.unwrap().remove(0);
-        assert_eq!(sale.status, payee_status);
+        assert_eq!((sale.status, sale.stopped_by), payee_status);
         assert_eq!(sale.stop_reason, None);
     }
 }
@@ -394,6 +408,7 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
     let sale = shop.payee_activity().await.unwrap().remove(0);
     assert_eq!(sale.status, PayeeStatus::Cancelled);
     assert_eq!(sale.stop_reason.as_deref(), Some("payment failed"));
+    assert_eq!(sale.stopped_by, Some(StoppedBy::Payer));
 
     w.rail.complete_after_failure(&attempt);
     wallet.resume_payments().await.unwrap();
@@ -404,7 +419,7 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
     assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
     let sale = shop.payee_activity().await.unwrap().remove(0);
     assert_eq!(sale.status, PayeeStatus::Receipted);
-    assert_eq!(sale.stop_reason, None);
+    assert_eq!((sale.stop_reason, sale.stopped_by), (None, None));
 }
 
 #[tokio::test]

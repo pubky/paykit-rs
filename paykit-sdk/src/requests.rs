@@ -515,6 +515,10 @@ pub struct RequestView {
     /// payee cancelled the request (Paykit wire 4.8). Otherwise `None`. Show it as free text
     /// from the payee and never take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when the status is [`RequestStatus::Rejected`], which is
+    /// always the payer, or [`RequestStatus::Cancelled`] (Paykit spec 8.1): the side whose
+    /// message the status comes from, never which of its apps. Otherwise `None`.
+    pub stopped_by: Option<StoppedBy>,
     /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
     /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
     pub payment_deadline: Option<PaymentDeadline>,
@@ -576,6 +580,7 @@ impl std::fmt::Debug for RequestView {
             .field("per_period_endpoints", &self.per_period_endpoints)
             .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
             .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("stopped_by", &self.stopped_by)
             .field("payment_deadline", &self.payment_deadline)
             .field(
                 "accepted_endpoint_identifiers",
@@ -611,6 +616,15 @@ pub enum PayeeStatus {
     ProofReceived,
     /// Credited: the record holds the payee's receipt and the payer's proof it confirms.
     Receipted,
+}
+
+/// The side of a request that stopped it, by a rejection or a cancellation (Paykit spec 8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// The payer rejected or cancelled the request.
+    Payer,
+    /// The payee cancelled the request.
+    Payee,
 }
 
 /// A request this identity sent, or a payment without a request it received, as the payee
@@ -663,6 +677,10 @@ pub struct PayeeActivity {
     /// 4.8). Otherwise `None`. Show it as free text from the payer and never take it as
     /// proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, for [`PayeeStatus::Rejected`], which is always the payer, or
+    /// [`PayeeStatus::Cancelled`] (Paykit spec 8.1): the side whose message the status comes
+    /// from, never which of its apps. Otherwise `None`.
+    pub stopped_by: Option<StoppedBy>,
     /// The proposal expiry. It bounds when the payer may start paying a one-time request or
     /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
     pub proposal_expires_at_ms: Option<u64>,
@@ -699,6 +717,7 @@ impl std::fmt::Debug for PayeeActivity {
             .field("created_at_ms", &self.created_at_ms)
             .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
             .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("stopped_by", &self.stopped_by)
             .field("proposal_expires_at_ms", &self.proposal_expires_at_ms)
             .field("payment_deadline", &self.payment_deadline)
             .field(
@@ -787,6 +806,15 @@ fn stop_reason(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<
         }
         _ => None,
     }
+}
+
+/// Who sent the stop shown in this view (Paykit spec 8.1).
+fn stopped_by(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<StoppedBy> {
+    let from_counterparty = stop?.sender() == record.counterparty;
+    Some(match (record.side, from_counterparty) {
+        (ActivitySide::Payer, false) | (ActivitySide::Payee, true) => StoppedBy::Payer,
+        (ActivitySide::Payer, true) | (ActivitySide::Payee, false) => StoppedBy::Payee,
+    })
 }
 
 /// The record holds this identity's rejection (Paykit spec 8.1). Status comes from the
@@ -2681,6 +2709,12 @@ impl Paykit {
         if status == RequestStatus::Open && pause.paused {
             status = RequestStatus::Divergent;
         }
+        // The message the status comes from.
+        let stop = match status {
+            RequestStatus::Cancelled => record.cancellation.as_ref().or(kept_stop.as_ref()),
+            RequestStatus::Rejected => record.response.as_ref(),
+            _ => None,
+        };
         Ok(Some(RequestView {
             request: RequestRef {
                 payee,
@@ -2697,11 +2731,8 @@ impl Paykit {
             destination: request.destination.clone(),
             per_period_endpoints: request.per_period_endpoints,
             acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-            stop_reason: if status == RequestStatus::Cancelled {
-                stop_reason(record, record.cancellation.as_ref().or(kept_stop.as_ref()))
-            } else {
-                None
-            },
+            stop_reason: stop_reason(record, stop),
+            stopped_by: stopped_by(record, stop),
             payment_deadline: request.payment_deadline,
             accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
             conversion: request.conversion.clone(),
@@ -3741,6 +3772,7 @@ fn payee_view(
         created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
         acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
         stop_reason: stop_reason(record, stop),
+        stopped_by: stopped_by(record, stop),
         proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
         payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
         accepted_endpoint_identifiers: request

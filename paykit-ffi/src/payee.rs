@@ -371,6 +371,24 @@ impl From<sdk::PayeeStatus> for PayeeStatus {
     }
 }
 
+/// The side of a request that stopped it, by a rejection or a cancellation (Paykit spec 8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum StoppedBy {
+    /// The payer rejected or cancelled the request.
+    Payer,
+    /// The payee cancelled the request.
+    Payee,
+}
+
+impl From<sdk::StoppedBy> for StoppedBy {
+    fn from(side: sdk::StoppedBy) -> Self {
+        match side {
+            sdk::StoppedBy::Payer => Self::Payer,
+            sdk::StoppedBy::Payee => Self::Payee,
+        }
+    }
+}
+
 /// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3), or,
 /// on the payer's side, a period attempted with no record yet that may be paid.
 #[derive(uniffi::Record)]
@@ -470,6 +488,9 @@ pub struct PayeeRequest {
     /// gave none or didn't stop it (Paykit wire 4.7, 4.8). Free text from the payer: show it
     /// as such, and never take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+    /// (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+    pub stopped_by: Option<StoppedBy>,
     /// Whether this record or one of its period records was seen divergent (Paykit spec 6).
     pub divergent: bool,
     /// Whether the request is recurring (Paykit spec 8.2).
@@ -527,6 +548,7 @@ impl TryFrom<sdk::PayeeActivity> for PayeeRequest {
             attempt_id: entry.attempt_id.map(|id| id.to_text()),
             status: entry.status.into(),
             stop_reason: entry.stop_reason,
+            stopped_by: entry.stopped_by.map(Into::into),
             divergent: entry.divergent,
             recurring: entry.recurring,
             recurrence: entry.recurrence.map(Into::into),

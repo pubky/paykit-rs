@@ -11,7 +11,8 @@ use crate::{
     billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
     NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
     PeriodPriceChoice, RecurrenceUnit, RecurringRequest, RecurringRequestStatus, RefusalKind,
-    RequestConversion, RequestId, RuntimeTimer, WalletError, WalletFailure, WalletScopes,
+    RequestConversion, RequestId, RuntimeTimer, StoppedBy, WalletError, WalletFailure,
+    WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms,
@@ -1113,22 +1114,22 @@ async fn listed_stop_reason(world: &World) -> TestResult {
                 let shown = if recurring {
                     let mut views = w.payer.recurring_requests().await?;
                     views.retain(|view| view.id.request_hash == id.request_hash);
-                    views.pop().map(|view| view.stop_reason)
+                    views.pop().map(|view| (view.stop_reason, view.stopped_by))
                 } else {
                     let mut views = w.payer.requests().await?;
                     views.retain(|view| view.id.request_hash == id.request_hash);
-                    views.pop().map(|view| view.stop_reason)
+                    views.pop().map(|view| (view.stop_reason, view.stopped_by))
                 };
                 let mut sales = w.seller.payee_activity().await?;
                 sales.retain(|sale| sale.request_hash.as_ref() == Some(&id.request_hash));
-                let sold = sales.pop().ok_or("missing payee activity")?.stop_reason;
-                let (to_payer, to_payee) = if payee_stops {
-                    (reason, None)
+                let sold = sales.pop().ok_or("missing payee activity")?;
+                let (to_payer, to_payee, by) = if payee_stops {
+                    (reason, None, StoppedBy::Payee)
                 } else {
-                    (None, reason)
+                    (None, reason, StoppedBy::Payer)
                 };
-                assert_eq!(shown, Some(to_payer));
-                assert_eq!(sold, to_payee);
+                assert_eq!(shown, Some((to_payer, Some(by))));
+                assert_eq!((sold.stop_reason, sold.stopped_by), (to_payee, Some(by)));
             }
         }
     }
@@ -1136,7 +1137,7 @@ async fn listed_stop_reason(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_requests_list_the_other_sides_stop_reason() {
+fn test_requests_list_who_stopped_and_the_other_sides_reason() {
     run(Backend::Scripted, listed_stop_reason);
     run(Backend::Service, listed_stop_reason);
 }
@@ -1173,10 +1174,11 @@ async fn listed_crossing_cancellation(world: &World) -> TestResult {
             let view = w.request(&id).await?;
             assert!(matches!(view.status, RecurringRequestStatus::Rejected));
             assert_eq!(view.stop_reason, None);
+            assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
         } else {
             let view = w.payer.requests().await?.pop().ok_or("missing request")?;
             assert!(matches!(view.status, crate::OneTimeRequestStatus::Paid));
-            assert_eq!(view.stop_reason, None);
+            assert_eq!((view.stop_reason, view.stopped_by), (None, None));
         }
         let sale = w
             .seller
@@ -1187,6 +1189,7 @@ async fn listed_crossing_cancellation(world: &World) -> TestResult {
             .ok_or("missing payee activity")?;
         assert_eq!(sale.status, status);
         assert_eq!(sale.stop_reason, None);
+        assert_eq!(sale.stopped_by, recurring.then_some(StoppedBy::Payee));
     }
     w.close().await
 }

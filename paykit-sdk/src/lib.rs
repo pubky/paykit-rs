@@ -162,7 +162,7 @@ pub use reconcile::{
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
     AcceptOptions, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft, RequestRef,
-    RequestStatus, RequestView, SentMessage, SentRequest,
+    RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
 pub use timer::Timer;
@@ -295,6 +295,7 @@ mod tests {
                     per_period_endpoints: false,
                     acceptance_created_at_ms: None,
                     stop_reason: Some(SECRET.into()),
+                    stopped_by: None,
                     payment_deadline: None,
                     accepted_endpoint_identifiers: None,
                     conversion: None,
@@ -337,6 +338,7 @@ mod tests {
                     proposal_expires_at_ms: None,
                     acceptance_created_at_ms: None,
                     stop_reason: Some(SECRET.into()),
+                    stopped_by: None,
                     payment_deadline: None,
                     accepted_endpoint_identifiers: None,
                     conversion: None,
