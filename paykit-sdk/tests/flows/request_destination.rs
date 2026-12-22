@@ -2203,7 +2203,10 @@ pub(crate) async fn two_apps(w: &World) -> (Paykit, Paykit) {
 /// the method prefers, and the other's, which expires in a minute. Bob's Dispatch alone
 /// knows that he removed the shop, and its answer comes while the method selects, which
 /// takes `select_ms`.
-async fn shop_removed_while_selecting(w: &World, select_ms: u64) -> (Paykit, RequestRef) {
+pub(crate) async fn shop_removed_while_selecting(
+    w: &World,
+    select_ms: u64,
+) -> (Paykit, RequestRef) {
     let base = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
     let app_id = wallet.app_id();

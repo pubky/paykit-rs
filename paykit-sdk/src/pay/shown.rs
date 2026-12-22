@@ -363,15 +363,18 @@ fn amount_changed(options: &PayOptions, looked: &Result<Found>, shown: &PaymentA
 }
 
 impl Paykit {
-    /// The destinations `found` for a preview of a payment of `request`, as it lists them (Paykit
-    /// spec 8.1, "Showing the destination"): those that pass the check the payment makes before
-    /// its first write ([`Paykit::payee_checks_before_write`]), on the public records just read
-    /// for it. The payee's `identity.json` is taken once, and its refusal is every
-    /// destination's; one the copy no longer lets through is left out, and the first refusal is
-    /// the preview's when none is left.
+    /// The destinations `found` for a preview of a payment to `payee`, of the request
+    /// `request_hash` names if any, as it lists them (Paykit spec 8.1, "Showing the
+    /// destination"): those that pass the check the payment makes before its first write
+    /// ([`Paykit::payee_checks_before_write`]). The payee's `identity.json` is taken once, and
+    /// its refusal is every destination's; one the copy no longer lets through is left out, and
+    /// the first refusal is the preview's when none is left. Public endpoints are judged on the
+    /// app records just read, once each, also where a newer `identity.json` came since: the
+    /// payment makes its own fresh read of both before it pays (Paykit spec 4, 7.2).
     pub(crate) async fn shown_destinations(
         &mut self,
-        request: &RequestRef,
+        payee: &[u8; 32],
+        request_hash: Option<&[u8; 32]>,
         found: Found,
         options: &PayOptions,
     ) -> Result<Vec<ShownDestination>> {
@@ -380,9 +383,9 @@ impl Paykit {
             &self.config,
             self.rail.as_ref(),
         )?;
-        let payee = self
+        let identity = self
             .payee_identity(
-                &request.payee,
+                payee,
                 Need::of(&found.first.carrier),
                 Initiator::User,
                 options
@@ -396,12 +399,12 @@ impl Paykit {
         let mut refused = None;
         for chosen in found.every() {
             let mut checked = self.destination_valid(
-                &request.payee,
+                payee,
                 &chosen.destination,
                 &chosen.carrier,
                 None,
-                Some(&request.request_hash),
-                &payee.doc,
+                request_hash,
+                &identity.doc,
                 now,
             );
             // The app that signed a Billing Period's rate may be another one than the
@@ -413,7 +416,7 @@ impl Paykit {
             {
                 let details = details.stored(&own)?;
                 checked = checked.and_then(|()| {
-                    crate::destination::current_rate_source(&payee.doc, &details, now)
+                    crate::destination::current_rate_source(&identity.doc, &details, now)
                         .map_err(Refusal::Destination)
                 });
             }
@@ -597,14 +600,6 @@ impl Paykit {
             )
         })
         .await?;
-        crate::paykit::check_orphan_window_override(
-            options.orphan_after_s,
-            &self.config,
-            self.rail.as_ref(),
-        )?;
-        found
-            .every()
-            .map(|chosen| ShownDestination::of(&chosen))
-            .collect()
+        on_heap(|| self.shown_destinations(&payment.payee, None, found, &options)).await
     }
 }

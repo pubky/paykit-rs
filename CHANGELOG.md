@@ -73,6 +73,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   passes them back with the payment. A destination whose amount the method can't
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
+  In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
+  holds objects. A preview for a contact leaves out a destination that turned
+  out unusable while the method chose, as a preview for a request does.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with

@@ -1723,7 +1723,15 @@ impl Paykit {
             })?;
         }
         if reads == Reads::Only {
-            let shown = on_heap(|| self.shown_destinations(request, found, &options)).await?;
+            let shown = on_heap(|| {
+                self.shown_destinations(
+                    &request.payee,
+                    Some(&request.request_hash),
+                    found,
+                    &options,
+                )
+            })
+            .await?;
             return Ok(Planned::Shown(shown));
         }
         let Chosen {
