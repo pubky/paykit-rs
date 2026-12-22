@@ -1538,6 +1538,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::AttemptFailed(_)
         | Refusal::NoDestination(_)
         | Refusal::UnsupportedEndpoint(_)
+        | Refusal::EndpointReused { .. }
         | Refusal::WaitingForList { .. }
         | Refusal::ListDeliveryUnknown(_)
         | Refusal::Transfer { .. }

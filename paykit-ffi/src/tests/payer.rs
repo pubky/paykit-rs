@@ -478,7 +478,10 @@ async fn pay_without_request(world: &World) -> TestResult {
     // (Paykit spec 8.1, 8.4).
     Box::pin(receive(&mut seller)).await?;
     let share = async |seller: &mut Paykit, payload: &str| -> TestResult {
-        let offer = PaymentEndpointPayload::new(payload)?;
+        let offer = paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new(payload)?,
+            single_use: false,
+        };
         Box::pin(seller.publish_list_to(buyer, BTreeMap::from([(identifier.clone(), offer)])))
             .await?;
         Box::pin(received(&payer)).await
