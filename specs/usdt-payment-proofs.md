@@ -171,9 +171,9 @@ milliseconds.
      app, its address counts only where a current app offers the same one.
 
   The check is never skipped: the payer could otherwise prove a transfer to an address
-  of its own. If the method can't read its record now, it can't say yet. The SDK credits
-  no proof of a list version that was never offered to this payer or had no such
-  endpoint, whatever the method answers (Paykit spec 8.4).
+  of its own. If the method can't read its record now, it can't say yet. Whatever
+  the method answers, the SDK credits no proof of a list version that this app knows it
+  didn't offer this payer, or whose kept offer has no such endpoint (Paykit spec 8.4).
 - **The expected amount** is the one the SDK hands over: the request's or the period's
   amount for this endpoint, or the `amount` the proof message states for a payment
   without a request.
@@ -264,17 +264,19 @@ open now. So such an app:
   one of them (check 10), and can't say yet while it can't read the record;
 - **doesn't count there a transfer that Paykit has credited.**
 
-Another app or system of the payee can count transfers to this address too. An app that can
-read its record refuses those transfers as well (check 10). One that can't offers v0.2
-payers a different address, even if it counts nothing outside Paykit v0.2 itself. If nothing
+Every own app that receives a proof can credit it, such as the payee's wallet for a shop
+server's request. So an address where any app or system of the payee counts transfers
+outside Paykit v0.2 is offered to v0.2 payers, whether in a list, a request or period
+details, only if every own app that can credit a payment to it reads that record and
+refuses what it holds (check 10). Otherwise v0.2 payers get a different address. If nothing
 of the payee's counts transfers there, there is nothing to do here.
 
-An app that stops counting there keeps the record as long as a request for this address can
-be paid that it made before then or in the 2 hours after, since a request takes a transfer
-dated up to the tolerance before it. An app updated from Paykit v0.1 made no v0.2 request
-before the update, so it can go without the record. What that leaves is a transfer it
-counted in the last 2 hours before the update: the same account can use it once more, for a
-request made right after.
+An app that stops counting there keeps the record, and the others go on reading it, as long
+as a request for this address can be paid that any own app made before then or in the 2
+hours after, since a request takes a transfer dated up to the tolerance before it. A payee
+that updates from Paykit v0.1 made no v0.2 request before the update, so its apps can go
+without the record. What that leaves is a transfer counted in the last 2 hours before the
+update: the same account can use it once more, for a request made right after.
 
 ### What an address in use before allows
 

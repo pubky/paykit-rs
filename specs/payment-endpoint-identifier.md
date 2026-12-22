@@ -295,9 +295,10 @@ internal structure.
 
 An Endpoint Format's own document can define its payload. The payload of a Bitcoin address,
 `bolt11` or `lnurl` endpoint is the address, invoice or LNURL alone
-([Bitcoin](bitcoin-payment-proofs.md#payment-endpoint-payload)), and that of a USDT endpoint
-the address alone ([USDT](usdt-payment-proofs.md#payment-endpoint-payload)): no payment URI
-and no JSON object. The recommendations below are for a format without such a document.
+([Bitcoin](bitcoin-payment-proofs.md#payment-endpoint-payload)), and that of
+`usdt-arbitrum-address` the address alone
+([USDT](usdt-payment-proofs.md#payment-endpoint-payload)): no payment URI and no JSON
+object. The recommendations below are for a format without such a document.
 
 For interoperability between clients that share this identifier convention, the
 recommended payload convention is a JSON object encoded as UTF-8. Endpoint

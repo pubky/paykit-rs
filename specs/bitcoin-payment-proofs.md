@@ -48,7 +48,7 @@ and also accepts them all in upper case.
   [LUD-01](https://github.com/lnurl/luds/blob/luds/01.md), for a service that takes
   payments ([LUD-06](https://github.com/lnurl/luds/blob/luds/06.md)). A Lightning address
   or an `lnurlp` URL is no payload. The invoice its service returns is paid under the same
-  rules.
+  rules, and only if it names exactly the amount asked for.
 
 ## On-chain payments
 
@@ -205,10 +205,10 @@ and it never passes check 2. The money shows as received, and a payer's app
      current list. An address in the request would serve every period, and only one
      would be credited.
    - An app whose only selling scopes are labelled can't publish lists (Paykit spec 3.4).
-     Its recurring requests can be paid on-chain at its own addresses only with
-     `per_period_endpoints` and an address in the request. Without them, they are paid
-     through the list of another own app, if one with `paykit_request` publishes one, and
-     that app credits them.
+     Its own addresses serve every period of a recurring request only with
+     `per_period_endpoints` and an address in the request. Otherwise a period without an
+     address of its own is paid through the list of another own app, if one with
+     `paykit_request` publishes one, and that app credits it.
 5. **The wallet records whom it gave each address, and for what**, before the address
    goes out. It keeps the record for good, and its backup holds it. Without the record,
    a payment to a list's address can't be credited.
