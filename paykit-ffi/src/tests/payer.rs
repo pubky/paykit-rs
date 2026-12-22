@@ -746,3 +746,162 @@ fn test_payer_pays_the_chosen_app_of_a_shared_identifier_on_scripted() {
 fn test_payer_pays_the_chosen_app_of_a_shared_identifier_on_service() {
     run(Backend::Service, pays_the_chosen_app);
 }
+
+/// A preview lists every destination the payment method can pay in the method's order, each
+/// with its own confirmations; paying names the destination the user chose and requires its
+/// own confirmation (Paykit spec 7.2 step 1, 8.1, 8.4).
+async fn pays_the_second_previewed_destination(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let second_identifier = "btc-bitcoin-p2wpkh";
+    *account.other_endpoint.lock().unwrap() = Some(second_identifier.into());
+    let (host, payer, _, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (shop, mut seller) =
+        Box::pin(configured_shop_seller(world, &host, Default::default())).await?;
+    let buyer = world.identity("buyer")?.public();
+    Box::pin(receive(&mut seller)).await?;
+    seller.app_mut().allow_connect(&buyer).await?;
+    Box::pin(received(&payer)).await?;
+    payer.allow_connect(shop.public().into()).await?;
+    let shop_id: Vec<u8> = shop.public().into();
+    let calls = || account.calls.load(Ordering::SeqCst);
+
+    let endpoints = BTreeMap::from([
+        (
+            PaymentEndpointIdentifier::new(IDENTIFIER)?,
+            paykit_lib::bodies::ListEndpoint {
+                payload: PaymentEndpointPayload::new("lnbc1first")?,
+                single_use: false,
+            },
+        ),
+        (
+            PaymentEndpointIdentifier::new(second_identifier)?,
+            paykit_lib::bodies::ListEndpoint {
+                payload: PaymentEndpointPayload::new("bc1qsecond")?,
+                single_use: false,
+            },
+        ),
+    ]);
+    Box::pin(seller.publish_list_to(buyer, endpoints)).await?;
+    Box::pin(received(&payer)).await?;
+
+    *account.other_transfer.lock().unwrap() = Some(btc("0.003"));
+    let shown = Box::pin(payer.contact_destination_preview(
+        shop_id.clone(),
+        btc("0.001"),
+        PaymentOptions::default(),
+    ))
+    .await?;
+    let [first, second] = shown.as_slice() else {
+        return Err("the preview did not list two destinations".into());
+    };
+    assert_eq!(first.app_id, seller.app_id());
+    assert_eq!(first.identifier, IDENTIFIER);
+    assert_eq!(first.payload, "lnbc1first");
+    assert_eq!(first.payload_hash.len(), 32);
+    assert_eq!(
+        (first.amount.asset.as_str(), first.amount.value.as_str()),
+        ("btc", "0.003")
+    );
+    assert_eq!(second.app_id, seller.app_id());
+    assert_eq!(second.identifier, second_identifier);
+    assert_eq!(second.payload, "bc1qsecond");
+    assert_eq!(second.payload_hash.len(), 32);
+    assert_ne!(first.payload_hash, second.payload_hash);
+    assert_eq!(
+        (second.amount.asset.as_str(), second.amount.value.as_str()),
+        ("btc", "0.003")
+    );
+    for destination in [first, second] {
+        let [needed] = destination.confirmations.as_slice() else {
+            return Err("the transfer is each destination's confirmation".into());
+        };
+        let RefusalKind::Transfer {
+            payee,
+            app_id,
+            endpoint,
+            payload_hash,
+            requested,
+            amount,
+        } = needed.kind()
+        else {
+            return Err("expected a transfer confirmation".into());
+        };
+        assert_eq!(payee, shop_id);
+        assert_eq!(app_id, destination.app_id);
+        assert_eq!(endpoint, destination.identifier);
+        assert_eq!(payload_hash, destination.payload_hash);
+        assert_eq!(
+            (requested.asset.as_str(), requested.value.as_str()),
+            ("btc", "0.001")
+        );
+        let amount = amount.ok_or("missing transfer amount")?;
+        assert_eq!(
+            (amount.asset.as_str(), amount.value.as_str()),
+            ("btc", "0.003")
+        );
+    }
+
+    let naming = |shown: &crate::ShownDestination| PaymentOptions {
+        endpoint: Some(shown.identifier.clone()),
+        list_app: Some(shown.app_id.clone()),
+        expected_payload_hash: Some(shown.payload_hash.clone()),
+        expected_amount: Some(shown.amount.clone()),
+        ..PaymentOptions::default()
+    };
+    let confirming = |shown: &crate::ShownDestination, options| PaymentOptions {
+        confirmed_refusals: shown.confirmations.clone(),
+        ..options
+    };
+    let pay = |options| payer.pay_without_request(shop_id.clone(), btc("0.001"), options);
+
+    refused(
+        refusal(Box::pin(pay(naming(second))).await),
+        "needs_user",
+        "transfer",
+    )?;
+    assert_eq!(calls(), 0);
+    assert!(payer.payments().await?.is_empty());
+
+    refused(
+        refusal(Box::pin(pay(confirming(first, naming(second)))).await),
+        "needs_user",
+        "transfer",
+    )?;
+    assert_eq!(calls(), 0);
+    assert!(payer.payments().await?.is_empty());
+
+    let attempt = paid(Box::pin(pay(confirming(second, naming(second)))).await?)?;
+    assert_eq!(calls(), 1);
+    assert_eq!(account.count(), 1);
+    assert_eq!(
+        account.handed(&attempt),
+        Some(("btc".into(), "0.001".into(), "bc1qsecond".into()))
+    );
+    let payments = payer.payments().await?;
+    let [entry] = payments.as_slice() else {
+        return Err("expected one payment in the journal".into());
+    };
+    assert_eq!(entry.attempt_id, attempt);
+    assert_eq!(entry.payee, shop_id);
+    assert!(entry.request_hash.is_none());
+    assert_eq!(entry.endpoint, second_identifier);
+    assert_eq!(
+        (entry.amount.asset.as_str(), entry.amount.value.as_str()),
+        ("btc", "0.001")
+    );
+    assert!(entry.paid_by_method);
+    assert!(recorded_paid(entry));
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payer_pays_the_second_previewed_destination_on_scripted() {
+    run(Backend::Scripted, pays_the_second_previewed_destination);
+}
+
+#[test]
+fn test_payer_pays_the_second_previewed_destination_on_service() {
+    run(Backend::Service, pays_the_second_previewed_destination);
+}
