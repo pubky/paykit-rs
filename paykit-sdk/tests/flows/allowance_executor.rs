@@ -2682,7 +2682,7 @@ async fn funded_period_with_older_payable_destination(priced: bool) {
             payer.identity(),
             std::collections::BTreeMap::from([(
                 endpoint.clone(),
-                paykit_lib::PaymentEndpointPayload::new("lnbc1first").unwrap(),
+                crate::publishing::reusable("lnbc1first"),
             )]),
         ))
         .await

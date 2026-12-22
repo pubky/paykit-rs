@@ -273,23 +273,28 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     wallet.receive().await?;
     // A swap commit and a status request still owed at the backup.
     let provider = world.identity("provider")?.public();
-    let (commit, status, list) = wallet
+    let commit = wallet
         .with_wallet(move |app| {
             Box::pin(async move {
-                let queue = |kind: &str| {
-                    pubky_dispatch_client::app::OutgoingMessage::new(
-                        provider,
-                        kind,
-                        serde_json::Map::new(),
-                    )
-                };
-                let commit = app.app_mut().queue(queue("swap.commit")).await?;
-                let status = app.app_mut().queue(queue("swap.status_request")).await?;
-                let list = app.app_mut().queue(queue("swap.list_request")).await?;
-                Ok((commit, status, list))
+                let commit = pubky_dispatch_client::app::OutgoingMessage::new(
+                    provider,
+                    "swap.commit",
+                    serde_json::Map::new(),
+                );
+                Ok(app.app_mut().queue(commit).await?)
             })
         })
         .await?;
+    let provider_id = pubky_dispatch_core::enc::pubky_id(&provider);
+    let quote_id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let status = wallet
+        .swap_request_status(provider_id.clone(), quote_id.into())
+        .await?
+        .msg_id;
+    let list = wallet
+        .swap_request_list(provider_id, None, None, false)
+        .await?
+        .msg_id;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
     assert_eq!(
@@ -1566,8 +1571,13 @@ async fn swap_messages(
     wallet
         .with_wallet(|app| {
             Box::pin(async move {
-                let held = app.app().restore_held_messages("swap").await?;
                 let queued = app.app().queued_messages("swap").await?;
+                let mut held: Vec<String> = queued
+                    .iter()
+                    .filter(|q| q.held || q.restore_held)
+                    .map(|q| q.msg_id.clone())
+                    .collect();
+                held.sort();
                 Ok((held, queued.into_iter().map(|q| q.msg_id).collect()))
             })
         })
