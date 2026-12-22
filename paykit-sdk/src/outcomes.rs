@@ -453,15 +453,12 @@ impl Paykit {
     ) -> PayResult {
         let outcome = match outcome {
             Ok(outcome) => {
-                // `write_outcome` commits `Paid` outcomes atomically inside the outcome batch.
-                // A store stop falling after that commit must not replace `Ok(Paid)` with an
-                // error (Paykit spec 7.2).
-                let already_written = matches!(outcome, PayOutcome::Paid { .. });
-                match self.record_payment_outcome(&outcome).await {
-                    Ok(()) => Ok(outcome),
-                    Err(_) if already_written => Ok(outcome),
-                    Err(error) => Err(error),
-                }
+                // A store failure here never replaces the outcome with an error, which would
+                // read as "not paid" for money that moved or may have (Paykit spec 7.2). None
+                // is lost: `write_outcome` commits a finished one in the outcome's own batch,
+                // and a resume tells an open one again from the journal.
+                let _ = self.record_payment_outcome(&outcome).await;
+                Ok(outcome)
             }
             // A payment that found no destination names every app the call couldn't use, as
             // its public endpoints read does, also when a later check found the selected

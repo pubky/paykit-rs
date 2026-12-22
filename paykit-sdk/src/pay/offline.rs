@@ -66,7 +66,7 @@ impl Paykit {
             user_started: entry.user_started,
             allowance_record_key: None,
         };
-        match self.rail.pay(payment).await {
+        let told = match self.rail.pay(payment).await {
             Ok(outcome) => self.take_outcome(&mut entry, outcome, None).await,
             // As a first online call refused: nothing was and nothing will be submitted, so
             // no payment started, never the method's failure, whose history the recheck
@@ -83,7 +83,8 @@ impl Paykit {
                 })
             }
             Err(_) => Ok(PayOutcome::Uncertain { attempt_id }),
-        }
+        };
+        told_after_the_call(&entry, told)
     }
 
     async fn offline_handoff_check(

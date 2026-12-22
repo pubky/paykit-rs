@@ -7,6 +7,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A payment call never answers with an error once the payment may have been made
+  (Paykit spec 7.2). Where the method paid and the wallet as a whole then
+  stopped (the app is no longer current, its certificate expired, the account
+  awaits a recovery, the store failed, a restore question is open, or an alarm),
+  the call returned that stop as its error, in the bindings `Recovery`, `Storage`,
+  `RestoreQuestionOpen` or `OutcomeUnknown` with `protocol_store`, which reads as
+  "not paid". It now returns `PayOutcome::PaidUnreported` (bindings
+  `PaymentOutcome.PaidUnreported`) once the journal holds the method's proof, and
+  `Pending` where the method's answer couldn't be journaled. Show the first as
+  paid, still being recorded. The stop comes with the next call that meets it,
+  such as `receive`, and a resume after it records the payment. This covers every
+  payment call: by hand and automatic, with and without a request, Billing
+  Periods, under an Allowance, and staged. `resume_payments` and `reconcile`
+  return a stop as before. No API or stored shape changes.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was

@@ -49,6 +49,7 @@ struct HookedStore {
     stop_after_asked: std::sync::atomic::AtomicBool,
     stop_after_facts_asked: std::sync::atomic::AtomicBool,
     stop_after_proof_learned: std::sync::atomic::AtomicBool,
+    stop_at_proof: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
     acceptances: Mutex<Vec<String>>,
     history_hook: Mutex<Option<Hook>>,
@@ -107,6 +108,13 @@ impl HookedStore {
     /// an attempt's facts: that commit applies, and every later one fails, applying nothing.
     fn stop_after_proof_learned(&self) {
         self.stop_after_proof_learned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stop, as a process that died, at the commit that keeps the method's proof: that commit
+    /// fails, applying nothing, and every later one too.
+    fn stop_at_proof(&self) {
+        self.stop_at_proof
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -377,6 +385,15 @@ impl HookedStore {
             .writes()
             .iter()
             .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"out/")));
+        if proof_learned
+            && self
+                .stop_at_proof
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(StoreError::Unavailable);
+        }
         if queues
             && self
                 .stop_at_outbox
@@ -2385,7 +2402,7 @@ async fn test_acceptance_after_a_paid_outcome_goes_only_once_its_proof_is_journa
 #[tokio::test]
 async fn test_acceptance_store_failure_leaves_the_made_payment_for_the_resume() {
     // The method makes the payment, and the store fails the commit that queues its
-    // acceptance: the call returns that store failure. The payment is neither lost nor
+    // acceptance: the call tells it paid and unreported. The payment is neither lost nor
     // failed: the journal shows it paid by the method. Once the store is sound, after a
     // restart, the resume reports it paid, queues the acceptance exactly once and finishes,
     // and a second resume queues nothing more. The method was called once.
@@ -2428,9 +2445,10 @@ async fn test_acceptance_store_failure_leaves_the_made_payment_for_the_resume() 
 }
 
 /// Pay `request` while `store` fails every commit that queues an acceptance. That store
-/// failure stops the wallet as a whole, so the call returns it, with the payment kept in the
-/// journal: `Paying` while the method's call runs, `RailPaid` once the method reports it
-/// paid. The store is sound again afterwards. Returns the payment's attempt.
+/// failure stops the wallet as a whole after the method's call, so the call tells the payment
+/// by what the journal holds: `Paying` while the method's call runs, told pending, and
+/// `RailPaid` once the method reports it paid, told paid and unreported. The store is sound
+/// again afterwards. Returns the payment's attempt.
 async fn paid_while_acceptances_fail(
     store: &HookedStore,
     wallet: &mut Paykit,
@@ -2440,18 +2458,17 @@ async fn paid_while_acceptances_fail(
     let outcome = wallet
         .pay_request(request, PayOptions::default())
         .await
-        .outcome;
-    assert!(
-        matches!(
-            &outcome,
-            Err(paykit_sdk::PaykitError::Client(
-                pubky_dispatch_client::app::AppError::Store(_)
-            ))
-        ),
-        "{outcome:?}"
-    );
+        .outcome
+        .unwrap();
     store.refuse_acceptances(false);
-    wallet.payments().await.unwrap()[0].attempt_id
+    let payment = wallet.payments().await.unwrap().remove(0);
+    let told = if payment.paid_by_method {
+        PayOutcome::paid_unreported(payment.attempt_id)
+    } else {
+        PayOutcome::pending(payment.attempt_id)
+    };
+    assert_eq!(outcome, told);
+    payment.attempt_id
 }
 
 /// How many of the acceptances `store` journaled the wallet's outbox holds.
@@ -3369,8 +3386,8 @@ async fn test_resume_ends_when_its_first_claim_read_installs_a_recovery_notice()
 #[tokio::test]
 async fn test_resume_ends_at_a_store_failure_a_step_below_it_meets() {
     // The store fails every commit that queues an acceptance. The first payment's acceptance
-    // can't be queued when it is handed off, and that store failure is the call's answer: the
-    // payment may be running, and the journal keeps it in flight. The second is handed off
+    // can't be queued when it is handed off: the payment may be running, so the call tells it
+    // pending, and the journal keeps it in flight. The second is handed off
     // with the store sound. Both are then shown paid. Resuming the first meets the store
     // failure again while releasing its acceptance: it ends the resume, so the second payment
     // is neither looked up nor written.
@@ -3386,19 +3403,11 @@ async fn test_resume_ends_at_a_store_failure_a_step_below_it_meets() {
         wallet.receive(None).await.unwrap();
         store.refuse_acceptances(true);
         w.rail.next(Behaviour::Hang);
-        let refused = wallet
+        let told = wallet
             .pay_request(&first, PayOptions::default())
             .await
             .outcome;
-        assert!(
-            matches!(
-                &refused,
-                Err(paykit_sdk::PaykitError::Client(
-                    pubky_dispatch_client::app::AppError::Store(_)
-                ))
-            ),
-            "{refused:?}"
-        );
+        assert!(matches!(&told, Ok(PayOutcome::Pending { .. })), "{told:?}");
         store.refuse_acceptances(false);
         w.rail.next(Behaviour::Hang);
         let PayOutcome::Pending { attempt_id, .. } = wallet
@@ -3442,39 +3451,249 @@ async fn test_resume_ends_at_a_store_failure_a_step_below_it_meets() {
     panic!("no world put the first payment first");
 }
 
-#[tokio::test]
-async fn test_pay_whose_outcome_write_is_answered_not_current_returns_the_stop() {
-    // The method makes the payment, and the Dispatch answers its outcome write that the app is
-    // no longer current: a stop of the wallet as a whole, which the call returns. The host
-    // gets an error for a payment that was made, so `payments` lists it paid by the method
-    // with its outcome unwritten (`RailPaid`), not failed. The method was called once.
-    let w = World::new();
-    let (store, app_id, request) = with_a_request(&w).await;
-    let mut wallet = reload(&w, &store, app_id).await;
-    let dispatch = Arc::clone(w.alice.dispatch());
-    store.on_paying(Box::new(move || {
-        dispatch.fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::NotCurrent,
-            current: serde_json::Value::Null,
-        })
-    }));
-    let outcome = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome;
-    assert_eq!(
-        outcome
-            .as_ref()
-            .err()
-            .and_then(paykit_sdk::PaykitError::code),
-        Some(pubky_dispatch_core::http::ErrorCode::NotCurrent),
-        "{outcome:?}"
+/// What alice pays with one payment call.
+#[derive(Clone, Copy, Debug)]
+enum Payable {
+    /// A one-time request, by hand.
+    Request(RequestRef),
+    /// Bob's public endpoint, without a request.
+    Unrequested,
+    /// A Billing Period, by hand.
+    Period(RequestRef, PeriodRef),
+    /// A Billing Period, by her policy.
+    AutomaticPeriod(RequestRef, PeriodRef),
+    /// Bob's public endpoint, while her Dispatch doesn't answer.
+    Offline,
+}
+
+const REQUEST: usize = 0;
+const OFFLINE: usize = 4;
+
+/// Alice's wallet on a hooked store, ready to pay: `REQUEST`, a payment without a request, a
+/// Billing Period by hand, one by her policy, or `OFFLINE`.
+async fn ready_to_pay(w: &World, which: usize) -> (Arc<HookedStore>, Paykit, Payable) {
+    let store = Arc::new(HookedStore::default());
+    let mut wallet = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let now = w.clock.now_ms();
+    if which == OFFLINE {
+        crate::offline_public::shop_with_endpoint(w).await;
+        wallet.receive(None).await.unwrap();
+        w.router.remove(w.alice.origin());
+        return (store, wallet, Payable::Offline);
+    }
+    let mut shop = w.shop().await;
+    if which == 1 {
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let endpoint = crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop");
+        crate::public::publish(w, endpoint, Some(now + 86_400_000));
+        return (store, wallet, Payable::Unrequested);
+    }
+    if which == REQUEST {
+        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
+        wallet.receive(None).await.unwrap();
+        return (store, wallet, Payable::Request(request));
+    }
+    let recurrence =
+        Recurrence::new(AnchoredRule::new(now, 1, Unit::Month).unwrap(), now, None).unwrap();
+    let period = PeriodRef::from(recurrence.periods(1).unwrap().remove(0));
+    let monthly = draft("1", now).with_recurrence(recurrence);
+    let request = request_from(&mut shop, w.alice_id(), monthly).await;
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let payable = if which == 2 {
+        Payable::Period(request, period)
+    } else {
+        Payable::AutomaticPeriod(request, period)
+    };
+    (store, wallet, payable)
+}
+
+async fn pay(w: &World, wallet: &mut Paykit, payable: Payable) -> paykit_sdk::Result<PayOutcome> {
+    let options = PayOptions::default;
+    match payable {
+        Payable::Request(request) => wallet.pay_request(&request, options()).await.outcome,
+        Payable::Unrequested => {
+            let payment = crate::public::public_to_bob(w);
+            wallet.pay_without_request(payment).await.outcome
+        }
+        Payable::Period(request, period) => {
+            let paying = Box::pin(wallet.pay_period(&request, &period, options()));
+            paying.await.outcome
+        }
+        Payable::AutomaticPeriod(request, period) => by_policy(wallet, &request, &period).await,
+        Payable::Offline => {
+            let payment = crate::offline_public::payment(w);
+            wallet.pay_without_request(payment).await.outcome
+        }
+    }
+}
+
+/// The one payment `wallet` keeps is open, and nothing pays it again: neither the same call
+/// nor the resume once the wallet is sound, which reports it paid once and finishes it.
+async fn still_open_then_paid_once(w: &World, wallet: &mut Paykit, payable: Payable) {
+    let attempt_id = wallet.payments().await.unwrap()[0].attempt_id;
+    if !matches!(payable, Payable::Unrequested | Payable::Offline) {
+        let again = pay(w, wallet, payable).await.unwrap_err();
+        assert!(
+            matches!(
+                again.refusal(),
+                Some(paykit_sdk::Refusal::PaymentInProgress)
+            ),
+            "{payable:?}: {again:?}"
+        );
+    }
+    if matches!(payable, Payable::Offline) {
+        w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+        // The first resume records the attempt, as an offline payment's first one does.
+        wallet.resume_payments().await.unwrap();
+    }
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Paid { attempt_id: paid, .. }] if *paid == attempt_id),
+        "{payable:?}: {resumed:?}"
     );
-    let payment = wallet.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::RailPaid);
-    assert!(payment.paid_by_method);
-    assert_eq!(w.rail.pay_calls(&payment.attempt_id), 1);
+    let finished = wallet.payments().await.unwrap();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].stage, paykit_sdk::Stage::Finished);
+    let calls: Vec<_> = w.rail.all_pay_calls().into_iter().collect();
+    assert_eq!(calls, [(attempt_id, 1)], "{payable:?}");
+}
+
+#[tokio::test]
+async fn test_pay_whose_outcome_write_is_answered_with_a_stop_is_paid_and_unreported() {
+    // The method makes the payment, and the Dispatch answers the write that follows that the
+    // app is no longer current, that its certificate expired, or that the account awaits a
+    // recovery: a stop of the wallet as a whole. The call never tells that as an error, which
+    // would read as "not paid": the payment is paid, its outcome unwritten (`RailPaid`), and
+    // kept so for the host.
+    use pubky_dispatch_core::http::ErrorCode as E;
+    for which in REQUEST..OFFLINE {
+        for code in [E::NotCurrent, E::CertExpired, E::RecoveryRequired] {
+            let w = World::new();
+            let (store, mut wallet, payable) = ready_to_pay(&w, which).await;
+            let dispatch = Arc::clone(w.alice.dispatch());
+            store.on_paying(Box::new(move || {
+                dispatch.fail_next(pubky_dispatch_client::testing::Fault::Error {
+                    path: "/ops".into(),
+                    code,
+                    current: serde_json::Value::Null,
+                })
+            }));
+            let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+            let payment = wallet.payments().await.unwrap().remove(0);
+            let told = PayOutcome::paid_unreported(payment.attempt_id);
+            assert_eq!(outcome, told, "{payable:?} {code:?}");
+            assert_eq!(payment.stage, paykit_sdk::Stage::RailPaid);
+            assert!(payment.paid_by_method);
+            assert_eq!(wallet.payment_outcomes().await.unwrap(), [told]);
+            if code == E::RecoveryRequired {
+                // Every call meets the recovery until it is done, and nothing pays again.
+                let stop = pay(&w, &mut wallet, payable).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &stop,
+                        paykit_sdk::PaykitError::Client(error) if matches!(
+                            error.unkept(),
+                            pubky_dispatch_client::app::AppError::Refused(
+                                pubky_dispatch_client::app::Refusal::RecoveryRequired { .. }
+                            )
+                        )
+                    ),
+                    "{payable:?}: {stop:?}"
+                );
+                assert_eq!(w.rail.pay_calls(&payment.attempt_id), 1);
+                continue;
+            }
+            still_open_then_paid_once(&w, &mut wallet, payable).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_pay_whose_store_fails_once_paid_is_paid_and_unreported() {
+    // The method makes the payment and its proof is journaled; from then on every commit
+    // fails. The call tells the payment paid and unreported, though that can't be kept
+    // either, and the next receive returns the store failure, which is how the host learns
+    // of the stop.
+    for which in REQUEST..=OFFLINE {
+        let w = World::new();
+        let (store, mut wallet, payable) = ready_to_pay(&w, which).await;
+        store.stop_after_proof_learned();
+        let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(
+            outcome,
+            PayOutcome::paid_unreported(payment.attempt_id),
+            "{payable:?}"
+        );
+        assert_eq!(payment.stage, paykit_sdk::Stage::RailPaid);
+        if which != OFFLINE {
+            let stop = wallet.receive(None).await;
+            assert!(
+                matches!(
+                    &stop,
+                    Err(paykit_sdk::PaykitError::Client(
+                        pubky_dispatch_client::app::AppError::Store(_)
+                    ))
+                ),
+                "{payable:?}: {stop:?}"
+            );
+        }
+        store.restart();
+        still_open_then_paid_once(&w, &mut wallet, payable).await;
+    }
+}
+
+#[tokio::test]
+async fn test_pay_whose_paid_answer_cant_be_journaled_is_pending() {
+    // The method makes the payment, and the commit that journals its answer fails, as every
+    // later one does. The journal shows only that the payment may have been handed off, so
+    // the call tells it pending, never an error. The resume takes the payment from the
+    // method's history.
+    for which in REQUEST..=OFFLINE {
+        let w = World::new();
+        let (store, mut wallet, payable) = ready_to_pay(&w, which).await;
+        store.stop_at_proof();
+        let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(
+            outcome,
+            PayOutcome::pending(payment.attempt_id),
+            "{payable:?}"
+        );
+        assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
+        store.restart();
+        still_open_then_paid_once(&w, &mut wallet, payable).await;
+    }
+}
+
+#[tokio::test]
+async fn test_pay_the_method_failed_or_refused_returns_the_stop_of_its_outcome_write() {
+    // Nothing was paid, on the method's own word, so an error misleads no one: the stop met
+    // while writing that is returned, and the entry keeps the failure for a resume.
+    use pubky_dispatch_core::http::ErrorCode as E;
+    for behaviour in [Behaviour::Fail, Behaviour::Refuse] {
+        let w = World::new();
+        let (store, mut wallet, payable) = ready_to_pay(&w, REQUEST).await;
+        w.rail.next(behaviour);
+        let dispatch = Arc::clone(w.alice.dispatch());
+        store.on_paying(Box::new(move || {
+            dispatch.fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: E::NotCurrent,
+                current: serde_json::Value::Null,
+            })
+        }));
+        let stop = pay(&w, &mut wallet, payable).await.unwrap_err();
+        assert_eq!(stop.code(), Some(E::NotCurrent), "{behaviour:?}: {stop:?}");
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, paykit_sdk::Stage::RailFailed);
+        assert!(!payment.paid_by_method);
+        assert!(w.rail.all_executions().is_empty());
+    }
 }
 
 /// Two of bob's requests paid by alice's wallet, both left in flight: the wallet, its world,
@@ -3678,11 +3897,11 @@ async fn test_resume_releases_no_new_acceptance_while_the_payer_side_awaits_keys
     wallet.receive(None).await.unwrap();
     store.refuse_acceptances(true);
     w.rail.next(Behaviour::Hang);
-    let refused = wallet
+    let told = wallet
         .pay_request(&request, PayOptions::default())
         .await
         .outcome;
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(matches!(&told, Ok(PayOutcome::Pending { .. })), "{told:?}");
     store.refuse_acceptances(false);
     let attempt_id = wallet.payments().await.unwrap()[0].attempt_id;
     let old = wallet.app().cert().clone();
