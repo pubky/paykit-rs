@@ -513,6 +513,78 @@ fn test_recurring_requests_manual_period_and_receipt() {
     run(Backend::Service, manual_period);
 }
 
+/// After the payer's provider loss, the wallet pays one Billing Period of an earlier
+/// subscription by passing back the refusal it showed for it, which pays no other period.
+async fn period_after_loss(world: &World) -> TestResult {
+    let mut w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    w.payer.accept_subscription(id.clone(), None).await?;
+    let mut periods = w.schedule.periods(2)?.into_iter().map(PeriodRef::from);
+    let first: BillingPeriod = periods.next().ok_or("no first period")?.into();
+    let next: BillingPeriod = periods.next().ok_or("no second period")?.into();
+
+    let recovery = "https://buyer-recovery.payments.test";
+    world.lose_dispatch("https://buyer.payments.test");
+    let buyer = world.identity("buyer")?;
+    world.add_dispatch(recovery, &[&buyer]).await?;
+    Box::pin(w.signer.declare_provider_loss(
+        recovery,
+        pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+    ))
+    .await?;
+    world.advance_ms(1_000);
+    let payer = &w.payer;
+    payer
+        .lend(async |app| Box::pin(app.app_mut().refresh_identity()).await.map(drop))
+        .await??;
+    let mut reconciled = false;
+    for _ in 0..8 {
+        receive(payer).await?;
+        if payer.reconcile().await.is_ok() {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(reconciled, "the wallet finishes the loss's steps");
+    payer.end_confirmed_reconciliation().await?;
+
+    let pay = async |period: &BillingPeriod, options: PaymentOptions| {
+        payer.pay_period(id.clone(), period.clone(), options).await
+    };
+    let shown = refusal(
+        decision(pay(&first, PaymentOptions::default()).await?),
+        "needs_user",
+        "may_be_paid",
+    )?;
+    let shown = shown.refusal().ok_or("missing payment doubt")?;
+    let RefusalKind::MayBePaid { doubt: Some(doubt) } = shown.kind() else {
+        return Err("expected the doubt to confirm".into());
+    };
+    assert!(doubt.before_loss.is_some());
+    let confirmed = || PaymentOptions {
+        confirmed_refusals: vec![shown.clone()],
+        ..Default::default()
+    };
+    assert_eq!(w.account.count(), 0);
+    paid(pay(&first, confirmed()).await?)?;
+    assert_eq!(w.account.count(), 1);
+    world.advance_ms(next.starts_at.saturating_sub(world.now_ms()));
+    receive(payer).await?;
+    refusal(
+        decision(pay(&next, confirmed()).await?),
+        "needs_user",
+        "may_be_paid",
+    )?;
+    assert_eq!(w.account.count(), 1);
+    w.close().await
+}
+
+#[test]
+fn test_period_after_a_provider_loss_paid_once_its_doubt_is_confirmed() {
+    run(Backend::Scripted, period_after_loss);
+    run(Backend::Service, period_after_loss);
+}
+
 async fn automatic_price(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, false)).await?;
     let payer = &w.payer;
