@@ -789,6 +789,8 @@ async fn restore(lab: &Lab) -> TestResult {
     let payer = &checkout.payer;
     Box::pin(lab.measure(&RESTORE_AND_RECONCILE, async {
         let mut restored = Box::pin(lab.restore(payer, "wallet", &backup)).await?;
+        // In reconcile mode a read that got to the end of the feed also reads the store's mark
+        // of an owed listing: a finish counts only a read that owes none (Dispatch spec 8.2).
         Box::pin(restored.receive(None)).await?;
         for _ in 0..8 {
             match Box::pin(restored.reconcile()).await {
