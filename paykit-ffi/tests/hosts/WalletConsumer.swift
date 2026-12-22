@@ -293,6 +293,10 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (selection, "SelectedEndpoints"), (failure, "EndpointFailure"), (failure.error, "MethodError"),
         (testDeclaration, "MethodDeclaration"), (testEndpoints[0], "EndpointSupport"),
         (WalletError.InvalidInput(field: "amount"), "WalletError"),
+        (AppRequestView(appId: app, clientId: "wallet.example", scopes: [.pay], expectedSigner: checkedIdentity,
+            requestHash: Data(repeating: 7, count: 32)), "AppRequestView"),
+        (AppReviewView(appId: app, clientId: "wallet.example", scopes: [.pay], permissions: [.claimsRead, .claimsWrite],
+            capabilities: "path:rw", dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
         (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
         (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
     ]
@@ -450,9 +454,15 @@ private enum WalletConsumer {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        let grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=\(cpk)&caps=\(caps)" +
-            "&secret=\(encodedSecret)&relay=https://relay.example/inbox"
-        let link = try dispatchAuthUrl(grantUrl: grant, signedRequest: resumed.signedRequest, dispatchOrigin: nil)
+        func approvalLink(_ capabilities: String, _ request: EnrollmentRequest) throws -> String {
+            let grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=\(cpk)&caps=\(capabilities)" +
+                "&secret=\(encodedSecret)&relay=https://relay.example/inbox"
+            return try dispatchAuthUrl(grantUrl: grant, signedRequest: request.signedRequest, dispatchOrigin: nil)
+        }
+        let link = try approvalLink(caps, resumed)
+        let hash = try readAppRequest(link: link).requestHash
+        let repeated = try readAppRequest(link: link).requestHash
+        precondition(hash.count == 32 && hash == repeated)
         let approval = try await dispatchAwaitApproval(authUrl: link, timeoutSecs: 0)
         precondition(approval == nil)
         let damaged = DispatchApprovalReceipt(progress: Data(), retryAtMs: nil)
@@ -496,6 +506,9 @@ private enum WalletConsumer {
         let again = try await reopened.prepareEnrollment(reference: interrupted, clientId: "wallet.example",
             clientKey: key, capabilities: interruptedCaps, authSecret: secret, scopes: WalletScopes(pay: true))
         precondition(recovered.signedRequest == again.signedRequest)
+        let otherLink = try approvalLink(interruptedCaps, recovered)
+        let otherHash = try readAppRequest(link: otherLink).requestHash
+        precondition(otherHash.count == 32 && hash != otherHash)
         guard let issuer = ProcessInfo.processInfo.environment["PAYKIT_TEST_ISSUER"] else {
             preconditionFailure("the enrolled signer is required")
         }

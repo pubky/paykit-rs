@@ -871,6 +871,7 @@ fn test_app_request_reads_the_app_from_its_link() -> TestResult {
     let identity = IdentityKey::from_secret([5; 32]);
     let request = read_app_request(link(&asking.auth, &signed, Some(&identity), None)?)?;
     assert_eq!(request.app_id, asking.keys.app_id_bytes());
+    assert_eq!(request.request_hash, asking.request.hash());
     assert_eq!(request.client_id, asking.auth.client_id);
     let (label, name) = ("books".to_owned(), "notes".to_owned());
     assert_eq!(
