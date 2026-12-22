@@ -53,6 +53,24 @@ extension Amount: CustomStringConvertible, CustomDebugStringConvertible, CustomR
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension AppRequestView: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AppRequestView(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AppReviewView: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AppReviewView(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AppSummaryView: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AppSummaryView(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension ApplicationRef: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ApplicationRef(<redacted>)" }
     public var debugDescription: String { description }
@@ -305,6 +323,12 @@ extension PriorPaymentDoubt: CustomStringConvertible, CustomDebugStringConvertib
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension PrivateListEndpoint: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "PrivateListEndpoint(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension ProviderLoss: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ProviderLoss(<redacted>)" }
     public var debugDescription: String { description }
@@ -403,6 +427,12 @@ extension ResendWindow: CustomStringConvertible, CustomDebugStringConvertible, C
 
 extension RetainedReceipt: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RetainedReceipt(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension RevokedApp: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "RevokedApp(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -583,6 +613,18 @@ extension AccountEvent: CustomStringConvertible, CustomDebugStringConvertible, C
 
 extension AllowanceResume: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowanceResume(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AppScope: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AppScope(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AppStandingView: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AppStandingView(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
