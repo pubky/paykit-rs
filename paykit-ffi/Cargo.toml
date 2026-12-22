@@ -34,7 +34,7 @@ paykit-lib = { workspace = true, features = ["signer"] }
 pubky-dispatch-client = { workspace = true, features = ["approval-inbox", "http", "tokio"] }
 pubky-dispatch-core.workspace = true
 pubky-dispatch-harness = { workspace = true, optional = true }
-pubky-dispatch-signer.workspace = true
+pubky-dispatch-signer = { workspace = true, features = ["approval-inbox"] }
 swap-protocol.workspace = true
 # `approval-inbox` takes requests built with reqwest 0.13, while the client's own transport is on
 # 0.12, so both are linked. The plain `rustls` feature would also link a second crypto provider
@@ -44,7 +44,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["net", "sync", "rt", "rt-multi-thread", "time"] }
 uniffi = { version = "=0.29.5", features = ["tokio"] }
 webpki-roots = "1"
 zeroize = "1"
