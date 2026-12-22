@@ -109,7 +109,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   join the identity, list the identity's apps and revoke one:
   `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
   review shows the scopes and permissions as typed values, and an app's
-  client ID as the unverified text it is. Nothing approves another app yet.
+  client ID as the unverified text it is.
   A revocation names the path whose Homeserver grants the host revokes, and
   is done once `identity.json` is published without the app. `apps` names
   that path too (`AppSummaryView::app_record_path`), for a revocation that is
@@ -118,6 +118,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   signer; exhaustive matches on `WalletError` need the new case.
 - `read_app_request` in the bindings tells which app asks to join from its
   sign-in link alone, for a wallet that isn't its identity's signer.
+- A wallet that is its identity's signer can approve the app it reviewed:
+  `ReviewedApp::approve` in the bindings lists the app, delivers its approval
+  over the link's relay and has the host's `GrantApprover` make the Homeserver
+  grant, at most once for each approval. `WalletHost::resume_app_approvals`
+  finishes what was interrupted and does the signer's periodic work, such as
+  renewing the apps' certificates: call it at every start of the app and when
+  it comes to the front. The calls that take the identity secret now wait up
+  to 5 seconds for each other instead of failing at once. On Apple platforms
+  the library links the system's Security framework; the packages name it.
 
 ## [0.2.0-rc2] - 2026-12-21
 
