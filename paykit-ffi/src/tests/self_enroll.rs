@@ -485,6 +485,7 @@ fn session_checked_host(
         vec![EndpointSupport {
             identifier: "btc-lightning-bolt11".into(),
             fraction_digits: Some(8),
+            states_payer: false,
         }],
         None,
     )

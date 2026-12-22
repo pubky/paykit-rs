@@ -32,6 +32,18 @@ Use `RailPayment::user_started` to choose the fee limit, even on a repeat.
 A scheduled payment can be automatic without one. Neither field authorizes
 a payment.
 
+`RailPayment` and `ProofCheck` name the payer's and the payee's identity, so a payment
+method whose proof is signed can bind both (Paykit spec 7.2). In `ProofCheck`, `payer` is
+the verified sender of the proof message. Check a proof against these two, never against
+an identity the proof itself states. In the bindings they are `payer` and `payee` of
+`MethodPayment` and `MethodProof`, 32 bytes each.
+
+`ProofCheck::paid_for` (`paidFor` of `MethodProof`) says what the payment is for: a
+request, a Billing Period or no request. For a request or a Billing Period, `amount` is
+the amount asked for, so a method can accept a payment of more. Without a request, it is
+what the payer stated and the payee records as paid, so check that the payment is exactly
+that amount (Paykit wire 4.10).
+
 ## Open a wallet and pay a one-time request
 
 Use `Paykit::join` with a signer-approved `JoinRequest` at enrollment. On an
@@ -1090,6 +1102,10 @@ request the user's shop sent, or `end_allowance` for an Allowance. List them wit
 `requests`, where a request from a blocked payee shows `RequestStatus::Blocked`, with
 `payee_activity` for the requests the shop sent, and with `allowances`.
 
+To hide blocked contacts on your screens, take `blocked_counterparties`: it answers from
+the wallet's own copy of the list, with no network request. A `receive` reads the list
+again once it is due; for a fresh answer use `allow_list`.
+
 When the user unblocks a counterparty with `unblock`, show the subscriptions and
 Allowances with it that resume paying automatically, from the same calls, so the user
 can end any they no longer want before its next period is due. An unblocked subscription
@@ -1148,9 +1164,16 @@ Which payment-method output a proof names is the integrator's to check: Paykit n
 
 ### Payments without a request
 
-A payment without a request is credited only to a sender its payment method states paid it (Paykit spec 8.4, "Who paid"). The user is never asked who paid. A payment method whose declaration doesn't set `states_payer` leaves the payer unknown: the wallet keeps nothing of such a proof, at once, with no record, receipt or notice. A wallet whose method doesn't set it credits no payment without a request either, also one whose record the merchant's other wallet opened: `confirm_payment` and `verify_payment` return `None`, with no receipt, mark or notice, and so do they where the method states that the record's payer didn't pay it, or can't say now, until it states that the payer did. A Kotlin or Swift `PaymentMethod` can't state who paid yet, so on the bindings nothing is kept of a proof of a payment without a request, and no such payment is credited.
+A payment without a request is credited only to a sender its payment method states paid it (Paykit spec 8.4, "Who paid"). The user is never asked who paid. The method says for each endpoint whether it can state who paid there: `Rail::states_payer`, `false` unless implemented, and `EndpointSupport.statesPayer` in the bindings. One method can state it on one endpoint and not on another. Where it can't, the payer stays unknown: the wallet keeps nothing of such a proof, at once, with no record, receipt or notice, and asks the method nothing about it. An endpoint the host doesn't list counts as one of these. The wallet credits no payment without a request to such an endpoint either, also one whose record the merchant's other wallet opened: `confirm_payment` and `verify_payment` return `None`, with no receipt, mark or notice, and so do they where the method states that the record's payer didn't pay it, or can't say now, until it states that the payer did.
 
-With a method that sets `states_payer`, a proof opens its `payee_activity` record only once it is verified (Paykit spec 8.4, "Opened once verified"). Until then the wallet keeps it, within the same bounds as other replies kept before their record, and judges it again after each `receive`. `Paykit::waiting_proofs` lists the proofs that wait, in the order the inbox accepted them, with why each waits (`ProofWait`):
+Set it only for an endpoint whose payments show who made them, such as a transfer signed with a key that the proof ties to the payer's identity. Paykit then asks `Rail::paid_by` (`PaymentMethod.paidBy` in the bindings) whether the proof's sender paid, once `verify` has confirmed the payment:
+- `true`: the sender paid. The payment can be credited.
+- `false`: the sender didn't pay. The wallet drops the proof for good, with no notice, and doesn't ask again. Never answer `false` for a payment the method can't judge yet.
+- An error, a thrown callback or no answer within 10 seconds: not now. The proof waits, and the wallet asks again after a later `receive`, for at most 30 days. This is the answer when the method can't tell now, for example because its source can't be reached.
+
+A method that hands payments on to other methods, such as a router, answers both questions for the method that owns the endpoint: it returns that method's `states_payer`, and passes `paid_by` on with the same check and sender. Where a Rust `Rail` states the payer of an endpoint but doesn't implement `paid_by`, the answer is "not now" and the proof waits.
+
+On an endpoint whose payer the method states, a proof opens its `payee_activity` record only once it is verified (Paykit spec 8.4, "Opened once verified"). Until then the wallet keeps it, within the same bounds as other replies kept before their record, and judges it again after each `receive`. `Paykit::waiting_proofs` lists the proofs that wait, in the order the inbox accepted them, with why each waits (`ProofWait`):
 - `NotConfirmed` or `MethodUnavailable`: the payment method doesn't confirm the payment yet, or can't answer now, whether the payment or who paid.
 - `SenderHeld`: the sender is blocked or flagged, or the copy of the lists isn't known yet.
 - `Opens`: the method confirms the payment and states this sender paid it. The record opens at the next `receive`, or now with `verify_payment` or `confirm_payment` on its `record`.
@@ -1465,7 +1488,7 @@ A method reports a payment made with its proof, a JSON object the payer's app si
 
 ## The payment method's settlement ID
 
-`settlement_id` names the settlement a proof pays, for the payee's duplicate checks. Return `None` only for a proof that names no settlement: a proof of a payment without a request is then not credited, and a requested proof skips the duplicate checks and is credited only on the user's confirmation (`Refusal::MaybeCredited`). When the method can't say now, as when its own source can't be reached, implement `Rail::settlement_answer` and return `SettlementAnswer::NotNow`; the wallet bindings read a thrown `settlementId` that way. With a method that sets `states_payer`, a proof of a payment without a request is then kept as a reply before its record, under no record yet, and asked about again after each later `receive`: filed under its record once the method names its settlement, gone with no notice once it names none, and given up with `NoticeKind::MessageGivenUp` 30 days after its acceptance. Past those 30 days it is still kept while the copy of the payee's records may lack some (`records_unlisted`), and while the client keeps a batch that would write it; it is given up once neither holds. It never fails a receive, even when the method fails on it every time, and it counts and is dropped under the bounds on kept replies as any kept reply is: its sender is asked for it again. A requested proof is credited by nothing until the method answers: `verify_payment` and `confirm_payment` return `None` meanwhile, and ask the user nothing (Paykit spec 8.4, wire 1.5). While the method can't say which settlement a credited record's proof names, and no settlement mark names that record, the credit of a payment without a request waits, since that record may credit the same settlement: `confirm_payment` returns `None` and the user isn't asked. It goes through once the method answers. A requested credit is not held by it.
+`settlement_id` names the settlement a proof pays, for the payee's duplicate checks. Return `None` only for a proof that names no settlement: a proof of a payment without a request is then not credited, and a requested proof skips the duplicate checks and is credited only on the user's confirmation (`Refusal::MaybeCredited`). When the method can't say now, as when its own source can't be reached, implement `Rail::settlement_answer` and return `SettlementAnswer::NotNow`; the wallet bindings read a thrown `settlementId` that way. On an endpoint whose payer the method states (`Rail::states_payer`), a proof of a payment without a request is then kept as a reply before its record, under no record yet, and asked about again after each later `receive`: filed under its record once the method names its settlement, gone with no notice once it names none, and given up with `NoticeKind::MessageGivenUp` 30 days after its acceptance. Past those 30 days it is still kept while the copy of the payee's records may lack some (`records_unlisted`), and while the client keeps a batch that would write it; it is given up once neither holds. It never fails a receive, even when the method fails on it every time, and it counts and is dropped under the bounds on kept replies as any kept reply is: its sender is asked for it again. A requested proof is credited by nothing until the method answers: `verify_payment` and `confirm_payment` return `None` meanwhile, and ask the user nothing (Paykit spec 8.4, wire 1.5). While the method can't say which settlement a credited record's proof names, and no settlement mark names that record, the credit of a payment without a request waits, since that record may credit the same settlement: `confirm_payment` returns `None` and the user isn't asked. It goes through once the method answers. A requested credit is not held by it.
 
 ## The payment method's time tolerance
 

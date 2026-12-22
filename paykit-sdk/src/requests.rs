@@ -1327,7 +1327,7 @@ impl Paykit {
         // states who paid is asked nothing, and nothing is credited, marked, receipted or
         // told (Paykit spec 8.4, "Who paid"; 8.1 step 4).
         let unrequested_credit = binding == RecordBinding::Unrequested && bound.receipt.is_none();
-        if unrequested_credit && !self.states_payer() {
+        if unrequested_credit && !self.states_payer(id) {
             return Ok(None);
         }
         let payment = match request_record.as_ref() {
@@ -1501,13 +1501,7 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
-        let check = ProofCheck {
-            endpoint_id: proof.payment_endpoint_identifier.clone(),
-            payload,
-            amount,
-            attempt_id: proof.attempt_id,
-            proof: proof.proof.clone(),
-        };
+        let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).
