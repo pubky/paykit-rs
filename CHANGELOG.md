@@ -17,8 +17,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   retained, now stay listed while the method can't answer, and the credit of a
   payment without a request no longer waits for the method to name another
   record's proof. `paykit-lib` gains `SettlementId` and `RecordedSettlement`,
-  `ActivityRecord` the member `settlement`, and its `record_key` and `bind` take
-  no settlement reader. A settlement ID is 1 to 1,024 bytes: an empty or longer
+  `ActivityRecord` the member `settlement`; its `natural_key` replaces
+  `natural_key_with`, and `SettlementIdReader`, which `record_key` and `bind`
+  took too, is removed. A settlement ID is 1 to 1,024 bytes: an empty or longer
   one is taken as an answer the method can't give now. Payee records holding a
   receipt, or of a payment without a request, that earlier builds wrote have no
   `settlement_id` and are refused.
