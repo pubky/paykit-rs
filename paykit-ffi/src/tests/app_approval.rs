@@ -334,9 +334,9 @@ async fn review_refuses(world: &World) -> TestResult {
     let mut auth = books.auth.clone();
     auth.caps = format!("{}:rw", app_record_path(&foreign));
     let scopes = books.request.body().scopes.clone();
-    let request = AppRequestBody::new(&books.keys, scopes, &auth);
-    let request = AppRequest::sign(&books.keys, request)?;
-    let foreign_record = link(&auth, &serde_json::to_vec(request.signed())?, None, None)?;
+    let request = AppRequestBody::new(&books.keys, scopes, &auth).to_json()?;
+    let signed_so = books.keys.sign_doc(labels::sig::APP_REQUEST, &[], request);
+    let foreign_record = link(&auth, &serde_json::to_vec(&signed_so)?, None, None)?;
     read_app_request(foreign_record.clone())?;
     assert!(refused(&foreign_record).await);
     // A link with no app request, and one whose capabilities aren't the signed ones.
