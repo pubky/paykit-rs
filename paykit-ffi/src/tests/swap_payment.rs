@@ -18,7 +18,7 @@ use paykit_lib::{
     PaymentReference,
 };
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
-use pubky_dispatch_client::app::RecordTarget;
+use pubky_dispatch_client::app::{LocalWrite, RecordTarget};
 use pubky_dispatch_core::enc::{b64, pubky_id};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
@@ -299,14 +299,18 @@ impl Buyer {
         Ok(())
     }
 
+    fn target(&self) -> Res<RecordTarget> {
+        let quote_id = uuid_bytes(QID).ok_or("qid")?;
+        let natural = collection::natural_key(&self.provider, &quote_id);
+        Ok(RecordTarget::new(collection::collection(), &natural))
+    }
+
     /// Puts the record read now with `change`, past the swap rules, as another app's write or
     /// one from before a loss may stand.
     async fn put(&self, change: impl FnOnce(&mut Value)) -> TestResult {
         let mut record = serde_json::to_value(self.read().await?)?;
         change(&mut record);
-        let quote_id = uuid_bytes(QID).ok_or("qid")?;
-        let natural = collection::natural_key(&self.provider, &quote_id);
-        let target = RecordTarget::new(collection::collection(), &natural);
+        let target = self.target()?;
         let value = serde_json::to_vec(&record)?;
         self.wallet
             .with_wallet(move |app| {
@@ -813,17 +817,68 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
         let buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.contracted(world).await?;
         // As rebuilt from the provider's listing, which names no attempt.
-        let rebuilt = |record: &mut Value| {
-            record["paykit"] = Value::Null;
-            record["recovered"] = json!(true);
-        };
-        buyer.put(rebuilt).await?;
-        assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        for paykit in [json!({"attempt_id": null}), Value::Null] {
+            buyer
+                .put(|record| {
+                    record["paykit"] = paykit;
+                    record["recovered"] = json!(true);
+                })
+                .await?;
+            assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        }
         assert!(needs_user(buyer.fund(world, &attempt).await));
         world.advance_ms(FUND_MS);
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         assert!(buyer.read().await?.unfunded);
         buyer.assert_never_paid(&attempt).await
+    });
+}
+
+#[test]
+fn test_swap_payment_with_its_record_lost_waits_for_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        // As after a provider loss that left no record: the attempt keeps its commit's hash, so
+        // the record's absence proves nothing.
+        let key = format!("committed/{attempt}").into_bytes();
+        let committed = LocalWrite::Put {
+            key,
+            value: vec![7; 32],
+        };
+        buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    app.app_mut().protocol_commit("swap", &[committed]).await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_the_user_resolved_with_no_contract_is_no_wait() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        // The commit's hash is kept with it, once its write applied.
+        let key = format!("committed/{attempt}").into_bytes();
+        assert_eq!(
+            local(&buyer.wallet, key).await?.map(|hash| hash.len()),
+            Some(32)
+        );
+        buyer
+            .put(|record| record["user_resolved"] = json!(true))
+            .await?;
+        assert!(needs_user(buyer.fail(&attempt).await));
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
     });
 }
 
@@ -864,6 +919,10 @@ fn test_swap_payment_with_an_undone_timeout_pair_is_recorded_unfunded_again() {
         // The upload undoes the pair: before the deadline it proves nothing.
         assert!(waits(buyer.fail(&attempt).await));
         assert!(!buyer.read().await?.uploaded);
+        // Nor does it once another app's write made the record live again with it.
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(needs_user(buyer.fund(world, &attempt).await));
         world.advance_ms(FUND_MS);
         let (how, _) = ended(buyer.fail(&attempt).await)?;
         assert_eq!(how, "unfunded");

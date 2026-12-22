@@ -7,7 +7,7 @@ use crate::swap::{
     fresh, funding_deadline_ms, funding_evidence, later, not_now, other_identity, quote_of,
     refuse_blocked, refused_now, runs_swap, target, write_record,
 };
-use crate::swap_requests::trusted_record;
+use crate::swap_requests::{pair_doubted, trusted_record};
 use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
@@ -439,8 +439,9 @@ impl NativeWallet {
     /// funding deadline passed.
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
-    /// funded, or its record waits for its recovery after a provider loss. An attempt handed
-    /// off, or one a restore brought back, is refused.
+    /// funded, or its record waits for its recovery after a provider loss. `NeedsUser` for a
+    /// swap with no contract that the user resolved. An attempt handed off, or one a restore
+    /// brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
@@ -465,9 +466,9 @@ impl NativeWallet {
                 };
                 let read = match read {
                     Some(read) if ours => read,
-                    // One commit goes to a quote: a record naming another attempt, or none, is
-                    // not this one's.
-                    Some(read) if read.record.paykit.is_some() => {
+                    // One commit goes to a quote: a record naming another attempt is not this
+                    // one's.
+                    Some(read) if named(&read.record).is_some() => {
                         return fail(app, &attempt, "no commit was made for the attempt").await
                     }
                     // The attempt's own record is lost with its provider until it is rebuilt.
@@ -700,12 +701,12 @@ struct ReadSwap {
 }
 
 impl ReadSwap {
-    /// Whether the record says that nothing was funded. A timeout pair an upload carries says
-    /// it no longer (swap spec Section 6, "Several devices"): the swap counts as open again
-    /// until its funder writes over the upload.
+    /// Whether the record says that nothing was funded. A timeout pair doubted since says it no
+    /// longer (swap spec Section 6), unless the swap is final: only the funding deadline then
+    /// ends the attempt.
     fn unfunded(&self) -> bool {
-        let undone = self.upload && self.record.timed_out && !self.record.uploaded;
-        self.record.unfunded && !undone
+        let is_final = self.record.final_at.is_some() && (!self.upload || self.record.uploaded);
+        self.record.unfunded && (is_final || !pair_doubted(&self.record, self.upload))
     }
 }
 
@@ -728,12 +729,17 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
     Ok(Some(ReadSwap { record, upload }))
 }
 
+/// The attempt `record` names as the one its swap pays.
+fn named(record: &SwapRecord) -> Option<&str> {
+    record.paykit.as_ref()?.attempt_id.as_deref()
+}
+
 /// Whether the swap of `record` pays `attempt`: the record names it, or was rebuilt after a
 /// provider loss, naming no payment, and holds the very commit written for it (swap spec
 /// Section 9.3, "Swaps with no record").
 async fn pays(app: &Paykit, record: &SwapRecord, attempt: &AttemptId) -> Result<bool, WalletError> {
-    if let Some(paykit) = &record.paykit {
-        return Ok(paykit.attempt_id.as_deref() == Some(attempt.to_text().as_str()));
+    if let Some(named) = named(record) {
+        return Ok(named == attempt.to_text());
     }
     let commit = record.commit.as_ref();
     let commit = commit.and_then(|kept| unb64(&kept.msg).ok());
@@ -835,8 +841,7 @@ pub(crate) async fn commit_marker(
     record: &SwapRecord,
     quote: &Chained<Quote>,
 ) -> Result<Option<AttemptId>, WalletError> {
-    let named = record.paykit.as_ref().and_then(|p| p.attempt_id.as_deref());
-    let Some(named) = named else {
+    let Some(named) = named(record) else {
         return Ok(None);
     };
     let invalid = || WalletError::invalid("paykit");
@@ -924,10 +929,10 @@ async fn ended(
     Ok(SwapFunding::Unfunded { outcome })
 }
 
-/// Set `unfunded` in the record; a member set once in the way is returned. Over an upload
-/// whose timeout pair is undone, the write makes the record live again with it.
+/// Set `unfunded` in the record; a member set once in the way is returned. Over an upload that
+/// carries it already, the write makes the record live again with it.
 async fn record_unfunded(app: &mut Paykit, read: &ReadSwap) -> Result<Option<String>, WalletError> {
-    if read.unfunded() {
+    if read.record.unfunded && !read.upload {
         return Ok(None);
     }
     let record = &read.record;

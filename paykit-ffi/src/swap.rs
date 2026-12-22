@@ -492,8 +492,8 @@ impl NativeWallet {
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
-    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it
-    /// with `NotNow`.
+    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it,
+    /// with `RetryLater` while it can't be opened yet.
     pub async fn swap_records(&self) -> Result<Vec<SwapRecordRead>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
