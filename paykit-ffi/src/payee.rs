@@ -557,10 +557,8 @@ pub struct ReceiptDetails {
     /// Opaque seller metadata encoded as a JSON object (Paykit wire 1.1, 4.11).
     #[uniffi(default = None)]
     pub metadata_json: Option<Vec<u8>>,
-    /// The payee's reference for a payment without a request (Paykit wire 4.11). A method
-    /// through the bindings can't state who paid, so no payment without a request is
-    /// credited here and a reference is never sent: leave it unset. A receipt of a request
-    /// refuses one (Paykit spec 8.4, "Who paid").
+    /// The payee's reference for a payment without a request (Paykit wire 4.11). A receipt of
+    /// a request refuses one: it carries the request's own.
     #[uniffi(default = None)]
     pub payment_reference: Option<String>,
     /// The user accepts a possible second credit when the settlement mark cannot be written (Paykit wire 5.7).
@@ -868,8 +866,8 @@ impl NativeWallet {
         .await
     }
 
-    /// Return each retained signed receipt once, including restored receipts, under its verified
-    /// source key once the payment method can establish it (Paykit spec 6).
+    /// Return each retained signed receipt once, including restored receipts, at the record it
+    /// was credited in, whatever the payment method can say now (Paykit spec 6).
     pub async fn retained_payee_receipts(&self) -> Result<Vec<RetainedReceipt>, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {

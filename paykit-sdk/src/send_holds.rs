@@ -552,10 +552,13 @@ impl HeldRecord {
             .map(paykit_lib::scopes::Label::parse)
             .transpose()
             .map_err(|_| crate::error::PaykitError::corrupt())?;
+        // A held message was recorded in its record: the target opens none, so it carries no
+        // settlement.
         Ok(ActivityTarget {
             side: self.side,
             natural_key: self.natural_key.clone(),
             label,
+            settlement: None,
         })
     }
 }
