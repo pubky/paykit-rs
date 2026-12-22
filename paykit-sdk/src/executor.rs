@@ -91,20 +91,36 @@ fn declares_complete_history(declaration: &crate::rail::RailDeclaration) -> bool
 /// that failed, `Ok(None)` for an attempt the method doesn't know.
 pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailError>;
 
+/// The attempts a ledger is reconciled with.
+pub(crate) struct Inventory {
+    handoffs: Vec<AllowanceHandoff>,
+    /// Those listed pending on no word of the method's: each stays reserved, but a failure
+    /// the wallet decided is still copied into the ledger ([`MethodShows::NoWord`]).
+    no_word: HashSet<AttemptId>,
+}
+
+impl From<Vec<AllowanceHandoff>> for Inventory {
+    fn from(handoffs: Vec<AllowanceHandoff>) -> Self {
+        Self {
+            handoffs,
+            no_word: HashSet::new(),
+        }
+    }
+}
+
 /// A complete history's inventory with another installation's later attempts held, as
 /// [`Paykit::later_attempts_of_others`] gives them: one the history doesn't show paid counts
 /// pending, a `Failed` answer included, so it stays reserved until it is `done`; one it shows
 /// paid stays paid (Paykit spec 8.3, Resuming on confirmation).
-fn hold_later_attempts(inventory: &mut Vec<AllowanceHandoff>, later: Vec<AllowanceHandoff>) {
+fn hold_later_attempts(inventory: &mut Inventory, later: Vec<AllowanceHandoff>) {
     for held in later {
-        match inventory
-            .iter_mut()
-            .find(|listed| listed.attempt_id == held.attempt_id)
-        {
-            Some(listed) if matches!(listed.outcome, RailOutcome::Paid(_)) => {}
+        let id = held.attempt_id;
+        match inventory.handoffs.iter_mut().find(|l| l.attempt_id == id) {
+            Some(listed) if listed.outcome != RailOutcome::Failed => continue,
             Some(listed) => listed.outcome = RailOutcome::Pending,
-            None => inventory.push(held),
+            None => inventory.handoffs.push(held),
         }
+        inventory.no_word.insert(id);
     }
 }
 
@@ -113,7 +129,7 @@ fn hold_later_attempts(inventory: &mut Vec<AllowanceHandoff>, later: Vec<Allowan
 /// and every paid answer for an attempt this installation never journaled, whatever the rest
 /// answered.
 type OwnInventory = (
-    Option<(Vec<AllowanceHandoff>, Vec<[u8; 32]>)>,
+    Option<(Inventory, Vec<[u8; 32]>)>,
     Vec<(AttemptId, [u8; 32])>,
 );
 
@@ -359,6 +375,7 @@ impl crate::Paykit {
                 .collect(),
             None => HashSet::new(),
         };
+        let mut no_word = later.clone();
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
             // A resume's counted attempt is asked nothing; another installation's later one
             // is listed pending above.
@@ -403,6 +420,7 @@ impl crate::Paykit {
                 // obligation isn't paid automatically meanwhile.
                 (crate::pay::Verdict::NotMade | crate::pay::Verdict::NoWord, _) => {
                     others.push(obligation);
+                    no_word.insert(attempt_id);
                     Some(RailOutcome::Pending)
                 }
             };
@@ -417,7 +435,8 @@ impl crate::Paykit {
                 });
             }
         }
-        Ok((answered.then_some((handoffs, others)), unjournaled))
+        let inventory = Inventory { handoffs, no_word };
+        Ok((answered.then_some((inventory, others)), unjournaled))
     }
 
     /// Keep the own method's paid answer for an attempt of this app's journal, with its
@@ -484,6 +503,10 @@ enum MethodShows {
     Failed,
     /// Still pending.
     Pending,
+    /// No word that decides, on an attempt that may be another installation's: it counts
+    /// as pending does (Paykit spec 8.3, Own lookups outside a restore, Resuming on
+    /// confirmation), and says nothing against a failure the wallet decided.
+    NoWord,
     /// Paid.
     Paid,
 }
@@ -550,7 +573,9 @@ struct Verdict {
 /// such evidence, the failure the wallet recorded releases, as the spec says the wallet
 /// decides, unless this executor's own method still reports the attempt pending: then it
 /// stays reserved and no `failed` is copied until the method answers (Paykit spec 8.3,
-/// Pending holds a failure). A weak sighting kept from before is no such evidence: it
+/// Pending holds a failure). An attempt the method gives no word on stays reserved too, but
+/// its `failed` is copied (Paykit spec 8.3, Outcomes in the ledger): once its claim is gone,
+/// only the ledger tells that failure. A weak sighting kept from before is no such evidence: it
 /// neither counts the attempt nor stops its `failed` (Paykit spec 7.2, "Failed means
 /// definitively not paid").
 fn attempt_verdict(seen: Seen) -> Verdict {
@@ -562,23 +587,26 @@ fn attempt_verdict(seen: Seen) -> Verdict {
     let provable = seen.dated_proof || claim == Some(ClaimState::Done);
     let method_paid = match seen.method {
         MethodShows::Paid => true,
-        MethodShows::Nothing | MethodShows::Failed | MethodShows::Pending => false,
+        MethodShows::Nothing | MethodShows::Failed | MethodShows::Pending | MethodShows::NoWord => {
+            false
+        }
     };
     let paid = provable
         || seen.undated_proof
         || seen.sighted
         || seen.claim == ClaimShows::ShownDone
         || method_paid;
-    let method_pending = match seen.method {
-        MethodShows::Pending => true,
-        MethodShows::Nothing | MethodShows::Failed | MethodShows::Paid => false,
+    let (method_pending, reported_pending) = match seen.method {
+        MethodShows::Pending => (true, true),
+        MethodShows::NoWord => (true, false),
+        MethodShows::Nothing | MethodShows::Failed | MethodShows::Paid => (false, false),
     };
     let counts = AttemptEvidence {
         claim,
         paid,
         method_pending,
     };
-    let writes = match (paid, provable, method_pending) {
+    let writes = match (paid, provable, reported_pending) {
         // Counted paid on evidence another installation can't check, or a failure its method
         // still reports pending: nothing is written.
         (true, false, _) | (false, _, true) => AttemptEvidence::default(),
@@ -595,7 +623,7 @@ fn attempt_verdict(seen: Seen) -> Verdict {
 // leave one out unnoticed; bundling them would hide which one a caller lacks.
 #[allow(clippy::too_many_arguments)]
 fn reconciled_usage(
-    inventory: Vec<AllowanceHandoff>,
+    inventory: impl Into<Inventory>,
     terms: &AllowanceTerms,
     ledger: &Ledger,
     claims: &HashMap<AttemptId, ReservationClaim>,
@@ -626,7 +654,8 @@ fn reconciled_usage(
                 Some(ClaimShows::SignedDone | ClaimShows::ShownDone)
             )
     };
-    for handoff in inventory {
+    let Inventory { handoffs, no_word } = inventory.into();
+    for handoff in handoffs {
         let id = handoff.attempt_id;
         if !seen.insert(id) {
             return None;
@@ -682,7 +711,12 @@ fn reconciled_usage(
         {
             return None;
         }
-        methods.insert(id, MethodShows::from(&handoff.outcome));
+        let shows = if no_word.contains(&id) {
+            MethodShows::NoWord
+        } else {
+            MethodShows::from(&handoff.outcome)
+        };
+        methods.insert(id, shows);
         match failed {
             None => {}
             // A compacted failure the method's history shows paid counts spent, once, through
@@ -1158,7 +1192,7 @@ mod tests {
                     paid_at_ms: None,
                 })),
             };
-            let inventory = outcome
+            let inventory: Vec<_> = outcome
                 .map(|outcome| AllowanceHandoff {
                     attempt_id: id,
                     amount: PaymentAmount {

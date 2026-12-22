@@ -2,6 +2,7 @@
 //! own method's lookups in place of a complete history (Paykit spec 8.3, Own lookups outside
 //! a restore): it releases only an attempt this installation made.
 
+use paykit_lib::allowances::EntryOutcome;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     CommitOutcome, ExecutorDecision, ExecutorPayOptions, NotNowReason, PayOptions, PayOutcome,
@@ -159,8 +160,9 @@ async fn test_allowance_own_lookups_keep_an_attempt_reserved_once_its_doubt_is_r
 }
 
 /// An attempt another installation made and the method here doesn't know stays reserved, with
-/// usage known, and its request isn't paid automatically; the method's own word that it
-/// failed releases it (Paykit spec 8.3, Own lookups outside a restore).
+/// usage known, and its request isn't paid automatically. The failure the wallet decided is
+/// recorded in the ledger, so the method's own word that it failed releases it also once the
+/// claim is gone (Paykit spec 8.3, Own lookups outside a restore, Outcomes in the ledger).
 #[tokio::test]
 async fn test_allowance_own_lookups_release_another_installations_attempt_only_on_a_failed_answer()
 {
@@ -189,9 +191,33 @@ async fn test_allowance_own_lookups_release_another_installations_attempt_only_o
     );
     assert_eq!(used(&mut payer, &key).await, ("9".into(), 0));
 
+    // The ledger holds the failure, which outlives the claim.
+    world.clock.advance_ms(32 * 24 * HOUR_MS);
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert_eq!(
+        claimed_and_recorded(&mut payer, &obligation).await,
+        FAILED_ALONE
+    );
+    assert_eq!(used(&mut payer, &key).await, ("9".into(), 0));
+
     world.rail.settle(&theirs, false);
     world.rail.remember_history(&theirs);
     assert_eq!(used(&mut payer, &key).await, ("2".into(), 1));
+}
+
+/// The ledger entry holds `failed`, its claim gone.
+pub(super) const FAILED_ALONE: (bool, Option<EntryOutcome>) = (false, Some(EntryOutcome::Failed));
+
+/// Whether the Dispatch still holds the claim at `obligation`, and the outcome the ledger
+/// records for it.
+pub(super) async fn claimed_and_recorded(
+    payer: &mut Paykit,
+    obligation: &[u8; 32],
+) -> (bool, Option<EntryOutcome>) {
+    let claim = payer.app_mut().read_claim(obligation).await.unwrap();
+    let ledger = only_ledger(payer).await.0;
+    let entry = ledger.entries.iter().find(|e| e.obligation == *obligation);
+    (claim.is_some(), entry.unwrap().outcome)
 }
 
 /// A payment the method refused before it submitted anything stays in the ledger as `failed`

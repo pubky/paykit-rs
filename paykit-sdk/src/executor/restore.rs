@@ -1367,7 +1367,8 @@ impl Paykit {
                 )
                 .into())
             }
-            Some(Some(mut inventory)) => {
+            Some(Some(handoffs)) => {
+                let mut inventory = super::Inventory::from(handoffs);
                 same_executor = checkpoint.restored && checkpoint.resumed.is_none();
                 // After a resume confirmed since the restore, another installation's later
                 // attempt stays reserved until it is `done`, whatever the history answers
@@ -1449,6 +1450,7 @@ impl Paykit {
             // a failure).
             // And whether it shows it made, whose sighting is kept after it.
             let listed: HashMap<_, _> = inventory
+                .handoffs
                 .iter()
                 .map(|d| {
                     let pending = d.outcome == crate::rail::RailOutcome::Pending;
@@ -1484,7 +1486,11 @@ impl Paykit {
         }
         // An open claim reserves its entry even before handoff (Paykit spec 8.3).
         // Terminal entries only need a claim read when attributing a wallet attempt.
-        let handed_off: HashMap<_, _> = inventory.iter().map(|d| (d.attempt_id, d)).collect();
+        let handed_off: HashMap<_, _> = inventory
+            .handoffs
+            .iter()
+            .map(|d| (d.attempt_id, d))
+            .collect();
         // The sighting each `done` entry the history lists holds, read once from the local
         // store, before anything below writes one: it decides which claims are read, and the
         // sightings kept below read it again from here. A sighting of another obligation

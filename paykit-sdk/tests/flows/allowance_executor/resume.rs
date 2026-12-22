@@ -10,11 +10,12 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
+use super::own_lookups::{claimed_and_recorded, FAILED_ALONE};
 use super::{
     assert_pay_refused, assert_pays_under, finish_restored_reconciliation, first_grant_in,
     restore_funded_wallet, terms,
 };
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, request_from, store, World, HOUR_MS};
 
 mod trial;
 
@@ -1077,6 +1078,60 @@ async fn other_installation_pending_stays_held(
         "{case}: {paid:?}"
     );
     assert_eq!(lifetime(&mut restored, &key).await, "20", "{case}");
+}
+
+/// An attempt another installation writes after this one's confirmed resume, which this
+/// one's user confirms failed: the ledger records it, so it outlives the claim, and the
+/// attempt stays reserved (Paykit spec 8.3, Resuming on confirmation, Outcomes in the
+/// ledger).
+#[tokio::test]
+async fn test_allowance_resume_records_another_installations_later_failure() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("9", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(shop.identity());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(restored.receive(None)).await.unwrap();
+    let offer = offered(&mut restored, &key).await;
+    Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+        .await
+        .unwrap();
+
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let attempt = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = obligation_of(&payer, &attempt).await;
+    drop(payer);
+    world.rail.forget_history(&attempt);
+    Box::pin(restored.receive(None)).await.unwrap();
+    Box::pin(restored.resolve_attempt(
+        &obligation,
+        attempt,
+        paykit_sdk::Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    Box::pin(restored.receive(None)).await.unwrap();
+    assert_eq!(lifetime(&mut restored, &key).await, "9");
+
+    world.clock.advance_ms(32 * 24 * HOUR_MS);
+    Box::pin(restored.receive(None)).await.unwrap();
+    assert_eq!(
+        claimed_and_recorded(&mut restored, &obligation).await,
+        FAILED_ALONE
+    );
+    assert_eq!(lifetime(&mut restored, &key).await, "9");
 }
 
 #[tokio::test]

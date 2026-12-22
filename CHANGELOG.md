@@ -111,7 +111,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Before, its room came back while the payment might still be made, so the
   Allowance could be overspent. A failed answer still releases it, and so does
   silence about an attempt this installation made, whose journal entry is now
-  kept for as long as the attempt isn't paid.
+  kept for as long as the attempt isn't paid. A failure the wallet decided for
+  an attempt the method doesn't know is still recorded in the ledger, so it
+  outlives the attempt's claim.
 
 ## [0.2.0-rc3] - 2026-12-22
 
