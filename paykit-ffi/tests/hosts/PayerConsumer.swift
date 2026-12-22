@@ -6,6 +6,27 @@ func checkPayer(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let identity = try await wallet.identity()
     precondition(identity == fixture.identity())
     try await checkPayWithoutRequest(fixture: fixture, wallet: wallet)
+    try await checkRejectRequest(fixture: fixture, wallet: wallet)
+}
+
+/// The user dismisses a request to pay; dismissing it again changes nothing (Paykit spec 8.1).
+func checkRejectRequest(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
+    let id = try await fixture.sendCheckout()
+    try await wallet.finishReceive()
+    func status() async throws -> OneTimeRequestStatus? {
+        try await wallet.requests().first { $0.id.requestHash == id.requestHash }?.status
+    }
+    let rejection = try await wallet.rejectRequest(id: id, reason: "not ordered")
+    let shown = try await status()
+    precondition(UUID(uuidString: rejection) != nil && shown == .rejected)
+    do {
+        _ = try await wallet.rejectRequest(id: id, reason: nil)
+        preconditionFailure("rejected a request twice")
+    } catch WalletError.Permanent(let failure) {
+        precondition(failure.code() == "rejected")
+    }
+    let kept = try await status()
+    precondition(kept == .rejected)
 }
 
 /// A payment without a request to the shop's public endpoints, which it doesn't publish, is
