@@ -211,7 +211,7 @@ struct Prepared {
     /// answers later (Paykit spec 7.1, No new attempt once paid; 7.2, No second execution;
     /// 8.3, Resuming on confirmation).
     sightings: Vec<crate::pay::KeptSighting>,
-    listed: Vec<(paykit_lib::AttemptId, [u8; 32])>,
+    listed: Vec<(paykit_lib::AttemptId, [u8; 32], bool)>,
 }
 
 impl Paykit {
