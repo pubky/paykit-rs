@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use paykit_lib::amount::Asset;
 use paykit_lib::bodies::PeriodDetails;
+use paykit_lib::identifiers::MAX_ENDPOINT_IDENTIFIER_LEN;
 use paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
 use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_lib::PaymentEndpointPayload;
@@ -314,7 +316,12 @@ async fn test_message_size_period_details_refused_over_the_limit() {
         .await
         .unwrap();
     let held = record(&shop.paykit, &target, ActivitySide::Payee).await;
-    assert_eq!(size(held.details().last().copied()), MAX_RECORDED_KIND_LEN);
+    // Both were signed at the same time, so the record can hold them in either order.
+    let full = held
+        .details()
+        .into_iter()
+        .find(|details| details.message().msg_id == sent.msg_id);
+    assert_eq!(size(full), MAX_RECORDED_KIND_LEN);
     wallet.paykit.receive(None).await.unwrap();
     let view = wallet.paykit.request(&request).await.unwrap();
     assert!(view.periods[0]
@@ -392,4 +399,30 @@ async fn test_message_size_receipt_refused_over_the_limit() {
     wallet.paykit.receive(None).await.unwrap();
     let view = wallet.paykit.request(&second).await.unwrap();
     assert_eq!(view.receipt.unwrap().msg_id, msg_id);
+}
+
+#[tokio::test]
+async fn test_message_size_unrequested_payment_refused_for_its_asset() {
+    // The proof of a payment without a request carries its amount, and can be refused for its
+    // size only once the money has moved: an asset no endpoint can have is refused before
+    // anything is written or paid, with the payee's Dispatch reached or not.
+    let w = World::new();
+    let (mut wallet, _shop) = parties(&w).await;
+    wallet.paykit.receive(None).await.unwrap();
+    let mut payment = crate::public::public_to_bob(&w);
+    payment.amount.asset = Asset::new(&"a".repeat(MAX_ENDPOINT_IDENTIFIER_LEN + 1)).unwrap();
+    for offline in [false, true] {
+        if offline {
+            w.router.remove(w.alice.origin());
+        }
+        let from = mark(&w, &wallet);
+        let error = wallet
+            .paykit
+            .pay_without_request(payment.clone())
+            .await
+            .outcome
+            .unwrap_err();
+        assert_refused_untouched(&w, &wallet, from, &error, "paykit.payment_proof");
+        assert!(w.rail.all_pay_calls().is_empty());
+    }
 }

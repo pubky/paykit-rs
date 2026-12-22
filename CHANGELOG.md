@@ -219,7 +219,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
   without a request now spells its amount without needless zeros: before, one
   spelled long enough to take its proof over the limit was paid, and its outcome
-  then couldn't be written.
+  then couldn't be written. For the same reason one in an asset of more than 64
+  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
 
 ## [0.2.0-rc2] - 2026-12-21
 

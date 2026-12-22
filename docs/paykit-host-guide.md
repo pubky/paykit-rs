@@ -1332,7 +1332,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::HeldForUser` | Show the counterparty, request or record its `HeldForUserReason` names: the user unblocks it, confirms the paused record or pays by hand, or it waits for the record's repair or the loss steps. It holds that one item, not the wallet. |
 | `Refusal::RecoveryNeeded` | Run the wallet's recovery step its `RecoveryReason` names: `reconcile` for the payer pass owed since a restore. A missing `paykit_recovery` scope comes as `ScopeMissing`, and its key not stored yet as `NotNow` with `ScopeKeysAwaited`. |
 | `Refusal::Usage` | Correct the supplied API input, such as a payment under an Allowance asked of an app that isn't its executor. |
-| `Refusal::MessageTooLarge` | Shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, or a receipt's metadata, and make the call again. Nothing was written or sent. |
+| `Refusal::MessageTooLarge` | Shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request (at most 64 bytes), and make the call again. Nothing was written or sent. |
 | `Refusal::RecordHeld` | A payer record with payment history lost to deletion permanently holds that obligation. For a temporarily unreadable record, resume when it can be read or repaired. |
 | `Refusal::CertificateRefused` | Seek a suitable certificate from the signer and keep Paykit actions paused meanwhile. |
 | `Refusal::DispatchUnavailable` | Show the own Dispatch as unavailable and keep payment actions waiting. From a payment, directly or as an `AttemptFailed` cause, it means nothing was paid, not a payment in flight: retry the payment once the Dispatch answers. If the retry is refused with `PaymentInProgress`, call `Paykit::resume_payments` and retry once the earlier attempt is resolved; the resume records it failed when the Dispatch takes that write. |
@@ -1445,7 +1445,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_execution_held` | `HeldForUserReason::AllowanceExecutionHeld` | `NeedsUser` | This app's execution of the Allowance is held, as the message names: take it up with `resumeAllowanceExecutor` where this app should execute it, show the Allowance record for the user to confirm, or offer payment by hand. |
 | `recovery_needed` | a `RecoveryReason` the bindings don't know | `Recovery` | Show `reason()` and follow the recovery steps. |
 | `usage` | `Refusal::Usage` | `NotSent` | Provisional. A value given breaks a Paykit rule: fix the call. |
-| `message_too_large` | `Refusal::MessageTooLarge` | `NotSent` | The message would be over the 16 KiB its recipient takes: shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, or a receipt's metadata. |
+| `message_too_large` | `Refusal::MessageTooLarge` | `NotSent` | The message would be over the 16 KiB its recipient takes: shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request. |
 | `not_automatic` | `Refusal::NotAutomatic` | `Permanent` | Provisional. Not paid automatically: the user can still pay it by hand. |
 | `stopped` | `AppRefusal::Stopped`, from a payment too | `Recovery` | The wallet stopped on an alarm: show `restoreState().alarm` and recover. |
 | `left` | `AppRefusal::Left`, from a payment too | `Recovery` | The app left its identity: enroll again. |

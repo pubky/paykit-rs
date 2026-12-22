@@ -41,6 +41,7 @@ use paykit_lib::bodies::{
     RequestDestination,
 };
 use paykit_lib::derive::natural_key;
+use paykit_lib::identifiers::MAX_ENDPOINT_IDENTIFIER_LEN;
 use paykit_lib::kinds::Kind;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{
@@ -3642,6 +3643,20 @@ impl Paykit {
         commit: Option<StagedCommit<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
+        // The payment's proof carries its amount and is recorded once the money has moved,
+        // when a proof over the size limit can't be written (Paykit wire 4.1, 4.10). So an
+        // asset longer than any Payment Endpoint Identifier, of which an asset is a segment,
+        // is refused first (Paykit wire 1.2, 1.4), and leading zeros go below.
+        if payment.amount.asset.as_str().len() > MAX_ENDPOINT_IDENTIFIER_LEN {
+            return Err(Refusal::MessageTooLarge {
+                kind: Kind::PaymentProof.as_str().to_owned(),
+                rule: format!(
+                    "Paykit wire 4.1: a payment without a request names an asset of at most \
+                     {MAX_ENDPOINT_IDENTIFIER_LEN} bytes, so that its proof can be written"
+                ),
+            }
+            .into());
+        }
         self.refuse_held_back()?;
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;
@@ -3650,9 +3665,6 @@ impl Paykit {
         self.require_pay()?;
         self.app.may_attempt(false).map_err(held_back)?;
         self.refuse_while_payer_pass_owed().await?;
-        // Its proof carries this amount and is recorded once the money has moved, when a proof
-        // over the size limit can't be written: any number of leading zeros goes here
-        // (Paykit wire 1.2, 4.1, 4.10).
         payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
         let options = payment.options;
         // A payment to a blocked payee is made only once the user confirms it (Paykit spec

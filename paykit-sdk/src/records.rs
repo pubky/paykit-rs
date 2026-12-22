@@ -658,10 +658,13 @@ impl Paykit {
             })
         };
         // The body alone first: the client refuses to sign what fits in no envelope, with an
-        // error that doesn't say the caller's input is too long.
-        let body = serde_json::to_vec(&message.body)
-            .map_err(|_| Refusal::Usage("the message body doesn't serialize".into()))?;
-        check(&message.kind, body.len())?;
+        // error that doesn't say the caller's input is too long. Other kinds have no limit of
+        // their own.
+        if Kind::from_kind(&message.kind).is_some_and(Kind::is_recorded_in_activity) {
+            let body = serde_json::to_vec(&message.body)
+                .map_err(|_| Refusal::Usage("the message body doesn't serialize".into()))?;
+            check(&message.kind, body.len())?;
+        }
         let signed = self.app.sign_message(message)?;
         check(signed.kind(), signed.plaintext().json().len())?;
         Ok(signed)
