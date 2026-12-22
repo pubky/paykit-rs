@@ -61,6 +61,13 @@ use crate::records::KeptMessage;
 use crate::requests::{cancelled, rejected, request_of};
 use crate::state::key;
 
+/// The reads in a row that may stop short of the feed while a finish still answers
+/// [`ReconcileFinish::Later`]; from then on it is refused for now
+/// (`Paykit::refuse_while_reads_fall_short`). A restore's listing takes a few such reads of
+/// its own. One that takes more only makes the finish a refusal the host tries again after,
+/// until a read gets to the feed.
+const READS_SHORT_OF_FEED: u32 = 5;
+
 /// How the user resolves a doubtful attempt (Paykit spec 7.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1486,8 +1493,7 @@ impl Paykit {
     /// - [`ReconcileFinish::Later`]: only this app's own next reads are missing: the
     ///   restore's first read, a read to the end of the feed, the records still listing, or
     ///   a provider loss's evidence upload. A call that finds one owed sends and changes
-    ///   nothing. Call again after the next receive and show nothing. A restore whose own
-    ///   checks can't finish by reading stays in reconcile mode until the confirmed end.
+    ///   nothing. Call again after the next receive and show nothing.
     /// - [`ReconcileFinish::NeedsUser`]: the restore question, unverified continuity, a
     ///   record sealed under a key not held, or checks the client says only the user's
     ///   decision ends. Nothing ended; show [`ReconcileNeeds`]. The restore question is
@@ -1514,7 +1520,17 @@ impl Paykit {
     /// `Later`. While the wallet is stopped, the client's own refusal, as from any other
     /// call, since no read ends the wait: [`ClientRefusal::Stopped`],
     /// [`ClientRefusal::Left`], [`ClientRefusal::Gone`] for an app removed or whose account
-    /// is gone, [`ClientRefusal::RecoveryRequired`].
+    /// is gone, [`ClientRefusal::RecoveryRequired`]. While the certificate held is one Paykit
+    /// refuses, [`crate::Refusal::CertificateRefused`].
+    ///
+    /// [`crate::Refusal::NotNow`] where the next reads may not end the wait: once several
+    /// reads in a row stopped short of the feed, as while the app's own entry at its Dispatch
+    /// doesn't verify or `identity.json` lists a renewed certificate the app refused
+    /// ([`crate::NotNowReason::RecordsNotListed`], [`crate::NotNowReason::ReadAgain`]), and
+    /// while a scope key isn't stored yet ([`crate::NotNowReason::ScopeKeysAwaited`],
+    /// [`crate::NotNowReason::ValueAwaitsKey`]). Nothing ended, payments stay refused, and
+    /// there is nothing to ask the user: call again after a later receive. It answers by
+    /// itself once what is missing is there.
     pub async fn finish_reconcile(&mut self) -> Result<ReconcileFinish> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1527,11 +1543,17 @@ impl Paykit {
         if !question && !self.app.reconcile_mode() && !pass_owed {
             return Ok(ReconcileFinish::Done(None));
         }
-        if let Some(wait) = self.wait_before_finishing().await? {
+        let wait = self.wait_before_finishing().await?;
+        if let Some(question) = wait.filter(|wait| wait.answer() != ReconcileAnswer::Later) {
+            return Ok(self.answer(question, None));
+        }
+        // Before a read is waited for: none ends a wait under a certificate Paykit refuses.
+        self.refresh_own()?;
+        if let Some(wait) = wait {
             return Ok(self.answer(wait, None));
         }
-        self.refresh_own()?;
         if self.app.listing_owed().await? || self.unlisted().await?.is_some() {
+            self.refuse_while_reads_fall_short().await?;
             return Ok(self.answer(ReconcileWait::ListingOwed, None));
         }
         let report = match self.reconcile_inner(true).await {
@@ -1575,17 +1597,51 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The client's own refusal while the wallet is stopped: no read ends that.
+    /// The client's own refusal while the wallet is stopped: no read ends that. A refusal for
+    /// now while the reads keep stopping short of the feed
+    /// ([`Paykit::refuse_while_reads_fall_short`]).
     async fn wait_before_finishing(&mut self) -> Result<Option<ReconcileWait>> {
         self.refuse_while_stopped().await?;
         if !self.app.restore_question().is_empty() {
             return Ok(Some(ReconcileWait::RestoreQuestion));
         }
-        Ok(self
+        let wait = self
             .reconcile_waits()
             .await?
             .into_iter()
-            .find(|wait| wait.answer() == ReconcileAnswer::Later))
+            .find(|wait| wait.answer() == ReconcileAnswer::Later);
+        if wait.is_some() {
+            self.refuse_while_reads_fall_short().await?;
+        }
+        Ok(wait)
+    }
+
+    /// Refused for now once [`READS_SHORT_OF_FEED`] reads in a row stopped short of the feed,
+    /// so that a wait the next reads may never end isn't answered as [`ReconcileFinish::Later`].
+    /// The client lists the shared records before the feed, and only once its own entry at the
+    /// Dispatch shows the certificate it holds. While that entry doesn't verify, or while
+    /// `identity.json` lists a renewed certificate the app refused, no read completes that
+    /// listing (Dispatch spec 4.2, 12.4). Nor does one while a scope key is missing, until the
+    /// signer stores it (Dispatch spec 3.5). Nothing ends meanwhile, as the unread feed may
+    /// show payments of this app's made since the backup; a read that gets to the feed clears
+    /// this.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::NotNow`], naming what is missing: the scope keys, the listing, or
+    /// otherwise the rest of the feed.
+    async fn refuse_while_reads_fall_short(&self) -> Result<()> {
+        if self.reads_short_of_feed < READS_SHORT_OF_FEED {
+            return Ok(());
+        }
+        self.refuse_while_scope_keys_missing().await?;
+        if self.app.listing_owed().await? {
+            return Err(crate::hold::unlisted());
+        }
+        Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+            "Dispatch spec 8.3, 12.4: the app's reads stop before the end of its feed",
+        ))
+        .into())
     }
 
     /// Refused with the client's own refusal while the wallet is stopped: an alarm, an app
@@ -1696,19 +1752,23 @@ impl Paykit {
 
     /// The cause of a refusal met while finishing: the state's own cause first, then the
     /// refusal's. Anything but a refusal for now or the restore question stays an error,
-    /// whatever the state.
+    /// whatever the state. So does a refusal for a scope key not stored yet, when the state
+    /// shows no cause: the signer ends that wait, not this app's reads.
     async fn refusal_wait(&self, error: PaykitError) -> Result<ReconcileWait> {
         let own = match &error {
-            PaykitError::Refused(Refusal::NotNow(_)) => ReconcileWait::CheckPending,
+            PaykitError::Refused(Refusal::NotNow(
+                crate::NotNowReason::ScopeKeysAwaited | crate::NotNowReason::ValueAwaitsKey,
+            )) => None,
+            PaykitError::Refused(Refusal::NotNow(_)) => Some(ReconcileWait::CheckPending),
             PaykitError::Client(AppError::Refused(ClientRefusal::RestoreQuestionOpen)) => {
-                ReconcileWait::RestoreQuestion
+                Some(ReconcileWait::RestoreQuestion)
             }
             PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_))) => {
-                ReconcileWait::ClientHolds
+                Some(ReconcileWait::ClientHolds)
             }
             _ => return Err(error),
         };
-        Ok(self.reconcile_wait().await?.unwrap_or(own))
+        self.reconcile_wait().await?.or(own).ok_or(error)
     }
 
     /// [`Paykit::answer`] over the reconciliation's `report`. One that hands the host the
@@ -1770,6 +1830,7 @@ impl Paykit {
             wait = if !key_held {
                 Some(ReconcileWait::ProtocolKeyNotHeld)
             } else if self.app.listing_owed().await? {
+                self.refuse_while_reads_fall_short().await?;
                 Some(ReconcileWait::ListingOwed)
             } else if self.collection_awaits_key(collection).await? {
                 Some(ReconcileWait::ProtocolRecordAwaitsKey)
@@ -1813,9 +1874,8 @@ pub enum ReconcileFinish {
     /// host may show them, as information, and nothing asks for them now.
     Done(Option<ReconcileReport>),
     /// Only this app's own next reads are missing. Nothing ended: call again after the next
-    /// receive, and show nothing. A restore whose own checks can't finish by reading, as
-    /// while the own directory entry doesn't verify, stays in reconcile mode, answering
-    /// this or [`ReconcileFinish::NeedsUser`], until the confirmed end.
+    /// receive, and show nothing. A wait those reads may not end is a refusal for now
+    /// instead ([`crate::Refusal::NotNow`]).
     Later,
     /// Something the user is shown or that needs someone to act. Nothing ended: show it, and
     /// answer it with the confirmed end ([`Paykit::end_reconcile`]), an open restore question
@@ -1879,8 +1939,8 @@ pub enum ReconcileWait {
     /// A listing of the shared records is owed; the next reads make it.
     ListingOwed,
     /// A Paykit check is refused for now ([`crate::Refusal::NotNow`]): records still
-    /// listing, keys awaited, a change not told yet or the floor unreadable; the next
-    /// receive goes on with it.
+    /// listing, a change not told yet or the floor unreadable; the next receive goes on
+    /// with it.
     CheckPending,
 }
 

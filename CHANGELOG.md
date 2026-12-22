@@ -19,7 +19,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   doubt in the new `PeriodView::may_be_paid` (bindings `mayBePaid`), and the
   payer's view lists one that has no period record yet while it may be paid.
   The finish never reads the feed or lists records itself, and a stopped
-  wallet gets the client's own refusal. Each cause and its answer is
+  wallet gets the client's own refusal. Where the next reads may not end the
+  wait, as while the own directory entry doesn't verify or a scope key isn't
+  stored yet, it is `Refusal::NotNow` instead of `Later`: nothing ended, and
+  the host calls again after a later receive. Each cause and its answer is
   `ReconcileWait::answer`.
   `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
   host finish another protocol's part by the same judge. The wallet bindings

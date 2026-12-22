@@ -543,12 +543,9 @@ reconciles as `reconcile` does, judges each cause in one place
   ends once every protocol has ended its part: the finish never ends another
   protocol's part.
 - `Later`: only this app's own next reads are missing: the restore's first
-  read, a read to the end of the feed, the records still listing (or a scope
-  key the signer still has to store), or a provider loss's evidence upload.
-  Nothing ended, sent or changed. Show nothing and call again after the next
-  `receive`. A restore whose own checks can't finish by reading, as while the
-  own directory entry doesn't verify, stays in reconcile mode until the
-  confirmed end.
+  read, a read to the end of the feed, the records still listing, or a
+  provider loss's evidence upload. Nothing ended, sent or changed. Show
+  nothing and call again after the next `receive`.
 - `NeedsUser`: the restore question still open (`restore_question`),
   continuity that can't be verified (`continuity_unverified`), a record sealed
   under a scope key the app doesn't hold, or checks the client says only the
@@ -559,7 +556,11 @@ reconciles as `reconcile` does, judges each cause in one place
   Show anything else and answer it with the confirmed end above.
 
 Each call answers from state only: a `Later` or `NeedsUser` stays the answer
-until the state changes. A transport, store or service failure stays an error,
+until the state changes. `Refusal::NotNow` (`RetryLater` in the bindings) means
+that this app's next reads may not be enough, as while the signer still has to
+store a scope key or the app's own directory entry doesn't verify: nothing
+ended, payments stay refused, and there is nothing to ask, so call again after
+a later `receive`. A transport, store or service failure stays an error,
 never `Later`: retry as for `receive`. So does a stopped wallet's refusal, as
 from any other call: an alarm, this app removed or having left, the account
 gone, or a recovery the provider requires. No read ends those, so handle them

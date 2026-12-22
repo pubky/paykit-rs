@@ -2,13 +2,15 @@
 //! may go on from the record the installation holds. The go-ahead answers the
 //! `RecordBaseUnread` event told for that entry (Dispatch spec 4.2, 12.4).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use paykit_sdk::{Paykit, PaykitError, ReconcileFinish, ReconcileWait};
+use paykit_sdk::{PayOutcome, Paykit, PaykitConfig, PaykitError};
 use pubky_dispatch_client::app::{
     AppError, AppEvent, EventId, RecordBaseCause, Refusal, UserConfirmed,
 };
 use pubky_dispatch_client::error::TransportError;
+use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use pubky_dispatch_core::enc::{b64, zbase32_encode};
 use pubky_dispatch_core::http::{
@@ -20,17 +22,32 @@ use serde_json::{json, Value};
 
 use super::{payload, publishing, publishing_shop};
 use crate::common::{endpoint, store, World};
+use crate::finish_reconcile::{finish_after_refusals, finish_refused, not_listed};
+use crate::restore_hold::backed_up_with_requests;
 
 /// A transport that shows the app's entry in its own identity's directory with a receive key
 /// record that doesn't verify, so the entry doesn't either (Dispatch spec 8.1), and signs
 /// that answer again with the service key, as an authentic answer of the Dispatch would be
 /// (Dispatch wire 7.4.10). The client reads every entry of its own app through that one
-/// call, so this one change is what each read sees.
+/// call, so this one change is what each read sees, until `verifies` is set.
 struct UnverifiableEntry {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
     directory_path: String,
     app_id: String,
+    verifies: AtomicBool,
+}
+
+/// An [`UnverifiableEntry`] over the world's router, for `signer`'s app `app_id`.
+fn unverifiable_entry(w: &World, signer: &TestSigner, app_id: [u8; 16]) -> Arc<UnverifiableEntry> {
+    let identity = signer.identity();
+    Arc::new(UnverifiableEntry {
+        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+        service_secret: identity.service_secret(),
+        directory_path: format!("/v1/{}/directory", zbase32_encode(&identity.public())),
+        app_id: zbase32_encode(&app_id),
+        verifies: AtomicBool::new(false),
+    })
 }
 
 impl UnverifiableEntry {
@@ -82,8 +99,9 @@ impl UnverifiableEntry {
 impl Transport for UnverifiableEntry {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let own_directory = (request.method == "GET"
-            && request.path_and_query == self.directory_path)
-            .then(|| request.clone());
+            && request.path_and_query == self.directory_path
+            && !self.verifies.load(Ordering::SeqCst))
+        .then(|| request.clone());
         Box::pin(async move {
             let mut response = self.inner.send(request).await?;
             if let Some(request) = own_directory {
@@ -110,12 +128,7 @@ async fn restored_through(w: &World) -> Paykit {
     let mut shop = publishing_shop(w).await;
     shop.receive(None).await.unwrap();
     let backup = shop.backup().await.unwrap();
-    let entry = Arc::new(UnverifiableEntry {
-        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
-        service_secret: w.bob.identity().service_secret(),
-        directory_path: format!("/v1/{}/directory", zbase32_encode(&w.bob_id())),
-        app_id: zbase32_encode(&shop.app_id()),
-    });
+    let entry = unverifiable_entry(w, &w.bob, shop.app_id());
     drop(shop);
     Paykit::restore(
         w.bob.env_with(store(), entry),
@@ -172,33 +185,59 @@ fn app_puts(w: &World) -> usize {
 }
 
 #[tokio::test]
-async fn test_own_record_unverified_entry_leaves_the_restore_to_the_confirmed_end() {
-    // The entry shows no receive key to check the restored one against, so the restore's own
-    // checks stay open, whatever the reads cover: once nothing of this app's is missing the
-    // finish asks, ends nothing by itself, and the user's confirmed end ends the mode
-    // (Dispatch spec 8.3, 12.4).
+async fn test_own_record_unverified_entry_refuses_the_finish_until_it_verifies() {
+    // No read lists the shared records while the app's own entry doesn't verify, so none
+    // gets to the feed. The finish waits for a few reads, then is refused for now rather than
+    // tell the host to read on for good: it asks nothing and ends nothing, and no payment
+    // goes, as the unread feed may show one made since the backup. Once the entry verifies
+    // the reads go on, the finish ends the mode by itself, and the request is paid once
+    // (Dispatch spec 4.2, 12.4; Paykit spec 7.3).
     let w = World::new();
-    let mut shop = restored_through(&w).await;
-    let mut asked = None;
-    for _ in 0..8 {
-        match shop.finish_reconcile().await.unwrap() {
-            ReconcileFinish::Later => {
-                shop.receive(None).await.unwrap();
-                w.clock.advance_ms(1_000);
-            }
-            ReconcileFinish::NeedsUser(needs) => {
-                asked = Some(needs);
-                break;
-            }
-            ended => panic!("{ended:?}"),
-        }
+    let (_shop, [first, _], backup, wallet, _) = backed_up_with_requests(&w).await;
+    let entry = unverifiable_entry(&w, &w.alice, wallet);
+    let mut app = Paykit::restore(
+        w.alice
+            .env_with(store(), Arc::clone(&entry) as Arc<dyn Transport>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let refused = finish_refused(&w, &mut app).await;
+    assert_eq!(refused, not_listed());
+    for _ in 0..4 {
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(1_000);
+        let refused = app.finish_reconcile().await.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&not_listed()));
+        let options = crate::common::over_hold(&app, &first).await;
+        let unpaid = app.pay_request(&first, options).await.outcome;
+        assert!(unpaid.is_err(), "{unpaid:?}");
+        assert!(app.app().reconcile_mode());
     }
-    let asked = asked.expect("the finish asked");
-    assert_eq!(asked.cause, ReconcileWait::ClientHolds);
-    assert!(!asked.restore_question && !asked.continuity_unverified);
-    assert!(shop.app().reconcile_mode());
-    shop.end_reconcile(UserConfirmed::new()).await.unwrap();
-    assert!(!shop.app().reconcile_mode());
+    // The confirmed end waits for the same listing: the user can't end the mode over it.
+    let ended = app.end_reconcile(UserConfirmed::new()).await.unwrap_err();
+    assert!(
+        matches!(
+            ended.refusal(),
+            Some(paykit_sdk::Refusal::NotNow(
+                paykit_sdk::NotNowReason::RecordsUnlisted { .. }
+            ))
+        ),
+        "{ended:?}"
+    );
+    assert!(app.app().reconcile_mode());
+    assert!(w.rail.all_executions().is_empty());
+
+    entry.verifies.store(true, Ordering::SeqCst);
+    finish_after_refusals(&w, &mut app).await;
+    assert!(!app.app().reconcile_mode());
+    let options = crate::common::over_hold(&app, &first).await;
+    let paid = app.pay_request(&first, options).await.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]

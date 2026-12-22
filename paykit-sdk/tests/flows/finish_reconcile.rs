@@ -15,6 +15,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 
+use crate::certificate::{list, renew};
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
 use crate::restore_hold::{backed_up_with_requests, restore_verdict};
 
@@ -45,6 +46,55 @@ pub(crate) async fn finish_after_receives(app: &mut Paykit) -> ReconcileFinish {
         app.receive(None).await.unwrap();
     }
     panic!("the finish never got past Later");
+}
+
+/// The refusal a finish meets, as a host calls it after each receive, once the reads stop
+/// ending its wait: it answered `Later` before, ended nothing and asked nothing.
+pub(crate) async fn finish_refused(w: &World, app: &mut Paykit) -> Refusal {
+    let mut waited = false;
+    for _ in 0..8 {
+        match app.finish_reconcile().await {
+            Ok(ReconcileFinish::Later) => {
+                waited = true;
+                app.receive(None).await.unwrap();
+                w.clock.advance_ms(1_000);
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => {
+                assert!(waited, "refused before any read: {error:?}");
+                assert!(app.app().reconcile_mode());
+                return error
+                    .refusal()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{error:?}"));
+            }
+        }
+    }
+    panic!("the finish never got past Later");
+}
+
+/// Finish `app` once what the reads lacked is there, as a host does that calls again after
+/// each receive over a refusal for now: it ends the mode by itself.
+pub(crate) async fn finish_after_refusals(w: &World, app: &mut Paykit) {
+    for _ in 0..8 {
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(1_000);
+        match app.finish_reconcile().await {
+            Ok(ReconcileFinish::Done(_)) => {
+                assert!(!app.app().reconcile_mode());
+                return;
+            }
+            Ok(ReconcileFinish::Later) => {}
+            Err(error) if matches!(error.refusal(), Some(Refusal::NotNow(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the finish never ended the mode");
+}
+
+/// The refusal while the shared records can't be listed.
+pub(crate) fn not_listed() -> Refusal {
+    Refusal::NotNow(paykit_sdk::NotNowReason::RecordsNotListed)
 }
 
 /// The report a `Done` carries, or a panic naming the answer.
@@ -215,6 +265,49 @@ async fn test_finish_reconcile_records_still_listing_waits_and_leaves_the_restor
     assert!(waited, "the first finish didn't wait for the listing");
     assert!(!app.app().reconcile_mode());
     assert_eq!(restore_verdict(&app).await, "clean");
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_refused_renewal_is_refused_until_the_next_one() {
+    // The signer renewed the app with a scope no protocol of it owns: the app keeps the
+    // certificate it holds, and no read lists the records under it while `identity.json`
+    // lists the other (Dispatch spec 3.2 step 3). The finish is refused for now, asking and
+    // ending nothing; a renewal the app takes lets the reads go on, and it ends the mode by
+    // itself.
+    let w = World::new();
+    let (_shop, _, backup, wallet, _) = backed_up_with_requests(&w).await;
+    let mut app = restore_on(&w, &backup, store()).await;
+    let held = app.app().cert().clone();
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let mut unowned = scopes.clone();
+    unowned.scopes.push("unowned".into());
+    let refused = renew(&w, wallet, &unowned, 1_000);
+    list(&w, wallet, &held, &refused);
+    assert_eq!(finish_refused(&w, &mut app).await, not_listed());
+    assert_eq!(app.app().cert().hash(), held.hash());
+
+    let taken = renew(&w, wallet, &scopes, 1_000);
+    list(&w, wallet, &refused, &taken);
+    crate::unrequested::store_bundle(&w, wallet, &taken);
+    finish_after_refusals(&w, &mut app).await;
+    assert_eq!(app.app().cert().hash(), taken.hash());
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_scope_key_not_stored_is_refused_until_the_signer_stores_it() {
+    // The signer raised the data epoch and stored no key for the app yet: no read lists the
+    // records before it does (Dispatch spec 3.5). The finish names the keys as what it waits
+    // for, asking and ending nothing, and ends the mode by itself once they are stored.
+    let w = World::new();
+    let (_shop, _, backup, wallet, _) = backed_up_with_requests(&w).await;
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let mut app = restore_on(&w, &backup, store()).await;
+    assert_eq!(
+        finish_refused(&w, &mut app).await,
+        Refusal::NotNow(paykit_sdk::NotNowReason::ScopeKeysAwaited)
+    );
+    crate::unrequested::store_bundle(&w, wallet, &app.app().cert().clone());
+    finish_after_refusals(&w, &mut app).await;
 }
 
 #[tokio::test]

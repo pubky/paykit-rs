@@ -252,7 +252,10 @@ impl NativeWallet {
     ///
     /// Transport, store and service failures stay errors, never `Later`, and so does a
     /// stopped wallet's refusal: an alarm, this app removed or having left, the account gone,
-    /// or a recovery the provider requires.
+    /// or a recovery the provider requires. [`WalletError::RetryLater`] also says that the
+    /// next reads may not be enough, as while the signer still has to store a scope key or
+    /// the own directory entry doesn't verify: nothing ended and there is nothing to ask, so
+    /// call again after a later `receive`.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.finish_reconcile().await?.into()) })
@@ -280,7 +283,8 @@ impl NativeWallet {
     ///   answer it as `finish_reconciliation`'s, with `end_swap_reconciliation` as the
     ///   confirmed end.
     ///
-    /// A wallet that doesn't run `swap` refuses it as invalid input.
+    /// Its errors are `finish_reconciliation`'s, [`WalletError::RetryLater`] included. A
+    /// wallet that doesn't run `swap` refuses it as invalid input.
     pub async fn finish_swap_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -388,9 +392,8 @@ pub enum ReconciliationFinish {
         report: Option<WalletReconciliation>,
     },
     /// Only this wallet's next reads are missing. Nothing ended: call again after the next
-    /// `receive`, and show nothing. A restore whose own checks can't finish by reading, as
-    /// while the own directory entry doesn't verify, stays in reconcile mode until the
-    /// confirmed call.
+    /// `receive`, and show nothing. Where those reads may not be enough the call returns
+    /// [`WalletError::RetryLater`] instead.
     Later,
     /// Something only the user can decide. Nothing ended: show it, then finish with the
     /// user's answer through the confirmed call, an open restore question answered first.

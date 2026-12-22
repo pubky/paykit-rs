@@ -789,6 +789,10 @@ pub struct Paykit {
     /// checks can't be done (Dispatch spec 12.4 step 2.4), and the next such read ends the
     /// wait.
     pub(crate) feed_end_read: bool,
+    /// The reads in a row, since this load, that stopped short of the feed: none of its pages
+    /// was read, or a listing still waits for a scope key. Reads that go on this way may never
+    /// end the wait of a finish (`Paykit::refuse_while_reads_fall_short`).
+    pub(crate) reads_short_of_feed: u32,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -936,6 +940,7 @@ impl Paykit {
             config,
             first_read_done: false,
             feed_end_read: false,
+            reads_short_of_feed: 0,
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,
@@ -1765,6 +1770,15 @@ impl Paykit {
         if !report.stopped && !report.more && report.held_cursor.is_some() {
             self.feed_end_read = true;
         }
+        let key_awaited = report
+            .events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ListingWaitsForKey));
+        self.reads_short_of_feed = if report.held_cursor.is_none() || key_awaited {
+            self.reads_short_of_feed.saturating_add(1)
+        } else {
+            0
+        };
         // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
         if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
             self.own_record_read_owed = false;
