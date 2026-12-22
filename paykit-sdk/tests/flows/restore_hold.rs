@@ -1439,7 +1439,7 @@ async fn reconciled(app: &mut Paykit) {
 }
 
 /// The restore's hold as Paykit keeps it (`p/rh`).
-async fn restore_verdict(app: &Paykit) -> serde_json::Value {
+pub(crate) async fn restore_verdict(app: &Paykit) -> serde_json::Value {
     let raw = app
         .app()
         .protocol_get("paykit", b"rh")
@@ -1452,7 +1452,7 @@ async fn restore_verdict(app: &Paykit) -> serde_json::Value {
 /// Two requests from bob open in alice's wallet, and a backup taken with both, the wallet
 /// dropped. Returns the shop, the requests, the backup, the wallet's App ID and its cursor's
 /// `seq` at the backup.
-async fn backed_up_with_requests(
+pub(crate) async fn backed_up_with_requests(
     w: &World,
 ) -> (Paykit, [RequestRef; 2], PaykitBackup, [u8; 16], u64) {
     let mut wallet = w.wallet("wallet").await;

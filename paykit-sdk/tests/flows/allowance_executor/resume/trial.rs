@@ -12,8 +12,8 @@ use pubky_dispatch_client::transport::Transport;
 
 use super::{
     assert_held_for_resume, assert_pays_under, finish_restored_reconciliation, first_grant_in,
-    lifetime, not_offered, obligation_of, offered, paid_and_open, restored_from,
-    restored_with_offer, shown_resume_needed, terms, terms_with,
+    lifetime, not_offered, obligation_of, offered, paid_and_open, restore_funded_wallet,
+    restored_from, restored_with_offer, shown_resume_needed, terms, terms_with,
 };
 use crate::common::{store, World};
 
@@ -1163,6 +1163,57 @@ async fn test_allowance_resume_needed_shown_when_the_first_reads_span_two_heads(
     };
     assert_eq!(first.usage.lifetime().as_str(), "12");
     assert!(shown_resume_needed(&mut restored, &key).await);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_confirmation_keeps_the_doubt_of_an_attempt_past_the_backup() {
+    // The original installation leaves an attempt running after this copy was restored, so
+    // this copy's journal doesn't hold it. The confirmation keeps the doubt the complete
+    // history shows, in the commit that keeps the resume, and keeps no listing, which guards
+    // only an entry's repeat (Paykit spec 7.2, "What a restore loses"; 8.3, Pending holds a
+    // failure).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let storage = Arc::new(crate::paid_after_failure::RecordingStore::default());
+    let mut restored = Box::pin(restore_funded_wallet(
+        &world,
+        Arc::clone(&storage) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        &backup,
+    ))
+    .await;
+    Box::pin(finish_restored_reconciliation(&mut restored)).await;
+    Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
+    world.clock.advance_ms(60_001);
+    let (open, _) = Box::pin(super::open_attempt(
+        &world, &mut payer, &mut shop, &key, "4",
+    ))
+    .await;
+    Box::pin(crate::common::finish_listing(&mut restored)).await;
+    let offer = offered(&mut restored, &key).await;
+    let facts = format!("jf/{}", open.to_text());
+    let before = kept_state(&restored).await.remove(&facts);
+    assert_eq!(
+        before.map(|f| String::from_utf8_lossy(&f).into_owned()),
+        None
+    );
+    Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+        .await
+        .unwrap();
+    let kept_with_the_resume = storage
+        .batches_putting(&facts)
+        .into_iter()
+        .next()
+        .is_some_and(|keys| keys.iter().any(|key| key.starts_with(b"p/paykit/lv/")));
+    assert!(kept_with_the_resume);
+    let facts = crate::local_state::held_json(&restored, &facts).await;
+    assert!(facts["d"]["running_seen"].is_object(), "{facts}");
+    assert_ne!(
+        facts["d"]["history_listed"],
+        serde_json::json!(true),
+        "{facts}"
+    );
 }
 
 /// A copy under a confirmed resume that hands off an attempt of its own, which the method

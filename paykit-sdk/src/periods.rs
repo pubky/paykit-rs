@@ -89,11 +89,11 @@ pub enum PeriodPrice<'a> {
 }
 
 /// One Billing Period of a recurring request, from the period record the app holds (Paykit
-/// wire 5.3).
+/// wire 5.3), or, on the payer's side, one attempted with no record yet that may be paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeriodView {
-    /// The record key of the period record.
+    /// The record key of the period record, also where none is written yet.
     pub record: [u8; 32],
     /// The Billing Period.
     pub billing_period: PeriodRef,
@@ -103,12 +103,31 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// The record holds a proof of the period's payment, credited or not.
     pub paid: bool,
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
+    /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
+    /// 7.3). Never set on the payee's side.
+    pub may_be_paid: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
     /// the payee's receipt before it holds the proof (Paykit wire 4.11).
     pub credited: bool,
     /// The receipt shown for the credit.
     pub receipt: Option<ReceivedReceipt>,
+}
+
+impl PeriodView {
+    /// A period with no record, whose key is `record`.
+    pub(crate) fn unrecorded(record: [u8; 32], billing_period: PeriodRef) -> Self {
+        Self {
+            record,
+            billing_period,
+            details: Vec::new(),
+            paid: false,
+            may_be_paid: false,
+            credited: false,
+            receipt: None,
+        }
+    }
 }
 
 /// The period details `record` holds that are valid against `request`, the request of its
@@ -254,6 +273,7 @@ fn period_view(
         billing_period,
         details,
         paid: record.shows_paid(),
+        may_be_paid: false,
         credited: receipt.is_some(),
         receipt,
     })
@@ -1418,7 +1438,7 @@ impl Paykit {
             self.denied_for_user(&request.payee).await?
         };
         let restored = self.restored_attempts(&obligation).await?;
-        let claim = self
+        let (claim, doubt_confirmed) = self
             .payable_claim(
                 &obligation,
                 &stored,
@@ -1608,7 +1628,9 @@ impl Paykit {
         }
         // A Billing Period paid to its signed details is paid to their endpoints, never to a
         // reviewed public endpoint, even when none is current yet (Paykit spec 8.4).
-        if per_period_destination && options.expected_payload_hash.is_some() {
+        if per_period_destination
+            && (options.expected_payload_hash.is_some() || options.expected_amount.is_some())
+        {
             return Err(Refusal::Usage(
                 "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
                     .into(),
@@ -1764,7 +1786,7 @@ impl Paykit {
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
-            doubt_confirmed: crate::pay::doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
+            doubt_confirmed,
             end_hold,
             conditions,
             record_writes,

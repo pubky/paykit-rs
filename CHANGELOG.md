@@ -7,6 +7,49 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
+  7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
+  about the obligation's earlier attempts, and is not made when one of them was
+  paid. The obligation's SETTLED mark is kept in the same commit as the
+  payment's `done`, so a restart before the next receive no longer loses it. A
+  payment the method showed running is no longer forgotten when the Allowance
+  ledger drops the attempt, or when only the complete payment history showed it
+  running, so its reservation stays counted. A late "paid" answer to a payment
+  the user marked failed is journaled with its proof, even after the method's
+  history window has closed, and is still asked for while the method's call
+  runs. A repeat pays over only the doubt the user confirmed when the attempt
+  was opened, never one found since. The check before a new or staged payment
+  also asks about this app's earlier attempts the claim no longer lists. A
+  history answer showing an earlier attempt paid commits nothing before its
+  proof, and a user's `done` carries the obligation's SETTLED mark in its
+  batch, bound by the claim's own deadline, also for an attempt another own
+  app made. An Allowance attempt handed off after the backup its payer was
+  restored from keeps the doubt too, once the complete payment history shows
+  it running. No public API changes. One stored member changes its meaning: a
+  journal entry's `staged_doubt_confirmed` is now also set for a user's payment
+  that doesn't wait, and kept through `Paying`. A store written by a build made
+  since release candidate 2 that holds a payment in flight over a confirmed
+  doubt reads that doubt as unconfirmed, and holds the payment's repeat until
+  the method answers. The local state version stays 5.
+- A payer app can show a one-time request's destination before the user
+  approves the payment, and pay only that one (Paykit spec 8.1, 8.4).
+  `Paykit::request_destination_preview(request, options)` and
+  `NativeWallet::request_destination_preview(id, options)` return a
+  `ShownDestination` (app, identifier, payload, payload hash, and the amount the
+  payment moves) chosen as the payment would choose it, and refused as the
+  payment would refuse it before its first write. The preview writes no payment state and calls
+  the payment method only to select. A request payment to a Private Payment
+  List or to the request's own endpoints may now set `expected_payload_hash`
+  with `list_app` and `endpoint`, which select as before, and needs the new
+  `expected_amount`, the `amount` the preview gave: the amount the payment
+  method transfers. It is made only to that payload and for that amount, and
+  refused with the new `HeldForUserReason::DestinationChanged` (bindings:
+  `destination_changed`) before any write when that destination is no longer
+  offered or the method would transfer another amount, also when the one
+  offered instead needs a rate or a transfer confirmed: a confirmation counts
+  only for the destination shown. A request payment to public endpoints keeps
+  its own rule for a replaced payload, and may set `expected_amount` too. In the bindings, `expected_payload_hash` on `pay_request` no
+  longer needs `public_endpoints_confirmed`.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
@@ -14,6 +57,31 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Allowance's acceptance, `None` while the record holds none. A host can apply
   its own rule on them, such as paying automatically only requests created
   after the acceptance; the SDK compares neither.
+- A restore finishes by itself: the new `Paykit::finish_reconcile` reconciles
+  and ends Paykit's part of reconcile mode with no confirmation, answering
+  `ReconcileFinish::Done(report)`, `Later` (only this app's next reads are
+  missing; nothing ended) or `NeedsUser(ReconcileNeeds)` (the restore question,
+  unverified continuity, a record sealed under a key not held, or checks only
+  the user's decision ends; reconcile mode goes on). Payments in doubt don't
+  hold the end: they stay held on their own obligations, and a one-time request
+  whose own attempt a restore left in doubt now shows
+  `RequestStatus::MayBePaid` instead of `BeingPaidHere`, `Open` or `Expired`.
+  A Billing Period shows its doubt in the new `PeriodView::may_be_paid`
+  (bindings `mayBePaid`), and the payer's view lists one that has no period
+  record yet while it may be paid.
+  The finish never reads the feed or lists records itself, and a stopped
+  wallet gets the client's own refusal. Where the next reads may not end the
+  wait, as while the own directory entry doesn't verify or a scope key isn't
+  stored yet, it is `Refusal::NotNow` instead of `Later`: nothing ended, and
+  the host calls again after a later receive. Each cause and its answer is
+  `ReconcileWait::answer`.
+  `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
+  host finish another protocol's part by the same judge. The wallet bindings
+  add `finishReconciliation` and `finishSwapReconciliation`, returning
+  `ReconciliationFinish` (`Done { report }`, `Later`, `NeedsUser`) with
+  `ReconciliationNeeds`, whose `cause` says why. New public types:
+  `ReconcileFinish`, `ReconcileNeeds`, `ReconcileWait`, `ReconcileAnswer`,
+  `ReconciliationFinish`, `ReconciliationNeeds`, `ReconciliationCause`.
 - The payment method is told who started an attempt (Paykit spec 7.2).
   `RailPayment` gains `user_started` and `allowance_record_key`, and the
   bindings' `MethodPayment` gains `userStarted` and `allowanceRecordKey`: whether
@@ -26,10 +94,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
   behave as before. Existing callers pass `null`.
-- `paykit-router`, breaking: `PROOF_BITCOIN_ONCHAIN_TXOUT` is now
-  `PROOF_BITCOIN_ONCHAIN_SCRIPT`, with the value `bitcoin-onchain-script`, as
-  `specs/bitcoin-payment-proofs.md` names the proof. `IdentifierTable` accepts
-  that name for the on-chain identifiers and no longer the old one.
+- Wallet bindings, breaking for Swift and Kotlin callers: a wallet that holds
+  the identity key restores its signer by itself only while the identity's
+  signer is still the one it had. `SelfEnrollmentApproval` has the new field
+  `signer_id`, which the wallet saves in its own backup.
+  `WalletHost::restore_own_signer(identity_secret, signer_id)` takes the saved
+  ID and returns the new one. The new
+  `WalletHost::take_over_signing(identity_secret)` takes over whichever
+  installation signs now, only when the user starts it. The new
+  `WalletError::NotSigner` answers when another installation signs;
+  `SignerRestoreRequired` now means only that this installation's signer
+  records are missing or behind its own newer version. Exhaustive matches on
+  `WalletError` need the new case.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a
@@ -48,6 +124,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   reconcile mode before the restore's checks finished and a later feed page
   opened the question. The signer keeps
   removals through a recovery and an overwrite, and gains `holds_claim`.
+- `PayeeActivity` (bindings `PayeeRequest`) gains `payment_reference` and
+  `destination`, both from the signed request and `None` for a payment without
+  one. A selling host that stopped during `send_request` finds the request by
+  its reference: the host guide's section on selling with a request says how.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
@@ -65,6 +145,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   payment it confirms, that the record's payer paid it. `ProofWait` is now
   `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
   `OpeningPending`.
+- Specs: `specs/usdt-payment-proofs.md` defines USDT payments on Arbitrum One for
+  v0.2: the endpoint payload, the payment proof, its settlement ID and the payee's
+  checks, with vectors in `specs/fixtures/usdt-payment-proofs.json`. A proof names
+  the payer's and the payee's identity, and section 7.2 says that the payment method
+  is handed both. The SDK doesn't hand them over yet.
 - A payment without a request is never credited by hand and raises no
   `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
   and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
@@ -84,6 +169,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
   `payer_to_pick`). The local state key family `wp/` is gone; a store or
   backup that release candidate 2 wrote is refused by its schema version.
+- `paykit-router`, breaking: `PROOF_BITCOIN_ONCHAIN_TXOUT` is now
+  `PROOF_BITCOIN_ONCHAIN_SCRIPT`, with the value `bitcoin-onchain-script`, as
+  `specs/bitcoin-payment-proofs.md` names the proof. `IdentifierTable` accepts
+  that name for the on-chain identifiers and no longer the old one.
+- Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
+  on-chain and over Lightning: the endpoint payload, the payment proofs, their
+  settlement IDs, the payee's checks and what the payee's app ensures, with vectors
+  in `specs/fixtures/bitcoin-payment-proofs.json`. An on-chain proof names the output
+  script of the address paid, so it stays right when another transaction replaces the
+  first. Its type is `bitcoin-onchain-script`, and the identifier table names that in
+  place of `bitcoin-onchain-txout`, which no document had defined.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an
@@ -109,6 +205,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- The bindings can receive the approval of a separate signer app over the
+  wallet's own Pubky sign-in (Dispatch wire 3.10.1). `dispatchAuthUrl` attaches
+  the signed enrollment request to the sign-in link, `dispatchAwaitApproval`
+  waits for the approval, also one sent in pieces, and `dispatchAckApproval`
+  deletes it from the relay once it is accepted. New types: `DispatchApproval`,
+  `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
+  `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
+  The host guide says when to save, accept and acknowledge.
 
 ## [0.2.0-rc2] - 2026-12-21
 

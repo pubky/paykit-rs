@@ -29,11 +29,18 @@ impl Paykit {
         Ok(queued)
     }
 
+    /// What this load's reads showed of the feed at the generation followed now.
+    pub(crate) fn feed_reads(&self) -> crate::feed_reads::FeedReads {
+        self.feed_reads.at(self.app.cursor().generation)
+    }
+
     /// A restore in reconcile mode has no verdict until its identity-confirmed first page.
     /// A directory may settle the verdict while adopting an identity not yet confirmed
     /// on the Homeserver. A load repeats that unsettled read; the verdict alone is not enough.
+    /// A provider loss followed since owes the first read of the new generation's feed again
+    /// (Dispatch spec 12.6).
     pub(crate) fn first_read_pending(&self) -> bool {
-        !self.first_read_done
+        !self.feed_reads().first_read_done
             && self.app.reconcile_mode()
             && (self.app.restore_held_cursor().is_none()
                 || self.app.identity_confirmed_at().is_none())
