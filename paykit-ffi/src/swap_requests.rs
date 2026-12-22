@@ -328,8 +328,10 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 /// In a flush: write the grant of each request waiting for it, then send the request
 /// (Section 4.4). One whose grant can't be written now waits for the next flush and holds up
 /// no other, nor does one that fails for another reason, whose error is returned once the rest
-/// had their turn. Once one isn't delivered, the provider's others wait too, so one that can't
-/// be reached costs one try. What a restore brought back is [`settle_requests`]'s.
+/// had their turn. Once one isn't delivered, the provider's others of its kind wait too, so a
+/// provider that can't be reached costs one try for each kind. The other kind still goes: a
+/// provider may take status requests and no listing requests (Section 3). What a restore
+/// brought back is [`settle_requests`]'s.
 ///
 /// Each goes on its own, not with the outbox's pass, which tries a few messages a flush and
 /// would count one as tried while it was held.
@@ -339,9 +341,10 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
     let mut granted = Vec::new();
     let mut undelivered = Vec::new();
     for queued in app.app().queued_messages(PROTOCOL).await? {
+        let route = (queued.to, queued.kind.clone());
         if !is_request(&queued.kind)
             || !queued.held
-            || undelivered.contains(&queued.to)
+            || undelivered.contains(&route)
             || from_restore(app, &queued).await?
         {
             continue;
@@ -369,7 +372,7 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
         }
         match send(app, &queued).await {
             Ok(true) => {}
-            Ok(false) => undelivered.push(queued.to),
+            Ok(false) => undelivered.push(route),
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
                 recover_queued(app).await;

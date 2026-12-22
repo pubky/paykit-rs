@@ -16,15 +16,16 @@ use crate::{
     WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{
-    App, AppConfig, AppError, LocalWrite, OpBatch, RecordTarget, Refusal, ReplyGrantOnRelease,
-    SharedRecord,
+    App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
+    ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
+    SharedRecord, StoreFailure,
 };
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::AuthRequest;
+use pubky_dispatch_core::records::{AppCert, AuthRequest};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -2366,8 +2367,45 @@ fn test_swap_provider_blocked_on_another_app_gets_no_grant() {
     run(Backend::Scripted, blocked_on_another_app);
 }
 
-/// The app of a provider on its own Dispatch, which takes messages from `owner`.
-async fn provider_desk(world: &World, owner: [u8; 32]) -> Res<App> {
+/// The protocol of a provider that takes every swap kind but `swap.list_request`, which is
+/// optional (Section 3).
+struct NoListing(SwapProtocol);
+
+impl Protocol for NoListing {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+    fn has_keys(&self, scope: &str) -> bool {
+        self.0.has_keys(scope)
+    }
+    fn sent_between_own_apps(&self, kind: &str) -> bool {
+        self.0.sent_between_own_apps(kind)
+    }
+    fn resend_needed(&self, needed: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
+        self.0.resend_needed(needed)
+    }
+    fn missed(&self, entries: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
+        self.0.missed(entries)
+    }
+    fn check_scopes(&self, message: &Message, from: &AppCert, own: &AppCert) -> Result<(), String> {
+        self.0.check_scopes(message, from, own)
+    }
+    fn accepts(&self, cert: &AppCert) -> Vec<String> {
+        let mut kinds = self.0.accepts(cert);
+        kinds.retain(|kind| kind != "swap.list_request");
+        kinds
+    }
+    fn check_body(&self, message: &ReceivedMessage) -> Result<(), String> {
+        self.0.check_body(message)
+    }
+    fn receive(&self, message: &ReceivedMessage, cx: &mut ReceiveContext<'_>) -> Outcome {
+        self.0.receive(message, cx)
+    }
+}
+
+/// The app of a provider that runs `protocol` on its own Dispatch and takes messages from
+/// `owner`.
+async fn provider_desk(world: &World, owner: [u8; 32], protocol: Arc<dyn Protocol>) -> Res<App> {
     let mut signer = signer::serving(world, "provider").await?;
     let provider = world.identity("provider")?;
     let asking = Asking::for_scope(world.app_keys(&provider, "desk")?, "swap_provide")?;
@@ -2375,7 +2413,7 @@ async fn provider_desk(world: &World, owner: [u8; 32]) -> Res<App> {
     let approval = Box::pin(signer.approve(reviewed)).await?;
     let mut desk = App::join(
         world.app_env(Arc::new(MemoryStore::new())),
-        Arc::new(SwapProtocol::new()),
+        protocol,
         AppConfig::default(),
         asking.join_request(provider.public(), &approval)?,
     )
@@ -2390,7 +2428,7 @@ async fn provider_desk(world: &World, owner: [u8; 32]) -> Res<App> {
 fn test_swap_flush_delivers_all_requests_of_a_provider() {
     run(Backend::Scripted, async |world: &World| {
         let (wallet, owner) = wallet(world, "asker", true).await?;
-        let _desk = provider_desk(world, owner).await?;
+        let _desk = provider_desk(world, owner, Arc::new(SwapProtocol::new())).await?;
         let provider = world.identity("provider")?.public();
         for quote in [QID, QID2, QID3] {
             wallet
@@ -2400,6 +2438,26 @@ fn test_swap_flush_delivers_all_requests_of_a_provider() {
         assert_eq!(swap_queue(&wallet).await?.1.len(), 3);
         wallet.flush().await?;
         assert!(swap_queue(&wallet).await?.1.is_empty());
+        Ok(())
+    });
+}
+
+/// A listing request the provider doesn't take holds up no status request made after it.
+#[test]
+fn test_swap_flush_delivers_a_status_request_past_a_refused_listing() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let protocol = NoListing(SwapProtocol::new());
+        let _desk = provider_desk(world, owner, Arc::new(protocol)).await?;
+        let provider = pubky_id(&world.identity("provider")?.public());
+        let listing = wallet
+            .swap_request_list(provider.clone(), None, None, true)
+            .await?;
+        world.advance_ms(1_000);
+        wallet.swap_request_status(provider, QID.into()).await?;
+        wallet.flush().await?;
+        assert_eq!(tries(&wallet, &listing.msg_id).await?, 1);
+        assert_eq!(swap_queue(&wallet).await?.1, [listing.msg_id]);
         Ok(())
     });
 }
@@ -2579,11 +2637,9 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
         restored.end_swap_reconciliation().await?;
         assert!(swap_queue(&restored).await?.0.is_empty());
         restored.flush().await?;
-        let mut tried = 0;
         for id in &requests {
-            tried += tries(&restored, id).await?;
+            assert!(!waits(&restored, id).await?);
         }
-        assert_eq!(tried, 1);
         let provider = world.identity("provider")?.public();
         assert!(!reply_granted(&phone, provider).await?);
         Ok(())
