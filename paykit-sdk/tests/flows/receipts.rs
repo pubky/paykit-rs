@@ -699,7 +699,7 @@ fn settlements_in_one_bucket(shop: &paykit_sdk::Paykit) -> [[u8; 32]; 2] {
 
 /// Bob's Dispatch answers the shop's next operation batch with `code`, signed, applying
 /// nothing.
-fn refuse_next_batch(w: &World, code: ErrorCode, current: serde_json::Value) {
+pub(crate) fn refuse_next_batch(w: &World, code: ErrorCode, current: serde_json::Value) {
     w.bob.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
         code,
@@ -742,7 +742,7 @@ async fn stored_receipt(shop: &paykit_sdk::Paykit, record: &[u8; 32]) -> Option<
 }
 
 /// The key of the shop's settlement bucket `number`.
-fn bucket_key(shop: &paykit_sdk::Paykit, number: u16) -> [u8; 32] {
+pub(crate) fn bucket_key(shop: &paykit_sdk::Paykit, number: u16) -> [u8; 32] {
     SettlementBucket::record_key(number, &shop.identity(), shop.app().naming_key()).unwrap()
 }
 

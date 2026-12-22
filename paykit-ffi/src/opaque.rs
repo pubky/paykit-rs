@@ -53,6 +53,11 @@ pub(crate) fn object(bytes: &[u8], place: Place<'_>) -> Option<Map<String, Value
     exact_numbers(bytes).then_some(value)
 }
 
+/// The JSON text of an object read from a message, for the host.
+pub(crate) fn text(object: Map<String, Value>) -> Vec<u8> {
+    Value::Object(object).to_string().into_bytes()
+}
+
 /// Whether every number in the JSON text `bytes` re-encodes to its own text once decoded.
 /// `bytes` is valid JSON: the scan only needs to step over strings.
 fn exact_numbers(bytes: &[u8]) -> bool {

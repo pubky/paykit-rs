@@ -5,7 +5,9 @@ import com.synonym.paykit.*
 // Share Private Payment Lists and confirm another list after an unknown delivery (Paykit spec 8.4.1).
 internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) {
     val recipient = fixture.payee()
-    val endpoint = ListEndpoint(identifier = "btc-lightning-bolt11", payload = "lnbc1example")
+    val endpoint = PrivateListEndpoint(
+        identifier = "btc-lightning-bolt11", payload = "lnbc1example", singleUse = false,
+    )
     wallet.withdrawListFrom(recipient)
     check(wallet.heldLists().isEmpty())
     check(wallet.publicationConflicts().isEmpty())

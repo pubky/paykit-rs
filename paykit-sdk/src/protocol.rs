@@ -2843,13 +2843,14 @@ impl Protocol for PaykitProtocol {
         }
         // No message the counterparty hold governs goes past its window, whichever rules
         // its kind has besides (Paykit spec 8.1, "Messages already queued").
-        if crate::send_holds::held_past_window(delivery, self.delivery.observed(delivery.now_ms()))
-            .map_err(view_failure)?
-        {
+        let observed = self.delivery.observed(delivery.now_ms());
+        if crate::send_holds::held_past_window(delivery, observed).map_err(view_failure)? {
             return Ok(false);
         }
         match kind {
-            Ok(MessageKind::Paykit(Kind::PrivatePaymentList)) => crate::publish::may_send(delivery),
+            Ok(MessageKind::Paykit(Kind::PrivatePaymentList)) => {
+                crate::publish::may_send(delivery, observed)
+            }
             Ok(MessageKind::Paykit(Kind::AllowanceEnd)) => {
                 crate::allowances::may_deliver_end(delivery).map_err(view_failure)
             }

@@ -47,7 +47,8 @@ pub(super) fn deletion_continues(generation: u64, recovery_from: Option<u64>) ->
     recovery_from.is_none_or(|lost| generation > lost)
 }
 
-/// A two-reference end belongs to an accepted Allowance and uses its own delivery rule.
+/// A two-reference end belongs to an accepted Allowance and uses its own delivery rule
+/// ([`judge_accepted_end`]).
 pub(crate) fn pending_delivery(msg: &Message) -> bool {
     match Kind::from_kind(&msg.kind) {
         Some(Kind::AllowanceProposal | Kind::AllowanceAcceptance | Kind::AllowanceRejection) => {
@@ -94,6 +95,9 @@ pub(crate) fn append_records(d: &DeliveryView<'_>) -> Result<Vec<RecordTarget>, 
     if pending_delivery(msg) {
         return Ok(targets(&msg.to, &allowance_id(d)?).into());
     }
+    if Kind::from_kind(&msg.kind) == Some(Kind::AllowanceEnd) {
+        return Ok(vec![allowance_target(&msg.to, &allowance_id(d)?)]);
+    }
     Ok(Vec::new())
 }
 
@@ -127,12 +131,50 @@ pub(super) fn current<'a>(
     }
 }
 
+/// The end of an accepted Allowance is withdrawn once the Allowance is conflicted: nothing
+/// more is sent for it (Paykit spec 8.3, "Conflicted"). A conflict is proved by the signed
+/// messages the record holds, so a retained copy shows it as well as a fresh one. Without
+/// that proof the end goes, also when the record can't be read: it only stops payment.
+fn judge_accepted_end(
+    d: &DeliveryView<'_>,
+    records: &[(RecordTarget, RecordRead)],
+) -> Result<AppendDecision, StoreFailure> {
+    let msg = d.message();
+    let id = allowance_id(d)?;
+    let [(target, read)] = records else {
+        return Ok(AppendDecision::Hold);
+    };
+    let key = Binder::for_delivery(d)
+        .record_key(target)
+        .map_err(view_failure)?;
+    let record = match read {
+        RecordRead::Fresh(record) => Some(record),
+        RecordRead::Kept { record, .. } => record.as_ref(),
+        _ => None,
+    };
+    let conflicted = record
+        .and_then(|r| r.content.value())
+        .and_then(|value| bind_at(value, &d.local().identity(), &msg.to, &id))
+        .is_some_and(|record| record.conflicted.is_some())
+        || state::delivery_get::<KeptMessage>(d, &key::conflict(&key))
+            .map_err(view_failure)?
+            .is_some();
+    Ok(if conflicted {
+        AppendDecision::Withdraw
+    } else {
+        AppendDecision::Send
+    })
+}
+
 pub(crate) fn judge_append(
     d: &DeliveryView<'_>,
     records: &[(RecordTarget, RecordRead)],
 ) -> Result<AppendDecision, StoreFailure> {
     use AppendDecision::{Hold, Send, Withdraw};
     let msg = d.message();
+    if !pending_delivery(msg) {
+        return judge_accepted_end(d, records);
+    }
     let own = d.local().identity();
     if msg.from.identity != own || msg.from.app_id != d.cert().app_id() {
         return Ok(Hold);
@@ -353,7 +395,16 @@ impl crate::Paykit {
         };
         // "An app sends no acceptance, rejection or end for a conflicted Allowance" and "the
         // counterparty is told nothing" (Paykit spec 8.3, Conflicted): withdrawn, no notice.
-        if record.conflicted.is_some() {
+        // Evidence kept beside the record may prove the conflict before the record shows it.
+        let evidence = self
+            .local_get::<super::evidence::ConflictEvidence>(&key::allowance_evidence(&key))
+            .await?;
+        if record.conflicted.is_some()
+            || match evidence {
+                Some(evidence) => super::conflicts(&record, &evidence.message(&self.identity())?),
+                None => false,
+            }
+        {
             return Ok(Absent);
         }
         let accepted = super::acceptance(&record);

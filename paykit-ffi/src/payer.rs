@@ -1,7 +1,8 @@
 //! The one-time payer's remaining calls for Kotlin and Swift: one request, rejection, held confirmations, payment without a request, a payee's public endpoints, receipts, record repair, block and unblock (Paykit spec 7, 8.1).
 
 use crate::{
-    fixed, Amount, NativeWallet, PaymentOptions, PaymentResult, PublicEndpointFailure, WalletError,
+    fixed, Amount, NativeWallet, PaymentOptions, PaymentResult, PublicEndpointFailure,
+    ShownDestination, WalletError,
 };
 use paykit_lib::PaymentAmount;
 use paykit_sdk::{UnrequestedPayment, UserConfirmed};
@@ -80,7 +81,20 @@ impl NativeWallet {
     /// failed and nothing is handed off. A repeat after a handoff that may have paid stays
     /// open instead. On each of these, the host reads
     /// `payee_public_endpoints` again and asks the user again.
-    /// The result carries the outcome or refusal as `pay_request`'s does.
+    ///
+    /// To pay only a destination `contact_destination_preview` listed, set the same three and
+    /// `expected_amount` from its `ShownDestination`, add its `confirmations` to
+    /// `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it: a
+    /// `ShownDestination` doesn't say which it is, and the payment pays in the mode it is
+    /// given, never the other. When that destination can't be paid any more and another can, or
+    /// the method would transfer another amount, it is refused as `NeedsUser` with
+    /// `destination_changed` before any write, and for a public one replaced or withdrawn as
+    /// above. When nothing can be paid any more, it is refused as a payment naming nothing is,
+    /// such as with `waiting_for_list` once the payee was asked for a list, `no_destination`,
+    /// `unsupported_endpoint` or `divergent`. A change found after the attempt is recorded
+    /// comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
+    /// the first destination that needs no confirmation. The result carries the outcome or
+    /// refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
     /// when the caller stops waiting. The host guards against duplicate submits. After an
@@ -96,7 +110,7 @@ impl NativeWallet {
     ) -> Result<PaymentResult, WalletError> {
         let payee = fixed(payee, "payee identity")?;
         let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
-        let options = options.try_into()?;
+        let options = options.naming_shown()?;
         let payment = UnrequestedPayment::new(payee, amount).with_options(options);
         let rail = self.rail();
         self.with_wallet(move |app| {
@@ -106,6 +120,53 @@ impl NativeWallet {
                     return Err(WalletError::PaymentMethodWithoutLookup);
                 }
                 Ok(app.pay_without_request(payment).await.into())
+            })
+        })
+        .await
+    }
+
+    /// The destinations a payment of `amount` to `payee` without a request can be made to now, in
+    /// the payment method's order, for the one review the user approves (Paykit spec 8.1,
+    /// "Showing the destination"; 8.4). Show them, then pay with `pay_without_request` and the
+    /// same `options`, with `list_app`, `endpoint`, `expected_payload_hash` and
+    /// `expected_amount` set from the one the user chose and its `confirmations` added to
+    /// `confirmed_refusals`: only that destination is paid, and only that amount. Keep
+    /// `public_endpoints_confirmed` as previewed: a `ShownDestination` doesn't say whether it
+    /// is public. When that payment is refused with `destination_changed`,
+    /// `public_endpoint_changed` or `no_destination`, nothing was paid: preview again and show
+    /// the review again.
+    ///
+    /// The preview answers in the mode asked for. Without `public_endpoints_confirmed` it shows
+    /// the payee's Private Payment Lists, never a public endpoint. With it, it shows the public
+    /// endpoints; here the flag only selects what to show, the review labels them public, and
+    /// the user's tap on Pay is the confirmation. A host previews in private mode first, and in
+    /// public mode when that finds nothing it can pay.
+    ///
+    /// It asks the payment method to select and for the amount it would transfer, never to pay
+    /// or to look a payment up, and writes no payment state. With a
+    /// destination to show, it sends nothing. With no usable list it sends a list request only
+    /// when one is due, at most one a day for each app and version held, and answers
+    /// `waiting_for_list`; preview again after a `receive`. Blocked payees, a payment method
+    /// without a history lookup and invalid input are as for `request_destination_preview`.
+    pub async fn contact_destination_preview(
+        &self,
+        payee: Vec<u8>,
+        amount: Amount,
+        options: PaymentOptions,
+    ) -> Result<Vec<ShownDestination>, WalletError> {
+        let payee = fixed(payee, "payee identity")?;
+        let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
+        let options = options.for_preview()?;
+        let payment = UnrequestedPayment::new(payee, amount).with_options(options);
+        let rail = self.rail();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
+                let shown = app.contact_destination_preview(&payment).await?;
+                Ok(shown.into_iter().map(Into::into).collect())
             })
         })
         .await

@@ -293,6 +293,12 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (selection, "SelectedEndpoints"), (failure, "EndpointFailure"), (failure.error, "MethodError"),
         (testDeclaration, "MethodDeclaration"), (testEndpoints[0], "EndpointSupport"),
         (WalletError.InvalidInput(field: "amount"), "WalletError"),
+        (AppRequestView(appId: app, clientId: "wallet.example", scopes: [.pay], expectedSigner: checkedIdentity,
+            requestHash: Data(repeating: 7, count: 32)), "AppRequestView"),
+        (AppReviewView(appId: app, clientId: "wallet.example", scopes: [.pay], permissions: [.claimsRead, .claimsWrite],
+            capabilities: "path:rw", dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
+        (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
+        (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
     ]
     for (value, name) in descriptions {
         let expected = "\(name)(<redacted>)"
@@ -315,6 +321,16 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     precondition(siblingId == sellerId && original.finishSiblingRead(values[6]),
                  "seller wallet could not progress while payer release was gated")
     try await closing.value
+
+    // This device holds no signer records, so it isn't the identity's signer.
+    do {
+        _ = try await sameDevice.apps(identitySecret: Data(repeating: 1, count: 32))
+        preconditionFailure("listed apps without a signer")
+    } catch WalletError.NotSigner {}
+    do {
+        _ = try readAppRequest(link: "pubkyauth://signin_grant")
+        preconditionFailure("read an app request from a link without one")
+    } catch WalletError.InvalidInput(let field) { precondition(field == "sign-in link") }
 
     original.failNextRead(values[6])
     original.holdRelease(values[6])
@@ -432,6 +448,29 @@ private enum WalletConsumer {
         precondition(resumed.requestHash == original.requestHash && resumed.signedRequest == original.signedRequest)
         precondition(String(reflecting: resumed) == "EnrollmentRequest(<redacted>)")
         precondition(Mirror(reflecting: resumed).children.isEmpty)
+        // The test client key in z-base-32 (Dispatch wire 1.3). A zero wait verifies the link offline.
+        let cpk = "byryonyebyryonyebyryonyebyryonyebyryonyebyryonyebyry"
+        let encodedSecret = secret.base64EncodedString() // Then base64url without padding.
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        func approvalLink(_ capabilities: String, _ request: EnrollmentRequest) throws -> String {
+            let grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=\(cpk)&caps=\(capabilities)" +
+                "&secret=\(encodedSecret)&relay=https://relay.example/inbox"
+            return try dispatchAuthUrl(grantUrl: grant, signedRequest: request.signedRequest, dispatchOrigin: nil)
+        }
+        let link = try approvalLink(caps, resumed)
+        let hash = try readAppRequest(link: link).requestHash
+        let repeated = try readAppRequest(link: link).requestHash
+        precondition(hash.count == 32 && hash == repeated)
+        let approval = try await dispatchAwaitApproval(authUrl: link, timeoutSecs: 0)
+        precondition(approval == nil)
+        let damaged = DispatchApprovalReceipt(progress: Data(), retryAtMs: nil)
+        precondition(String(reflecting: damaged) == "DispatchApprovalReceipt(<redacted>)")
+        do {
+            _ = try await dispatchAckApproval(authUrl: link, receipt: damaged)
+            preconditionFailure("damaged receipt accepted")
+        } catch DispatchApprovalError.InvalidReceipt {}
         do {
             _ = try await next.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: caps, authSecret: Data(repeating: 10, count: 32), scopes: WalletScopes(pay: true))
             preconditionFailure("changed secret accepted")
@@ -467,6 +506,9 @@ private enum WalletConsumer {
         let again = try await reopened.prepareEnrollment(reference: interrupted, clientId: "wallet.example",
             clientKey: key, capabilities: interruptedCaps, authSecret: secret, scopes: WalletScopes(pay: true))
         precondition(recovered.signedRequest == again.signedRequest)
+        let otherLink = try approvalLink(interruptedCaps, recovered)
+        let otherHash = try readAppRequest(link: otherLink).requestHash
+        precondition(otherHash.count == 32 && hash != otherHash)
         guard let issuer = ProcessInfo.processInfo.environment["PAYKIT_TEST_ISSUER"] else {
             preconditionFailure("the enrolled signer is required")
         }
