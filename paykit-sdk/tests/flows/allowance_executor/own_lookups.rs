@@ -4,7 +4,8 @@
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    NotNowReason, PayOptions, PayOutcome, Paykit, Refusal, RequestRef, Resolution, UserConfirmed,
+    CommitOutcome, ExecutorDecision, ExecutorPayOptions, NotNowReason, PayOptions, PayOutcome,
+    Paykit, Refusal, RequestRef, Resolution, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -13,6 +14,7 @@ use super::{
 };
 use crate::common::{draft, finish_listing, request_from, World, HOUR_MS};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::claims::Outcome;
 
 /// The lifetime amount the Allowance at `key` counts used, and how many entries released.
 async fn used(payer: &mut Paykit, key: &[u8; 32]) -> (String, u64) {
@@ -216,4 +218,61 @@ async fn test_allowance_own_lookups_release_an_own_attempt_past_its_claim() {
     let entry = crate::local_state::journal(&attempt_id);
     assert!(crate::local_state::held(&payer, &entry).await.is_some());
     assert_eq!(used(&mut payer, &key).await, ("0".into(), 1));
+}
+
+/// A payment still waiting before its handoff when its claim was gone was never handed off,
+/// while the ledger still lists it: its journal entry stays past the time other entries are
+/// pruned, so the method's silence about it releases it (Paykit spec 8.3, Own lookups outside
+/// a restore; 7.2, Waiting before the handoff).
+#[tokio::test]
+async fn test_allowance_own_lookups_release_an_attempt_abandoned_past_its_claim() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let waiting = Box::pin(payer.pay_under_allowance_staged(
+        &request,
+        &key,
+        |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+        |_staged| async { CommitOutcome::Pending },
+    ))
+    .await
+    .outcome
+    .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = waiting else {
+        panic!("{waiting:?}");
+    };
+
+    // Another installation writes it failed on the claim, since the method doesn't know it, so
+    // the claim goes 30 days after its deadline.
+    let obligation = only_ledger(&payer).await.0.entries[0].obligation;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let mut other = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    let claim = other.app_mut().read_claim(&obligation).await;
+    let claim = claim.unwrap().unwrap().view;
+    let written = claim.attempt(&attempt_id.to_bytes()).unwrap();
+    assert_eq!(written.outcome, Outcome::Failed);
+    drop(other);
+    Box::pin(finish_listing(&mut payer)).await;
+
+    world.clock.advance_ms(32 * 24 * HOUR_MS);
+    Box::pin(finish_listing(&mut payer)).await;
+    let ended = Box::pin(payer.fail_staged_attempt(attempt_id, "not funded".into()))
+        .await
+        .unwrap();
+    assert!(matches!(ended, PayOutcome::Failed { .. }), "{ended:?}");
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.resume_payments()).await.unwrap();
+    let listed = only_ledger(&payer).await.0;
+    assert_eq!(listed.entries[0].attempt_id, attempt_id);
+    assert!(world.rail.all_executions().is_empty());
+    assert_eq!(used(&mut payer, &key).await, ("0".into(), 1));
+    let entry = crate::local_state::held(&payer, &crate::local_state::journal(&attempt_id)).await;
+    let entry: Value = serde_json::from_slice(&entry.unwrap()).unwrap();
+    assert_eq!(entry["d"]["stage"], "abandoned");
 }

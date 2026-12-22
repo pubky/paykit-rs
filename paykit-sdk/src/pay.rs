@@ -9618,8 +9618,8 @@ impl Paykit {
     /// end for a method whose history is kept for good, a restored handoff the user
     /// resolved as paid with no claim to settle, whose obligation has no deadline, is the
     /// only thing that stops it being paid again, and an attempt that ended unpaid under an
-    /// Allowance stays in its ledger as failed for good (Paykit spec 7.2, 8.3, 8.4). Each is
-    /// one small entry.
+    /// Allowance may stay in its ledger as not `done` for good (Paykit spec 7.2, 8.3, 8.4).
+    /// Each is one small entry.
     async fn prune_journal(&mut self) -> Result<()> {
         let service = self.service_time();
         let now = self.now();

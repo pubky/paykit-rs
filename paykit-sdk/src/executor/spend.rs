@@ -93,9 +93,8 @@ fn seen_paid_for(
 }
 
 /// Why an obligation is held from automatic payment ([`ReconciledLedger::resume_held`]).
-const RESUME_HELD: &str = "Paykit spec 8.3: an attempt of this obligation was unsettled when \
-     the Allowance resumed after a restore, or another installation's is still open: it is \
-     paid only by hand";
+const RESUME_HELD: &str = "Paykit spec 8.3: an earlier attempt of this obligation may have been \
+     paid, or may be another installation's: it is paid only by hand";
 
 /// A payment the Allowance's terms don't cover: final for automatic payment, though the
 /// user may still pay it by hand (Paykit spec 8.3).

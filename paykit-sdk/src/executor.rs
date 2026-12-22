@@ -374,7 +374,6 @@ impl crate::Paykit {
                 answered = false;
                 continue;
             };
-            let not_listed = shown.is_none() && self.made_here(&attempt_id, &obligation).await?;
             let answer = match (verdict, shown) {
                 (crate::pay::Verdict::Paid(paid), _) => {
                     if !self
@@ -395,7 +394,11 @@ impl crate::Paykit {
                 (crate::pay::Verdict::NotMade, Some(RailOutcome::Failed)) => {
                     Some(RailOutcome::Failed)
                 }
-                _ if not_listed => None,
+                (crate::pay::Verdict::NotMade, None)
+                    if self.made_here(&attempt_id, &obligation).await? =>
+                {
+                    None
+                }
                 // No word that decides: the attempt stays reserved until it is `done`, and its
                 // obligation isn't paid automatically meanwhile.
                 (crate::pay::Verdict::NotMade | crate::pay::Verdict::NoWord, _) => {
