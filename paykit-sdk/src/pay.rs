@@ -387,8 +387,12 @@ pub struct StagedAttempt {
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The selected Payment Endpoint Payload (sensitive; omitted from `Debug`).
     pub payload: PaymentEndpointPayload,
-    /// The exact transfer amount bound for this attempt.
+    /// The amount passed to the payment method.
     pub amount: PaymentAmount,
+    /// The exact amount transferred, excluding fees: another than `amount` where the user
+    /// confirmed the method's own, and `None` where it couldn't tell one, as
+    /// [`crate::PaymentView::paid`].
+    pub paid: Option<PaymentAmount>,
     /// The request's payment reference, when paying a request (sensitive; omitted from `Debug`).
     pub payment_reference: Option<String>,
     /// The verified `orphan_after` horizon written on the claim, in seconds.
@@ -402,6 +406,7 @@ impl std::fmt::Debug for StagedAttempt {
             .field("attempt_id", &self.attempt_id)
             .field("endpoint_id", &self.endpoint_id)
             .field("amount", &self.amount)
+            .field("paid", &self.paid)
             .field("orphan_after_s", &self.orphan_after_s)
             .finish()
     }
@@ -6977,6 +6982,7 @@ impl Paykit {
                 endpoint_id: entry.destination.endpoint_id()?,
                 payload: entry.destination.payload()?,
                 amount: entry.call_amount()?,
+                paid: entry.paid_amount()?,
                 payment_reference: entry.payment_reference.clone(),
                 orphan_after_s,
             };

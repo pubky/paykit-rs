@@ -18,7 +18,6 @@ use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::time::parse_rfc3339;
 use swap_protocol::client::{self, Held, Role};
 use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
@@ -783,20 +782,7 @@ impl ReadNow {
     /// acceptance, or its `created_at` when it came inside a status. `false` when the record
     /// doesn't tell.
     fn funding_deadline_passed(&self, now_ms: u64) -> bool {
-        let start =
-            self.record
-                .contract
-                .as_ref()
-                .and_then(|kept| match kept.accepted_at.as_deref() {
-                    Some(at) => parse_rfc3339(at).ok(),
-                    None => Message::parse(&unb64(&kept.msg).ok()?, &[])
-                        .ok()
-                        .map(|message| message.created_at_ms),
-                });
-        let quote = self.record.quote.as_deref().and_then(quote_of);
-        start.zip(quote).is_some_and(|(start, quote)| {
-            now_ms > start.saturating_add(quote.body.fund_within_secs.saturating_mul(1000))
-        })
+        crate::swap::funding_deadline_ms(&self.record).is_some_and(|deadline| now_ms >= deadline)
     }
 }
 
@@ -820,6 +806,19 @@ fn keeps_open(read: &ReadNow, after_final: bool, newest: bool, now_ms: u64) -> b
     newest || !expired
 }
 
+/// Whether `record` holds a timeout pair that no longer says nothing can pay the payee: it came
+/// through a provider loss, or shows evidence of a funding, a claim or a payment (Section 6).
+pub(crate) fn pair_doubted(record: &SwapRecord, upload: bool) -> bool {
+    let seen = &record.observed;
+    record.timed_out
+        && (upload
+            || record.uploaded
+            || record.recovered == Some(true)
+            || record.preimage.is_some()
+            || seen.funding_txid.is_some()
+            || seen.claim_txid.is_some())
+}
+
 /// Whether the record shows a swap that still needs its provider (Section 9.3, "Held
 /// messages"), with its `claim` as read now.
 fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
@@ -834,15 +833,7 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
     let is_final = read.is_final();
     // Evidence of a funding reopens a swap with the timeout pair, whose flags stay. With none,
     // only its Paykit attempt keeps it from being final.
-    let seen = &record.observed;
-    let reopened = !is_final
-        && record.timed_out
-        && (read.upload
-            || record.uploaded
-            || record.recovered == Some(true)
-            || record.preimage.is_some()
-            || seen.funding_txid.is_some()
-            || seen.claim_txid.is_some());
+    let reopened = !is_final && pair_doubted(record, read.upload);
     let unfunded = record.unfunded && !reopened;
     // The owner's refund may have crossed the provider's payment, and only the provider's
     // answer shows the preimage.
