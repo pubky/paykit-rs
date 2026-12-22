@@ -7,22 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A payment request its payee cancelled while it still waited to be delivered,
-  such as one to a payer who hadn't admitted the payee yet, no longer goes
-  once it can. It was delivered ahead of its cancellation, and could look
-  payable, or be paid under an Allowance, until that came. The app that owes
-  the request gives it up, with its period details, when it or another own
-  app cancels it, also while the batch that queues it is still unanswered
-  (Paykit spec 8.1, "Cancelled before delivery"). When no try of the request
-  can have reached the payer's Dispatch, its cancellation isn't sent either:
-  `Paykit::cancel_sent_request` still returns its message ID, and
-  `Paykit::message_delivery` answers `None` for it. The host is told nothing
-  of these deliveries: receive reports leave them out, and so does the new
-  `Paykit::unacknowledged_events`, to call in place of the client's.
-- Paykit's local state is at schema version 7. A store or backup holding
-  Paykit state of another version, such as one release candidate 4 wrote, is
-  refused at every way in, as before.
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
