@@ -56,10 +56,11 @@ pub(super) struct ReconciledLedger {
     pub(super) at: u64,
     pub(super) compaction: Option<LedgerCompaction>,
     pub(super) at_initial_ledger: bool,
-    /// The obligations a confirmed resume holds from automatic payment: those of the
-    /// attempts it counted spent for good, and of each attempt another installation of this
-    /// App ID wrote after it that isn't `done` (Paykit spec 8.3, Resuming on confirmation;
-    /// Doubtful obligations).
+    /// The obligations held from automatic payment: those of the attempts a confirmed resume
+    /// counted spent for good, and of each attempt another installation of this App ID wrote
+    /// after it that isn't `done` (Paykit spec 8.3, Resuming on confirmation; Doubtful
+    /// obligations); and, under own lookups, of each attempt this installation's journal
+    /// doesn't hold as its own that the method doesn't know (Own lookups outside a restore).
     pub(super) resume_held: std::collections::HashSet<[u8; 32]>,
     /// A restored executor that holds no confirmation resumed under Resuming the same
     /// executor in this read: the wallet's complete history answered and the ledger's
@@ -733,8 +734,8 @@ pub(super) fn ledger_change<'a>(
 
 impl Paykit {
     /// The Dispatch alarm that stopped this wallet after an Allowance ledger rollback
-    /// (Paykit spec 8.3, Dispatch spec 10.1). Show its reason until the signer resolves
-    /// the provider move or loss. The alarm survives reopening the wallet.
+    /// (Paykit spec 8.3, Dispatch spec 10.1). Show that payments are paused and why.
+    /// Don't offer a provider move. The alarm survives reopening the wallet.
     pub fn ledger_alarm(&self) -> Option<Alarm> {
         self.app
             .alarm()
@@ -1366,7 +1367,8 @@ impl Paykit {
                 )
                 .into())
             }
-            Some(Some(mut inventory)) => {
+            Some(Some(handoffs)) => {
+                let mut inventory = super::Inventory::from(handoffs);
                 same_executor = checkpoint.restored && checkpoint.resumed.is_none();
                 // After a resume confirmed since the restore, another installation's later
                 // attempt stays reserved until it is `done`, whatever the history answers
@@ -1448,6 +1450,7 @@ impl Paykit {
             // a failure).
             // And whether it shows it made, whose sighting is kept after it.
             let listed: HashMap<_, _> = inventory
+                .handoffs
                 .iter()
                 .map(|d| {
                     let pending = d.outcome == crate::rail::RailOutcome::Pending;
@@ -1483,7 +1486,11 @@ impl Paykit {
         }
         // An open claim reserves its entry even before handoff (Paykit spec 8.3).
         // Terminal entries only need a claim read when attributing a wallet attempt.
-        let handed_off: HashMap<_, _> = inventory.iter().map(|d| (d.attempt_id, d)).collect();
+        let handed_off: HashMap<_, _> = inventory
+            .handoffs
+            .iter()
+            .map(|d| (d.attempt_id, d))
+            .collect();
         // The sighting each `done` entry the history lists holds, read once from the local
         // store, before anything below writes one: it decides which claims are read, and the
         // sightings kept below read it again from here. A sighting of another obligation

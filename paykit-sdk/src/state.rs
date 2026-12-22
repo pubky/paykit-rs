@@ -144,13 +144,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 5. A record of another version, such as
+/// The schema version of Paykit's local records: 6. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 5;
+pub(crate) const LOCAL_VERSION: u32 = 6;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -1108,8 +1108,9 @@ impl Stored for crate::restore_held::HeldPass {
 }
 impl sealed::Sealed for bool {}
 
-/// A mark, which every writer sets `true`, but the one of an event taken: it says whether the
-/// host is shown the event.
+/// A mark, which every writer sets `true`; the payer pass's is `false` once the host was
+/// handed its report (`Paykit::payer_pass_told`), and a taken event's while the host isn't
+/// shown the event (`Paykit::shown_events`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1118,7 +1119,6 @@ impl Stored for bool {
             | StateKey::MissedUnlisted
             | StateKey::MissedEndUnknown
             | StateKey::MissedConsents
-            | StateKey::PayerPassOwed
             | StateKey::HoldConfirmed { .. }
             | StateKey::HoldConfirmedBefore { .. }
             | StateKey::RestoreConsent(_)
@@ -1134,7 +1134,7 @@ impl Stored for bool {
             {
                 Ok(())
             }
-            StateKey::Taken(_) => Ok(()),
+            StateKey::PayerPassOwed | StateKey::Taken(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -4256,7 +4256,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 5, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 6, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4301,7 +4301,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":5,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":6,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4658,7 +4658,7 @@ mod tests {
         assert!(reads::<u64>(&key::missed(5), serde_json::json!(5)));
         assert!(!reads::<u64>(&key::missed(5), serde_json::json!(7)));
         assert!(!reads::<u64>(key::RECORDS_UNLISTED, serde_json::json!(1)));
-        // Marks, set only `true`, at their families only.
+        // Marks, set only `true` but the payer pass's, at their families only.
         assert!(reads::<crate::restore_held::HeldPass>(
             key::HELD_MESSAGES_OWED,
             serde_json::json!("held_only")
@@ -4667,11 +4667,17 @@ mod tests {
             key::HELD_MESSAGES_OWED,
             serde_json::json!(false)
         ));
-        assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(true)));
+        assert!(reads::<bool>(
+            key::RECORDS_UNLISTED,
+            serde_json::json!(true)
+        ));
         assert!(!reads::<bool>(
-            key::PAYER_PASS_OWED,
+            key::RECORDS_UNLISTED,
             serde_json::json!(false)
         ));
+        for owed in [true, false] {
+            assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(owed)));
+        }
         assert!(!reads::<bool>(&key::peer(&pubky), serde_json::json!(true)));
         // The restored-record scan binds to its own key and keeps counterparties in order.
         let owed = |waiting: serde_json::Value| serde_json::json!({ "waiting": waiting, "restored_at_ms": null });
@@ -4799,8 +4805,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":6,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":5,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -4811,8 +4817,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":4,"d":7}"#,
-            br#"{"v":6,"d":7}"#,
+            br#"{"v":5,"d":7}"#,
+            br#"{"v":7,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -4865,12 +4871,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":5,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":6,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":4,"d":{"applied":1}}"#,
-                br#"{"v":6,"d":{"applied":1}}"#,
+                br#"{"v":5,"d":{"applied":1}}"#,
+                br#"{"v":7,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -4927,7 +4933,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":5,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":6,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4935,7 +4941,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":5}"#,
+            br#"{"v":6}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {
