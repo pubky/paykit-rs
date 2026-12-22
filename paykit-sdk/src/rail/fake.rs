@@ -1172,6 +1172,7 @@ impl Rail for FakeRail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rail::PaidFor;
 
     fn amount(value: &str) -> PaymentAmount {
         PaymentAmount {
@@ -1309,6 +1310,7 @@ mod tests {
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: None,
             amount: amount(value),
+            paid_for: PaidFor::Request,
             attempt_id: AttemptId::from_bytes([6; 16]),
             proof,
         };

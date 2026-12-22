@@ -31,6 +31,8 @@ pub(super) struct Account {
     /// The payer and the payee of the last `pay` and of the last `verify`.
     pub paid_parties: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     pub checked_parties: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    /// What the last checked payment is for.
+    pub checked_for: std::sync::Mutex<Option<PaidFor>>,
     pub lookups: AtomicUsize,
     /// A proof check never answers.
     pub stall_verify: AtomicBool,
@@ -80,6 +82,7 @@ impl Account {
             last_context: std::sync::Mutex::new((true, None)),
             paid_parties: std::sync::Mutex::new(None),
             checked_parties: std::sync::Mutex::new(None),
+            checked_for: std::sync::Mutex::new(None),
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
             throw_after_charge: AtomicBool::new(false),
@@ -309,6 +312,7 @@ impl PaymentMethod for Account {
     }
     async fn verify(&self, p: MethodProof) -> Result<Option<u64>, MethodError> {
         *self.checked_parties.lock().unwrap() = Some((p.payer, p.payee));
+        *self.checked_for.lock().unwrap() = Some(p.paid_for);
         if self.stall_verify.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }

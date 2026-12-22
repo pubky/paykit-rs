@@ -214,15 +214,8 @@ impl Waiting {
     /// confirm.
     fn check(&self, payee: [u8; 32]) -> Option<ProofCheck> {
         let proof = self.proof()?;
-        Some(ProofCheck {
-            payer: self.stored.sender(),
-            payee,
-            endpoint_id: proof.payment_endpoint_identifier.clone(),
-            payload: None,
-            amount: proof.amount.clone()?,
-            attempt_id: proof.attempt_id,
-            proof: proof.proof.clone(),
-        })
+        let amount = proof.amount.clone()?;
+        Some(ProofCheck::of(&self.stored, proof, payee, None, amount))
     }
 }
 

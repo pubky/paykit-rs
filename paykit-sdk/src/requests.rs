@@ -1304,15 +1304,7 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
-        let check = ProofCheck {
-            payer: proof_stored.sender(),
-            payee: self.identity(),
-            endpoint_id: proof.payment_endpoint_identifier.clone(),
-            payload,
-            amount,
-            attempt_id: proof.attempt_id,
-            proof: proof.proof.clone(),
-        };
+        let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).

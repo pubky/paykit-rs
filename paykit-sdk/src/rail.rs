@@ -31,6 +31,8 @@
 //!
 //! `FakeRail` (feature `test-support`, tests only) is an in-memory rail for tests.
 
+use paykit_lib::bodies::PaymentProof;
+use paykit_lib::records::StoredMessage;
 use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
@@ -419,6 +421,18 @@ impl RailPaid {
     }
 }
 
+/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
+/// These are all the kinds there are, so a method can match each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaidFor {
+    /// A one-time Payment Request.
+    Request,
+    /// One Billing Period of a Recurring Payment Request.
+    BillingPeriod,
+    /// No request: the payer chose the amount, which the proof message states.
+    Unrequested,
+}
+
 /// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -435,10 +449,45 @@ pub struct ProofCheck {
     /// The amount the payee expects: the request's, or the proof's own for a payment
     /// without a request.
     pub amount: PaymentAmount,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
     /// The attempt the proof reports.
     pub attempt_id: AttemptId,
     /// The opaque proof.
     pub proof: Map<String, Value>,
+}
+
+impl ProofCheck {
+    /// The check of `proof`, the body of the proof message `stored`, by the app of `payee`,
+    /// which expects `amount` at `payload`. What the payment is for comes from the message, so
+    /// every check of one proof is told the same.
+    pub(crate) fn of(
+        stored: &StoredMessage,
+        proof: &PaymentProof,
+        payee: [u8; 32],
+        payload: Option<PaymentEndpointPayload>,
+        amount: PaymentAmount,
+    ) -> Self {
+        // A proof names its request in `refs`, and its Billing Period beside it (Paykit wire
+        // 4.10).
+        let paid_for = if stored.message().refs.is_empty() {
+            PaidFor::Unrequested
+        } else if proof.billing_period.is_some() {
+            PaidFor::BillingPeriod
+        } else {
+            PaidFor::Request
+        };
+        Self {
+            payer: stored.sender(),
+            payee,
+            endpoint_id: proof.payment_endpoint_identifier.clone(),
+            payload,
+            amount,
+            paid_for,
+            attempt_id: proof.attempt_id,
+            proof: proof.proof.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ProofCheck {

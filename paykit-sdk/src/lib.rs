@@ -145,7 +145,7 @@ pub use pubky_dispatch_client::app::{
 pub use publish::history::PublicationConflict;
 pub use publish::UnknownListDelivery;
 pub use rail::{
-    CandidateError, CandidateId, EndpointSelection, PaymentEndpointCandidate, Rail,
+    CandidateError, CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail,
     RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
@@ -249,6 +249,7 @@ mod tests {
                     endpoint_id: id(),
                     payload: Some(payload()),
                     amount: btc(),
+                    paid_for: PaidFor::Request,
                     attempt_id: AttemptId::from_bytes([3; 16]),
                     proof: proof(),
                 }

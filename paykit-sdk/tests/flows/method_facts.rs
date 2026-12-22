@@ -1,11 +1,11 @@
-//! The payer's and the payee's identity, as both sides' payment methods are handed them
-//! (Paykit spec 7.2, "Installed wallet bindings").
+//! What both sides' payment methods are told of a payment: who pays whom and, for the
+//! payee's, what the payment is for (Paykit spec 7.2, "Installed wallet bindings").
 
 use std::sync::Arc;
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{AppScopes, PayOptions, PayOutcome, UnrequestedPayment};
+use paykit_sdk::{AppScopes, PaidFor, PayOptions, PayOutcome, UnrequestedPayment};
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{btc, day_window, draft, endpoint, list_version, request_from, store, World};
@@ -19,13 +19,17 @@ fn checked(w: &World) -> Vec<([u8; 32], [u8; 32])> {
         .collect()
 }
 
-/// Alice paid bob, in the one call of the payer's method, and in every check of the payee's.
-fn assert_alice_paid_bob(w: &World) {
+/// Alice paid bob, in the one call of the payer's method, and in every check of the payee's,
+/// each of which says that the payment is for `paid_for`.
+fn assert_alice_paid_bob(w: &World, paid_for: PaidFor) {
     let parties = (w.alice_id(), w.bob_id());
     assert_eq!(w.rail.pay_call_identities(), [parties]);
     let checked = checked(w);
     assert!(!checked.is_empty());
     assert!(checked.iter().all(|one| *one == parties), "{checked:?}");
+    for check in w.rail.proof_checks() {
+        assert_eq!(check.paid_for, paid_for);
+    }
 }
 
 /// A proof object that states carol paid and carol was paid.
@@ -38,7 +42,7 @@ fn stating_carol(w: &World) -> serde_json::Map<String, serde_json::Value> {
 }
 
 #[tokio::test]
-async fn test_method_identities_one_time_request() {
+async fn test_method_facts_one_time_request() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -56,11 +60,11 @@ async fn test_method_identities_one_time_request() {
     let record = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.verify_payment(&record).await.unwrap().is_some());
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
-    assert_alice_paid_bob(&w);
+    assert_alice_paid_bob(&w, PaidFor::Request);
 }
 
 #[tokio::test]
-async fn test_method_identities_billing_period() {
+async fn test_method_facts_billing_period() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -77,11 +81,11 @@ async fn test_method_identities_billing_period() {
     shop.receive(None).await.unwrap();
     let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
     assert!(shop.confirm_payment(&period).await.unwrap().is_some());
-    assert_alice_paid_bob(&w);
+    assert_alice_paid_bob(&w, PaidFor::BillingPeriod);
 }
 
 #[tokio::test]
-async fn test_method_identities_payment_without_a_request() {
+async fn test_method_facts_payment_without_a_request() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -93,18 +97,18 @@ async fn test_method_identities_payment_without_a_request() {
         .with_options(PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12")));
     let outcome = wallet.pay_without_request(payment).await.outcome.unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    // The check that opens the record, then the one that credits it.
+    // The check of the kept proof, which opens the record, then the one that credits it.
     shop.receive(None).await.unwrap();
     let opening = checked(&w).len();
     assert!(opening > 0);
     let record = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
     assert!(checked(&w).len() > opening);
-    assert_alice_paid_bob(&w);
+    assert_alice_paid_bob(&w, PaidFor::Unrequested);
 }
 
 #[tokio::test]
-async fn test_method_identities_offline_payment() {
+async fn test_method_facts_offline_payment() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = crate::offline_public::shop_with_endpoint(&w).await;
@@ -125,11 +129,11 @@ async fn test_method_identities_offline_payment() {
     wallet.resume_payments().await.unwrap();
     shop.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
-    assert_alice_paid_bob(&w);
+    assert_alice_paid_bob(&w, PaidFor::Unrequested);
 }
 
 #[tokio::test]
-async fn test_method_identities_resumed_attempt() {
+async fn test_method_facts_resumed_attempt() {
     // The method's history is empty, so the resume of a wallet opened again hands the same
     // attempt off a second time. Its payee comes from the payment journal.
     let w = World::new();
@@ -170,7 +174,7 @@ async fn test_method_identities_resumed_attempt() {
 }
 
 #[tokio::test]
-async fn test_method_identities_name_the_sender_of_a_copied_proof() {
+async fn test_method_facts_name_the_sender_of_a_copied_proof() {
     // Carol sends alice's proof object, for a request of her own and without one. The
     // payee's method is told that carol sent it, so it can refuse her claim.
     for requested in [true, false] {

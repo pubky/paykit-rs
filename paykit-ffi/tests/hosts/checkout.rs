@@ -787,6 +787,7 @@ pub async fn test_callback_answers(
                 asset: "btc".into(),
                 value: "7".into(),
             },
+            paid_for: crate::PaidFor::Request,
             attempt_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             proof_json: b"{}".to_vec(),
         };

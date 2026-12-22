@@ -11,6 +11,7 @@ import paykit, {
   MethodOutcome,
   MethodOutcome_Tags,
   MethodProof,
+  PaidFor,
   StorageError,
 } from '../generated/paykit';
 import { uniffiTypeNameSymbol } from 'uniffi-bindgen-react-native';
@@ -97,6 +98,7 @@ describe('redaction of lifted wallet values', () => {
     endpoint: SECRET,
     payload: SECRET,
     amount: Amount.create({ asset: 'BTC', value: SECRET }),
+    paidFor: PaidFor.Request,
     attemptId: SECRET,
     proofJson: bytes(SECRET),
   });
@@ -108,6 +110,7 @@ describe('redaction of lifted wallet values', () => {
     expect(text(value.payee)).toBe(SECRET);
     expect(value.endpoint).toBe(SECRET);
     expect(value.payload).toBe(SECRET);
+    expect(value.paidFor).toBe(PaidFor.Request);
     expect(value.attemptId).toBe(SECRET);
     expect(text(value.proofJson)).toBe(SECRET);
   });

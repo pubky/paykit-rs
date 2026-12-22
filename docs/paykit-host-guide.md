@@ -38,6 +38,10 @@ the verified sender of the proof message. Check a proof against these two, never
 an identity the proof itself states. In the bindings they are `payer` and `payee` of
 `MethodPayment` and `MethodProof`, 32 bytes each.
 
+`ProofCheck::paid_for` (`paidFor` of `MethodProof`) says what the payment is for: a
+request, a Billing Period or no request. Without a request, `amount` is what the payer
+stated, so check that the payment is exactly that amount (Paykit wire 4.10).
+
 ## Open a wallet and pay a one-time request
 
 Use `Paykit::join` with a signer-approved `JoinRequest` at enrollment. On an

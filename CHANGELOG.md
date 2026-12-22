@@ -113,6 +113,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the payer is the verified sender of the proof message, never an identity the
   proof states. A method can use both to bind a signed proof to one payer and one
   payee.
+- The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
+  and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
+  `BillingPeriod` or `Unrequested`, as the proof message says.
 
 ## [0.2.0-rc2] - 2026-12-21
 

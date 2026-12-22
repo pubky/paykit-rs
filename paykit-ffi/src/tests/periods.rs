@@ -383,6 +383,8 @@ async fn manual_period(world: &World) -> TestResult {
     let parties = Some((payer.identity().await?, w.seller.identity().await?));
     assert_eq!(*w.account.paid_parties.lock().unwrap(), parties);
     assert_eq!(*w.account.checked_parties.lock().unwrap(), parties);
+    let checked_for = *w.account.checked_for.lock().unwrap();
+    assert_eq!(checked_for, Some(crate::PaidFor::BillingPeriod));
     receive(payer).await?;
     let confirmed = w.request(&id).await?;
     let [view] = confirmed.periods.as_slice() else {

@@ -470,6 +470,8 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         .await?
         .ok_or("missing receipt ID")?;
     check_uuid_v4(&receipt_id)?;
+    let checked_for = *account.checked_for.lock().unwrap();
+    assert_eq!(checked_for, Some(crate::PaidFor::Request));
     assert_eq!(
         wallet
             .confirm_payment(record.clone(), None)

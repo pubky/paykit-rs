@@ -248,6 +248,27 @@ pub struct MethodHandoff {
     /// The method's outcome, including a payment whose result is still unknown.
     pub outcome: MethodOutcome,
 }
+/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PaidFor {
+    /// A one-time Payment Request.
+    Request,
+    /// One Billing Period of a Recurring Payment Request.
+    BillingPeriod,
+    /// No request: the payer chose the amount, which the proof message states.
+    Unrequested,
+}
+
+impl From<paykit_sdk::PaidFor> for PaidFor {
+    fn from(paid_for: paykit_sdk::PaidFor) -> Self {
+        match paid_for {
+            paykit_sdk::PaidFor::Request => Self::Request,
+            paykit_sdk::PaidFor::BillingPeriod => Self::BillingPeriod,
+            paykit_sdk::PaidFor::Unrequested => Self::Unrequested,
+        }
+    }
+}
+
 /// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
 #[derive(uniffi::Record)]
 pub struct MethodProof {
@@ -263,6 +284,8 @@ pub struct MethodProof {
     /// The amount the payee expects: the request's, or the proof's own for a payment without a
     /// request.
     pub amount: Amount,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
     /// The attempt the proof reports.
     pub attempt_id: String,
     /// The method-defined payment proof, encoded as a JSON object.
@@ -612,6 +635,7 @@ impl Rail for HostRail {
                     endpoint: p.endpoint_id.as_str().into(),
                     payload: p.payload.map(|p| p.as_str().to_owned()),
                     amount: (&p.amount).into(),
+                    paid_for: p.paid_for.into(),
                     attempt_id: p.attempt_id.to_text(),
                     proof_json,
                 }),

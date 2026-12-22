@@ -28,7 +28,7 @@ mod labels;
 mod list_reads;
 mod local_state;
 mod local_version;
-mod method_identities;
+mod method_facts;
 mod mixed_protocols;
 mod mixed_versions;
 mod notices;
