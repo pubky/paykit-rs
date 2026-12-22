@@ -794,6 +794,8 @@ async fn restore(lab: &Lab) -> TestResult {
             match Box::pin(restored.reconcile()).await {
                 Ok(report) => {
                     assert!(report.doubtful.is_empty(), "{report:?}");
+                    // Its last store read looks for the mark of a payer pass a finish told the
+                    // host about, which this end answers (Paykit spec 7.3); none is here.
                     Box::pin(restored.end_reconcile(UserConfirmed::new())).await?;
                     return Ok(());
                 }
