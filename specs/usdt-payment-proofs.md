@@ -148,7 +148,7 @@ or the method **can't say yet**, and is asked again later.
 | 7 | The event's recipient is the address the payee offered for this payment | refused; can't say yet while the method can't read which addresses it offered |
 | 8 | The event's sender is the signer. The transaction's own sender doesn't matter: it can be a bundler | refused |
 | 9 | The expected amount's asset is exactly `usdt` and the expected amount is above zero, and the event's amount is at least the expected amount. For a payment without a request, it equals that amount | refused |
-| 10 | This app hasn't counted the transfer [outside Paykit v0.2](#transfers-counted-outside-paykit-v02) | refused; can't say yet while the method can't read what it counted there |
+| 10 | Neither this app nor another system whose record it reads has counted the transfer [outside Paykit v0.2](#transfers-counted-outside-paykit-v02) | refused; can't say yet while the method can't read such a record |
 
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
@@ -259,19 +259,22 @@ checkout of its own. It has given something for such a transfer, and no settleme
 shows that. The account that sent it can still sign a proof of it, for a request that is
 open now. So such an app:
 
-- **keeps the settlement ID of each transfer it counted there**, before it gives anything
-  for it. It keeps the record for good, and its backup holds it. Its method refuses a
-  proof that names one of them (check 10), and can't say yet while it can't read the
-  record;
-- **doesn't count there a transfer that Paykit has credited;**
-- **offers v0.2 payers a different address** if another system counts transfers to this
-  one and the app can't read that system's record.
+- **keeps the settlement ID of each transfer it counted there**, also in its backup, before
+  it gives anything for it, and keeps it for good. Its method refuses a proof that names
+  one of them (check 10), and can't say yet while it can't read the record;
+- **doesn't count there a transfer that Paykit has credited.**
 
-An app that counts no transfer to this address outside Paykit v0.2 has nothing to do here.
-That includes an app that did so before, such as one updated from Paykit v0.1. It needs no
-record of what it counted then: a request takes no transfer dated more than the tolerance
-before it, so only one counted in the last 2 hours before the app stopped could count for
-a request again. Without a request, an app gives nothing in return for the transfer.
+Another app or system of the payee can count transfers to this address too. An app that can
+read its record refuses those transfers as well (check 10). One that can't offers v0.2
+payers a different address, even if it counts nothing outside Paykit v0.2 itself. If nothing
+of the payee's counts transfers there, there is nothing to do here.
+
+An app that stops counting there keeps the record as long as a request for this address can
+be paid that it made before then or in the 2 hours after, since a request takes a transfer
+dated up to the tolerance before it. An app updated from Paykit v0.1 made no v0.2 request
+before the update, so it can go without the record. What that leaves is a transfer it
+counted in the last 2 hours before the update: the same account can use it once more, for a
+request made right after.
 
 ### What an address in use before allows
 
@@ -355,7 +358,7 @@ test keys, and made-up receipts and blocks. It isn't evidence of a live transfer
 | `payloads` | endpoint payloads, with the address of each accepted one and `null` for a refused one |
 | `signed` | for each kind of payment, the proof message's members, the typed data, the domain separator, the struct hash, the digest, the signer and the settlement ID |
 | `chains` | what the chain source answers |
-| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is the address in the payload the SDK hands over, or `null` where it hands over none. `offered_addresses` is the method's own record of what this app offered, or `null` while it can't be read; it decides only without a payload. `counted_outside` holds the settlement IDs this app counted outside Paykit v0.2, or `null` while it can't read them; a case without it is of an app that counts nothing there |
+| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is the address in the payload the SDK hands over, or `null` where it hands over none. `offered_addresses` is the method's own record of what this app offered, or `null` while it can't be read; it decides only without a payload. `counted_outside` holds the settlement IDs that this app, or a system whose record it reads, counted outside Paykit v0.2, or `null` while it can't read them; a case without it is of a payee that counts nothing there |
 | `one_credit` | one transfer proved twice, to one payee and to two payees of one service |
 | `payer_offers` | whether the payer's app offers this endpoint for a request or a Billing Period, by the asset and the amount requested and the agreed rates |
 | `times` | confirmed times against a request's time, its deadline, the expiry of its destination and its rates |
