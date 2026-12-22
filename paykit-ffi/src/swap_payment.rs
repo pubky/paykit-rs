@@ -324,6 +324,9 @@ impl NativeWallet {
                 if !pays(app, record, &attempt).await? {
                     return Err(WalletError::invalid("attempt_id"));
                 }
+                if record.compacted.is_some() {
+                    return fail(app, &attempt, COMPACTED).await;
+                }
                 if record.contract.is_none() {
                     return Err(later("the swap's record holds no contract yet"));
                 }
@@ -482,15 +485,22 @@ impl NativeWallet {
                     _ => return fail(app, &attempt, "no commit was made for the attempt").await,
                 };
                 let record = &read.record;
+                if record.compacted.is_some() {
+                    return fail(app, &attempt, COMPACTED).await;
+                }
                 let now_ms = service_time(app)?;
                 if read.unfunded() {
                     return stop(app, &attempt, &read, "the swap was recorded unfunded").await;
                 }
-                if record.holds_contract() {
+                if record.contract.is_some() {
                     if funding_deadline_ms(record).is_some_and(|deadline| now_ms >= deadline) {
                         return stop(app, &attempt, &read, PAST_DEADLINE).await;
                     }
                     return Err(later("the swap may still be funded"));
+                }
+                if refused(app, record) {
+                    forget_commit(app, &attempt).await?;
+                    return fail(app, &attempt, "the provider refused the commit").await;
                 }
                 // Missing members prove nothing on a record a provider loss may have overtaken.
                 if record.user_resolved {
@@ -498,10 +508,6 @@ impl NativeWallet {
                 }
                 if read.upload || record.uploaded {
                     return Err(later(AWAITS_RECOVERY));
-                }
-                if refused(app, record) {
-                    forget_commit(app, &attempt).await?;
-                    return fail(app, &attempt, "the provider refused the commit").await;
                 }
                 let valid_until = record.quote.as_deref().and_then(quote_of);
                 let valid_until = valid_until
@@ -521,6 +527,9 @@ impl NativeWallet {
 
 const NOT_FUNDABLE: &str = "the swap's record can't be funded on";
 const PAST_DEADLINE: &str = "the time to fund the contract has passed";
+/// A swap is compacted only 30 days after its end, past every deadline, and is final for good
+/// (swap spec Section 6, "Final, then compacted").
+const COMPACTED: &str = "the swap ended long ago";
 const AWAITS_RECOVERY: &str = "the swap's record waits for its recovery";
 
 /// A [`SwapPayment`], checked against the endpoint the quote delivers to.
@@ -747,12 +756,13 @@ async fn pays(app: &Paykit, record: &SwapRecord, attempt: &AttemptId) -> Result<
     if let Some(named) = named(record) {
         return Ok(named == attempt.to_text());
     }
-    let commit = record.commit.as_ref();
-    let commit = commit.and_then(|kept| unb64(&kept.msg).ok());
-    Ok(match (commit, committed(app, attempt).await?) {
-        (Some(commit), Some(own)) => hash(&commit) == own,
-        _ => false,
-    })
+    let commit = match (&record.commit, &record.compacted) {
+        (Some(kept), _) => unb64(&kept.msg).ok().map(|json| b64(&hash(&json))),
+        (None, Some(compacted)) => Some(compacted.commit.clone()),
+        (None, None) => None,
+    };
+    let own = committed(app, attempt).await?.map(|own| b64(&own));
+    Ok(own.is_some() && commit == own)
 }
 
 /// The hash of the commit written for `attempt`, once its record's write applied.
@@ -942,6 +952,7 @@ async fn ended(
         return Err(later("the commit's write may still land"));
     }
     let awaited = match read_swap(app, link).await? {
+        Some(read) if read.record.compacted.is_some() => false,
         Some(read) if pays(app, &read.record, attempt).await? => {
             let record = &read.record;
             if record.contract.is_some() {
@@ -950,7 +961,7 @@ async fn ended(
                 }
                 false
             } else {
-                (read.upload || record.uploaded) && !record.user_resolved
+                (read.upload || record.uploaded) && !record.user_resolved && !refused(app, record)
             }
         }
         // One commit goes to a quote: a record naming another attempt is not this one's.
