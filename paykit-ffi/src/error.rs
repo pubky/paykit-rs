@@ -207,7 +207,6 @@ impl WalletError {
     }
 
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
-    #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
             Self::NeedsUser { failure }

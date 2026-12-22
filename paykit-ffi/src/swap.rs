@@ -298,10 +298,11 @@ impl NativeWallet {
                     .queue(signed);
                 // Names the batch while it may still land, so the attempt it pays isn't failed
                 // meanwhile.
-                if let Some(key) = marker {
-                    batch = batch
-                        .local(LocalWrite::Delete { key: key.clone() })
-                        .keep_id_at(key);
+                if let Some(attempt) = marker {
+                    for write in crate::swap_payment::landed(&attempt, &chained.hash) {
+                        batch = batch.local(write);
+                    }
+                    batch = batch.keep_id_at(crate::swap_payment::marker_key(&attempt));
                 }
                 let submitted = app.app_mut().submit_batch(batch).await;
                 // Its grant is in that batch: the outbox adds none later, when the user may
@@ -595,7 +596,7 @@ pub(crate) async fn write_record(
         // A newer write the app hasn't taken yet is never written over unseen
         // (Dispatch spec 8.2): the write waits until it is taken or replaced.
         if held.as_ref().is_some_and(|held| held.not_taken) {
-            return Err(not_now("a newer write waits to be taken"));
+            return Err(later("a newer write waits to be taken"));
         }
         let stored = held.as_ref().map(stored_record).transpose()?.flatten();
         // A write over an upload after a provider loss sets `uploaded`, so the
@@ -605,7 +606,8 @@ pub(crate) async fn write_record(
             Some(held) => upload_current(app, held).await?,
             None => false,
         };
-        mine.uploaded |= over_upload;
+        // The host can't claim an upload, which would lift the fences of a live record.
+        mine.uploaded = over_upload || stored.as_ref().is_some_and(|stored| stored.uploaded);
         // A timeout pair the upload carries is no longer final, the swap may have
         // been funded or claimed after all: the merge applies that, keeping the
         // stored messages.
@@ -657,7 +659,7 @@ pub(crate) async fn write_record(
         }
     }
     // The record kept changing: the last conflict, for the host to retry.
-    Err(last.map_or_else(|| not_now("the record kept changing"), Into::into))
+    Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
 
 /// The fence of a write of `mine` over `stored` (Section 6): the first contract's ends at the
@@ -921,7 +923,7 @@ pub(crate) fn unread(reason: KeptReason) -> WalletError {
             retry_after: None,
         })
         .into(),
-        _ => not_now("the Dispatch's current write isn't one the app holds"),
+        _ => later("the Dispatch's current write isn't one the app holds"),
     }
 }
 
@@ -957,8 +959,19 @@ pub(crate) fn corrupt() -> WalletError {
     AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt).into()
 }
 
+/// A refusal no repeat of the call clears by itself: the host shows it.
 pub(crate) fn not_now(reason: &str) -> WalletError {
     AppError::Refused(Refusal::NotNow(reason.into())).into()
+}
+
+/// A wait: the same call made again later can succeed, with nothing for the user to do.
+pub(crate) fn later(reason: &'static str) -> WalletError {
+    refused_now(paykit_sdk::NotNowReason::CallAgain(reason))
+}
+
+/// A wait for `reason`.
+pub(crate) fn refused_now(reason: paykit_sdk::NotNowReason) -> WalletError {
+    paykit_sdk::PaykitError::from(paykit_sdk::Refusal::NotNow(reason)).into()
 }
 
 /// A `409 conflict` for a failed `server_time_in` condition, whose `current` names the
@@ -1074,7 +1087,7 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
             .map(Some)
             .map_err(|_| not_now("the stored record doesn't parse")),
         RecordContent::Deleted => Ok(None),
-        RecordContent::Unreadable(_) => Err(not_now("the record doesn't open yet")),
+        RecordContent::Unreadable(_) => Err(later("the record doesn't open yet")),
     }
 }
 

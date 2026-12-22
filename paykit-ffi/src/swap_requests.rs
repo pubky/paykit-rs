@@ -782,7 +782,7 @@ impl ReadNow {
     /// acceptance, or its `created_at` when it came inside a status. `false` when the record
     /// doesn't tell.
     fn funding_deadline_passed(&self, now_ms: u64) -> bool {
-        crate::swap::funding_deadline_ms(&self.record).is_some_and(|deadline| now_ms > deadline)
+        crate::swap::funding_deadline_ms(&self.record).is_some_and(|deadline| now_ms >= deadline)
     }
 }
 

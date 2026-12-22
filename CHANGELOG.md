@@ -144,7 +144,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `swap_fail_payment` ends it on proof that nothing was funded. **Breaking:**
   `swap_write_record` takes no `fence_end_ms`; it sets the deadlines of the
   first contract and the first funding evidence itself. `PaymentView` gains
-  `never_started`, and the bindings' `PaymentEntry` `commit_pending`.
+  `never_started`, `StagedAttempt` `paid`, and the bindings' `PaymentEntry`
+  `commit_pending`.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the
