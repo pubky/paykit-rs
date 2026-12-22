@@ -185,7 +185,7 @@ pub struct PayOptions {
     pub rate_authorized: Option<PricedPayment>,
     /// Inspect the selected endpoint without opening an attempt or asking for a list.
     pub(crate) quote_only: bool,
-    /// Find the destination for a preview, which writes no payment state and asks for a
+    /// List the destinations for a preview, which writes no payment state and asks for a
     /// list only when one is due ([`Paykit::request_destination_preview`],
     /// [`Paykit::contact_destination_preview`]).
     pub(crate) previewing: bool,
@@ -2943,9 +2943,9 @@ impl Paykit {
         }
     }
 
-    /// Plan the payment of a one-time request, or with [`Reads::Only`] find the destination it
-    /// would use and stop there, having written nothing (Paykit spec 8.1, "Showing the
-    /// destination"). Both choose it in the same code.
+    /// Plan the payment of a one-time request, or with [`Reads::Only`] list the destinations it
+    /// can be made to and stop there, having written nothing (Paykit spec 8.1, "Showing the
+    /// destination"). Both judge them in the same code.
     // Each input is a separate part of the plan, and the failures are this call's sink.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan_request(
@@ -3680,15 +3680,17 @@ impl Paykit {
     ///
     /// A payment approved on a [`Paykit::contact_destination_preview`] names what was shown
     /// ([`PayOptions::expected_payload_hash`], [`PayOptions::expected_amount`]) and is made only
-    /// to it and for that amount. When it would now use another, it is refused before any
-    /// write with [`crate::HeldForUserReason::DestinationChanged`], or
+    /// to it and for that amount. When that can't be paid as shown any more, it is refused
+    /// before any write with [`crate::HeldForUserReason::DestinationChanged`], or
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
     /// nothing can be paid any more, it is refused as a payment naming nothing is, such as with
     /// [`Refusal::WaitingForList`] once the payee was asked for a list, or
     /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
     /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
     /// never changes between private and public on its own: the caller passes the mode it
-    /// previewed with, which a [`ShownDestination`] doesn't carry.
+    /// previewed with, which a [`ShownDestination`] doesn't carry. One that names nothing is
+    /// made to the first destination that needs no confirmation, in the payment method's order
+    /// (Paykit spec 8.1).
     ///
     /// # Errors
     ///
