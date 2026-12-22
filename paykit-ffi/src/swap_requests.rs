@@ -1,0 +1,748 @@
+//! The reply grants of the swap's queued requests (`specs/swap/spec.md` Sections 4.4 and 9.3).
+//!
+//! A `swap.status_request` or `swap.list_request` is queued held, so it can be asked offline.
+//! Each flush writes the provider's reply grant again and only then lets the request go. The
+//! outbox writes no grant of its own for it, since it would skip one its copy of the lists
+//! shows, and wouldn't look at the deny list.
+
+use crate::swap::{quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX};
+use crate::WalletError;
+use paykit_sdk::Paykit;
+use pubky_dispatch_client::app::{
+    AppError, ClaimLookup, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, QueuedMessage,
+    RecordContent, RecordRead, ReplyGrantOnRelease,
+};
+use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
+use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
+use pubky_dispatch_core::message::Message;
+use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::time::parse_rfc3339;
+use swap_protocol::client::{self, Held, Role};
+use swap_protocol::collection;
+use swap_protocol::kinds::{uuid_bytes, Dir};
+use swap_protocol::record::{KeptMessage, SwapRecord};
+use swap_protocol::PROTOCOL;
+
+/// The local keys of the listing requests the user chose to make, `asked/<hash>`: that choice
+/// is what a reconciling app may grant on when no record shows the swap (Section 9.3).
+const ASKED_PREFIX: &[u8] = b"asked/";
+
+/// The local keys of the waiting requests a restore brought back, `carried/<hash>`: the client
+/// adds no restore hold to a message already held, so the wallet marks them itself.
+const CARRIED_PREFIX: &[u8] = b"carried/";
+
+/// The local keys of the requests made here whose reply grant isn't written yet,
+/// `waiting/<hash>`: [`WAITS`], [`WAITS_ON_EVIDENCE`] or [`RESTORED`], then the ID of the batch the client
+/// keeps with that grant, if it keeps one.
+const WAITING_PREFIX: &[u8] = b"waiting/";
+
+/// A request that gets its grant whatever the records show (Section 4.4).
+const WAITS: u8 = 0;
+/// One made while the wallet reconciled, so granted only on Section 9.3's evidence, also once
+/// reconcile mode is over.
+const WAITS_ON_EVIDENCE: u8 = 1;
+/// One a restore brought back and [`settle_requests`] kept open: granted on that evidence too,
+/// and released with no grant for a provider the user blocked, as Section 9.3 releases it.
+const RESTORED: u8 = 2;
+
+/// The local write that has the request `hash` made now wait for its reply grant.
+pub(crate) fn wait(app: &Paykit, hash: &[u8; 32]) -> LocalWrite {
+    let mark = if app.app().reconcile_mode() {
+        WAITS_ON_EVIDENCE
+    } else {
+        WAITS
+    };
+    LocalWrite::Put {
+        key: waiting_key(hash),
+        value: vec![mark],
+    }
+}
+
+/// The local key of the request `hash` waiting for its reply grant.
+fn waiting_key(hash: &[u8; 32]) -> Vec<u8> {
+    [WAITING_PREFIX, crate::swap::hex(hash).as_bytes()].concat()
+}
+
+fn carried_key(hash: &[u8; 32]) -> Vec<u8> {
+    [CARRIED_PREFIX, crate::swap::hex(hash).as_bytes()].concat()
+}
+
+/// Whether `kind` is a request, which a flush grants for.
+fn is_request(kind: &str) -> bool {
+    matches!(kind, "swap.status_request" | "swap.list_request")
+}
+
+/// The local key of the user's choice to make the request `hash`.
+pub(crate) fn asked_key(hash: &[u8; 32]) -> Vec<u8> {
+    [ASKED_PREFIX, crate::swap::hex(hash).as_bytes()].concat()
+}
+
+/// Every local write that forgets the request `hash`.
+pub(crate) fn forget(hash: &[u8; 32]) -> Vec<LocalWrite> {
+    let mut writes = client::release(hash).to_vec();
+    writes.push(LocalWrite::Delete {
+        key: sent_key(hash),
+    });
+    for key in [asked_key(hash), carried_key(hash), waiting_key(hash)] {
+        writes.push(LocalWrite::Delete { key });
+    }
+    writes
+}
+
+/// What a restore changes for the requests it brought back: each is marked for
+/// [`settle_requests`], and the user's choices to ask for a listing end, to be made again.
+pub(crate) async fn restored_writes(app: &Paykit) -> Result<Vec<LocalWrite>, AppError> {
+    let mut writes = vec![LocalWrite::DeletePrefix {
+        prefix: ASKED_PREFIX.to_vec(),
+    }];
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        let waits = app
+            .app()
+            .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
+            .await?
+            .is_some();
+        if is_request(&queued.kind) && (queued.held || waits) {
+            writes.push(LocalWrite::Put {
+                key: carried_key(&queued.hash),
+                value: Vec::new(),
+            });
+        }
+    }
+    Ok(writes)
+}
+
+/// Whether the request `queued` is one a restore brought back and nothing settled yet.
+async fn from_restore(app: &Paykit, queued: &QueuedMessage) -> Result<bool, AppError> {
+    Ok(queued.restore_held
+        || app
+            .app()
+            .protocol_get(PROTOCOL, &carried_key(&queued.hash))
+            .await?
+            .is_some())
+}
+
+/// Finish what a stop right after a message was queued left out: hold each request made here
+/// that isn't held yet, so none goes before its grant, and have the outbox add no grant to a
+/// commit, whose own batch carries it. Run at the restore, at the load and before a flush.
+pub(crate) async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if queued.kind == "swap.commit" {
+            app.app_mut()
+                .release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
+                .await?;
+            continue;
+        }
+        if is_request(&queued.kind)
+            && !queued.held
+            && app
+                .app()
+                .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
+                .await?
+                .is_some()
+        {
+            app.app_mut().hold_message(PROTOCOL, &queued.msg_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// After a store failure that may have left a message queued without what [`finish_queued`]
+/// adds: read the store again and add it. A failure here leaves it to the next flush or load.
+pub(crate) async fn recover_queued(app: &mut Paykit) {
+    if app.app_mut().pending_duty_events().await.is_ok() {
+        let _ = finish_queued(app).await;
+    }
+}
+
+/// Forget the request `hash`: one still queued is withdrawn first, so none is sent that the
+/// wallet no longer holds.
+pub(crate) async fn withdraw(app: &mut Paykit, hash: &[u8; 32]) -> Result<(), AppError> {
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if is_request(&queued.kind) && queued.hash == *hash {
+            app.app_mut()
+                .withdraw_message(PROTOCOL, &queued.msg_id)
+                .await?;
+        }
+    }
+    app.app_mut()
+        .protocol_commit(PROTOCOL, &forget(hash))
+        .await?;
+    Ok(())
+}
+
+/// Write the provider's reply grant for the request `queued`, and return whether it is
+/// written. A batch the client keeps with it is remembered and sent again by the client:
+/// another one would only queue behind it.
+async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppError> {
+    let key = waiting_key(&queued.hash);
+    let mark = app
+        .app()
+        .protocol_get(PROTOCOL, &key)
+        .await?
+        .unwrap_or_default();
+    let (mark, kept) = mark
+        .split_first()
+        .map_or((WAITS_ON_EVIDENCE, &[][..]), |(mark, id)| (*mark, id));
+    if let Ok(id) = <[u8; 16]>::try_from(kept) {
+        match app.app().kept_batch(id).await? {
+            Some(KeptBatchStatus::Kept { .. }) => return Ok(false),
+            Some(KeptBatchStatus::Applied { .. }) => return Ok(true),
+            _ => {}
+        }
+    }
+    let submitted = app
+        .app_mut()
+        .submit_batch(OpBatch::new().op(OpKind::AllowPut {
+            pubky: queued.to,
+            reason: PeerReason::Reply,
+        }))
+        .await;
+    if let Err(error) = submitted {
+        if let Some(id) = error.kept_batch() {
+            let value = [&[mark][..], &id].concat();
+            app.app_mut()
+                .protocol_commit(PROTOCOL, &[LocalWrite::Put { key, value }])
+                .await?;
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Before a flush: write the grant of each request waiting for it, then let the request go
+/// (Section 4.4). One to a provider the wallet's copy of the deny list names waits. While the
+/// wallet reconciles, and for a request made then, the grant needs Section 9.3's evidence, and a request without it goes
+/// with no grant. What a restore brought back is [`settle_requests`]'s. Returns whether one
+/// was let go.
+pub(crate) async fn release_requests(app: &mut Paykit) -> Result<bool, WalletError> {
+    let mut released = false;
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if !is_request(&queued.kind) || !queued.held || from_restore(app, &queued).await? {
+            continue;
+        }
+        let mark = app
+            .app()
+            .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
+            .await?
+            .and_then(|mark| mark.first().copied());
+        let blocked = app.counterparty_blocked(&queued.to).await?;
+        if blocked && mark != Some(RESTORED) {
+            continue;
+        }
+        let on_evidence = app.app().reconcile_mode() || mark != Some(WAITS);
+        let grants = !blocked
+            && (!on_evidence
+                || app
+                    .app()
+                    .protocol_get(PROTOCOL, &asked_key(&queued.hash))
+                    .await?
+                    .is_some()
+                || shows_need(app, &queued.to, &queued.hash).await?);
+        if grants && !grant(app, &queued).await? {
+            continue;
+        }
+        let swap = app.app_mut();
+        swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
+            .await?;
+        let gone = LocalWrite::Delete {
+            key: waiting_key(&queued.hash),
+        };
+        swap.protocol_commit(PROTOCOL, &[gone]).await?;
+        released = true;
+    }
+    Ok(released)
+}
+
+/// Settle the requests a restore brought back (Section 9.3): withdraw each one Section 6 doesn't keep
+/// open, and release the others, with the grant written first only where a record read now
+/// shows a swap that still needs the provider. Safe to run again.
+pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError> {
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if !is_request(&queued.kind) || !from_restore(app, &queued).await? {
+            continue;
+        }
+        if !still_open(app, &queued.to, &queued.hash).await? {
+            withdraw(app, &queued.hash).await?;
+            continue;
+        }
+        // It waits as one made here does, so a grant that can't be written now holds up
+        // nothing but the request.
+        let swap = app.app_mut();
+        swap.hold_message(PROTOCOL, &queued.msg_id).await?;
+        swap.release_restore_hold(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
+            .await?;
+        let settled = [
+            LocalWrite::Put {
+                key: waiting_key(&queued.hash),
+                value: vec![RESTORED],
+            },
+            LocalWrite::Delete {
+                key: carried_key(&queued.hash),
+            },
+        ];
+        swap.protocol_commit(PROTOCOL, &settled).await?;
+    }
+    match release_requests(app).await {
+        Err(error) if !waits_after(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a request whose grant failed with `error` waits for the next flush.
+pub(crate) fn waits_after(error: &WalletError) -> bool {
+    matches!(
+        error,
+        WalletError::RetryLater { .. }
+            | WalletError::OutcomeUnknown { .. }
+            | WalletError::NotSent { .. }
+    )
+}
+
+/// A status request as kept before it was sent.
+struct StatusRequest {
+    quote_id: String,
+    created_at_ms: u64,
+}
+
+fn status_request(kept: &[u8]) -> Option<StatusRequest> {
+    let kept: KeptMessage = serde_json::from_slice(kept).ok()?;
+    let message = Message::parse(&unb64(&kept.msg).ok()?, &[]).ok()?;
+    if message.kind != "swap.status_request" {
+        return None;
+    }
+    Some(StatusRequest {
+        quote_id: message.body.get("quote_id")?.as_str()?.to_owned(),
+        created_at_ms: message.created_at_ms,
+    })
+}
+
+/// The status request `hash` as the wallet keeps it; `None` for a listing request.
+async fn kept_status_request(
+    app: &Paykit,
+    hash: &[u8; 32],
+) -> Result<Option<StatusRequest>, WalletError> {
+    Ok(app
+        .app()
+        .protocol_get(PROTOCOL, &sent_key(hash))
+        .await?
+        .as_deref()
+        .and_then(status_request))
+}
+
+/// Whether the wallet holds the request `hash` to `provider` with no answer to it yet: its
+/// first answer closes a request, and an answer to one nothing holds has no effect.
+async fn unanswered(app: &Paykit, provider: &[u8; 32], hash: &[u8; 32]) -> Result<bool, AppError> {
+    let swap = app.app();
+    let held = swap
+        .protocol_get(PROTOCOL, &client::held_key(hash))
+        .await?
+        .and_then(|held| serde_json::from_slice::<Held>(&held).ok());
+    // A slot taken keeps an empty value, so it still shows the answer came.
+    Ok(held.is_some_and(|held| held.provider == b64(provider))
+        && swap
+            .protocol_get(PROTOCOL, &client::answer_key(hash, Role::Answer))
+            .await?
+            .is_none())
+}
+
+/// Whether Section 6 ("What the owner keeps from its inbox") keeps the held request `hash` to
+/// `provider` open: the wallet still holds it, and for a status request, its swap's record.
+async fn still_open(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    hash: &[u8; 32],
+) -> Result<bool, WalletError> {
+    if !unanswered(app, provider, hash).await? {
+        return Ok(false);
+    }
+    let Some(request) = kept_status_request(app, hash).await? else {
+        return Ok(true);
+    };
+    let Some(read) = read_now(app, provider, &request.quote_id).await? else {
+        return Ok(true);
+    };
+    let mut newest = true;
+    for (key, kept) in app.app().protocol_scan(PROTOCOL, SENT_PREFIX).await? {
+        let Some(other) = status_request(&kept).filter(|o| o.quote_id == request.quote_id) else {
+            continue;
+        };
+        let Some(of) = key
+            .strip_prefix(SENT_PREFIX)
+            .and_then(|hash| std::str::from_utf8(hash).ok())
+            .and_then(unhex)
+        else {
+            continue;
+        };
+        // Two made in the same millisecond go by their hashes, so one of them is the newest.
+        if (other.created_at_ms, &of) > (request.created_at_ms, hash) {
+            newest &= !unanswered(app, provider, &of).await?;
+        }
+    }
+    let now_ms = app.app().highest_service_time().unwrap_or(0);
+    Ok(keeps_open(&read, request.created_at_ms, newest, now_ms))
+}
+
+/// Whether a record read now shows a swap that still needs `provider`, for the request `hash`:
+/// the status request's own swap, or any with the provider for a listing.
+async fn shows_need(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    hash: &[u8; 32],
+) -> Result<bool, WalletError> {
+    let quotes = match kept_status_request(app, hash).await? {
+        Some(request) => vec![request.quote_id],
+        None => app
+            .app()
+            .records_of(collection::SWAPS)
+            .await?
+            .iter()
+            .filter_map(|record| match &record.content {
+                RecordContent::Value(json) => serde_json::from_slice::<SwapRecord>(json).ok(),
+                _ => None,
+            })
+            .filter(|record| pubky_key(&record.provider).ok() == Some(*provider))
+            .map(|record| record.quote_id)
+            .collect(),
+    };
+    for quote_id in quotes {
+        let Some(read) = read_now(app, provider, &quote_id).await? else {
+            continue;
+        };
+        let now_ms = app.app().highest_service_time().unwrap_or(0);
+        // The claim is read only where it decides.
+        let [quiet, spent, done] = [Claim::Quiet, Claim::MaybeSpent, Claim::Done]
+            .map(|claim| needs_provider(&read, claim, now_ms));
+        let needs = if quiet == spent && spent == done {
+            quiet
+        } else {
+            needs_provider(&read, claim_now(app, provider, &quote_id).await?, now_ms)
+        };
+        if needs {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What the swap's claim shows of its lockup's spend (Section 6).
+#[derive(Clone, Copy)]
+enum Claim {
+    /// No attempt on it is open or of unknown outcome.
+    Quiet,
+    /// An attempt is, so a claim may have been broadcast ("Record before revealing").
+    MaybeSpent,
+    /// The spend has 6 confirmations ("One driver").
+    Done,
+}
+
+/// The swap's claim, read now.
+async fn claim_now(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    quote_id: &str,
+) -> Result<Claim, WalletError> {
+    let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
+    let key = app.app().blind(&collection::claim_input(provider, &quote));
+    let view = match app.app_mut().read_claim_with_evidence(&key).await? {
+        ClaimLookup::Found { read, .. } => read.view,
+        // Deleted since it finished: what the wallet kept of it still shows how.
+        ClaimLookup::DeletedAfterFinish(evidence) => evidence.view,
+        _ => return Ok(Claim::Quiet),
+    };
+    let open = |outcome: &Outcome| matches!(outcome, Outcome::Open | Outcome::Unknown);
+    Ok(if view.status == ClaimStatus::Settled {
+        Claim::Done
+    } else if view.divergent || view.attempts.iter().any(|a| open(&a.outcome)) {
+        Claim::MaybeSpent
+    } else {
+        Claim::Quiet
+    })
+}
+
+/// A swap's record as the Dispatch holds it now.
+struct ReadNow {
+    record: SwapRecord,
+    /// Its missing members prove nothing: its current write is an upload after a provider
+    /// loss, or uploads conflict with it.
+    upload: bool,
+}
+
+/// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
+/// Dispatch's current write isn't one the wallet can read and trust, which is no evidence.
+async fn read_now(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    quote_id: &str,
+) -> Result<Option<ReadNow>, WalletError> {
+    let target = target(provider, quote_id)?;
+    let held = match app.app_mut().read_record_fresh(&target).await? {
+        RecordRead::Fresh(held) => held,
+        // Before its upload after a provider loss, the wallet's own copy is what there is.
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            record: Some(held),
+        } => held,
+        RecordRead::Kept {
+            reason: reason @ (KeptReason::Unreachable(_) | KeptReason::DispatchRefused { .. }),
+            ..
+        } => return Err(crate::swap::unread(reason)),
+        _ => return Ok(None),
+    };
+    let RecordContent::Value(json) = &held.content else {
+        return Ok(None);
+    };
+    let Ok(record) = serde_json::from_slice(json) else {
+        return Ok(None);
+    };
+    let upload = held.divergent || upload_current(app, &held).await?;
+    Ok(Some(ReadNow { record, upload }))
+}
+
+impl ReadNow {
+    /// A timeout pair an upload carries is final no longer: the swap may have been funded
+    /// after all (Section 6, "Several devices").
+    fn pair_undone(&self) -> bool {
+        self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
+    }
+
+    /// When the swap became final, in Unix milliseconds.
+    fn final_ms(&self) -> Option<u64> {
+        if self.pair_undone() {
+            return None;
+        }
+        // One that doesn't read is final at no known time, so after any request.
+        self.record
+            .final_at
+            .as_deref()
+            .map(|at| parse_rfc3339(at).unwrap_or(u64::MAX))
+    }
+
+    /// Whether the time to fund the recorded contract has passed (Section 5): from its
+    /// acceptance, or its `created_at` when it came inside a status. `false` when the record
+    /// doesn't tell.
+    fn funding_deadline_passed(&self, now_ms: u64) -> bool {
+        let start =
+            self.record
+                .contract
+                .as_ref()
+                .and_then(|kept| match kept.accepted_at.as_deref() {
+                    Some(at) => parse_rfc3339(at).ok(),
+                    None => Message::parse(&unb64(&kept.msg).ok()?, &[])
+                        .ok()
+                        .map(|message| message.created_at_ms),
+                });
+        let quote = self.record.quote.as_deref().and_then(quote_of);
+        start.zip(quote).is_some_and(|(start, quote)| {
+            now_ms > start.saturating_add(quote.body.fund_within_secs.saturating_mul(1000))
+        })
+    }
+}
+
+/// Whether Section 6 keeps a status request made at `created_at_ms` open, `newest` of those
+/// the wallet keeps for the swap.
+fn keeps_open(read: &ReadNow, created_at_ms: u64, newest: bool, now_ms: u64) -> bool {
+    let record = &read.record;
+    if record.compacted.is_some() {
+        return false;
+    }
+    if let Some(final_ms) = read.final_ms() {
+        // Such a record can still take a recovered contract, so its request outlives the end.
+        let recoverable = record.user_resolved && !record.holds_contract();
+        return newest && (recoverable || created_at_ms >= final_ms);
+    }
+    let expired = record
+        .quote
+        .as_deref()
+        .and_then(quote_of)
+        .is_some_and(|quote| now_ms > quote.body.valid_until.saturating_mul(1000));
+    newest || !expired
+}
+
+/// Whether the record shows a swap that still needs its provider (Section 9.3, "Held
+/// messages"), with its `claim` as read now.
+fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
+    let record = &read.record;
+    let claim_done = matches!(claim, Claim::Done);
+    if record.compacted.is_some() {
+        return false;
+    }
+    if !record.holds_contract() {
+        return !record.holds_refusal() && (read.upload || record.user_resolved);
+    }
+    let is_final = read.final_ms().is_some();
+    // Evidence of a funding reopens a swap with the timeout pair, whose flags stay. With none,
+    // only its Paykit attempt keeps it from being final.
+    let seen = &record.observed;
+    let reopened = !is_final
+        && record.timed_out
+        && (read.upload
+            || record.uploaded
+            || record.recovered == Some(true)
+            || record.preimage.is_some()
+            || seen.funding_txid.is_some()
+            || seen.claim_txid.is_some());
+    let unfunded = record.unfunded && !reopened;
+    // The owner's refund may have crossed the provider's payment, and only the provider's
+    // answer shows the preimage.
+    if record.dir == Dir::Submarine
+        && record.preimage.is_none()
+        && !unfunded
+        && (claim_done || is_final)
+    {
+        return match &record.paykit {
+            Some(link) => link.attempt_id.is_some() && !is_final,
+            None => record.recovered == Some(true),
+        };
+    }
+    // It counts only while no claim was possibly broadcast, and a claim's txid missing from an
+    // uploaded record proves nothing.
+    let failed_back = record.failed_back
+        && matches!(claim, Claim::Quiet)
+        && record.observed.claim_txid.is_none()
+        && !read.upload
+        && !record.uploaded;
+    let never_funded =
+        !record.funding_may_have_started(read.upload) && read.funding_deadline_passed(now_ms);
+    !(is_final || unfunded || failed_back || claim_done || never_funded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    /// A live reverse record with a contract whose funding deadline doesn't read.
+    fn read(change: Value) -> ReadNow {
+        let kept = json!({"app_id": "", "sig": "", "msg": "", "cert": {}, "accepted_at": null});
+        let mut record = json!({"v": 1, "provider": "", "dir": "reverse", "quote_id": "",
+            "owner_ref": "", "contract": kept});
+        for (key, value) in change.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        ReadNow {
+            record: serde_json::from_value(record).unwrap(),
+            upload: false,
+        }
+    }
+
+    fn compacted() -> Value {
+        json!({"quote": "", "commit": "", "contract": "x", "refusal": null, "valid_until": 0,
+            "amount_sat": "1", "payment_hash": "", "provider_pubkey": null, "lock": null})
+    }
+
+    #[test]
+    fn test_needs_provider_follows_the_record() {
+        let final_at = "2026-12-18T12:00:00.000Z";
+        let link = json!({"attempt_id": "x"});
+        for (change, upload, claim, needs) in [
+            (json!({}), false, Claim::Quiet, true),
+            (json!({"final_at": final_at}), false, Claim::Quiet, false),
+            (json!({"unfunded": true}), false, Claim::Quiet, false),
+            (json!({"failed_back": true}), false, Claim::Quiet, false),
+            // A claim may have been broadcast, or an upload can't show that none was.
+            (json!({"failed_back": true}), false, Claim::MaybeSpent, true),
+            (json!({"failed_back": true}), true, Claim::Quiet, true),
+            (
+                json!({"failed_back": true, "uploaded": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"compacted": compacted(), "contract": null}),
+                true,
+                Claim::Quiet,
+                false,
+            ),
+            (json!({}), false, Claim::Done, false),
+            // A timeout pair an upload carries proves nothing.
+            (
+                json!({"unfunded": true, "timed_out": true, "final_at": final_at}),
+                true,
+                Claim::Quiet,
+                true,
+            ),
+            // Nor does one whose swap was reopened, its flags left as they were.
+            (
+                json!({"unfunded": true, "timed_out": true, "uploaded": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"unfunded": true, "timed_out": true, "paykit": link}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // With no contract, only an upload can hide one.
+            (json!({"contract": null}), false, Claim::Quiet, false),
+            (json!({"contract": null}), true, Claim::Quiet, true),
+            (
+                json!({"contract": null, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            // A refunded submarine swap whose preimage isn't known.
+            (
+                json!({"dir": "submarine", "paykit": link}),
+                false,
+                Claim::Done,
+                true,
+            ),
+            (
+                json!({"dir": "submarine", "paykit": link, "preimage": "x"}),
+                false,
+                Claim::Done,
+                false,
+            ),
+            (
+                json!({"dir": "submarine", "paykit": link, "final_at": final_at}),
+                false,
+                Claim::Done,
+                false,
+            ),
+            (json!({"dir": "submarine"}), false, Claim::Done, false),
+            (
+                json!({"dir": "submarine", "recovered": true, "final_at": final_at}),
+                false,
+                Claim::Done,
+                true,
+            ),
+            (
+                json!({"dir": "submarine", "recovered": true, "unfunded": true}),
+                false,
+                Claim::Done,
+                false,
+            ),
+        ] {
+            let mut read = read(change.clone());
+            read.upload = upload;
+            assert_eq!(needs_provider(&read, claim, NOW_MS), needs, "{change}");
+        }
+    }
+
+    #[test]
+    fn test_keeps_open_follows_the_record() {
+        let final_ms = parse_rfc3339("2026-12-18T12:00:00.000Z").unwrap();
+        let end = json!({"final_at": "2026-12-18T12:00:00.000Z"});
+        let resolved =
+            json!({"final_at": end["final_at"], "user_resolved": true, "contract": null});
+        for (change, created_at_ms, newest, open) in [
+            (json!({}), final_ms, false, true),
+            (json!({"compacted": compacted()}), final_ms, true, false),
+            (end.clone(), final_ms - 1, true, false),
+            (end.clone(), final_ms + 1, true, true),
+            (end, final_ms + 1, false, false),
+            (resolved.clone(), final_ms - 1, true, true),
+            (resolved, final_ms - 1, false, false),
+        ] {
+            let kept = keeps_open(&read(change.clone()), created_at_ms, newest, NOW_MS);
+            assert_eq!(kept, open, "{change} at {created_at_ms}");
+        }
+    }
+}

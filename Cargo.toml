@@ -32,7 +32,7 @@ pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
 # commit on the main branch of coreyphillips/pubky-swap that pins the same Dispatch revision as
 # above.
-swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "848b4ac31b296ffaf323d764b24e2d132b6c2439" }
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "cb402615439bee4431ba04a0382f9e0328328a6f" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }

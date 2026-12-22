@@ -340,10 +340,10 @@ impl WalletHost {
                 // Neither set loads: the first refusal says why.
                 .map_err(|error| if is_usage(&error) { refused } else { error })?;
                 if app.app().reconcile_mode() {
-                    // Only the commits a restore held: reconcile mode also follows a feed gap or a
-                    // provider loss with no restore, whose commits Section 9.3 keeps.
-                    crate::reconcile::withdraw_swap_commits(&mut app, false).await?;
+                    // In case the restore stopped before it withdrew them.
+                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
                 }
+                crate::swap_requests::finish_queued(&mut app).await?;
                 Ok(app)
             }
             other => other,
@@ -356,8 +356,15 @@ impl WalletHost {
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
     ProtocolSet::new(vec![
         paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol),
+        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
     ])
+}
+
+/// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a
+/// wallet's certificate holds no permission its scopes don't need.
+fn paykit_permissions(scopes: &[&str]) -> Vec<pubky_dispatch_core::scopes::Permission> {
+    let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+    paykit_lib::scopes::permissions_for(&scopes)
 }
 
 /// Whether the client refused how it was called, such as a protocol set that isn't the

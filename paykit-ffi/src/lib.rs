@@ -43,6 +43,7 @@ mod self_enroll;
 mod statement;
 mod store;
 mod swap;
+mod swap_requests;
 mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]

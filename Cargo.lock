@@ -3540,7 +3540,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=848b4ac31b296ffaf323d764b24e2d132b6c2439#848b4ac31b296ffaf323d764b24e2d132b6c2439"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=cb402615439bee4431ba04a0382f9e0328328a6f#cb402615439bee4431ba04a0382f9e0328328a6f"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -4385,7 +4385,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

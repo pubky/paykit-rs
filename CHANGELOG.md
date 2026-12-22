@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
+  `swap_request_status` or `swap_request_list` is queued offline and waits
+  until the next `NativeWallet::flush` has written the grant, also when the
+  wallet's copy of the lists shows one. No grant goes to a provider the user
+  blocked, and no new commit or request; `swap_release` withdraws a request
+  still queued. After a restore the swap's end withdraws the held requests the
+  swap no longer keeps open and writes the grant again only where a record read
+  then shows a swap that still needs the provider. `swap_request_list` takes
+  `user_chose`, the choice that grants a listing while the wallet reconciles;
+  `swap_take` refuses `Refusal`, as it does `Status`;
+  `Paykit::counterparty_blocked` is new. `swap-protocol` moves to `cb40261`.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was

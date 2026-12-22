@@ -5301,6 +5301,17 @@ impl Paykit {
         self.denied_with(&mut None, pubky).await
     }
 
+    /// Whether this app's own copy of the deny list names `pubky`: the user blocked it. Nothing
+    /// is read from the Dispatch, and an app that doesn't read the lists knows of no block. For
+    /// another protocol the app runs, which gives a blocked counterparty no reply grant.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn counterparty_blocked(&self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
+        self.denied_as_last_read(pubky).await
+    }
+
     /// [`Paykit::denied_as_last_read`], with the copy of the deny list taken from `denied`,
     /// read into it once when first needed: a list read shares it across its records.
     pub(crate) async fn denied_with(
