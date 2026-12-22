@@ -159,6 +159,12 @@ pub enum Refusal {
     /// spec 8.2): it is neither accepted nor rejected again, only cancelled.
     #[error("Paykit spec 8.2: the subscription is accepted already")]
     Subscribed,
+    /// The one-time request or the Allowance proposal is accepted already, by this app or
+    /// another own app (Paykit spec 8.1, 8.3): it is neither accepted nor rejected again. The
+    /// request is cancelled instead ([`crate::Paykit::cancel_request`]), the Allowance ended
+    /// ([`crate::Paykit::end_allowance`]).
+    #[error("Paykit spec 8.1, 8.3: accepted already; only a cancellation or an end is left")]
+    AlreadyAccepted,
     /// The payer hasn't accepted the recurring request: as the payee's record shows it, its
     /// period details wait for the acceptance, as v0.1's quotes did; as the payer's request
     /// record shows it, no Billing Period is paid before it (Paykit spec 8.2).

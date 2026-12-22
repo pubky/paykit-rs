@@ -332,6 +332,12 @@ async fn accept_and_end(world: &World) -> TestResult {
             .acceptance_created_at_ms;
         assert!(accepted_at.is_some());
         assert_eq!(peer.acceptance_created_at_ms, accepted_at);
+        // Accepted already: only its end is left, and nothing was sent.
+        refused(
+            wallet.reject_allowance(record.clone()).await,
+            "not_sent",
+            "already_accepted",
+        )?;
         let end = wallet.end_allowance(record.clone()).await?;
         check_uuid_v4(&end)?;
         assert_ne!(end, msg_id);

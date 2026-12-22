@@ -525,6 +525,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::MaybeCredited,
         RefusalKind::PaymentTimeOutside { paid_at_ms: 0 },
         RefusalKind::Subscribed,
+        RefusalKind::AlreadyAccepted,
         RefusalKind::NotSubscribed,
         RefusalKind::PeriodNotStarted,
         RefusalKind::ManualOnly,
@@ -650,6 +651,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::MaybeCredited
             | K::PaymentTimeOutside { .. }
             | K::Subscribed
+            | K::AlreadyAccepted
             | K::NotSubscribed
             | K::PeriodNotStarted
             | K::ManualOnly
@@ -893,6 +895,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
     assert_eq!(
         not_sent,
         [
+            "already_accepted",                 // refused before the answer was recorded
             "body_over_cap",                    // not sent: over its call's cap
             "carried_too_large",                // nothing written by the restore
             "client_usage",                     // not sent: breaks a Dispatch rule

@@ -1529,6 +1529,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::PaymentTimeOutside { .. }
         | Refusal::SettlementBucketFull { .. }
         | Refusal::Subscribed
+        | Refusal::AlreadyAccepted
         | Refusal::NotSubscribed
         | Refusal::PeriodNotStarted
         | Refusal::ManualOnly

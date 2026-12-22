@@ -373,6 +373,8 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::Recurring => (NotSent, "recurring"),
         K::Usage => (NotSent, "usage"),
         K::MessageTooLarge => (NotSent, "message_too_large"),
+        // The answer wasn't recorded or sent: a cancellation or an end is what is left.
+        K::AlreadyAccepted => (NotSent, "already_accepted"),
         // The attempt was written and then failed before money moved: it is closed. A
         // failure with its cause comes as the cause's case.
         K::AttemptFailed => (Permanent, "attempt_failed"),

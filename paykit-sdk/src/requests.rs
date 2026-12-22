@@ -2754,9 +2754,7 @@ impl Paykit {
             // accepted, by this app or another own app whose acceptance the record holds, is
             // cancelled, not rejected, the acceptance's payment having failed included: the
             // claim then shows no open, `unknown` or paid attempt, so the cancellation goes.
-            (false, Answer::Reject) if accepted(record) => {
-                Err(Refusal::Usage("accepted; cancel instead".into()).into())
-            }
+            (false, Answer::Reject) if accepted(record) => Err(Refusal::AlreadyAccepted.into()),
             _ => Ok(()),
         }
     }
@@ -3083,8 +3081,8 @@ impl Paykit {
     /// request whose proposal expired, decided once the record the service holds shows it
     /// still unanswered: one another own app accepted meanwhile gives
     /// [`Refusal::Subscribed`], one rejected or cancelled gives that refusal;
-    /// [`Refusal::Usage`] for a one-time request the record shows accepted, by this app or
-    /// another own app, which is cancelled instead, also once the acceptance's payment failed
+    /// [`Refusal::AlreadyAccepted`] for a one-time request the record shows accepted, by this
+    /// app or another own app, which is cancelled instead, also once the acceptance's payment failed
     /// (Paykit spec 8.1, one response per request); [`PaykitError::Conflict`] when the record
     /// changed meanwhile, unless it now shows the request answered, which gives what answered
     /// it; the client's errors.

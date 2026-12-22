@@ -1186,6 +1186,28 @@ async fn test_allowances_answer_refused_to_the_proposer_and_once_answered() {
 }
 
 #[tokio::test]
+async fn test_allowances_answer_refused_as_accepted_once_an_own_app_accepted() {
+    // The record this wallet holds shows another own app's acceptance: the Allowance is
+    // answered once, so only its end is left (Paykit spec 8.3).
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(own_acceptance_recorded(&mut wallet, &mine)).await;
+    let rejected = wallet.reject_allowance(&mine).await.unwrap_err();
+    assert_eq!(refusal(&rejected), Some(&Refusal::AlreadyAccepted));
+    let accepted = wallet
+        .accept_executable_allowance(&mine, UserConfirmed::new())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&accepted), Some(&Refusal::AlreadyAccepted));
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Accepted
+    );
+}
+
+#[tokio::test]
 async fn test_allowances_rejected_one_has_no_end() {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;

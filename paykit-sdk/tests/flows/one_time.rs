@@ -2304,7 +2304,7 @@ async fn failed_after_acceptance(
 
 /// Whether `refused` is the refusal of a rejection of a request accepted.
 fn accepted_refusal(refused: &paykit_sdk::PaykitError) -> bool {
-    matches!(refused.refusal(), Some(Refusal::Usage(text)) if text == "accepted; cancel instead")
+    refused.refusal() == Some(&Refusal::AlreadyAccepted)
 }
 
 #[tokio::test]

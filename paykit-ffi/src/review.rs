@@ -223,6 +223,10 @@ pub enum RefusalKind {
     /// The recurring request is accepted already, by this app or another own app (Paykit spec
     /// 8.2): it is neither accepted nor rejected again, only cancelled.
     Subscribed,
+    /// The one-time request or the Allowance proposal is accepted already, by this app or
+    /// another own app (Paykit spec 8.1, 8.3): it is neither accepted nor rejected again. The
+    /// request is cancelled instead, the Allowance ended.
+    AlreadyAccepted,
     /// The payer must accept the recurring request before paying a Billing Period (Paykit spec 8.2).
     NotSubscribed,
     /// Automatic payment must wait for the period. Paying early requires explicit confirmation.
@@ -401,6 +405,7 @@ impl PaymentRefusal {
                 paid_at_ms: *paid_at_ms,
             },
             Refusal::Subscribed => D::Subscribed,
+            Refusal::AlreadyAccepted => D::AlreadyAccepted,
             Refusal::NotSubscribed => D::NotSubscribed,
             Refusal::PeriodNotStarted => D::PeriodNotStarted,
             Refusal::ManualOnly => D::ManualOnly,

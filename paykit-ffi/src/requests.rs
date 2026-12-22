@@ -468,7 +468,7 @@ impl NativeWallet {
     ///
     /// A subscription is rejected only before it is accepted and up to its proposal expiry:
     /// later the call fails with `subscribed` or `deadline_passed`. A one-time request that
-    /// is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+    /// is already accepted fails with `already_accepted`: `cancel_request` ends it. It also fails with
     /// `rejected`, `cancelled` or `already_paid` once the request is so, with
     /// `payment_in_progress` while a payment of it is being made, and with
     /// `may_be_paid_reconcile` while one's outcome is unknown.
