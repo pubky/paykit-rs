@@ -131,6 +131,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `stop_reason` in a request's details gives the other side's reason only for the
   rejection or cancellation that the status shows. It could give the reason of a
   cancellation while the request showed as paid.
+- An accepted Allowance that waits for its conflict check
+  (`AllowanceStatus::AwaitingConflictCheck`) can be ended (Paykit spec 8.3,
+  Conflicted). That check may never settle, and until now it refused the user's
+  end, so the Allowance could be neither used nor ended. The counterparty's end
+  is now recorded meanwhile too, and an end already recorded is sent, also one a
+  restored backup carried undelivered, which waited for the check until it was
+  given up unsent after 30 days. If the check later establishes the conflict, the
+  record holds both and the Allowance shows as conflicted. Whatever made an
+  accepted Allowance conflicted, its end is no longer sent: one still queued is
+  withdrawn, and one asked for again isn't sent again. A restore that isn't
+  clean and a missed feed item now ask the counterparty of such an Allowance to
+  send again too. Accepting or rejecting an Allowance that already ended or is
+  conflicted returns `AllowanceEnded` or `AllowanceConflicted` while the check is
+  pending, not `HeldForUser`.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the
