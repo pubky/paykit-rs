@@ -37,6 +37,19 @@ The first two are Bech32 and Bech32m
 publishes them in lower case and also accepts them all in upper case. A P2WSH address
 has no identifier, so it is no payload.
 
+A BOLT11 invoice and an LNURL are Bech32 texts too. An app publishes them in lower case
+and also accepts them all in upper case.
+
+- **A BOLT11 invoice** names its network in its prefix: `lnbc` for Bitcoin, `lntb` for
+  testnet, `lntbs` for signet and `lnbcrt` for regtest. A payer's app pays only an invoice
+  for its wallet's own network that hasn't expired. Paykit spec 7.2 step 1 says what it
+  does with an invoice that fixes another amount.
+- **An LNURL** is the `lnurl1` form of
+  [LUD-01](https://github.com/lnurl/luds/blob/luds/01.md), for a service that takes
+  payments ([LUD-06](https://github.com/lnurl/luds/blob/luds/06.md)). A Lightning address
+  or an `lnurlp` URL is no payload. The invoice its service returns is paid under the same
+  rules.
+
 ## On-chain payments
 
 **Everything one address receives is one settlement.** The proof names the address,
@@ -175,7 +188,8 @@ and it never passes check 2. The money shows as received, and a payer's app
 
 1. **One address, one payer, one payment.** An address goes out in one request, in the
    details of one Billing Period, or in one version of one payer's list. It is never
-   also a public address or one shown for receiving.
+   also a public address or one shown for receiving, and the wallet never sends its own
+   change or funds to it: check 5 would count them as the payer's.
    - Given to two payers, it could credit the wrong one.
    - Used before, its older payment would count first: it could credit a request nobody
      paid, or date a new payment too early to count.
@@ -190,9 +204,11 @@ and it never passes check 2. The money shows as received, and a payer's app
    - Without it, the request names none, and every period is paid through the payer's
      current list. An address in the request would serve every period, and only one
      would be credited.
-   - An app whose only selling scopes are labelled can't publish lists (Paykit spec 3.4),
-     so its recurring requests can be paid on-chain only with `per_period_endpoints` and
-     an address in the request.
+   - An app whose only selling scopes are labelled can't publish lists (Paykit spec 3.4).
+     Its recurring requests can be paid on-chain at its own addresses only with
+     `per_period_endpoints` and an address in the request. Without them, they are paid
+     through the list of another own app, if one with `paykit_request` publishes one, and
+     that app credits them.
 5. **The wallet records whom it gave each address, and for what**, before the address
    goes out. It keeps the record for good, and its backup holds it. Without the record,
    a payment to a list's address can't be credited.
@@ -272,9 +288,15 @@ The answers are the same three as on-chain.
 - **A BOLT11 invoice the request or the period details name:** the hash is that
   invoice's.
 - **A BOLT11 invoice they don't name:** the wallet's own record shows that it gave this
-  payer that invoice in a list.
-- **An LNURL,** wherever the payee offered it: its LNURL service issued the invoice for
-  it. A payment to any other invoice of the wallet doesn't count.
+  payer that invoice in a list. If the SDK hands over the invoice that list offered, the
+  hash is that invoice's too.
+- **An LNURL the method is handed,** from the request, the period details or a list: the
+  payee's LNURL service issued the invoice for that LNURL. An invoice of another LNURL of
+  the payee doesn't count, and neither does any other invoice of the wallet.
+- **An LNURL it isn't handed:** the wallet's own record shows that it gave this payer, in a
+  list, the LNURL that the invoice was issued for.
+
+A public LNURL therefore never passes, like a public address or a public invoice.
 
 If the wallet can't read its record now, it can't say yet.
 
@@ -290,7 +312,7 @@ takes on-chain payments too declares 2 hours.
 ### What the payee's app ensures over Lightning
 
 An invoice, like an address, is for one payer and one payment, since its payment hash is
-one settlement.
+one settlement. It belongs to one payee identity and one network.
 
 1. **Each request, each period's details and each version of a payer's list has an invoice
    of its own**, with its own payment hash. In a list it is `single_use`.
@@ -298,28 +320,33 @@ one settlement.
    rule as [an address](#what-the-payees-app-ensures-on-chain) (item 4): it serves only the
    first period, and the details of each later one bring a fresh invoice. Without it, the
    request can still name an LNURL, whose service issues an invoice for each payment.
-3. **The wallet records whom it gave each list invoice**, and its LNURL service records
-   which invoices it issued for which endpoint, before the invoice goes out. The record is
-   kept for good, and the wallet's backup holds it. An invoice of a replaced list still
-   counts for its payer.
-4. **A public invoice credits no request.** An invoice in an app record is the same for
+3. **An LNURL in a request, in period details or in a list is for one payer**, and is never
+   also public. That payer can pay with it more than once, since its service issues an
+   invoice for each payment.
+4. **The wallet records whom it gave each list invoice and each LNURL**, and its LNURL
+   service records which LNURL it issued each invoice for, before the invoice goes out.
+   The records are kept for good, and the wallet's backup holds them. An invoice or an
+   LNURL of a replaced list still counts for its payer.
+5. **A public invoice or LNURL credits no request.** One in an app record is the same for
    every payer and never passes check 2, and a payer's app
-   [doesn't pay a request or a Billing Period with it](#what-a-payers-app-doesnt-pay). An
-   app that takes such payments publicly over Lightning publishes an LNURL, whose service
-   issues an invoice for each payment.
+   [doesn't pay a request or a Billing Period with it](#what-a-payers-app-doesnt-pay).
 
-**Whose payment it is.** A node that forwarded a payment learns the preimage too. When a
-request or a list names the invoice, check 2 shows whose it is. An invoice issued for an
-LNURL names no payer, so the first proof of it that passes the checks is credited.
+**Whose payment it is.** Every node that forwards a payment learns the preimage, and it
+learns it before the payer does. If a public LNURL could pay a request, such a node could
+prove the payment first, for a request of its own to the same payee, and the payer who
+paid would get no credit. An invoice or an LNURL given to one payer rules that out: check
+2 refuses it for anyone else.
 
 ## What a payer's app doesn't pay
 
 The payee would receive the money in each of these cases and could never credit it. So
 the app doesn't offer the endpoint for them, and no payment starts:
 
-- **A request or a Billing Period, to a public on-chain address or a public BOLT11
-  invoice.** The app waits for the payee's list, or uses another endpoint. A public LNURL
-  is one it can use.
+- **A request or a Billing Period, to a public endpoint of this profile:** an on-chain
+  address, a BOLT11 invoice or an LNURL from an app record. The app waits for the payee's
+  list, or uses another endpoint. If the app has a request paid at public endpoints, the
+  SDK offers the method these too and doesn't say that they are public, so the app leaves
+  them out itself.
 - **A request or a Billing Period in another asset, such as `usd`, without an agreed rate
   for the endpoint.** The request's fixed rates agree one, and so do the rates in the
   period's details (Paykit spec 7.2, 8.2). Without one, the payer can still work out an
@@ -344,7 +371,8 @@ wallet whose method states who paid for other endpoints doesn't state it for the
 
 ## Size
 
-The larger proof is at most 187 bytes as compact JSON. An app counts that when it checks,
+With the members above and no others, the larger proof is at most 187 bytes as compact
+JSON. An app counts that when it checks,
 before paying, that the whole Payment Proof message fits in 16 KiB (Paykit spec 5).
 
 ## Trust
@@ -362,7 +390,7 @@ made-up transactions, blocks and payments. It isn't evidence of a live payment.
 |---|---|
 | `payloads` | on-chain endpoint payloads, with the script of each accepted one and `null` for a refused one |
 | `settlement_ids` | proofs with their identifier, and the settlement ID in hexadecimal digits, or `null` where the proof names none |
-| `given` | the wallet's record: whom it gave each address and invoice, and where |
+| `given` | the wallet's record: whom it gave each address and invoice, and where. An invoice with an `lnurl` was issued for that LNURL, and `to` and `where` say whom the LNURL was given to |
 | `chains` | what the chain source answers for each script: the network, the newest block's height, and every output, with the height and timestamp of its block, `null` for an unconfirmed one |
 | `nodes` | the payments the payee's node has settled |
 | `cases` | a proof with the payer, the payload the method is handed or `null`, the expected amount, the confirmations required and the source, and the payee's answer. A case that isn't confirmed names the check above that stops it |
