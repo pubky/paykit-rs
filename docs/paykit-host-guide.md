@@ -209,6 +209,20 @@ async fn pay_what_was_shown(
 }
 ```
 
+A Billing Period the user pays by hand is shown the same way (Paykit spec 8.2).
+Call `receive`, then `period_destination_preview` with the request and the
+period, and pay with `pay_period` for the same period, its options built as
+above. When the request has `per_period_endpoints`, a later period shows the
+endpoints of its latest signed details the method can pay. The payment is made
+to the destination shown while the details carrying it are valid, and is refused
+with `DestinationChanged` once later ones the method can pay give another payload
+under that app and identifier. A rate from the period's details comes as
+`Refusal::PricedByRate` in `confirmations`, and the payment is made at the rate
+shown, to the details that carry it, also after later ones. A period that hasn't
+started is refused with `PeriodNotStarted`, as its payment is. With 16 periods of
+the subscription under way, only the payment is refused
+(`AttemptedPeriodsFull`), before any write.
+
 Paying a contact without a request takes one review and one Pay too (Paykit
 spec 8.4). Call `contact_destination_preview` in private mode. If there is no
 private destination, call it again in `PaymentMode::Public` (bindings:
@@ -1598,7 +1612,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

@@ -370,9 +370,42 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(sent.endpoint_ids, [ENDPOINT]);
     assert!(sent.rates.is_empty());
 
+    let shown = payer
+        .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+        .await?;
+    let [shown] = shown.as_slice() else {
+        return Err("expected one destination".into());
+    };
+    assert_eq!(shown.identifier, ENDPOINT);
+    assert!(shown.confirmations.is_empty());
+    let named = |value: &str| PaymentOptions {
+        endpoint: Some(shown.identifier.clone()),
+        list_app: Some(shown.app_id.clone()),
+        expected_payload_hash: Some(shown.payload_hash.clone()),
+        expected_amount: Some(crate::Amount {
+            asset: "btc".into(),
+            value: value.into(),
+        }),
+        ..PaymentOptions::default()
+    };
+    let again = payer
+        .period_destination_preview(id.clone(), period.clone(), named("7"))
+        .await;
+    assert!(
+        matches!(again, Err(WalletError::InvalidInput { field }) if field == "preview options")
+    );
+    refusal(
+        decision(
+            payer
+                .pay_period(id.clone(), period.clone(), named("8"))
+                .await?,
+        ),
+        "needs_user",
+        "destination_changed",
+    )?;
     let attempt = paid(
         payer
-            .pay_period(id.clone(), period.clone(), PaymentOptions::default())
+            .pay_period(id.clone(), period.clone(), named("7"))
             .await?,
     )?;
     let sale = w.sale(&id).await?;
@@ -611,6 +644,13 @@ async fn payment_guards(world: &World) -> TestResult {
             Err(WalletError::PaymentMethodWithoutLookup)
         ));
     }
+    let previewed = wallet
+        .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+        .await;
+    assert!(matches!(
+        previewed,
+        Err(WalletError::PaymentMethodWithoutLookup)
+    ));
     // A bad price choice is the host's input error before the method's lookup is checked.
     let choice = wallet
         .pay_period_automatically(
