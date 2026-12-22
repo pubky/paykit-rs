@@ -5610,6 +5610,7 @@ async fn signed_period_payment(
     .unwrap();
     let receipt = crate::receipts::signed_receipt(w, shop, request, &proof);
     let mut record = ActivityRecord::new(ActivitySide::Payee, w.alice_id());
+    record.settlement = crate::common::recorded_settlement(&proof);
     record.proof = Some(proof);
     record.receipt = Some(receipt);
     record
@@ -5636,16 +5637,17 @@ async fn credit_after_wrong_period(period: PeriodRef) {
     let key = shop.app().record_key(&target).unwrap();
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
     seller_wallet.receive(None).await.unwrap();
-    let mut bare = record.clone();
-    bare.proof = None;
-    bare.receipt = None;
+    let mut bare: serde_json::Value = serde_json::from_slice(&record.to_json().unwrap()).unwrap();
+    for member in ["proof", "receipt", "settlement_id"] {
+        bare[member] = serde_json::Value::Null;
+    }
     // Nothing in it names the period any more, so only a raw write puts it there.
     inject_raw_value(
         &w.bob,
         "seller-wallet",
         &mut seller_wallet,
         &target,
-        &bare.to_json().unwrap(),
+        &serde_json::to_vec(&bare).unwrap(),
     )
     .await;
     let before = w.record_writes(&w.bob, &key);
@@ -5847,6 +5849,7 @@ async fn shared_period_payment() {
     period.ends_at += 1;
     let mut record = signed_period_payment(&w, &shop, &wallet, &request, period).await;
     let receipt = record.receipt.take();
+    let settlement = record.settlement.take();
     let target = payee_period_at(&request, january());
     let key = shop.app().record_key(&target).unwrap();
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
@@ -5862,10 +5865,12 @@ async fn shared_period_payment() {
     assert_eq!(w.rail.proof_checks().len(), checks);
 
     record.receipt = receipt;
+    record.settlement = settlement;
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
     assert!(shop.payee_activity().await.unwrap()[0].periods.is_empty());
     assert_eq!(shop.confirm_payment(&key).await.unwrap(), None);
     record.side = ActivitySide::Payer;
+    record.settlement = None;
     record.counterparty = w.bob_id();
     let target = payer_period_at(&request, january());
     writes_value(&mut wallet, &target, &record.to_json().unwrap()).await;
@@ -5893,6 +5898,7 @@ async fn test_periods_receipt_is_attributed_when_its_signed_request_arrives() {
         .unwrap();
     let mut record = signed_period_payment(&w, &shop, &wallet, &request, january()).await;
     record.side = ActivitySide::Payer;
+    record.settlement = None;
     record.counterparty = w.bob_id();
     let target = payer_period_at(&request, january());
     writes_value(&mut wallet, &target, &record.to_json().unwrap()).await;
@@ -5934,6 +5940,7 @@ async fn confirm_current_period() {
     let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
     let mut record = signed_period_payment(&w, &shop, &wallet, &request, january()).await;
     record.receipt = None;
+    record.settlement = None;
     let target = payee_period_at(&request, january());
     let key = shop.app().record_key(&target).unwrap();
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
@@ -5987,10 +5994,12 @@ async fn recurring_receipt_evidence_arrives() {
     let mut record = signed_period_payment(&w, &shop, &wallet, &request, january()).await;
     let id = record.receipt.as_ref().unwrap().message().msg_id.clone();
     let proof = record.proof.take().unwrap();
+    let settlement = record.settlement.clone();
     let payee_period = payee_period_at(&request, january());
     let payer_period = payer_period_at(&request, january());
     writes_value(&mut shop, &payee_period, &record.to_json().unwrap()).await;
     record.side = ActivitySide::Payer;
+    record.settlement = None;
     record.counterparty = w.bob_id();
     writes_value(&mut wallet, &payer_period, &record.to_json().unwrap()).await;
 
@@ -6019,6 +6028,7 @@ async fn recurring_receipt_evidence_arrives() {
     record.proof = Some(proof);
     writes_value(&mut wallet, &payer_period, &record.to_json().unwrap()).await;
     record.side = ActivitySide::Payee;
+    record.settlement = settlement;
     record.counterparty = w.alice_id();
     writes_value(&mut shop, &payee_period, &record.to_json().unwrap()).await;
     let payee_after = shop

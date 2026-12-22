@@ -253,24 +253,6 @@ fn seen(number: u16, saved: Vec<(String, ObservedMark)>) -> Result<SeenMarks> {
 }
 
 impl Paykit {
-    /// Whether a settlement mark this app has seen, in any bucket, names the occurrence
-    /// tagged `occurrence`: the occurrence holds a marked credit (Paykit wire 5.7). Store
-    /// reads only.
-    pub(crate) async fn occurrence_marked(
-        &self,
-        occurrence: &[u8; paykit_lib::derive::OCCURRENCE_TAG_LEN],
-    ) -> Result<bool> {
-        for (_, saved) in self
-            .local_scan::<ObservedMark>(key::SETTLEMENT_MARKS)
-            .await?
-        {
-            if SettlementMark::from_bytes(&saved.mark)?.occurrence == *occurrence {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     pub(crate) async fn seen_settlement_marks(
         &self,
         bucket: u16,

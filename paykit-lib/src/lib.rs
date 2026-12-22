@@ -51,6 +51,7 @@ pub use error::{Error, Result};
 pub use grant::ExecutorGrant;
 pub use identifiers::{
     AllowanceId, AttemptId, PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
+    SettlementId,
 };
 pub use kinds::{Kind, PaykitKindRules};
 pub use list_version::ListVersion;

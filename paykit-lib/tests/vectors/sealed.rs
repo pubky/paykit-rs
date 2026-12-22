@@ -10,11 +10,11 @@ use paykit_lib::derive::{
     mark_settlement_tag, natural_key, occurrence_tag, request_hash, settlement_bucket,
     settlement_tag,
 };
-use paykit_lib::identifiers::PaymentEndpointIdentifier;
+use paykit_lib::identifiers::{PaymentEndpointIdentifier, SettlementId, MAX_SETTLEMENT_ID_LEN};
 use paykit_lib::records::{
     bind_ledger, ActivityRecord, ActivitySide, AllowanceRecord, OccurrenceKind, PaymentListRecord,
-    PendingAllowanceRecord, SeenMerge, SettlementBucket, SettlementMark, StoredMessage,
-    MAX_SETTLEMENT_MARKS,
+    PendingAllowanceRecord, RecordedSettlement, SeenMerge, SettlementBucket, SettlementMark,
+    StoredMessage, MAX_SETTLEMENT_MARKS,
 };
 use paykit_lib::scopes::{holds, Label, PaykitScope, ScopeName, SETTLEMENTS};
 use pubky_dispatch_core::enc::b64;
@@ -24,9 +24,8 @@ use pubky_dispatch_core::sealed::{aad, pad, RecordValue, SealedValue};
 use serde_json::Value;
 
 use crate::common::{
-    arr, b64n, example_settlement, generated, hex, message_json, paykit, pubky, quoted,
-    recertified, st, unhex32, writing, Keys, Place, ALICE, ALLOWANCE_ID, BOB,
-    UNREQUESTED_SETTLEMENT,
+    arr, b64n, generated, hex, message_json, paykit, pubky, quoted, recertified, st, unhex32,
+    writing, Keys, Place, ALICE, ALLOWANCE_ID, BOB, UNREQUESTED_SETTLEMENT,
 };
 
 #[test]
@@ -497,7 +496,6 @@ fn check_labelled(keys: &Keys, l: &Value) {
         &nk,
         &record_key,
         Some(&shop1),
-        &example_settlement,
     )
     .unwrap();
     assert_eq!(
@@ -514,9 +512,7 @@ fn check_labelled(keys: &Keys, l: &Value) {
         request_hash(&message_json("payment_request_acceptance_labelled"))
     );
     assert_ne!(
-        record
-            .record_key(&bob, &nk, None, &example_settlement)
-            .unwrap(),
+        record.record_key(&bob, &nk, None).unwrap(),
         record_key,
         "the fixed policy's key is another"
     );
@@ -535,9 +531,7 @@ fn check_labelled(keys: &Keys, l: &Value) {
         );
         let read = ActivityRecord::read(value(case), &bob, ActivitySide::Payee).unwrap();
         assert_eq!(
-            b64(&read
-                .record_key(&bob, &nk, label.as_ref(), &example_settlement)
-                .unwrap()),
+            b64(&read.record_key(&bob, &nk, label.as_ref()).unwrap()),
             st(case, "record_key"),
             "{name}"
         );
@@ -548,7 +542,6 @@ fn check_labelled(keys: &Keys, l: &Value) {
             &nk,
             &key(case),
             label.as_ref(),
-            &example_settlement,
         )
         .unwrap_err()
         .to_string();
@@ -576,17 +569,12 @@ fn check_labelled(keys: &Keys, l: &Value) {
         &anks,
         &key(&case),
         None,
-        &example_settlement,
     )
     .unwrap();
     assert_eq!(payer.to_json().unwrap(), value(&case));
     assert_eq!(
-        payer
-            .record_key(&alice, &anks, Some(&shop1), &example_settlement)
-            .unwrap(),
-        payer
-            .record_key(&alice, &anks, None, &example_settlement)
-            .unwrap()
+        payer.record_key(&alice, &anks, Some(&shop1)).unwrap(),
+        payer.record_key(&alice, &anks, None).unwrap()
     );
 }
 
@@ -705,13 +693,8 @@ fn reader(record: &ActivityRecord) -> [u8; 32] {
 /// The record key of `base` with its reader's naming key, under the fixed policy.
 fn base_key(keys: &Keys, base: &ActivityRecord) -> [u8; 32] {
     let own = reader(base);
-    base.record_key(
-        &own,
-        &keys.identity(&own).naming_key(),
-        None,
-        &example_settlement,
-    )
-    .unwrap()
+    base.record_key(&own, &keys.identity(&own).naming_key(), None)
+        .unwrap()
 }
 
 /// Bind `value`, a record of `side`, at `key` under the fixed policy, as its reader.
@@ -732,7 +715,6 @@ fn bind_activity(
         &keys.identity(&own).naming_key(),
         key,
         None,
-        &example_settlement,
     )
 }
 
@@ -903,7 +885,15 @@ periods name by their start cut to whole seconds (between two starts, before the
 period, for the request signed again ending at its March period after its ends_at, and, for \
 the request signed again anchored at half a second past midnight, the second before its \
 February period, whose own second it accepts); and, last, a period record with manual_only \
-false, which is true or absent. later_writes holds pairs of \
+false, which is true or absent. Appended after them, on the settlement a payee's record \
+names (wire 5.3, Settlement credited): accepted, bob's request record of the one-time \
+request and his period record of the February period, each with the receipt of its stored \
+proof and a settlement_id, and each with null, his payment method having named no \
+settlement; and his record of the payment without a request, without a receipt and with one, \
+and with settlement IDs of 1 and of 1,024 bytes; refused, a payee's receipt with no \
+settlement_id, a settlement_id in a payee's request or period record without a receipt or in \
+a payer's record, and a payee's record of a payment without a request whose settlement_id is \
+missing, null, another than its key's, empty or of 1,025 bytes. later_writes holds pairs of \
 versions of one record, the version a reader holds (held) and a later write (value), both of \
 which bind at record_key, with built_on_held true when the write builds on the held version \
 (wire 5.3 \"Seen roles\", \"Seen Allowance\", \"Seen marks\"). On alice's request record of \
@@ -912,7 +902,10 @@ from a period after every attempted period, and one from that period built on a 
 version that dropped it, which a reader holding the older version takes; refused, built on \
 the held version, a reassociation from the attempted period and one from before it, since a \
 period attempted early stays under the Allowance it was attempted under. Also refused, \
-whatever the write builds on: a write dropping period details seen only in earlier_details. \
+whatever the write builds on: a write dropping period details seen only in earlier_details. On bob's request record of the \
+one-time request: accepted, the write that stores the receipt with its settlement_id; \
+refused, one naming another settlement than the one seen, and one naming a settlement where \
+null was seen. \
 reason is paykit-lib's wording, of the first check that refuses it.";
 
 /// Later period details for the February period of the recurring request: messages.json's
@@ -1257,7 +1250,8 @@ type LaterWriteCase = (&'static str, bool, ActivityRecord, ActivityRecord, [u8; 
 /// alice's request record of the recurring request listing its February period as
 /// attempted, early, and writes that add a reassociation, built on that version or on a later
 /// one that dropped the period; and a later write that drops details seen only in
-/// earlier_details.
+/// earlier_details. Then, on bob's request record of the one-time request, the write that
+/// stores the receipt with its settlement_id, and writes that change it.
 fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) {
     use paykit_lib::identifiers::AllowanceId;
     use paykit_lib::records::Reassociation;
@@ -1285,6 +1279,17 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
         ..period.clone()
     };
     let without_earlier = with_details(&period, later);
+    let paid = payee_bases(keys).request;
+    let paid_key = base_key(keys, &paid);
+    let unpaid = ActivityRecord {
+        receipt: None,
+        settlement: None,
+        ..paid.clone()
+    };
+    let naming = |settlement| ActivityRecord {
+        settlement,
+        ..paid.clone()
+    };
     (
         vec![
             (
@@ -1300,6 +1305,13 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
                 held.clone(),
                 from(&dropped, 1_772_236_800),
                 key,
+            ),
+            (
+                "a write storing the receipt with its settlement_id",
+                true,
+                unpaid,
+                paid.clone(),
+                paid_key,
             ),
         ],
         vec![
@@ -1323,6 +1335,20 @@ fn later_write_cases(keys: &Keys) -> (Vec<LaterWriteCase>, Vec<LaterWriteCase>) 
                 both.clone(),
                 without_earlier,
                 base_key(keys, &both),
+            ),
+            (
+                "a write naming another settlement_id than the one seen",
+                true,
+                paid.clone(),
+                naming(named(b"another settlement")),
+                paid_key,
+            ),
+            (
+                "a write naming a settlement_id where null was seen",
+                false,
+                naming(Some(RecordedSettlement::NoneNamed)),
+                paid.clone(),
+                paid_key,
             ),
         ],
     )
@@ -1385,7 +1411,7 @@ fn check_later_writes(keys: &Keys, v: &Value) {
                 bind_activity(
                     keys,
                     st(case, member).as_bytes(),
-                    ActivitySide::Payer,
+                    case_side(case),
                     &key(case),
                 )
                 .unwrap_or_else(|e| panic!("{name}: {member}: {e}"))
@@ -1429,10 +1455,12 @@ pub(crate) fn generate(keys: &Keys) {
     };
     let (evidence_accepted, evidence_refused) = evidence_cases(keys);
     let (member_accepted, member_refused) = member_cases(keys);
+    let (settlement_accepted, settlement_refused) = settlement_cases(keys);
     let accepted: Vec<ActivityCase> = accepted
         .into_iter()
         .chain(evidence_accepted)
         .chain(member_accepted)
+        .chain(settlement_accepted)
         .collect();
     let mut refused: Vec<Value> = refused.iter().map(|c| write(c, false)).collect();
     for (name, m, cert) in unauthorized_stored(keys) {
@@ -1450,18 +1478,21 @@ pub(crate) fn generate(keys: &Keys) {
     }
     refused.extend(evidence_refused.iter().map(|c| write(c, false)));
     refused.extend(member_refused.iter().map(|c| write(c, false)));
-    for (name, side, value, key) in written_member_cases(keys) {
+    let written_case = |(name, side, value, key): (&str, ActivitySide, Vec<u8>, [u8; 32])| {
         let error = bind_activity(keys, &value, side, &key)
             .expect_err(name)
             .to_string();
-        refused.push(serde_json::json!({
+        serde_json::json!({
             "collection": side_collection(side),
             "name": name,
             "reason": quoted(&error),
             "record_key": b64(&key),
             "value": String::from_utf8(value).unwrap(),
-        }));
-    }
+        })
+    };
+    refused.extend(written_member_cases(keys).into_iter().map(written_case));
+    refused.extend(settlement_refused.iter().map(|c| write(c, false)));
+    refused.extend(written_settlement_cases(keys).into_iter().map(written_case));
     let member = serde_json::json!({
         "accepted": accepted.iter().map(|c| write(c, true)).collect::<Vec<_>>(),
         "description": ACTIVITY_DESCRIPTION,
@@ -1763,14 +1794,21 @@ fn labelled_cases(keys: &Keys) -> Vec<(Place<'static>, Value)> {
             ),
             (
                 Place::At(format!("{at}/record_key")),
-                json!(b64(&read
-                    .record_key(&bob, &nk, label.as_ref(), &example_settlement)
-                    .unwrap())),
+                json!(b64(&read.record_key(&bob, &nk, label.as_ref()).unwrap())),
             ),
             (Place::At(format!("{at}/value")), json!(value)),
         ]);
     }
     out
+}
+
+/// The side of a case's record, by its collection.
+fn case_side(case: &Value) -> ActivitySide {
+    match Collection::from_name(st(case, "collection")) {
+        Some(Collection::PayerActivity) => ActivitySide::Payer,
+        Some(Collection::PayeeActivity) => ActivitySide::Payee,
+        other => panic!("{}: collection {other:?}", st(case, "name")),
+    }
 }
 
 /// `activity_records` (Paykit wire 5.3): each record binds at its key, or is refused, as its
@@ -1779,9 +1817,13 @@ fn check_activity_records(keys: &Keys, v: &Value) {
     let m = &v["activity_records"];
     let (accepted, refused) = activity_cases(keys);
     let (member_accepted, member_refused) = member_cases(keys);
+    let (settlement_accepted, settlement_refused) = settlement_cases(keys);
     assert_eq!(
         arr(m, "accepted").len(),
-        accepted.len() + evidence_cases(keys).0.len() + member_accepted.len()
+        accepted.len()
+            + evidence_cases(keys).0.len()
+            + member_accepted.len()
+            + settlement_accepted.len()
     );
     assert_eq!(
         arr(m, "refused").len(),
@@ -1790,15 +1832,13 @@ fn check_activity_records(keys: &Keys, v: &Value) {
             + evidence_cases(keys).1.len()
             + member_refused.len()
             + written_member_cases(keys).len()
+            + settlement_refused.len()
+            + written_settlement_cases(keys).len()
     );
     for (list, taken) in [("accepted", true), ("refused", false)] {
         for case in arr(m, list) {
             let name = st(case, "name");
-            let side = match Collection::from_name(st(case, "collection")) {
-                Some(Collection::PayerActivity) => ActivitySide::Payer,
-                Some(Collection::PayeeActivity) => ActivitySide::Payee,
-                other => panic!("{name}: collection {other:?}"),
-            };
+            let side = case_side(case);
             match bind_activity(keys, value(case), side, &key(case)) {
                 Ok(record) => {
                     assert!(taken, "{name}: taken");
@@ -1896,6 +1936,340 @@ fn test_activity_record_refuses_allowance_id_outside_a_payer_request_record() {
         };
         refuses_member(&record, "allowance_id");
     }
+}
+
+/// The bytes of a settlement ID the cases use beside [`UNREQUESTED_SETTLEMENT`]'s.
+const REQUESTED_SETTLEMENT: &[u8] = b"example settlement of the one-time request";
+
+fn named(id: &[u8]) -> Option<RecordedSettlement> {
+    Some(RecordedSettlement::Named(
+        SettlementId::new(id.to_vec()).unwrap(),
+    ))
+}
+
+/// Bob's records that hold a receipt or a payment without a request, as his apps write them:
+/// his request record of the one-time request and his period record of the February period,
+/// each credited, and his record of the payment without a request, open and credited.
+struct PayeeBases {
+    request: ActivityRecord,
+    period: ActivityRecord,
+    received: ActivityRecord,
+    credited: ActivityRecord,
+}
+
+fn payee_bases(keys: &Keys) -> PayeeBases {
+    let alice = pubky(ALICE);
+    let b = bases(keys);
+    let request = ActivityRecord {
+        request: Some(stored_message(keys, "payment_request")),
+        proof: Some(stored_message(keys, "payment_proof")),
+        receipt: Some(stored_message(keys, "payment_receipt")),
+        settlement: named(REQUESTED_SETTLEMENT),
+        ..activity(ActivitySide::Payee, alice)
+    };
+    let receipt_of = |proof: &StoredMessage, request: Option<[u8; 32]>| {
+        let paykit_lib::Body::PaymentProof(p) = proof.body() else {
+            panic!("a proof")
+        };
+        let mut refs = vec![proof.hash()];
+        refs.extend(request);
+        let period = proof
+            .message()
+            .body
+            .get("billing_period")
+            .filter(|period| !period.is_null())
+            .cloned();
+        resigned(keys, "payment_receipt", Some(refs), |body| {
+            body.insert(
+                "attempt_id".into(),
+                serde_json::json!(p.attempt_id.to_text()),
+            );
+            if let Some(period) = period {
+                body.insert("billing_period".into(), period);
+            }
+        })
+    };
+    let period_proof = b.period.proof.clone().unwrap();
+    let period = ActivityRecord {
+        request_hash: b.period.request_hash,
+        billing_period: b.period.billing_period,
+        period_details: b.period.period_details.clone(),
+        receipt: Some(receipt_of(&period_proof, b.period.request_hash)),
+        proof: Some(period_proof),
+        settlement: named(b"example settlement of the February period"),
+        ..activity(ActivitySide::Payee, alice)
+    };
+    let proof = b.unrequested.proof.unwrap();
+    let received = ActivityRecord {
+        proof: Some(proof.clone()),
+        settlement: named(UNREQUESTED_SETTLEMENT.as_bytes()),
+        ..activity(ActivitySide::Payee, alice)
+    };
+    let credited = ActivityRecord {
+        receipt: Some(receipt_of(&proof, None)),
+        ..received.clone()
+    };
+    PayeeBases {
+        request,
+        period,
+        received,
+        credited,
+    }
+}
+
+/// The cases of `activity_records` on the settlement a payee's record names, appended after
+/// the others (Paykit wire 5.3, Settlement credited).
+fn settlement_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
+    let p = payee_bases(keys);
+    let key = |r: &ActivityRecord| base_key(keys, r);
+    let with = |base: &ActivityRecord, settlement: Option<RecordedSettlement>| ActivityRecord {
+        settlement,
+        ..base.clone()
+    };
+    let case = |name, record: ActivityRecord| {
+        let at = key(&record);
+        (name, record, at)
+    };
+    let none_named = Some(RecordedSettlement::NoneNamed);
+    let accepted = vec![
+        case(
+            "a payee's request record with a receipt and its settlement_id",
+            p.request.clone(),
+        ),
+        case(
+            "a payee's request record with a receipt whose payment method named no settlement",
+            with(&p.request, none_named.clone()),
+        ),
+        case(
+            "a payee's period record with a receipt and its settlement_id",
+            p.period.clone(),
+        ),
+        case(
+            "a payee's period record with a receipt whose payment method named no settlement",
+            with(&p.period, none_named.clone()),
+        ),
+        case(
+            "a payee's record of a payment without a request with its settlement_id",
+            p.received.clone(),
+        ),
+        case(
+            "a payee's record of a payment without a request with a receipt and its settlement_id",
+            p.credited.clone(),
+        ),
+        case(
+            "a payee's record of a payment without a request with a settlement_id of 1 byte",
+            with(&p.received, named(&[7])),
+        ),
+        case(
+            "a payee's record of a payment without a request with a settlement_id of 1,024 bytes",
+            with(&p.received, named(&[7; MAX_SETTLEMENT_ID_LEN])),
+        ),
+    ];
+    let unpaid = |base: &ActivityRecord| ActivityRecord {
+        receipt: None,
+        ..base.clone()
+    };
+    let payer = ActivityRecord {
+        side: ActivitySide::Payer,
+        counterparty: pubky(BOB),
+        ..p.request.clone()
+    };
+    let refused = vec![
+        (
+            "a receipt in a payee's request record without settlement_id",
+            with(&p.request, None),
+            key(&p.request),
+        ),
+        (
+            "a receipt in a payee's period record without settlement_id",
+            with(&p.period, None),
+            key(&p.period),
+        ),
+        (
+            "settlement_id in a payee's request record without a receipt",
+            unpaid(&p.request),
+            key(&p.request),
+        ),
+        (
+            "settlement_id in a payee's period record without a receipt",
+            unpaid(&p.period),
+            key(&p.period),
+        ),
+        (
+            "settlement_id in a payer's request record with a receipt",
+            payer.clone(),
+            key(&payer),
+        ),
+        (
+            "a payee's record of a payment without a request without settlement_id",
+            with(&p.received, None),
+            key(&p.received),
+        ),
+        (
+            "a payee's record of a payment without a request with a receipt and settlement_id null",
+            with(&p.credited, none_named),
+            key(&p.credited),
+        ),
+    ];
+    (accepted, refused)
+}
+
+/// The value of `record` with `settlement_id` set to `id`, as its writer never writes it.
+fn with_settlement_id(record: &ActivityRecord, id: Value) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&record.to_json().unwrap()).unwrap();
+    value["settlement_id"] = id;
+    serde_json::to_vec(&value).unwrap()
+}
+
+/// The refused cases on `settlement_id` its writer has no value for: another settlement than
+/// the key's, and an ID of no byte or of one past the limit.
+fn written_settlement_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>, [u8; 32])> {
+    let p = payee_bases(keys);
+    let case = |name, id: &[u8]| {
+        let id = serde_json::json!(b64(id));
+        (
+            name,
+            p.received.side,
+            with_settlement_id(&p.received, id),
+            base_key(keys, &p.received),
+        )
+    };
+    vec![
+        case(
+            "a payee's record of a payment without a request naming another settlement than its key",
+            REQUESTED_SETTLEMENT,
+        ),
+        case("an empty settlement_id", &[]),
+        case(
+            "a settlement_id of 1,025 bytes",
+            &[7; MAX_SETTLEMENT_ID_LEN + 1],
+        ),
+    ]
+}
+
+#[test]
+fn test_activity_record_names_the_settlement_of_a_payees_receipt() {
+    // Read back as written: the one named, or that none was named (Paykit wire 5.3,
+    // Settlement credited).
+    let keys = Keys::from_seeds();
+    let p = payee_bases(&keys);
+    let bob = pubky(BOB);
+    let read = |record: &ActivityRecord| {
+        ActivityRecord::read(&record.to_json().unwrap(), &bob, ActivitySide::Payee).unwrap()
+    };
+    for base in [&p.request, &p.period, &p.credited] {
+        assert_eq!(read(base).settlement, base.settlement);
+    }
+    let none_named = ActivityRecord {
+        settlement: Some(RecordedSettlement::NoneNamed),
+        ..p.request.clone()
+    };
+    assert_eq!(
+        written(&none_named).get("settlement_id"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        read(&none_named).settlement,
+        Some(RecordedSettlement::NoneNamed)
+    );
+    // Without a receipt the member is left out, and a `null` there reads as absent.
+    let unpaid = ActivityRecord {
+        receipt: None,
+        settlement: None,
+        ..p.request.clone()
+    };
+    assert!(written(&unpaid).get("settlement_id").is_none());
+    let value = with_settlement_id(&unpaid, Value::Null);
+    let held = ActivityRecord::read(&value, &bob, ActivitySide::Payee).unwrap();
+    assert_eq!(held.settlement, None);
+}
+
+#[test]
+fn test_activity_record_errors_never_show_the_settlement_id() {
+    // Neither `Debug` nor a refusal shows a settlement ID or its text (Paykit wire 1.5).
+    let keys = Keys::from_seeds();
+    let p = payee_bases(&keys);
+    let id = SettlementId::new(REQUESTED_SETTLEMENT.to_vec()).unwrap();
+    let shown = |text: &str| {
+        text.contains(&id.to_text())
+            || text.contains(std::str::from_utf8(REQUESTED_SETTLEMENT).unwrap())
+            || text.contains(&format!("{REQUESTED_SETTLEMENT:?}"))
+    };
+    assert!(shown(&id.to_text()));
+    assert!(!shown(&format!("{id:?}")));
+    assert!(!shown(&format!("{:?}", p.request.settlement)));
+    assert!(!shown(&format!("{:?}", p.request)));
+    let unpaid = ActivityRecord {
+        receipt: None,
+        ..p.request.clone()
+    };
+    let error = unpaid.to_json().unwrap_err();
+    assert!(!shown(&format!("{error} {error:?}")));
+    let other = ActivityRecord {
+        settlement: named(b"another"),
+        ..p.request.clone()
+    };
+    let error = other.check_later_write(&p.request).unwrap_err();
+    assert!(!shown(&format!("{error} {error:?}")));
+    for (_, side, value, key) in written_settlement_cases(&keys) {
+        let error = bind_activity(&keys, &value, side, &key).unwrap_err();
+        assert!(!shown(&format!("{error} {error:?}")));
+    }
+}
+
+#[test]
+fn test_activity_record_largest_period_record_takes_the_longest_settlement_id() {
+    // Eight details, a proof and a receipt, each of the largest size an activity record
+    // stores, and the longest settlement ID fit a shared record value (Paykit spec 6).
+    use paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
+    let keys = Keys::from_seeds();
+    let p = payee_bases(&keys);
+    let largest = |base: &str, change: &dyn Fn(&mut pubky_dispatch_core::message::Message)| {
+        let padded = |len: usize| {
+            resign_with(&keys, base, |m| {
+                change(m);
+                m.body
+                    .insert("padding".into(), serde_json::json!("x".repeat(len)));
+            })
+        };
+        let message = padded(MAX_RECORDED_KIND_LEN - padded(0).plaintext().json().len());
+        assert_eq!(message.plaintext().json().len(), MAX_RECORDED_KIND_LEN);
+        message
+    };
+    let details: Vec<_> = (0..8u64)
+        .map(|n| {
+            largest("payment_period_details", &|m| {
+                m.msg_id = format!("6b1f0e2a-3c4d-4e5f-8a6b-{n:012x}");
+                m.created_at_ms += 1_000 * n;
+            })
+        })
+        .collect();
+    let (latest, earlier) = details.split_last().unwrap();
+    let request_hash = p.period.request_hash.unwrap();
+    let proof = largest("payment_proof_period", &|m| {
+        m.refs = vec![request_hash, latest.hash()];
+    });
+    let credited = p.period.receipt.as_ref().unwrap().message().body.clone();
+    let receipt = largest("payment_receipt", &|m| {
+        m.refs = vec![proof.hash(), request_hash];
+        m.body.clone_from(&credited);
+    });
+    let record = ActivityRecord {
+        period_details: Some(latest.clone()),
+        earlier_details: earlier.to_vec(),
+        proof: Some(proof),
+        receipt: Some(receipt),
+        settlement: named(&[0xff; MAX_SETTLEMENT_ID_LEN]),
+        msg_ids: (0..16u64)
+            .map(|n| format!("7c2f1e3b-4d5e-4f60-9b7c-{n:012x}"))
+            .collect(),
+        status: Some("receipted".into()),
+        ..p.period.clone()
+    };
+    let json = record.to_json().unwrap();
+    let limit = pubky_dispatch_core::sealed::MAX_JSON_LEN;
+    assert!(json.len() <= limit, "{} of {limit} bytes", json.len());
+    ActivityRecord::read(&json, &pubky(BOB), ActivitySide::Payee).unwrap();
 }
 
 const MSG_IDS_DESCRIPTION: &str = "Wire 5.3, 5.4: binding_accepted's payment_lists record with \

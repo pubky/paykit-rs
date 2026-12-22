@@ -195,7 +195,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 6, "d": {
+        _ => serde_json::json!({ "v": 7, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -1139,6 +1139,19 @@ pub fn draft(value: &str, now: u64) -> RequestDraft {
     .with_proposal_expires_at_ms(now + 24 * HOUR_MS)
 }
 
+/// The settlement a payee's record names beside the receipt of `proof`, by what the fake rail
+/// names for it (Paykit wire 5.3, Settlement credited).
+pub fn recorded_settlement(
+    proof: &paykit_lib::records::StoredMessage,
+) -> Option<paykit_lib::records::RecordedSettlement> {
+    let paykit_lib::Body::PaymentProof(proof) = proof.body() else {
+        panic!("not a proof")
+    };
+    let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
+    let id = paykit_lib::SettlementId::new(id).unwrap();
+    Some(paykit_lib::records::RecordedSettlement::Named(id))
+}
+
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.
 pub async fn request_from(shop: &mut Paykit, alice: [u8; 32], draft: RequestDraft) -> RequestRef {
     let sent = shop.send_request(alice, draft).await.unwrap();
@@ -1632,7 +1645,7 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let at = latest + u64::try_from(i).unwrap();
         let value = serde_json::json!({
-            "v": 6,
+            "v": 7,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": at,

@@ -836,7 +836,6 @@ async fn check_period_mark(
         naming,
         &record.key,
         None,
-        &|_, proof| paykit_sdk::rail::fake_settlement_id(proof),
     )?;
     let signed = activity.proof.as_ref().ok_or("missing period proof")?;
     let Body::PaymentProof(proof) = signed.body() else {
@@ -994,7 +993,6 @@ async fn reconcile_fractional_periods(world: &World) -> TestResult {
             buyer.app().naming_key(),
             &key,
             None,
-            &|_, proof| paykit_sdk::rail::fake_settlement_id(proof),
         )?;
         // A retained request can name an attempt whose separate period record is absent.
         activity.attempted_periods.push(listed.start_secs());

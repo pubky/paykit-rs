@@ -284,15 +284,27 @@ impl PaykitProtocol {
         true
     }
 
-    /// The settlement ID of a proof's `proof` object, as the rail names it (Paykit wire 1.5).
-    /// A protocol without a rail ([`PaykitProtocol::new`]) pays and credits nothing, so no
-    /// proof names a settlement for it.
-    fn settlement_id(
+    /// What the payment method says of the settlement `proof` names, the proof of `stored`, the
+    /// message a receive step takes: a step asks about no other proof. An answer the receive
+    /// holds already is taken, and one asked here is kept for its passes after the read, so a
+    /// lookup that fails after one that named its settlement never reads as "names none"
+    /// (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A protocol without a rail
+    /// ([`PaykitProtocol::new`]) names a settlement for no proof.
+    fn step_settled(
         &self,
-        endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
-        proof: &Map<String, Value>,
-    ) -> Option<Vec<u8>> {
-        self.rail.as_ref()?.settlement_id(endpoint_id, proof)
+        stored: &StoredMessage,
+        proof: &paykit_lib::bodies::PaymentProof,
+    ) -> crate::rail::Settled {
+        let Some(rail) = self.rail.as_deref() else {
+            return crate::rail::Settled::NoSettlement;
+        };
+        let message = stored.hash();
+        if let Some(known) = self.answers.settlement(&message) {
+            return known;
+        }
+        let answer = crate::rail::settled(rail, &proof.payment_endpoint_identifier, &proof.proof);
+        self.answers.keep_settlement(message, &answer);
+        answer
     }
 
     /// Set the own identity and certificate, after a join, a load or a renewal.
@@ -790,7 +802,6 @@ pub(crate) const OTHER_VERSION_INSTALLED: &str =
 pub(crate) fn restore_paykit_layer(
     layer: Option<&ProtocolLayer>,
     restoring: &Restoring<'_, '_>,
-    settlement: crate::receive::Settlement<'_>,
     restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
     // State an earlier build wrote is refused before anything else is read: the
@@ -926,12 +937,12 @@ pub(crate) fn restore_paykit_layer(
         for (key, value) in previous {
             let family = StateKey::parse(&key).ok_or("invalid retained payee history key")?;
             history
-                .local(&key, &value, &family, &binder, settlement, true)
+                .local(&key, &value, &family, &binder)
                 .map_err(|_| "invalid retained payee history")?;
         }
     }
     history
-        .previous_activity(restoring, &binder, settlement)
+        .previous_activity(restoring, &binder)
         .map_err(|err| format!("the installation's payee activity cannot be retained: {err}"))?;
     let keys: std::collections::BTreeSet<_> = state.iter().map(|(key, _)| key).collect();
     if keys.len() != state.len() {
@@ -1896,7 +1907,7 @@ pub(crate) fn restore_paykit_layer(
             }
             family @ (StateKey::RetainedReceipt(..) | StateKey::CreditHold(_)) => {
                 history
-                    .local(&key, &value, &family, &binder, settlement, false)
+                    .local(&key, &value, &family, &binder)
                     .map_err(|err| {
                         format!("the backup's payee history cannot be retained: {err}")
                     })?;
@@ -2693,111 +2704,6 @@ fn keep_installation_stops(
     Ok(())
 }
 
-/// The payment method's answers about the settlements proofs name, in one receive step:
-/// each proof is asked about once, and every later question about it in the step gets that
-/// answer (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). The answer about the
-/// step's own message is also the receive's ([`crate::waiting::AnswersCell`]): one asked
-/// earlier in the receive is taken, and one asked here is kept for the passes after the
-/// read. A protocol without a rail names no settlement for any proof.
-struct StepSettlements<'a> {
-    rail: Option<&'a dyn Rail>,
-    answers: std::cell::RefCell<Vec<StepAnswer>>,
-    /// The receive's answers, the hash of the step's message they are kept under, and that
-    /// message's own proof: only a question about that proof is the receive's, as the
-    /// receive keeps one answer per message (another proof the step asks about, such as a
-    /// held record's, is asked in the step alone).
-    receive: (
-        &'a crate::waiting::AnswersCell,
-        [u8; 32],
-        Option<ProofAsked>,
-    ),
-}
-
-/// A proof as the method is asked about it: its Payment Endpoint Identifier and `proof`
-/// object.
-type ProofAsked = (paykit_lib::PaymentEndpointIdentifier, Map<String, Value>);
-
-/// One answer of [`StepSettlements`]: the Payment Endpoint Identifier and `proof` object
-/// asked about, and the answer given.
-type StepAnswer = (
-    paykit_lib::PaymentEndpointIdentifier,
-    Map<String, Value>,
-    crate::rail::SettlementAnswer,
-);
-
-impl<'a> StepSettlements<'a> {
-    fn new(
-        rail: Option<&'a dyn Rail>,
-        receive: &'a crate::waiting::AnswersCell,
-        message: &StoredMessage,
-    ) -> Self {
-        let own = match message.body() {
-            paykit_lib::Body::PaymentProof(proof) => Some((
-                proof.payment_endpoint_identifier.clone(),
-                proof.proof.clone(),
-            )),
-            _ => None,
-        };
-        Self {
-            rail,
-            answers: std::cell::RefCell::new(Vec::new()),
-            receive: (receive, message.hash(), own),
-        }
-    }
-
-    /// The method's answer for `proof` on `endpoint`, asked once in the step.
-    fn answer(
-        &self,
-        endpoint: &paykit_lib::PaymentEndpointIdentifier,
-        proof: &Map<String, Value>,
-    ) -> crate::rail::SettlementAnswer {
-        let Some(rail) = self.rail else {
-            return crate::rail::SettlementAnswer::NoSettlement;
-        };
-        if let Some((.., known)) = self
-            .answers
-            .borrow()
-            .iter()
-            .find(|(e, p, _)| e == endpoint && p == proof)
-        {
-            return known.clone();
-        }
-        let (receive, message, own) = &self.receive;
-        let answer = if own
-            .as_ref()
-            .is_some_and(|(e, p)| e == endpoint && p == proof)
-        {
-            match receive.settlement(message) {
-                Some(known) => known,
-                None => {
-                    let answer = rail.settlement_answer(endpoint, proof);
-                    receive.keep_settlement(*message, &answer);
-                    answer
-                }
-            }
-        } else {
-            rail.settlement_answer(endpoint, proof)
-        };
-        self.answers
-            .borrow_mut()
-            .push((endpoint.clone(), proof.clone(), answer.clone()));
-        answer
-    }
-
-    /// The settlement the step's answer names for `proof` on `endpoint`: `None` for a proof
-    /// that names none and for one the method can't say about now.
-    fn named(
-        &self,
-        endpoint: &paykit_lib::PaymentEndpointIdentifier,
-        proof: &Map<String, Value>,
-    ) -> Option<Vec<u8>> {
-        match self.answer(endpoint, proof) {
-            crate::rail::SettlementAnswer::Named(id) => Some(id),
-            _ => None,
-        }
-    }
-}
-
 impl Protocol for PaykitProtocol {
     fn name(&self) -> String {
         BACKUP_NAME.to_owned()
@@ -2822,7 +2728,6 @@ impl Protocol for PaykitProtocol {
         let restored = restore_paykit_layer(
             layer,
             &restoring,
-            &|endpoint, proof| self.settlement_id(endpoint, proof),
             self.restore_unblock_bound
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
@@ -3138,19 +3043,12 @@ impl Protocol for PaykitProtocol {
                     return crate::extensions::extension_effect(cx, message);
                 }
                 let stored = stored_copy(message).map_err(Fail::Drop)?;
-                // One answer of the method per proof in this step: a second question about
-                // the same proof gets the first answer, so a lookup that fails after one
-                // that named its settlement never reads as "names none" (Paykit wire 1.5).
-                let answers = StepSettlements::new(self.rail.as_deref(), &self.answers, &stored);
                 receive::effect(
                     cx,
                     &stored,
                     message.position(),
                     self.continuity(),
-                    &|endpoint, proof| answers.named(endpoint, proof),
-                    &|endpoint, proof| {
-                        answers.answer(endpoint, proof) == crate::rail::SettlementAnswer::NotNow
-                    },
+                    &|proof| self.step_settled(&stored, proof),
                     &|endpoint| {
                         self.rail
                             .as_deref()
@@ -3378,9 +3276,7 @@ impl Protocol for PaykitProtocol {
             return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
-            return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
-                self.settlement_id(endpoint, proof)
-            });
+            return crate::deletions::observe_receipt(observation, context);
         }
         if observation.record.collection == Collection::BlockFloor.name() {
             // What the app has seen of the floor goes with the client's commit that takes
@@ -3440,16 +3336,11 @@ impl Protocol for PaykitProtocol {
         let own = self.own()?;
         let collection = Collection::from_name(&input.collection.name)?;
         let label = collection.policy_label(&input.collection.policy)?;
-        let target = match crate::records::value_target(
-            collection,
-            label.as_ref(),
-            &own.identity,
-            value,
-            &|endpoint, proof| self.settlement_id(endpoint, proof),
-        )? {
-            Ok(target) => target,
-            Err(reason) => return Some(Err(reason.into())),
-        };
+        let target =
+            match crate::records::value_target(collection, label.as_ref(), &own.identity, value)? {
+                Ok(target) => target,
+                Err(reason) => return Some(Err(reason.into())),
+            };
         let bound = target.collection.policy == input.collection.policy
             && input.record_key(&target).is_ok_and(|key| key == input.key);
         (!bound).then(|| {
@@ -4160,6 +4051,7 @@ mod receive_tests {
         activity.request = Some(request);
         activity.proof = Some(proof);
         activity.receipt = Some(receipt);
+        activity.settlement = Some(paykit_lib::records::RecordedSettlement::NoneNamed);
         let value = activity.to_json().unwrap();
         let read = |target: &RecordTarget| {
             crate::records::bind_activity(
@@ -4169,7 +4061,6 @@ mod receive_tests {
                 None,
                 &key(target),
                 |t| Some(key(t)),
-                &|_, _| None,
             )
         };
         assert!(read(&first).unwrap().receipt.is_some());
