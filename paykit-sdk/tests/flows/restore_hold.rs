@@ -1,7 +1,10 @@
 //! The hold after a restore (Paykit spec 7.2, "What a restore loses"), one-time branch of
 //! the conformance case `restore_stale_backup_cancellation_stop`: a backup can predate the
 //! payee's cancellation of an open request. A restore with a clean held cursor resumes.
-//! Otherwise the request waits for the payee's cancellation or the user's confirmation.
+//! Otherwise the request waits for the payee's cancellation or the user's confirmation. How
+//! far that hold reaches is in [`bound`].
+
+mod bound;
 
 use std::sync::Arc;
 
@@ -261,7 +264,7 @@ async fn test_restore_hold_another_apps_record_write_stops_it() {
         .outcome
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::Cancelled));
-    // The other is held, as every open request after a restore.
+    // The other is held, as every request open at the restore.
     assert_eq!(
         app.request(&other).await.unwrap().status,
         RequestStatus::Held
@@ -271,8 +274,9 @@ async fn test_restore_hold_another_apps_record_write_stops_it() {
 
 #[tokio::test]
 async fn test_restore_hold_holds_a_request_first_seen_after_the_restore_until_confirmed() {
-    // No time the app can see proves a request new: one bob sends after the restore is held
-    // like the others, and a manual payment needs the user's confirmation (Paykit spec 7.2).
+    // One bob makes a minute after the restore is within the clock tolerance of the hold's
+    // bound: his clock may run ahead, so it is held like the others, and a manual payment
+    // needs the user's confirmation (Paykit spec 7.2).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -307,8 +311,8 @@ async fn test_restore_hold_holds_a_request_first_seen_after_the_restore_until_co
 #[tokio::test]
 async fn test_restore_hold_keeps_a_request_created_before_and_resent_after() {
     // The adversarial re-send: a request bob made before the restore, which the lost device
-    // never placed, comes only after the reconciliation, with a later acceptance time: it
-    // is held.
+    // never placed, comes only an hour after the reconciliation, with a later acceptance
+    // time: it is held.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let backup = wallet.backup().await.unwrap();
@@ -329,7 +333,7 @@ async fn test_restore_hold_keeps_a_request_created_before_and_resent_after() {
         body.as_object().cloned().unwrap(),
     );
     let mut app = restored(&w, &backup).await;
-    w.clock.advance_ms(60_000);
+    w.clock.advance_ms(HOUR_MS);
     w.deliver(&w.bob, "shop", &w.alice, &[app.app_id()], &made);
     app.receive(None).await.unwrap();
     let requests = app.requests().await.unwrap();
@@ -1079,7 +1083,7 @@ async fn test_restore_hold_missed_item_mark_naming_another_time_refused_as_corru
 #[tokio::test]
 async fn test_restore_hold_missed_item_confirmed_is_held_again_by_a_restore() {
     // The user confirmed a request a `missed` item held. A restore from a backup taken then
-    // holds it again, as every restore holds every open request (Paykit spec 7.2): a
+    // holds it again, as such a restore holds every request open at it (Paykit spec 7.2): a
     // confirmation belongs to the hold it ended, and a backup carries none.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

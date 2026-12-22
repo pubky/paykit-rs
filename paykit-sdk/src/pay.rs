@@ -2770,11 +2770,13 @@ impl Paykit {
         }
         // No automatic one-time payment while the block floor needs rewriting (Paykit wire
         // 5.6, Rewriting the floor), nor of one an own write of the floor settled as dated
-        // before it, which the floor holds for good ([`Paykit::floor_settled`]). Refused after
-        // the terminal refusals, which answer first as in `wait_ended` and `requests()`, and
-        // before any journal entry, claim or reservation.
+        // before it, which the floor holds for good ([`Paykit::floor_settled`]), nor of one
+        // past a restore's or a `missed` item's hold that may be an old request come again
+        // (Paykit spec 7.2, "What a restore loses"). Refused after the terminal refusals,
+        // which answer first as in `wait_ended` and `requests()`, and before any journal
+        // entry, claim or reservation.
         if by == Initiator::Automatic {
-            if self.floor_settled(&stored).await? {
+            if self.floor_settled(&stored).await? || self.left_to_the_user(&record).await? {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -9322,9 +9324,10 @@ impl Paykit {
     /// ([`Paykit::fresh_request`]), withholds an automatic payment of it, at a repeat's
     /// withheld check and at the last check before any automatic call
     /// ([`Paykit::automatic_handoff_held`]): the record shows the request paid, cancelled
-    /// or rejected, or holds `manual_only` for an attempt the user did not start; the request
-    /// is held after a restore or a `missed` item until the user confirms it (Paykit
-    /// spec 7.2); or the record, or the list's
+    /// or rejected, or, for an attempt the user did not start, holds `manual_only` or may be
+    /// an old request come again after a restore or a `missed` item
+    /// ([`Paykit::left_to_the_user`]); the request is held after either until the user
+    /// confirms it (Paykit spec 7.2); or the record, or the list's
     /// record, is divergent or paused since it was seen so, the view read after the record
     /// (Paykit spec 6, 8.1, 8.3).
     async fn fresh_record_withholds(
@@ -9333,11 +9336,14 @@ impl Paykit {
         target: &ActivityTarget,
         fresh: &ActivityRecord,
     ) -> Result<bool> {
+        let mut reads = crate::hold::HoldReads::default();
+        let key = self.activity_key(target)?;
         Ok(fresh.shows_paid()
             || cancelled(fresh)
             || rejected(fresh)
-            || (fresh.manual_only && !entry.user_started)
-            || self.held(&self.activity_key(target)?, fresh).await?
+            || (!entry.user_started
+                && (fresh.manual_only || self.left_to_the_user_with(&mut reads, fresh).await?))
+            || self.held_with(&mut reads, &key, fresh).await?
             || on_heap(|| self.divergent_withholds(entry)).await?)
     }
 
@@ -9786,6 +9792,8 @@ impl Paykit {
                 held = Some(Refusal::HeldAfterRestore {
                     held: Box::new(self.held_request(&key).await?),
                 });
+            } else if !entry.user_started && self.left_to_the_user(&record).await? {
+                return held_from_automatic();
             }
         }
         if let (Some(view), true) = (claim.view, claim.ask_method) {

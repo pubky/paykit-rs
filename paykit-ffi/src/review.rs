@@ -562,7 +562,9 @@ pub enum HeldForUserKind {
     /// The deny list holds the counterparty; unblocking it clears this.
     CounterpartyBlocked,
     /// A block or a pause holds the request from automatic payment; unblocking or confirming
-    /// the record clears it. The user may still pay by hand.
+    /// the record clears it. After a restore or a `missed` item, a request that may be an old
+    /// one sent again is never paid or accepted automatically (Paykit spec 7.2). The user may
+    /// still pay by hand.
     HeldFromAutomatic,
     /// After a provider loss another write sits at the held activity record's version.
     ActivityBaseChanged,

@@ -793,6 +793,11 @@ pub struct Paykit {
     /// was read, or a listing still waits for a scope key. Reads that go on this way may never
     /// end the wait of a finish (`Paykit::refuse_while_reads_fall_short`).
     pub(crate) reads_short_of_feed: u32,
+    /// Whether a restore's hold may still lack a bound, so only a read that may set one reads
+    /// the hold for it ([`Paykit::bound_holds`]). `true` until a load or a restore has read
+    /// the hold, and again once a verdict leaves this restore's own in force; `false` after a
+    /// join, which has none.
+    pub(crate) hold_bound_owed: bool,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -941,6 +946,7 @@ impl Paykit {
             first_read_done: false,
             feed_end_read: false,
             reads_short_of_feed: 0,
+            hold_bound_owed: true,
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,
@@ -1106,6 +1112,8 @@ impl Paykit {
             // `Paykit::unlisted`) and a call that reads them lists first or is refused.
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // A join restores nothing, so it holds no request.
+            paykit.hold_bound_owed = false;
             // An app added after a provider loss takes its window from the service time of
             // the first answer it verified, the join's, before any later answer raises it
             // (Paykit spec 7.3). A store failure here leaves it to the next keep, at a later
@@ -1987,10 +1995,13 @@ impl Paykit {
         let upkeep_tried = !report.stopped && !(for_record_edit && self.own_record_read_owed);
         if !report.stopped {
             on_heap(|| self.records_listed(keys_held_before)).await?;
-            // A `missed` item whose end isn't known holds every open request until a read
-            // completes: this one did, so the hold is bounded by the service time verified
-            // (`hold.rs`).
-            on_heap(|| self.bound_missed_hold()).await?;
+            // A restore's hold, and that of a `missed` item whose end isn't known, hold every
+            // open request until a read completes, which sets their bound (`hold.rs`). A read
+            // can end well without reaching a page, while a listing waits: the service time
+            // verified may then be one from before it, so it sets none.
+            if report.held_cursor.is_some() {
+                on_heap(|| self.bound_holds()).await?;
+            }
         }
         if upkeep_tried {
             // The `accepts` this receive left for after its read (`Paykit::read_before_effects`),
