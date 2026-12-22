@@ -484,6 +484,12 @@ impl NativeWallet {
     /// start and deadline by the service time the wallet keeps: call `receive` first. Refusals
     /// and invalid input are as there and for `pay_period`; that a subscription has too many
     /// periods under way is only known to the payment.
+    ///
+    /// It answers for a subscription not accepted yet too, so that one approval of the user
+    /// accepts it and pays the period: call `accept_subscription`, then `pay_period` naming what
+    /// was shown. It is then also refused where accepting would be, such as `deadline_passed` for
+    /// an expired proposal and `blocked` for a blocked payee, and `not_subscribed` when the
+    /// period's destination or rates come from period details, sent only after the acceptance.
     pub async fn period_destination_preview(
         &self,
         id: RequestId,

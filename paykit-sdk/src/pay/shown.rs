@@ -524,11 +524,20 @@ impl Paykit {
     /// named with [`PayOptions::with_period_details`] select what is listed as they select what
     /// is paid: set them on the preview and on the payment.
     ///
+    /// It answers for a subscription not accepted yet too, so that one approval of the user
+    /// accepts it and pays the period: the host calls [`Paykit::accept_subscription`], then
+    /// [`Paykit::pay_period`] naming what was shown, which still needs the recorded acceptance
+    /// (Paykit spec 8.2).
+    ///
     /// # Errors
     ///
     /// As [`Paykit::pay_period`] before its first write, except
     /// [`Refusal::AttemptedPeriodsFull`], which the payment judges by the claims of other
-    /// periods, and otherwise as [`Paykit::request_destination_preview`].
+    /// periods, and otherwise as [`Paykit::request_destination_preview`]. For a subscription not
+    /// accepted yet, also what accepting it would refuse: [`Refusal::DeadlinePassed`] once its
+    /// proposal expired, and [`Refusal::Blocked`] for a blocked payee, which the user confirms
+    /// to accept it; and [`Refusal::NotSubscribed`] when the period's destination or rates come
+    /// from period details, which the payee sends only after the acceptance.
     pub async fn period_destination_preview(
         &mut self,
         request: &RequestRef,

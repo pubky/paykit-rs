@@ -233,6 +233,18 @@ started is refused with `PeriodNotStarted`, as its payment is. With 16 periods o
 the subscription under way, only the payment is refused
 (`AttemptedPeriodsFull`), before any write.
 
+One approval can accept a subscription and pay its first period: preview the
+period of the subscription not accepted yet and show it, then, once the user
+approves, call `accept_subscription` and `pay_period` with the options built as
+above. Nothing but what was shown is paid: a payment refused with
+`DestinationChanged` leaves the subscription accepted and the period unpaid, for
+a new preview, and one refused with `NotSubscribed`, while the acceptance is
+still `Kept`, is made again after a `receive`. The preview is refused where
+accepting would be (`Blocked` and `HeldAfterRestore` are confirmed in
+`accept_subscription_with`), and with `NotSubscribed` when the period's
+destination or rates come from period details, which arrive only after the
+acceptance: accept first, then preview.
+
 Paying a contact without a request takes one review and one Pay too (Paykit
 spec 8.4). Call `contact_destination_preview` in private mode. If there is no
 private destination, call it again in `PaymentMode::Public` (bindings:
@@ -1589,7 +1601,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::PaymentTimeOutside` | The payment method verified the payment, but at a time the request doesn't allow: before the request less the method's declared tolerance, or past its payment deadline or its destination's or rates' validity. Nothing is credited or receipted, and nothing is recorded: the request stays `ProofReceived`, and `verify_payment` or `confirm_payment` refuses the same way again. Show the funds as received and the request as unpaid, for the user to settle with the payer. |
 | `Refusal::SettlementBucketFull` | A wallet shows the payment as received but unconfirmed and asks nothing. Only a shop operator should authorize a receipt without a mark through `ReceiptDetails::with_unmarked_credit_confirmed`. |
 | `Refusal::Subscribed` | Show that the recurring request is already accepted. |
-| `Refusal::NotSubscribed` | Wait until the payer accepts the recurring request. |
+| `Refusal::NotSubscribed` | Wait until the payer accepts the recurring request. From `period_destination_preview`: what the period is paid to, or its rate, comes only after the user accepts. |
 | `Refusal::ManualOnly` | Not this automatic payer's to pay. An occurrence marked to be paid by hand only: no wallet's policy and no Allowance's executor pays it; leave it for the user. From `pay_period_automatically`, a Billing Period funded under an Allowance: leave it for that Allowance's executor (`pay_period_under_allowance`). From `pay_period_under_allowance`, a Billing Period funded under no Allowance: leave it for the wallet's own policy or the user. |
 | `Refusal::NotAutomatic` | Show why this payment can't be made automatically: the window or dated subscription, or, under an Allowance, a request outside its terms, a lifetime limit used up with nothing reserved that could come back, or an Allowance that expired after the payment was reserved and before its first handoff. An Allowance set up before a provider loss and never granted here gets its own reason: it can't be granted now, so the user ends it and sets up a new one. An obligation with an earlier attempt that isn't settled, and that a confirmed resume counted spent or that may be another installation's, is held from automatic payment too. After a restore or a missed item, a request that may be an old one sent again gets its own reason too, for its payment and for a recurring request's acceptance under an Allowance (`manual_only` on the request, [Restoring a backup](#restoring-a-backup)). It is final for automatic payment, except that the attempt that may be another installation's stops holding it once the executor's own payment method says that attempt failed; the user may still pay or accept by hand. |
 | `Refusal::PeriodNotStarted` | Show when this Billing Period starts. If the payer chooses to pay early, call `pay_period` for that period with `PayOptions::with_early_payment_confirmed`. After a payer-provider loss, an older subscription may already have paid this period early. Keep it pending while that history is incomplete. |
@@ -1659,7 +1671,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `period_not_started` | `Refusal::PeriodNotStarted` | `NeedsUser` | Show when the period starts; pay early only on the user's choice. |
 | `identity_unconfirmed` | `Refusal::IdentityUnconfirmed` | `NeedsUser` | Ask before paying a payee whose Dispatch couldn't confirm its apps; then set `unconfirmedIdentityConfirmed`. |
 | `scope_missing` | `Refusal::ScopeMissing` | `NeedsUser` | Ask the user to approve the missing scope in their signer. |
-| `not_subscribed` | `Refusal::NotSubscribed` | `NeedsUser` | The recurring request isn't accepted: the payer accepts it, and the payee waits for that. |
+| `not_subscribed` | `Refusal::NotSubscribed` | `NeedsUser` | The recurring request isn't accepted: the payer accepts it, and the payee waits for that. From `period_destination_preview`: what the period is paid to, or its rate, comes only after the user accepts. |
 | `allowance_confirmation_needed` | `Refusal::AllowanceConfirmationNeeded` | `NeedsUser` | Show the view from `allowance(record)`. Once the user confirms, pass its `hold` to `confirm_allowance_executor(hold, true)`. |
 | `waiting_for_list` | `Refusal::WaitingForList` | `RetryLater` | A newer Private Payment List was asked for: pay once it arrives ("When a contact's new list arrives"). Paying a public destination is a separate choice. |
 | `waiting_for_list_clock_behind` | `Refusal::WaitingForList` with `device_clock_behind` | `NeedsUser` | The payee's list expired by the service's time while the device clock is behind it: tell the user to correct the clock; a newer list from the payee also clears it. Paying a public destination is a separate choice. |

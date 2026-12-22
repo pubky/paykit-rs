@@ -9,9 +9,11 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::PaymentEndpointPayload;
 use paykit_sdk::rail::{Behaviour, EndpointSelection};
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, RateSource, Refusal, RequestDraft, RequestRef, ShownDestination,
+    AcceptOptions, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, RateSource, Refusal,
+    RequestDraft, RequestRef, RequestStatus, ShownDestination,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{AppError, LeaveMode, Refusal as ClientRefusal, UserConfirmed};
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::START_MS;
 
 use crate::common::{btc, endpoint, list_version, store, World, HOUR_MS};
@@ -19,7 +21,7 @@ use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, period_key, period_record,
-    priced_period_on, subscribed_to,
+    priced_period_on, requested, subscribed_to,
 };
 use crate::request_destination::{
     changed, confirming, contacts_wallet_unlisted, held_changed, kept, kept_by_preview,
@@ -649,4 +651,360 @@ async fn test_period_destination_preview_asks_the_method_nothing_about_an_earlie
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::AlreadyPaid));
     assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+/// The refusal of a preview of `period` of a subscription not accepted yet, `options` its own.
+async fn not_shown(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    period: PeriodRef,
+    options: PayOptions,
+) -> Refusal {
+    let error = preview(wallet, request, period, options).await.unwrap_err();
+    error
+        .refusal()
+        .unwrap_or_else(|| panic!("{error:?}"))
+        .clone()
+}
+
+/// The refusal of accepting `request` with nothing confirmed.
+async fn not_accepted(wallet: &mut Paykit, request: &RequestRef) -> Refusal {
+    let error = wallet.accept_subscription(request).await.unwrap_err();
+    error
+        .refusal()
+        .unwrap_or_else(|| panic!("{error:?}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn test_period_destination_shown_before_accepting_then_accepted_and_paid() {
+    // The preview answers before the user accepts and writes nothing, no acceptance either.
+    // Paying what it showed still needs the acceptance; after it, exactly that is paid, once.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let applied = w.alice.dispatch().applied().len();
+    let before = kept(&wallet).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(payloads(&shown), ["lnbc1invoice"]);
+    assert_eq!(shown[0].app_id, shop.app_id());
+    assert_eq!(shown[0].amount, btc("1"));
+    assert_eq!(shown[0].confirmations, []);
+    kept_by_preview(&changed(&before, &kept(&wallet).await), false);
+    let refused = by_user(&mut wallet, &request, january(), naming(&shown[0]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::NotSubscribed));
+    unpaid(&w, &wallet, applied).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Open
+    );
+
+    wallet.accept_subscription(&request).await.unwrap();
+    let options = naming(&shown[0]);
+    pays(
+        &w,
+        &mut wallet,
+        &request,
+        january(),
+        options.clone(),
+        "lnbc1invoice",
+    )
+    .await;
+    let again = by_user(&mut wallet, &request, january(), options)
+        .await
+        .unwrap_err();
+    assert_eq!(again.refusal(), Some(&Refusal::AlreadyPaid));
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_period_destination_shown_before_accepting_at_the_requests_fixed_rate() {
+    // The request's own rates are signed with it: the amount shown before accepting is the
+    // one paid after it, on the same confirmation.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut draft = crate::conversion::priced(
+        w.clock.now_ms(),
+        &[(INVOICE, "lnbc1invoice")],
+        &[("btc", "0.0000123456")],
+    );
+    draft.recurrence = monthly().recurrence;
+    let request = requested(&w, &mut shop, &mut wallet, draft).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown[0].amount, btc("0.00012346"));
+    assert!(matches!(
+        shown[0].confirmations.as_slice(),
+        [Refusal::PricedByRate { .. }]
+    ));
+    wallet.accept_subscription(&request).await.unwrap();
+    let options = confirming(&shown[0]);
+    pays(
+        &w,
+        &mut wallet,
+        &request,
+        january(),
+        options,
+        "lnbc1invoice",
+    )
+    .await;
+    let attempt = wallet.payments().await.unwrap()[0].attempt_id;
+    assert_eq!(w.rail.paid_amount(&attempt), Some(btc("0.00012346")));
+}
+
+#[tokio::test]
+async fn test_period_destination_shown_before_accepting_replaced_since_refused() {
+    // The payee's newer list arrives once the user has accepted: the payment naming the
+    // destination shown before is refused with nothing written, and the new one is shown.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly_by_list()).await;
+    let wallets = [wallet.app_id()];
+    lightning_list(&w, &mut shop, &wallets, list_version(1, 1), "lno1old").await;
+    wallet.receive(None).await.unwrap();
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(payloads(&shown), ["lno1old"]);
+    wallet.accept_subscription(&request).await.unwrap();
+    lightning_list(&w, &mut shop, &wallets, list_version(1, 2), "lno1new").await;
+    wallet.receive(None).await.unwrap();
+    let applied = w.alice.dispatch().applied().len();
+    let refused = by_user(&mut wallet, &request, january(), naming(&shown[0]))
+        .await
+        .unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    unpaid(&w, &wallet, applied).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(payloads(&shown), ["lno1new"]);
+}
+
+#[tokio::test]
+async fn test_period_destination_before_accepting_waits_for_period_details() {
+    // Rates and later periods' destinations come with period details, sent only after the
+    // acceptance: the preview says so, and shows no other endpoint or amount in their place.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut in_usd = crate::conversion::priced(START_MS, &[(INVOICE, "lnbc1usd")], &[]);
+    in_usd.recurrence = monthly().recurrence;
+    for draft in [in_usd, monthly()] {
+        let draft = draft.with_conversion(Conversion::PerPeriod);
+        let request = requested(&w, &mut shop, &mut wallet, draft).await;
+        assert_eq!(
+            not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+            Refusal::NotSubscribed
+        );
+    }
+    let own = monthly().with_per_period_endpoints();
+    let own = requested(&w, &mut shop, &mut wallet, own).await;
+    let shared = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let early = PayOptions::default().with_early_payment_confirmed(UserConfirmed::new());
+    assert_eq!(
+        not_shown(&mut wallet, &own, february(), early.clone()).await,
+        Refusal::NotSubscribed
+    );
+    // The request's own endpoints serve the first period, and every one without the flag.
+    let first = preview(&mut wallet, &own, january(), PayOptions::default()).await;
+    assert_eq!(payloads(&first.unwrap()), ["lnbc1invoice"]);
+    let later = preview(&mut wallet, &shared, february(), early).await;
+    assert_eq!(payloads(&later.unwrap()), ["lnbc1invoice"]);
+}
+
+#[tokio::test]
+async fn test_period_destination_not_shown_for_a_proposal_expired_or_ended() {
+    // What accepting refuses, the preview refuses the same way.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let rejected = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.reject_request(&rejected, None).await.unwrap();
+    let cancelled = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let sale = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sale| sale.request_hash == Some(cancelled.request_hash))
+        .unwrap()
+        .record;
+    shop.cancel_sent_request(&sale, None).await.unwrap();
+    let expiring = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    // The proposal expiry's own millisecond is the last to accept in.
+    w.clock.set_ms(START_MS + DAY_MS);
+    wallet.receive(None).await.unwrap();
+    let shown = preview(&mut wallet, &expiring, january(), PayOptions::default()).await;
+    assert_eq!(payloads(&shown.unwrap()), ["lnbc1invoice"]);
+    w.clock.advance_ms(1);
+    wallet.receive(None).await.unwrap();
+    for (request, refusal) in [
+        (rejected, Refusal::Rejected),
+        (cancelled, Refusal::Cancelled),
+        (expiring, Refusal::DeadlinePassed),
+    ] {
+        let options = PayOptions::default();
+        assert_eq!(
+            not_shown(&mut wallet, &request, january(), options).await,
+            refusal
+        );
+        assert_eq!(not_accepted(&mut wallet, &request).await, refusal);
+    }
+}
+
+#[tokio::test]
+async fn test_period_destination_of_a_blocked_payee_shown_once_accepted() {
+    // The refusal is the acceptance's own, which the user confirms to accept; the preview
+    // then lists the payment's confirmation with the destination.
+    let w = World::new();
+    let (mut wallet, mut shop) = contacts_wallet_unlisted(&w).await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let refused = not_shown(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert_eq!(not_accepted(&mut wallet, &request).await, refused);
+    let Refusal::Blocked { payment } = refused else {
+        panic!("{refused:?}");
+    };
+    let confirmed = AcceptOptions::default().with_blocked_confirmed(*payment);
+    wallet
+        .accept_subscription_with(&request, confirmed)
+        .await
+        .unwrap();
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        shown[0].confirmations.as_slice(),
+        [Refusal::Blocked { payment }] if payment.period == Some(january())
+    ));
+    let options = confirming(&shown[0]);
+    pays(
+        &w,
+        &mut wallet,
+        &request,
+        january(),
+        options,
+        "lnbc1invoice",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_period_destination_of_a_held_proposal_shown_on_the_users_confirmation() {
+    // Restored from a backup taken before the user answered: the preview and the acceptance
+    // wait for the same confirmation.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut wallet = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::restore_with_unknown_cursor(&mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    wallet.reconcile().await.unwrap();
+    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let refused = not_shown(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(refused, Refusal::HeldAfterRestore { .. }));
+    assert_eq!(not_accepted(&mut wallet, &request).await, refused);
+    let held = crate::common::held(&wallet, &request).await;
+    let options = PayOptions::default().with_possibly_cancelled_confirmed(held.clone());
+    let shown = preview(&mut wallet, &request, january(), options)
+        .await
+        .unwrap();
+    let confirmed = AcceptOptions::default().with_possibly_cancelled_confirmed(held);
+    wallet
+        .accept_subscription_with(&request, confirmed)
+        .await
+        .unwrap();
+    let options = naming(&shown[0]);
+    pays(
+        &w,
+        &mut wallet,
+        &request,
+        january(),
+        options,
+        "lnbc1invoice",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_period_destination_not_shown_before_accepting_by_an_app_that_left() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet
+        .app_mut()
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    let left = |error: &paykit_sdk::PaykitError| {
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(ClientRefusal::Left))
+        )
+    };
+    let refused = preview(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(left(&refused.unwrap_err()));
+    assert!(wallet.accept_subscription(&request).await.is_err());
+}
+
+#[tokio::test]
+async fn test_period_destination_shown_before_an_acceptance_kept_paid_once_recorded() {
+    // The Dispatch doesn't answer the acceptance, which is kept: nothing is paid before it is
+    // recorded, and then what was shown is paid once.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    let accepted = wallet.accept_subscription(&request).await.unwrap();
+    assert!(matches!(
+        accepted.delivery,
+        paykit_sdk::MessageDelivery::Kept { .. }
+    ));
+    let options = naming(&shown[0]);
+    let refused = by_user(&mut wallet, &request, january(), options.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::NotSubscribed));
+    assert!(w.rail.all_executions().is_empty());
+    wallet.receive(None).await.unwrap();
+    pays(
+        &w,
+        &mut wallet,
+        &request,
+        january(),
+        options,
+        "lnbc1invoice",
+    )
+    .await;
 }

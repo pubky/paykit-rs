@@ -20,7 +20,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
+use paykit_lib::bodies::{
+    period_details_order, Conversion, PaymentRequest, PeriodDetails, RequestDestination,
+};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -53,8 +55,8 @@ use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage};
 use crate::requests::{
-    accepted, cancelled, payment_ended, payment_history_lost, rejected, request_of,
-    MessageDelivery, RequestRef, SentMessage,
+    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost,
+    refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
 };
 
 /// How many times a payee's write of period details is built again after its record changed
@@ -1423,9 +1425,21 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
-        // Only a subscription the request record shows accepted is paid (Paykit spec 8.2).
-        if record.response.is_none() {
-            return Err(Refusal::NotSubscribed.into());
+        // Only a subscription the request record shows accepted is paid (Paykit spec 8.2). A
+        // preview also shows what the payment could use once the user accepts, unless accepting
+        // would be refused, or the destination or rates come from period details, which the
+        // payee sends only after the acceptance (Paykit spec 8.1, "Showing the destination").
+        let unanswered = record.response.is_none();
+        if unanswered {
+            if reads == Reads::Only && self.deadline_passed(expiry_deadline(&record, &body)) {
+                return Err(Refusal::DeadlinePassed.into());
+            }
+            if reads == Reads::Writing
+                || own_destination
+                || matches!(body.conversion, Some(Conversion::PerPeriod))
+            {
+                return Err(Refusal::NotSubscribed.into());
+            }
         }
         let period_target =
             ActivityTarget::payer(period_key(&request.payee, &request.request_hash, &period));
@@ -1537,6 +1551,9 @@ impl Paykit {
         } else {
             self.denied_reading(&request.payee, reads).await?
         };
+        if unanswered {
+            refuse_blocked_acceptance(blocked, request, &body, None)?;
+        }
         let restored = self.restored_attempts(&obligation).await?;
         let (claim, doubt_confirmed) = self
             .claim_reading(
@@ -1906,10 +1923,7 @@ impl Paykit {
             body.conversion.as_ref(),
             paid.by,
         );
-        if !matches!(
-            body.conversion,
-            Some(paykit_lib::bodies::Conversion::PerPeriod)
-        ) {
+        if !matches!(body.conversion, Some(Conversion::PerPeriod)) {
             return if named.is_none() {
                 Ok(pricing)
             } else {

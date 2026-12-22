@@ -283,6 +283,22 @@ async fn manual_period(world: &World) -> TestResult {
         "needs_user",
         "not_subscribed",
     )?;
+    // Shown before the user accepts, and paid as shown below, once they have.
+    let proposed = payer
+        .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+        .await?;
+    let [proposed] = proposed.as_slice() else {
+        return Err("expected one destination".into());
+    };
+    assert_eq!(proposed.payload, "lnbc1request");
+    assert_eq!(
+        (
+            proposed.amount.asset.as_str(),
+            proposed.amount.value.as_str()
+        ),
+        ("btc", "7")
+    );
+    assert!(proposed.confirmations.is_empty());
     let not_subscribed = refusal(
         decision(
             payer
@@ -378,10 +394,12 @@ async fn manual_period(world: &World) -> TestResult {
     };
     assert_eq!(shown.identifier, ENDPOINT);
     assert!(shown.confirmations.is_empty());
+    // The period details received since change neither the destination nor the amount.
+    assert_eq!(shown.payload_hash, proposed.payload_hash);
     let named = |value: &str| PaymentOptions {
-        endpoint: Some(shown.identifier.clone()),
-        list_app: Some(shown.app_id.clone()),
-        expected_payload_hash: Some(shown.payload_hash.clone()),
+        endpoint: Some(proposed.identifier.clone()),
+        list_app: Some(proposed.app_id.clone()),
+        expected_payload_hash: Some(proposed.payload_hash.clone()),
         expected_amount: Some(crate::Amount {
             asset: "btc".into(),
             value: value.into(),
@@ -452,6 +470,14 @@ async fn automatic_price(world: &World) -> TestResult {
     let payer = &w.payer;
     let id = w.send_request("usd", true).await?;
     let period = w.first()?;
+    // Its rates come with period details, sent only after the acceptance.
+    refusal(
+        payer
+            .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+            .await,
+        "needs_user",
+        "not_subscribed",
+    )?;
     check_uuid_v4(
         &payer
             .accept_subscription(id.clone(), Some(AcceptOptions::default()))
