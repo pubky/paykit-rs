@@ -338,7 +338,8 @@ async fn only_sale(shop: &Paykit) -> Result<PayeeActivity, Failure> {
     let sales = shop
         .payee_activity()
         .await
-        .map_err(|error| Failure::sdk("the shop reads its sales", &error))?;
+        .map_err(|error| Failure::sdk("the shop reads its sales", &error))?
+        .entries;
     let [sale] = <[PayeeActivity; 1]>::try_from(sales).map_err(|sales| {
         Failure::assertion(format!("the shop sees one sale, not {}", sales.len()))
     })?;
