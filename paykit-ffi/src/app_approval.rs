@@ -494,7 +494,9 @@ impl WalletHost {
     /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
     /// behind. An unfinished enrollment, a restore that takes over from another installation, a
-    /// recovery, a hand-over and an erasure are refused too. This reads the device's own
+    /// recovery, a hand-over and an erasure are refused too: an unfinished enrollment or such a
+    /// restore as `RetryLater` with the code `dispatch_unavailable`, which calling this again
+    /// doesn't finish. This reads the device's own
     /// records, so a take-over by another signer it hasn't seen yet passes here, and the signer
     /// refuses it at the approval, before it signs.
     ///
@@ -658,10 +660,14 @@ mod signer_state_tests {
             answer(SignerStatus::FirstEnrollmentHeld),
             Some(WalletError::EnrollmentConflict)
         ));
+        for status in [SignerStatus::Enrolling, SignerStatus::Erasing] {
+            assert!(matches!(
+                answer(status),
+                Some(WalletError::RetryLater { failure }) if failure.code == "dispatch_unavailable"
+            ));
+        }
         let origin = "https://dispatch.example".to_owned();
         for status in [
-            SignerStatus::Enrolling,
-            SignerStatus::Erasing,
             SignerStatus::ErasedUnconfirmed { since_ms: 1 },
             SignerStatus::Recovering {
                 origin: origin.clone(),

@@ -697,18 +697,17 @@ async fn unfinished_take_over_goes_no_further(world: &World) -> TestResult {
 
     // No call finishes the take-over, and nothing is sent.
     let sent = world.requests_sent();
-    assert!(matches!(
-        other.revoke_app(own.secret(), app_id.into()).await,
-        Err(WalletError::ApprovalRefused)
+    let unfinished = |error: Option<WalletError>| {
+        matches!(
+            error,
+            Some(WalletError::RetryLater { failure }) if failure.code == "dispatch_unavailable"
+        )
+    };
+    assert!(unfinished(
+        other.revoke_app(own.secret(), app_id.into()).await.err()
     ));
-    assert!(matches!(
-        other.review_app(own.secret(), link).await,
-        Err(WalletError::ApprovalRefused)
-    ));
-    assert!(matches!(
-        other.apps(own.secret()).await,
-        Err(WalletError::ApprovalRefused)
-    ));
+    assert!(unfinished(other.review_app(own.secret(), link).await.err()));
+    assert!(unfinished(other.apps(own.secret()).await.err()));
     assert_eq!(world.requests_sent(), sent);
 
     // The call that started it does.
