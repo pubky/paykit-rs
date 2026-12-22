@@ -325,6 +325,7 @@ impl NativeWallet {
                     return Err(WalletError::invalid("attempt_id"));
                 }
                 if record.compacted.is_some() {
+                    forget_commit(app, &attempt).await?;
                     return fail(app, &attempt, COMPACTED).await;
                 }
                 if record.contract.is_none() {
@@ -486,6 +487,7 @@ impl NativeWallet {
                 };
                 let record = &read.record;
                 if record.compacted.is_some() {
+                    forget_commit(app, &attempt).await?;
                     return fail(app, &attempt, COMPACTED).await;
                 }
                 let now_ms = service_time(app)?;
@@ -775,8 +777,8 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
         .transpose()
 }
 
-/// Forget the commit of `attempt`, proven to have made no swap: nothing of it is awaited after
-/// a provider loss.
+/// Forget the commit of `attempt`, proven to have made no swap or one long over: nothing of it
+/// is awaited after a provider loss.
 async fn forget_commit(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
     let key = committed_key(attempt);
     app.app_mut()

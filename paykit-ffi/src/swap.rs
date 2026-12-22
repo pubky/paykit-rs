@@ -676,11 +676,10 @@ fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bo
     let kept = |stored: &SwapRecord| {
         stored.recovered == mine.recovered && stored.holds_contract() == mine.holds_contract()
     };
-    let recoverable = |stored: &SwapRecord| {
-        !stored.holds_contract() && (over_upload || stored.uploaded || stored.user_resolved)
-    };
+    let recoverable = |stored: &SwapRecord| over_upload || stored.uploaded || stored.user_resolved;
     stored.is_some_and(kept)
-        || mine.recovered.is_some() == mine.holds_contract()
+        || !stored.is_some_and(SwapRecord::holds_contract)
+            && mine.recovered.is_some() == mine.holds_contract()
             && (mine.recovered != Some(true) || stored.is_none_or(recoverable))
 }
 
@@ -698,6 +697,9 @@ fn fence_of(
     // and evidence is never taken back.
     if funding && funds && ![Some(mine), stored].into_iter().flatten().all(fundable) {
         return Err(not_now("the swap's record can't be funded on"));
+    }
+    if funding && !mine.holds_contract() {
+        return Err(WalletError::invalid("contract"));
     }
     // A recovery may bring a lockup seen on chain, never a payment this app starts.
     let recovery = mine.uploaded || mine.recovered == Some(true);

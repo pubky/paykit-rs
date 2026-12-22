@@ -1080,7 +1080,7 @@ fn test_swap_payment_ended_and_refused_before_a_provider_loss_is_no_wait() {
 
 /// A compacted record that names no attempt, uploaded after a provider loss, ends the wait of
 /// an attempt, and is no wait for one that ended.
-fn compacted(cancelled: bool, outcome: &'static str) {
+fn compacted(cancelled: bool, funds: bool, outcome: &'static str) {
     run(Backend::Scripted, async move |world: &World| {
         let mut buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.open().await?;
@@ -1110,19 +1110,33 @@ fn compacted(cancelled: bool, outcome: &'static str) {
                 record["uploaded"] = json!(true);
             })
             .await?;
-        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", outcome));
+        let result = if funds {
+            buyer.fund(world, &attempt).await
+        } else {
+            buyer.fail(&attempt).await
+        };
+        assert_eq!(ended(result)?, ("unfunded", outcome));
+        if !cancelled {
+            let key = format!("committed/{attempt}").into_bytes();
+            assert!(local(&buyer.wallet, key).await?.is_none());
+        }
         buyer.assert_never_paid(&attempt).await
     });
 }
 
 #[test]
 fn test_swap_payment_of_a_compacted_swap_fails() {
-    compacted(false, "failed");
+    compacted(false, false, "failed");
+}
+
+#[test]
+fn test_swap_payment_of_a_compacted_swap_is_never_funded() {
+    compacted(false, true, "failed");
 }
 
 #[test]
 fn test_swap_payment_ended_with_its_swap_compacted_is_no_wait() {
-    compacted(true, "resolved");
+    compacted(true, false, "resolved");
 }
 
 #[test]
@@ -1285,6 +1299,62 @@ fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
         assert!(buyer.write(funding).await.is_err());
         let record = buyer.read().await?;
         assert!(record.recovered == Some(true) && !record.funding_started);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_takes_a_lockup_seen_only_with_a_recovered_contract() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        buyer.contracted(world).await?;
+        let lockup =
+            |record: &mut Value| record["observed"]["funding_txid"] = json!("ab".repeat(32));
+        assert!(buyer.write(lockup).await.is_err());
+        buyer
+            .put(|record| {
+                record["uploaded"] = json!(true);
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        let written = buyer.write(lockup).await?;
+        assert!(matches!(written, SwapWrite::Written { .. }));
+        assert!(buyer.read().await?.observed.funding_txid.is_some());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_takes_no_lockup_on_a_refused_upload() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer
+            .refuse(world, &commit, "liquidity_unavailable", false)
+            .await?;
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        let lockup =
+            |record: &mut Value| record["observed"]["funding_txid"] = json!("ab".repeat(32));
+        assert!(buyer.write(lockup).await.is_err());
+        assert!(buyer.read().await?.observed.funding_txid.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_marks_no_contract_afterwards() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        buyer
+            .put(|record| record["recovered"] = Value::Null)
+            .await?;
+        for mark in [false, true] {
+            let marked = buyer.write(|record| record["recovered"] = json!(mark));
+            assert!(marked.await.is_err());
+        }
+        assert!(buyer.read().await?.recovered.is_none());
         Ok(())
     });
 }
