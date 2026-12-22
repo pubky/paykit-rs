@@ -2626,7 +2626,7 @@ impl Paykit {
             .flatten()
             .filter(|e| &e.obligation == obligation)
             .collect();
-        if open.iter().any(|e| e.restored && e.rail_proof.is_none()) {
+        if open.iter().any(|e| e.left_in_doubt_by_restore()) {
             return Ok(true);
         }
         let Some(view) = view else {
@@ -2641,11 +2641,9 @@ impl Paykit {
             .attempts
             .iter()
             .any(|a| a.owner == me && a.outcome == Outcome::Open && !held.contains(&a.attempt_id));
-        Ok(unjournaled
-            && self
-                .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
-                .await?
-                .is_some())
+        // After a clean restore too: its verdict covers the feed entries passed since the
+        // backup, not the payments made (Dispatch spec 12.4, "The held cursor").
+        Ok(unjournaled && reads.hold.restore_hold(self).await?.is_some())
     }
 
     async fn request_status(

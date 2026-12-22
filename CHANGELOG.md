@@ -12,12 +12,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `ReconcileFinish::Done(report)`, `Later` (only this app's next reads are
   missing; nothing ended) or `NeedsUser(ReconcileNeeds)` (the restore question,
   unverified continuity, a record sealed under a key not held, or checks only
-  the user's decision ends; nothing ended). Payments in doubt don't hold the
-  end: they stay held on their own obligations, and a one-time request whose
-  own attempt a restore left in doubt now shows `RequestStatus::MayBePaid`
-  instead of `BeingPaidHere`, `Open` or `Expired`. A Billing Period shows its
-  doubt in the new `PeriodView::may_be_paid` (bindings `mayBePaid`), and the
-  payer's view lists one that has no period record yet while it may be paid.
+  the user's decision ends; reconcile mode goes on). Payments in doubt don't
+  hold the end: they stay held on their own obligations, and a one-time request
+  whose own attempt a restore left in doubt now shows
+  `RequestStatus::MayBePaid` instead of `BeingPaidHere`, `Open` or `Expired`.
+  A Billing Period shows its doubt in the new `PeriodView::may_be_paid`
+  (bindings `mayBePaid`), and the payer's view lists one that has no period
+  record yet while it may be paid.
   The finish never reads the feed or lists records itself, and a stopped
   wallet gets the client's own refusal. Where the next reads may not end the
   wait, as while the own directory entry doesn't verify or a scope key isn't
@@ -28,9 +29,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   host finish another protocol's part by the same judge. The wallet bindings
   add `finishReconciliation` and `finishSwapReconciliation`, returning
   `ReconciliationFinish` (`Done { report }`, `Later`, `NeedsUser`) with
-  `ReconciliationNeeds`. New public types: `ReconcileFinish`, `ReconcileNeeds`,
-  `ReconcileWait`, `ReconcileAnswer`, `ReconciliationFinish`,
-  `ReconciliationNeeds`.
+  `ReconciliationNeeds`, whose `cause` says why. New public types:
+  `ReconcileFinish`, `ReconcileNeeds`, `ReconcileWait`, `ReconcileAnswer`,
+  `ReconciliationFinish`, `ReconciliationNeeds`, `ReconciliationCause`.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings

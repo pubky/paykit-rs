@@ -395,17 +395,57 @@ pub enum ReconciliationFinish {
     /// `receive`, and show nothing. Where those reads may not be enough the call returns
     /// [`WalletError::RetryLater`] instead.
     Later,
-    /// Something only the user can decide. Nothing ended: show it, then finish with the
-    /// user's answer through the confirmed call, an open restore question answered first.
+    /// Something only the user can decide. Reconcile mode goes on, though Paykit's own steps
+    /// before the end may have run, which the confirmed call runs again: show it, then finish
+    /// with the user's answer through that call, an open restore question answered first.
     NeedsUser {
         /// What to show.
         needs: ReconciliationNeeds,
     },
 }
 
+/// Why a `NeedsUser` finish needs the user (Dispatch spec 8.3, 12.4), for the status the host
+/// shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReconciliationCause {
+    /// The restore question is open: ask it first (`confirmRestoredRegistrations`).
+    RestoreQuestion,
+    /// The continuity can't be verified: only the user's decision ends reconcile mode.
+    ContinuityUnverified,
+    /// A payment record is sealed under a scope key this wallet doesn't hold, so what it says
+    /// of a payment can't be read.
+    RecordAwaitsKey,
+    /// The restore's own checks aren't done although the wallet read everything there is:
+    /// only the user's decision ends reconcile mode.
+    ChecksUnfinished,
+    /// The wallet's certificate lacks `swap`, or the wallet holds no current key of it.
+    SwapKeyNotHeld,
+    /// A `swap.swaps` record is sealed under a scope key this wallet doesn't hold.
+    SwapRecordAwaitsKey,
+    /// A cause these bindings don't know.
+    Unknown,
+}
+
+impl From<paykit_sdk::ReconcileWait> for ReconciliationCause {
+    fn from(cause: paykit_sdk::ReconcileWait) -> Self {
+        use paykit_sdk::ReconcileWait as W;
+        match cause {
+            W::RestoreQuestion => Self::RestoreQuestion,
+            W::ContinuityUnverified => Self::ContinuityUnverified,
+            W::RecordAwaitsKey => Self::RecordAwaitsKey,
+            W::ClientHolds => Self::ChecksUnfinished,
+            W::ProtocolKeyNotHeld => Self::SwapKeyNotHeld,
+            W::ProtocolRecordAwaitsKey => Self::SwapRecordAwaitsKey,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// What a `NeedsUser` finish asks the user about.
 #[derive(uniffi::Record)]
 pub struct ReconciliationNeeds {
+    /// Why it needs the user.
+    pub cause: ReconciliationCause,
     /// The reconciliation's report, with the payments in doubt. `None` when the restore
     /// question stopped it before it ran, and for the swap's finish.
     pub report: Option<WalletReconciliation>,
@@ -424,6 +464,7 @@ impl From<paykit_sdk::ReconcileFinish> for ReconciliationFinish {
             paykit_sdk::ReconcileFinish::Later => Self::Later,
             paykit_sdk::ReconcileFinish::NeedsUser(needs) => Self::NeedsUser {
                 needs: ReconciliationNeeds {
+                    cause: needs.cause.into(),
                     report: needs.report.map(Into::into),
                     restore_question: needs.restore_question,
                     continuity_unverified: needs.continuity_unverified,

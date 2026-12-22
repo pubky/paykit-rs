@@ -522,8 +522,12 @@ leaves reconcile mode on and is made again. Paykit's own restore-held messages
 aren't settled by these steps: a later `receive` decides them.
 
 A host can instead let a restore finish by itself, with no user step: call
-`Paykit::finish_reconcile` after each `receive` while reconcile mode lasts
-(`finishReconciliation` in the wallet bindings). It never reads the feed or
+`Paykit::finish_reconcile` after each `receive` until it answers `Done`
+(`finishReconciliation` in the wallet bindings), also once reconcile mode is
+over, as when the app stopped between the end and the call's last write: new
+payments may still wait for that `Done` (`RecoveryReason::PayerPassOwed`).
+After that it changes nothing, so a host may call it at every start, and once
+more when the app is given `paykit_pay` later. It never reads the feed or
 lists the records itself: `receive` does. Once those reads are done it
 reconciles as `reconcile` does, judges each cause in one place
 (`ReconcileWait::answer`), then answers:
@@ -549,7 +553,10 @@ reconciles as `reconcile` does, judges each cause in one place
 - `NeedsUser`: the restore question still open (`restore_question`),
   continuity that can't be verified (`continuity_unverified`), a record sealed
   under a scope key the app doesn't hold, or checks the client says only the
-  user's decision ends (`cause` names which). Nothing ended. The restore
+  user's decision ends (`cause` names which, for the status to show).
+  Reconcile mode goes on, though Paykit's own steps before the end may have
+  run, as `prepare_end_reconcile` runs them: a restore with no verdict counts
+  as not clean, and its re-send requests are queued, once. The restore
   question comes in or out of reconcile mode, as a later page of the feed can
   open it, and is answered first (`Paykit::confirm_restored_registrations`),
   since every confirmed end refuses while it is open; then call this again.

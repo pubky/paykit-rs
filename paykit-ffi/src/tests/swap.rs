@@ -11,8 +11,8 @@ use std::error::Error;
 /// A result whose error is any error.
 type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
-    NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment,
-    WalletError, WalletHost, WalletScopes,
+    NativeWallet, ReconciliationCause, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
+    WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{LocalWrite, OpBatch, RecordTarget};
 use pubky_dispatch_core::admission::PeerReason;
@@ -1708,12 +1708,14 @@ fn test_swap_finish_with_continuity_unverified_needs_the_user() {
         }
         let asked = asked.expect("Paykit's finish asked the user");
         assert!(asked.continuity_unverified && !asked.restore_question);
+        assert_eq!(asked.cause, ReconciliationCause::ContinuityUnverified);
         let ReconciliationFinish::NeedsUser { needs } =
             restored.finish_swap_reconciliation().await?
         else {
             panic!("swap's finish didn't ask the user");
         };
         assert!(needs.continuity_unverified && needs.report.is_none());
+        assert_eq!(needs.cause, ReconciliationCause::ContinuityUnverified);
         assert!(restored.restore_state().await?.reconciling);
         // The swap's finish changed nothing: the requests the restore held stay held.
         assert_eq!(swap_queue(&restored).await?.0, requests);

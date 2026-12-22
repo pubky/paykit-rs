@@ -1496,7 +1496,7 @@ impl Paykit {
     ///   nothing. Call again after the next receive and show nothing.
     /// - [`ReconcileFinish::NeedsUser`]: the restore question, unverified continuity, a
     ///   record sealed under a key not held, or checks the client says only the user's
-    ///   decision ends. Nothing ended; show [`ReconcileNeeds`]. The restore question is
+    ///   decision ends. Reconcile mode goes on; show [`ReconcileNeeds`]. The restore question is
     ///   asked in or out of reconcile mode, and is answered first
     ///   ([`Paykit::confirm_restored_registrations`]): every confirmed end refuses while it
     ///   is open. Answer anything else with the confirmed end: [`Paykit::end_reconcile`] in
@@ -1523,6 +1523,13 @@ impl Paykit {
     /// is gone, [`ClientRefusal::RecoveryRequired`]. While the certificate held is one Paykit
     /// refuses, [`crate::Refusal::CertificateRefused`].
     ///
+    /// Neither an error nor a `NeedsUser` ends reconcile mode, but the reconciliation and
+    /// Paykit's own steps before the end ([`Paykit::prepare_end_reconcile`]) may have run by
+    /// then: a restore with no verdict counts as not clean, and its re-send requests are
+    /// queued, once. They come before the end since a stop after an end without them would
+    /// lose the re-send requests. The confirmed end runs the same steps, and each is safe to
+    /// run again.
+    ///
     /// [`crate::Refusal::NotNow`] where the next reads may not end the wait: once several
     /// reads in a row stopped short of the feed, as while the app's own entry at its Dispatch
     /// doesn't verify or `identity.json` lists a renewed certificate the app refused
@@ -1541,9 +1548,11 @@ impl Paykit {
         let question = self.restore_question_open().await?;
         let pass_owed = self.holds("paykit_pay") && self.payer_pass_owed().await?;
         if !question && !self.app.reconcile_mode() && !pass_owed {
+            // An end whose store failure left unknown that it applied is found over here.
+            self.sync_continuity();
             return Ok(ReconcileFinish::Done(None));
         }
-        let wait = self.wait_before_finishing().await?;
+        let wait = self.wait_before_finishing(false).await?;
         if let Some(question) = wait.filter(|wait| wait.answer() != ReconcileAnswer::Later) {
             return Ok(self.answer(question, None));
         }
@@ -1593,14 +1602,20 @@ impl Paykit {
 
     /// What answers a finish before it does anything, so that it never makes a read itself:
     /// the restore question, in or out of reconcile mode, as every confirmed end refuses
-    /// then; then a read of this app's still owed, whatever else would ask the user.
+    /// then; then a read of this app's still owed, whatever else would ask the user. Only
+    /// another protocol's end with `protocol_key_missing` comes before the end of the feed
+    /// once the reads wait for a scope key: they get no further without it, and the key is
+    /// what it asks about.
     ///
     /// # Errors
     ///
     /// The client's own refusal while the wallet is stopped: no read ends that. A refusal for
     /// now while the reads keep stopping short of the feed
     /// ([`Paykit::refuse_while_reads_fall_short`]).
-    async fn wait_before_finishing(&mut self) -> Result<Option<ReconcileWait>> {
+    async fn wait_before_finishing(
+        &mut self,
+        protocol_key_missing: bool,
+    ) -> Result<Option<ReconcileWait>> {
         self.refuse_while_stopped().await?;
         if !self.app.restore_question().is_empty() {
             return Ok(Some(ReconcileWait::RestoreQuestion));
@@ -1610,10 +1625,18 @@ impl Paykit {
             .await?
             .into_iter()
             .find(|wait| wait.answer() == ReconcileAnswer::Later);
-        if wait.is_some() {
-            self.refuse_while_reads_fall_short().await?;
+        match wait {
+            Some(ReconcileWait::FeedEndUnread)
+                if protocol_key_missing && self.feed_reads().key_awaited =>
+            {
+                Ok(Some(ReconcileWait::ProtocolKeyNotHeld))
+            }
+            Some(wait) => {
+                self.refuse_while_reads_fall_short().await?;
+                Ok(Some(wait))
+            }
+            None => Ok(None),
         }
-        Ok(wait)
     }
 
     /// Refused for now once [`READS_SHORT_OF_FEED`] reads in a row stopped short of the feed,
@@ -1631,10 +1654,13 @@ impl Paykit {
     /// [`crate::Refusal::NotNow`], naming what is missing: the scope keys, the listing, or
     /// otherwise the rest of the feed.
     async fn refuse_while_reads_fall_short(&self) -> Result<()> {
-        if self.reads_short_of_feed < READS_SHORT_OF_FEED {
+        let reads = self.feed_reads();
+        if reads.short < READS_SHORT_OF_FEED {
             return Ok(());
         }
-        self.refuse_while_scope_keys_missing().await?;
+        if reads.key_awaited {
+            return Err(crate::hold::keys_awaited());
+        }
         if self.app.listing_owed().await? {
             return Err(crate::hold::unlisted());
         }
@@ -1743,7 +1769,7 @@ impl Paykit {
             if self.first_read_pending() {
                 found.push(ReconcileWait::FirstReadOwed);
             }
-            if !self.feed_end_read {
+            if !self.feed_reads().at_end {
                 found.push(ReconcileWait::FeedEndUnread);
             }
         }
@@ -1819,14 +1845,14 @@ impl Paykit {
         if !self.restore_question_open().await? && !self.app.reconcile_mode() {
             return Ok(None);
         }
-        let mut wait = self.wait_before_finishing().await?;
+        let epoch = self.app.data_epoch();
+        let key_held =
+            self.app.cert().holds_scope(scope) && self.app.scope_key(epoch, scope).is_some();
+        let mut wait = self.wait_before_finishing(!key_held).await?;
         if wait.is_none() {
             wait = self.reconcile_wait().await?;
         }
         if wait.is_none() {
-            let epoch = self.app.data_epoch();
-            let key_held =
-                self.app.cert().holds_scope(scope) && self.app.scope_key(epoch, scope).is_some();
             wait = if !key_held {
                 Some(ReconcileWait::ProtocolKeyNotHeld)
             } else if self.app.listing_owed().await? {
@@ -1845,12 +1871,17 @@ impl Paykit {
     /// [`Paykit::protocol_reconcile_held`] answered `None` (Dispatch spec 12.4 step 2.4). A
     /// refusal is answered as [`Paykit::finish_reconcile`] answers one, and nothing ended.
     /// Outside reconcile mode, or with the protocol's part already ended, it answers `Done`
-    /// again, so a host stopped after it calls once more to run what follows the end.
+    /// again, so a host stopped after it calls once more to run what follows the end. An open
+    /// restore question holds it too, in or out of reconcile mode, where the client's own end
+    /// answers success without reading it (Dispatch spec 12.4).
     ///
     /// # Errors
     ///
     /// A store failure, and any client error other than a refusal for now.
     pub async fn end_protocol_reconcile(&mut self, protocol: &str) -> Result<ReconcileFinish> {
+        if self.restore_question_open().await? {
+            return Ok(self.answer(ReconcileWait::RestoreQuestion, None));
+        }
         match Box::pin(self.app.end_reconcile_for(protocol)).await {
             Ok(_) => {
                 self.sync_continuity();
@@ -1877,9 +1908,10 @@ pub enum ReconcileFinish {
     /// receive, and show nothing. A wait those reads may not end is a refusal for now
     /// instead ([`crate::Refusal::NotNow`]).
     Later,
-    /// Something the user is shown or that needs someone to act. Nothing ended: show it, and
-    /// answer it with the confirmed end ([`Paykit::end_reconcile`]), an open restore question
-    /// first.
+    /// Something the user is shown or that needs someone to act. Reconcile mode goes on,
+    /// though Paykit's own steps before the end may have run ([`Paykit::finish_reconcile`]):
+    /// show it, and answer it with the confirmed end ([`Paykit::end_reconcile`]), an open
+    /// restore question first.
     NeedsUser(ReconcileNeeds),
 }
 
@@ -1933,8 +1965,8 @@ pub enum ReconcileWait {
     UploadOwed,
     /// The restore's first read is owed; the next receive makes it.
     FirstReadOwed,
-    /// No read since this load reached the end of the feed; the next read that does ends
-    /// it.
+    /// This load's last read didn't get to the end of the feed, or none was made since a
+    /// provider loss was followed; the next read that does ends it.
     FeedEndUnread,
     /// A listing of the shared records is owed; the next reads make it.
     ListingOwed,

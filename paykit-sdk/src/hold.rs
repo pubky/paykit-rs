@@ -1992,7 +1992,7 @@ pub(crate) fn unlisted() -> crate::error::PaykitError {
 }
 
 /// The refusal while a wider certificate's scope keys are missing.
-fn keys_awaited() -> crate::error::PaykitError {
+pub(crate) fn keys_awaited() -> crate::error::PaykitError {
     Refusal::NotNow(crate::NotNowReason::ScopeKeysAwaited).into()
 }
 
@@ -2040,7 +2040,7 @@ pub(crate) struct HoldReads {
 }
 
 impl HoldReads {
-    async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
+    pub(crate) async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
         if self.restore_hold.is_none() {
             self.restore_hold = Some(app.local_get::<RestoreHold>(key::RESTORE_HOLD).await?);
         }

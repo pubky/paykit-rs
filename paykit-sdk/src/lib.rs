@@ -63,6 +63,7 @@ mod divergent;
 mod error;
 mod executor;
 mod extensions;
+mod feed_reads;
 mod floor;
 mod heap;
 mod hold;
