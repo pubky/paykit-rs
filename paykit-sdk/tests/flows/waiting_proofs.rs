@@ -846,10 +846,21 @@ fn unconfirmed_proof(
     signer: &pubky_dispatch_client::testing::TestSigner,
     tag: &str,
 ) {
+    unconfirmed_proof_on(w, shop, signer, tag, "btc-lightning-bolt12");
+}
+
+/// [`unconfirmed_proof`], of a payment to `on`.
+fn unconfirmed_proof_on(
+    w: &World,
+    shop: &Paykit,
+    signer: &pubky_dispatch_client::testing::TestSigner,
+    tag: &str,
+    on: &str,
+) {
     let body = paykit_lib::bodies::PaymentProof {
         attempt_id: paykit_lib::AttemptId::generate().unwrap(),
         billing_period: None,
-        payment_endpoint_identifier: endpoint("btc-lightning-bolt12"),
+        payment_endpoint_identifier: endpoint(on),
         payment_app_id: shop.app_id(),
         list_version: None,
         amount: Some(btc("0.0015")),
@@ -925,6 +936,41 @@ async fn test_waiting_proofs_opening_proof_goes_in_the_bounds_order() {
             assert_eq!(marks, vec![w.alice_id()], "{later}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_kept_only_on_an_endpoint_that_states_the_payer() {
+    // One shop is paid on an endpoint whose method states who paid and on one where it can't.
+    // Alice's proof on the first waits. She then sends as many proofs on the second as would
+    // push it out of her 64: each is dropped as it comes. None is listed as waiting or takes
+    // room, the method is asked nothing about them, and nothing is told of them. The first
+    // payment is credited (Paykit spec 8.4, "Who paid"; 8.1, "Replies before their record").
+    let silent = "btc-bitcoin-p2wpkh";
+    let w = World::new();
+    w.rail.declare_no_payer_on(silent);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    let notices = shop.notices().await.unwrap();
+    for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
+        unconfirmed_proof_on(&w, &shop, &w.alice, &format!("silent-{n}"), silent);
+    }
+    while shop.receive(None).await.unwrap().report.more {}
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].msg_id, alice.msg_id);
+    assert_eq!(crate::stored::kept(&shop, "pr/").await.len(), 1);
+    assert!(crate::common::mark_senders(&shop, "pd/").await.is_empty());
+    assert_eq!(shop.notices().await.unwrap(), notices);
+    let checks = w.rail.proof_checks();
+    assert!(checks.iter().all(|c| c.endpoint_id.as_str() != silent));
+    w.rail.set_paid_by_unanswered(w.alice_id(), false);
+    let receipt = shop.confirm_payment(&alice.record).await.unwrap();
+    assert!(receipt.is_some());
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(sales[0].status, PayeeStatus::Receipted);
 }
 
 #[tokio::test]

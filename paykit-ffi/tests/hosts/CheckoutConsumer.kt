@@ -481,6 +481,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     override suspend fun payment(attemptId: String): MethodOutcome? = die("method.payment")
     override suspend fun allowanceHistory(payer: ByteArray): List<MethodHandoff>? = die("method.allowance_history")
     override suspend fun verify(proof: MethodProof): ULong? = die("method.verify")
+    override suspend fun paidBy(proof: MethodProof, sender: ByteArray): Boolean = die("method.paid_by")
     override suspend fun approveGrant(link: String, clientId: String, capabilities: String) = die("grants.approve_grant")
 }
 
@@ -557,7 +558,7 @@ private fun dyingCallbacks() = runBlocking {
             "store.get=unknown", "store.scan=unknown", "store.acquire=unknown", "store.commit_if=unknown",
             "store.release=unknown", "home.get=unknown", "home.put=unknown", "home.delete=unknown",
             "method.pay=possibly_sent", "method.payment=unknown", "method.allowance_history=unknown",
-            "method.verify=unknown", "grants.approve_grant=unknown",
+            "method.verify=unknown", "method.paid_by=unknown", "grants.approve_grant=unknown",
         ))
         payThroughADyingMethod()
         // Each callback's Error was reported, once per call: `pay` died twice, here and in the
@@ -566,7 +567,7 @@ private fun dyingCallbacks() = runBlocking {
             "store.get", "store.scan", "store.acquire", "store.commit_if", "store.release",
             "method.select_endpoints", "method.transfer", "method.settlement_id",
             "home.get", "home.put", "home.delete", "method.payment", "method.allowance_history",
-            "method.verify", "grants.approve_grant",
+            "method.verify", "method.paid_by", "grants.approve_grant",
         ).associateWith { 1 } + ("method.pay" to 2)
         withTimeout(10_000) {
             while (reported != expected) delay(10)

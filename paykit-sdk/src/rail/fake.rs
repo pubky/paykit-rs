@@ -98,6 +98,7 @@ struct Inner {
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
     call_contexts: Vec<(bool, Option<[u8; 32]>)>,
+    call_identities: Vec<([u8; 32], [u8; 32])>,
     declaration: Option<RailDeclaration>,
     endpoints: Option<Vec<PaymentEndpointIdentifier>>,
     choice: Option<Choice>,
@@ -112,8 +113,10 @@ struct Inner {
     /// The member whose absence from a proof makes the rail unable to say now which
     /// settlement it names ([`FakeRail::settlement_not_now_without`]).
     not_now_without: Option<String>,
-    /// The rail declares it can't state who paid ([`FakeRail::declare_no_payer`]).
+    /// The rail can't state who paid ([`FakeRail::declare_no_payer`]).
     declares_no_payer: bool,
+    /// The endpoints on which the rail can't state who paid.
+    no_payer_on: Vec<String>,
     /// The endpoints on which the rail can't say now which settlement a proof names.
     not_now_on: Vec<String>,
     settlement_lookups: usize,
@@ -167,7 +170,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl FakeRail {
     /// State that `payer` paid the payment of `key` ([`Rail::paid_by`]), which the rail
-    /// answers only once its declaration says it states who paid.
+    /// answers only for an endpoint where it can state who paid ([`Rail::states_payer`]).
     pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_payers.insert(*key, payer);
     }
@@ -194,11 +197,16 @@ impl FakeRail {
             .is_some_and(|member| !proof.contains_key(member))
     }
 
-    /// Whether the rail declares it can't state who paid (`states_payer` false), as every
-    /// method through the bindings does: the app then keeps nothing of a proof of a payment
-    /// without a request.
+    /// Whether the rail can't state who paid on any endpoint ([`Rail::states_payer`]): the app
+    /// then keeps nothing of a proof of a payment without a request.
     pub fn declare_no_payer(&self, no_payer: bool) {
         self.lock().declares_no_payer = no_payer;
+    }
+
+    /// Make the rail unable to state who paid on the endpoint `on` ([`Rail::states_payer`]),
+    /// whatever it can on the others.
+    pub fn declare_no_payer_on(&self, on: &str) {
+        self.lock().no_payer_on.push(on.to_owned());
     }
 
     /// Whether the rail can't say now which settlement any proof names
@@ -548,6 +556,7 @@ impl FakeRail {
 
     /// Pay `amount` to `payload` under `key` outside any attempt of this SDK, as an app of
     /// another version would, with the next behaviour: the proof a payer would send with it.
+    /// The call names no identities: both are zero.
     pub async fn pay_outside(
         &self,
         endpoint_id: PaymentEndpointIdentifier,
@@ -556,6 +565,8 @@ impl FakeRail {
         key: AttemptId,
     ) -> Result<RailOutcome, RailError> {
         self.pay(RailPayment {
+            payer: [0; 32],
+            payee: [0; 32],
             endpoint_id,
             payload,
             amount,
@@ -580,6 +591,12 @@ impl FakeRail {
     /// Original user choice and Allowance key in call order, including repeats.
     pub fn pay_call_contexts(&self) -> Vec<(bool, Option<[u8; 32]>)> {
         self.lock().call_contexts.clone()
+    }
+
+    /// The payer and the payee each call of [`Rail::pay`] named, in call order, repeats
+    /// included.
+    pub fn pay_call_identities(&self) -> Vec<([u8; 32], [u8; 32])> {
+        self.lock().call_identities.clone()
     }
 
     /// The amount each call of [`Rail::pay`] under `key` was asked to transfer, repeats
@@ -847,7 +864,6 @@ impl Rail for FakeRail {
             .with_idempotent(inner.idempotent)
             .with_history(true)
             .with_history_survives_restore(true)
-            .with_states_payer(!inner.declares_no_payer)
     }
 
     fn transfer(
@@ -885,6 +901,7 @@ impl Rail for FakeRail {
             inner
                 .call_contexts
                 .push((payment.user_started, payment.allowance_record_key));
+            inner.call_identities.push((payment.payer, payment.payee));
             let calls = inner.calls.entry(key).or_insert(0);
             *calls = calls.saturating_add(1);
             inner
@@ -1149,6 +1166,15 @@ impl Rail for FakeRail {
         }
     }
 
+    fn states_payer(&self, endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        let inner = self.lock();
+        !inner.declares_no_payer
+            && !inner
+                .no_payer_on
+                .iter()
+                .any(|on| on == endpoint_id.as_str())
+    }
+
     fn paid_by(
         &self,
         check: ProofCheck,
@@ -1195,6 +1221,7 @@ impl Rail for FakeRail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rail::PaidFor;
 
     fn amount(value: &str) -> PaymentAmount {
         PaymentAmount {
@@ -1205,6 +1232,8 @@ mod tests {
 
     fn payment(key: u8, payload: &str) -> RailPayment {
         RailPayment {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: PaymentEndpointPayload::new(payload).unwrap(),
             amount: amount("1"),
@@ -1325,9 +1354,12 @@ mod tests {
         let endpoint = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
         assert!(rail.settlement_id(&endpoint, &proof).is_some());
         let check = |proof: Map<String, Value>, value: &str| ProofCheck {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: None,
             amount: amount(value),
+            paid_for: PaidFor::Request,
             attempt_id: AttemptId::from_bytes([6; 16]),
             proof,
         };

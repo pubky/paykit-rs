@@ -971,6 +971,7 @@ fn test_wallet_host_refuses_repeated_endpoints_and_too_many_fraction_digits() {
     let support = |identifier: &str, fraction_digits| EndpointSupport {
         identifier: identifier.into(),
         fraction_digits,
+        states_payer: false,
     };
     let declared = supported_endpoints(vec![
         support("btc-lightning-bolt11", Some(18)),

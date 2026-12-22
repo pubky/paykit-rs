@@ -1,6 +1,6 @@
 use crate::{
-    relay::Relays, EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, WalletConfig,
-    WalletError, WalletStore,
+    method::SupportedEndpoint, relay::Relays, EndpointSupport, HostRail, MethodDeclaration,
+    PaymentMethod, WalletConfig, WalletError, WalletStore,
 };
 use paykit_sdk::{PaykitConfig, PaymentEndpointIdentifier, Timer};
 use pubky_dispatch_client::app::{HomeserverReader, HomeserverWriter};
@@ -232,15 +232,15 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for HomeserverError {
     }
 }
 
-/// Validate the endpoints a host says its method pays, with their fractional digits.
+/// Validate the endpoints a host says its method pays.
 pub(crate) fn supported_endpoints(
     endpoints: Vec<EndpointSupport>,
-) -> Result<Vec<(PaymentEndpointIdentifier, Option<u32>)>, WalletError> {
-    let mut supported: Vec<(PaymentEndpointIdentifier, Option<u32>)> = Vec::new();
+) -> Result<Vec<SupportedEndpoint>, WalletError> {
+    let mut supported: Vec<SupportedEndpoint> = Vec::new();
     for e in endpoints {
         let id = PaymentEndpointIdentifier::new(&e.identifier)
             .map_err(|_| WalletError::invalid("payment endpoint identifier"))?;
-        if supported.iter().any(|(known, _)| *known == id) {
+        if supported.iter().any(|known| known.id == id) {
             return Err(WalletError::invalid("payment endpoint identifier"));
         }
         // Amounts carry at most 18 fractional digits (Paykit wire 1.2).
@@ -249,7 +249,11 @@ pub(crate) fn supported_endpoints(
         {
             return Err(WalletError::invalid("fraction digits"));
         }
-        supported.push((id, e.fraction_digits));
+        supported.push(SupportedEndpoint {
+            id,
+            fraction_digits: e.fraction_digits,
+            states_payer: e.states_payer,
+        });
     }
     Ok(supported)
 }

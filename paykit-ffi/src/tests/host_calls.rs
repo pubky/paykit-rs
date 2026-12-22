@@ -76,6 +76,9 @@ impl PaymentMethod for Stalled {
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
         std::future::pending().await
     }
+    async fn paid_by(&self, _: MethodProof, _: Vec<u8>) -> Result<bool, MethodError> {
+        std::future::pending().await
+    }
     fn settlement_id(&self, _: String, _: Vec<u8>) -> Result<Option<Vec<u8>>, MethodError> {
         Ok(None)
     }
@@ -131,7 +134,8 @@ async fn test_host_calls_lookup_past_its_limit_is_not_now() {
         within(rail.allowance_history([4; 32])).await,
         Err(RailError::Unavailable(_))
     ));
-    // `verify` goes through the same bound in the wallet journey, where a payee checks a proof.
+    // `verify` and `paid_by` go through the same bound in the wallet journeys, where a payee
+    // checks a proof.
 }
 
 #[tokio::test(start_paused = true)]
@@ -681,6 +685,9 @@ impl PaymentMethod for Scripted {
     }
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
         Ok(None)
+    }
+    async fn paid_by(&self, _: MethodProof, _: Vec<u8>) -> Result<bool, MethodError> {
+        Ok(false)
     }
     fn settlement_id(&self, _: String, _: Vec<u8>) -> Result<Option<Vec<u8>>, MethodError> {
         Ok(None)

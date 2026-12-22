@@ -76,6 +76,9 @@ export class ThrowingMethod implements PaymentMethod {
   async verify(): Promise<bigint | undefined> {
     throw null;
   }
+  async paidBy(): Promise<boolean> {
+    throw THROWN_TEXT;
+  }
 }
 
 export class ThrowingGrants implements GrantApprover {
