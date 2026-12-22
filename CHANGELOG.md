@@ -7,6 +7,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Dispatch is pinned to its `main` at `d28009d`. The window after a provider
+  loss, in which an attempt may still have been authorized at the lost service,
+  is 35 minutes from the declaration for every app (Paykit spec 7.3; Dispatch
+  spec 12.6). It was 6 minutes plus an offset each app measured. So
+  `uncertain_until_ms` of a provider loss is 35 minutes after the declaration,
+  and a one-time request created up to 45 minutes after it is never paid
+  automatically. The approval link is less than half as long, and a link that
+  an earlier build made isn't read: update the wallet and the app that shows
+  the link together.
+
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
