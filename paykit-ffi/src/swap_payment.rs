@@ -139,7 +139,8 @@ pub(crate) fn marker_key(attempt: &AttemptId) -> Vec<u8> {
 
 /// Where the hash of the commit written for an attempt is kept, once its batch applied: it
 /// names the attempt's swap in a record rebuilt from the provider's listing, which names no
-/// attempt (swap spec Section 9.3).
+/// attempt (swap spec Section 9.3). While it is kept, a missing contract proves nothing on a
+/// record a provider loss may have overtaken.
 fn committed_key(attempt: &AttemptId) -> Vec<u8> {
     [b"committed/", attempt.to_text().as_bytes()].concat()
 }
@@ -298,8 +299,8 @@ impl NativeWallet {
     /// Funding never goes twice: an attempt already handed off is refused, and
     /// `resume_payments` finishes it. So is one a restore brought back.
     ///
-    /// `RetryLater` while the record holds no contract yet or the payment is held before its
-    /// handoff; `NeedsUser` for a record that can't be funded on any more, such as one from
+    /// `RetryLater` while the record holds no contract yet, the payment is held before its
+    /// handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser` for a record that can't be funded on any more, such as one from
     /// before a provider loss: `swap_fail_payment` ends its attempt past the funding deadline.
     pub async fn swap_fund_payment(
         &self,
@@ -374,14 +375,14 @@ impl NativeWallet {
                             let written: SwapRecord = serde_json::from_str(&json)
                                 .map_err(|_| WalletError::invalid("record"))?;
                             // The write may have merged into a newer record.
-                            if written.unfunded {
-                                let read = ReadSwap {
-                                    record: written,
-                                    upload: false,
-                                };
+                            let read = ReadSwap {
+                                record: written,
+                                upload: false,
+                            };
+                            if read.unfunded() {
                                 return stop(app, &attempt, &read, "recorded unfunded").await;
                             }
-                            if !fundable(&written) {
+                            if !fundable(&read.record) {
                                 return Err(not_now(NOT_FUNDABLE));
                             }
                         }
@@ -410,6 +411,8 @@ impl NativeWallet {
                         Ok(view) if view.commit_pending => {
                             Err(later("the payment is held before its handoff"))
                         }
+                        // Definitively not paid: the next call tells how the attempt stands.
+                        Err(error) if matches!(outcome, PayOutcome::Failed { .. }) => Err(error),
                         _ => Ok(SwapFunding::Funded {
                             outcome: outcome.into(),
                         }),
@@ -439,7 +442,8 @@ impl NativeWallet {
     /// funding deadline passed.
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
-    /// funded, or its record waits for its recovery after a provider loss. `NeedsUser` for a
+    /// funded, or its record waits for its recovery after a provider loss, also once the
+    /// attempt ended. `NeedsUser` for a
     /// swap with no contract that the user resolved. An attempt handed off, or one a restore
     /// brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
@@ -496,6 +500,7 @@ impl NativeWallet {
                     return Err(later(AWAITS_RECOVERY));
                 }
                 if refused(app, record) {
+                    forget_commit(app, &attempt).await?;
                     return fail(app, &attempt, "the provider refused the commit").await;
                 }
                 let valid_until = record.quote.as_deref().and_then(quote_of);
@@ -504,6 +509,7 @@ impl NativeWallet {
                     .body
                     .valid_until;
                 if now_ms > valid_until.saturating_mul(1000) {
+                    forget_commit(app, &attempt).await?;
                     return fail(app, &attempt, "the quote expired with no contract").await;
                 }
                 Err(later("the provider may still answer the commit"))
@@ -758,6 +764,16 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
         .transpose()
 }
 
+/// Forget the commit of `attempt`, proven to have made no swap: nothing of it is awaited after
+/// a provider loss.
+async fn forget_commit(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
+    let key = committed_key(attempt);
+    app.app_mut()
+        .protocol_commit(PROTOCOL, &[LocalWrite::Delete { key }])
+        .await?;
+    Ok(())
+}
+
 /// The quote of a recorded contract this app may fund: the commit is this app's own, and the
 /// contract answers it and fits its quote (swap spec Section 6, "One funder"; Section 5,
 /// "Checking a contract").
@@ -910,21 +926,39 @@ async fn stop(
 }
 
 /// The answer for an attempt that ended with nothing started, its swap recorded unfunded when
-/// its record holds a contract.
+/// its record holds a contract. `RetryLater` while the commit may still land or its record
+/// waits for its recovery: a contract that comes back then needs `unfunded` from this app,
+/// since no other can prove it on a recovered swap (swap spec Section 6).
 async fn ended(
     app: &mut Paykit,
     attempt: &AttemptId,
     link: Option<&Link>,
     outcome: PaymentOutcome,
 ) -> Result<SwapFunding, WalletError> {
-    if let Some(link) = link {
-        if let Some(read) = read_swap(app, link).await? {
-            if read.record.contract.is_some() && pays(app, &read.record, attempt).await? {
+    let Some(link) = link else {
+        return Ok(SwapFunding::Unfunded { outcome });
+    };
+    if commit_may_land(app, attempt).await? {
+        return Err(later("the commit's write may still land"));
+    }
+    let awaited = match read_swap(app, link).await? {
+        Some(read) if pays(app, &read.record, attempt).await? => {
+            let record = &read.record;
+            if record.contract.is_some() {
                 if let Some(member) = record_unfunded(app, &read).await? {
                     return Ok(SwapFunding::Conflict { member });
                 }
+                false
+            } else {
+                (read.upload || record.uploaded) && !record.user_resolved
             }
         }
+        // One commit goes to a quote: a record naming another attempt is not this one's.
+        Some(read) => named(&read.record).is_none(),
+        None => true,
+    };
+    if awaited && committed(app, attempt).await?.is_some() {
+        return Err(later(AWAITS_RECOVERY));
     }
     Ok(SwapFunding::Unfunded { outcome })
 }

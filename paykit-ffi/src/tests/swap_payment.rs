@@ -325,6 +325,16 @@ impl Buyer {
         Ok(())
     }
 
+    /// The payee cancels the request, and the waiting attempt ends with nothing started.
+    async fn cancelled(&mut self) -> TestResult {
+        let sale = self.shop.payee_activity().await?;
+        let sale = sale.first().ok_or("no sale")?.record;
+        Box::pin(self.shop.cancel_sent_request(&sale, None)).await?;
+        receive(&self.wallet, 0).await?;
+        self.wallet.resume_payments().await?;
+        Ok(())
+    }
+
     /// The payment method was never called, and the attempt is over.
     async fn assert_never_paid(&self, attempt: &str) -> TestResult {
         assert_eq!(self.account.calls.load(Ordering::SeqCst), 0);
@@ -636,6 +646,10 @@ async fn fails_on(world: &World, code: &str, asked: bool) -> Res<bool> {
     }
     assert_eq!(ended(failed)?, ("unfunded", "failed"));
     buyer.assert_never_paid(&attempt).await?;
+    // Proven to have made no swap, the commit is awaited no more after a provider loss.
+    buyer.put(|record| record["uploaded"] = json!(true)).await?;
+    let (how, _) = ended(buyer.fail(&attempt).await)?;
+    assert_eq!(how, "unfunded");
     Ok(true)
 }
 
@@ -837,7 +851,7 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
 #[test]
 fn test_swap_payment_with_its_record_lost_waits_for_it() {
     run(Backend::Scripted, async |world: &World| {
-        let buyer = buyer(world, Dir::Reverse).await?;
+        let mut buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.open().await?;
         // As after a provider loss that left no record: the attempt keeps its commit's hash, so
         // the record's absence proves nothing.
@@ -857,6 +871,80 @@ fn test_swap_payment_with_its_record_lost_waits_for_it() {
             .await?;
         assert!(waits(buyer.fail(&attempt).await));
         assert!(buyer.payment(&attempt).await?.commit_pending);
+        // The same once the attempt ended by itself, from either call.
+        buyer.cancelled().await?;
+        buyer.assert_never_paid(&attempt).await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(waits(buyer.fund(world, &attempt).await));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_ended_before_its_contract_is_recovered_waits_for_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let contract = buyer.contract(world, &commit).await?;
+        buyer.cancelled().await?;
+        // A live record with no contract is no wait.
+        let told = ("unfunded", "resolved");
+        assert_eq!(ended(buyer.fail(&attempt).await)?, told);
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(waits(buyer.fund(world, &attempt).await));
+        buyer
+            .put(|record| {
+                record["contract"] = contract;
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        assert_eq!(ended(buyer.fail(&attempt).await)?, told);
+        assert!(buyer.read().await?.unfunded);
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+#[test]
+fn test_swap_payment_ended_with_its_swap_resolved_is_no_wait() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        buyer.cancelled().await?;
+        buyer
+            .put(|record| {
+                record["uploaded"] = json!(true);
+                record["user_resolved"] = json!(true);
+            })
+            .await?;
+        let told = ("unfunded", "resolved");
+        assert_eq!(ended(buyer.fail(&attempt).await)?, told);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_ended_while_its_commit_may_land_waits() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let sale = buyer.shop.payee_activity().await?;
+        let sale = sale.first().ok_or("no sale")?.record;
+        Box::pin(buyer.shop.cancel_sent_request(&sale, None)).await?;
+        receive(&buyer.wallet, 0).await?;
+        world.unreachable("POST", "/ops");
+        assert!(buyer.commit(&attempt).await.is_err());
+        // The cancelled payment ends while the commit's batch is kept to be sent again.
+        for _ in 0..8 {
+            world.unreachable("POST", "/ops");
+        }
+        let _ = buyer.wallet.resume_payments().await;
+        assert!(!buyer.payment(&attempt).await?.commit_pending);
+        let marker = format!("committing/{attempt}").into_bytes();
+        assert!(local(&buyer.wallet, marker).await?.is_some());
+        assert!(waits(buyer.fail(&attempt).await));
         Ok(())
     });
 }
