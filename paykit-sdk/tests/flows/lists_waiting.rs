@@ -86,6 +86,29 @@ async fn test_lists_waiting_names_a_list_that_paid_a_request() {
 }
 
 #[tokio::test]
+async fn test_lists_waiting_names_a_list_whose_proof_was_stored_and_placed_later() {
+    let w = World::new();
+    let (mut shop, mut buyer) = shared(&w).await;
+    let mut any = draft("1", w.clock.now_ms());
+    any.destination = RequestDestination::Any;
+    let request = request_from(&mut shop, buyer.identity(), any).await;
+    buyer.receive(None).await.unwrap();
+    let paid = buyer.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    // The writes of the reply steps are refused, and the app's first writes of them too.
+    crate::common::refuse_writes(&w.bob, 4);
+    shop.receive(None).await.unwrap();
+    assert!(!shop.app_mut().parked_entries().await.unwrap().is_empty());
+    assert_eq!(waiting(&w, &shop).await, []);
+    shop.receive(None).await.unwrap();
+    assert!(shop.app_mut().parked_entries().await.unwrap().is_empty());
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::Used)]
+    );
+}
+
+#[tokio::test]
 async fn test_lists_waiting_leaves_out_a_list_paid_at_a_reusable_endpoint() {
     let w = World::new();
     let buyer = w.wallet("wallet").await;

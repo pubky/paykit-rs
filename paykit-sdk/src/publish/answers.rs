@@ -591,7 +591,10 @@ pub(crate) fn note_proof(
     stored: &StoredMessage,
     proof: &PaymentProof,
 ) -> std::result::Result<(), Fail> {
-    if proof.list_version.is_none() || !cx.cert().holds_scope(SCOPE) {
+    if proof.list_version.is_none()
+        || proof.payment_app_id != cx.app_id()
+        || !cx.cert().holds_scope(SCOPE)
+    {
         return Ok(());
     }
     let sender = stored.sender();
@@ -600,25 +603,21 @@ pub(crate) fn note_proof(
         return Ok(());
     };
     let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?;
-    if take_proof(cx.app_id(), &mut recipient, held, stored, proof)? {
+    if take_proof(&mut recipient, held, stored, proof)? {
         keep_local(cx, local(&at, &recipient)?);
     }
     Ok(())
 }
 
-/// What `proof`, sent as `stored`, says of the list `held` ([`note_proof`]). Whether
-/// `recipient` changed.
+/// What `proof`, of a payment to this app and sent as `stored`, says of the list `held`
+/// ([`note_proof`]). Whether `recipient` changed.
 fn take_proof(
-    app_id: [u8; 16],
     recipient: &mut ListRecipient,
     held: Option<ListReservation>,
     stored: &StoredMessage,
     proof: &PaymentProof,
 ) -> std::result::Result<bool, Fail> {
-    let Some(version) = proof
-        .list_version
-        .filter(|_| proof.payment_app_id == app_id)
-    else {
+    let Some(version) = proof.list_version else {
         return Ok(false);
     };
     // Only a nonempty list can be paid from: a proof naming a withdrawal's version shows
@@ -736,8 +735,8 @@ pub(crate) fn note(
 }
 
 impl Paykit {
-    /// As [`note_proof`], for a proof with a request that was kept before its record and is
-    /// placed now. Its sender is judged now, by the spam rule on a known copy of the lists: one
+    /// As [`note_proof`], for a proof with a request that was kept before its record, or one
+    /// from an entry the client stored, that is placed now. Its sender is judged now, by the spam rule on a known copy of the lists: one
     /// behind them is read again first. While the copy can't be known, and for a sender it
     /// shows blocked or flagged, the proof gives no evidence, and the payer's own list request
     /// covers it later (Paykit spec 8.1, 8.4, 9).
@@ -766,9 +765,7 @@ impl Paykit {
         let held = self
             .local_get::<ListReservation>(&key::list_reservation(&sender))
             .await?;
-        if take_proof(self.app_id(), &mut recipient, held, stored, proof)
-            .map_err(|_| PaykitError::corrupt())?
-        {
+        if take_proof(&mut recipient, held, stored, proof).map_err(|_| PaykitError::corrupt())? {
             self.local_put(&at, &recipient).await?;
         }
         Ok(())
