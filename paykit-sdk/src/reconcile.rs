@@ -1397,9 +1397,10 @@ impl Paykit {
             return self.end_reconcile_every_protocol(confirmed).await;
         }
         self.refuse_while_restore_question_open().await?;
+        self.payer_pass_answered().await?;
         Box::pin(self.app.end_reconcile_for(crate::protocol::BACKUP_NAME)).await?;
         self.sync_continuity();
-        self.payer_pass_answered().await
+        Ok(())
     }
 
     /// Every confirmed end refuses while the restore question is open, in or out of
@@ -1485,6 +1486,7 @@ impl Paykit {
     /// again.
     pub async fn end_reconcile_every_protocol(&mut self, confirmed: UserConfirmed) -> Result<()> {
         self.refuse_while_restore_question_open().await?;
+        self.payer_pass_answered().await?;
         let names = self.app.protocols().names();
         for name in &names {
             match Box::pin(self.app.end_reconcile_for(name)).await {
@@ -1497,7 +1499,7 @@ impl Paykit {
             }
         }
         self.sync_continuity();
-        self.payer_pass_answered().await
+        Ok(())
     }
 
     /// Finish Paykit's reconciliation by itself where nothing needs the user (Paykit spec
@@ -1572,19 +1574,19 @@ impl Paykit {
 
     async fn finish_reconcile_inner(&mut self) -> Result<ReconcileFinish> {
         let question = self.restore_question_open().await?;
+        self.refuse_while_stopped().await?;
+        if question {
+            return Ok(self.answer(ReconcileWait::RestoreQuestion, None));
+        }
         let pass_owed = self.holds("paykit_pay") && self.payer_pass_owed().await?;
-        if !question && !self.app.reconcile_mode() && !pass_owed {
+        if !self.app.reconcile_mode() && !pass_owed {
             // An end whose store failure left unknown that it applied is found over here.
             self.sync_continuity();
             return Ok(ReconcileFinish::Done(None));
         }
-        let wait = self.wait_before_finishing(false).await?;
-        if let Some(question) = wait.filter(|wait| wait.answer() != ReconcileAnswer::Later) {
-            return Ok(self.answer(question, None));
-        }
         // Before a read is waited for: none ends a wait under a certificate Paykit refuses.
         self.refresh_own()?;
-        if let Some(wait) = wait {
+        if let Some(wait) = self.wait_before_finishing(false).await? {
             return Ok(self.answer(wait, None));
         }
         if self.app.listing_owed().await? || self.unlisted().await?.is_some() {
@@ -1635,14 +1637,12 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The client's own refusal while the wallet is stopped: no read ends that. A refusal for
-    /// now while the reads keep stopping short of the feed
+    /// A refusal for now while the reads keep stopping short of the feed
     /// ([`Paykit::refuse_while_reads_fall_short`]).
     async fn wait_before_finishing(
         &mut self,
         protocol_key_missing: bool,
     ) -> Result<Option<ReconcileWait>> {
-        self.refuse_while_stopped().await?;
         if !self.app.restore_question().is_empty() {
             return Ok(Some(ReconcileWait::RestoreQuestion));
         }
@@ -1868,7 +1868,9 @@ impl Paykit {
         scope: &str,
         collection: &str,
     ) -> Result<Option<ReconcileFinish>> {
-        if !self.restore_question_open().await? && !self.app.reconcile_mode() {
+        let question = self.restore_question_open().await?;
+        self.refuse_while_stopped().await?;
+        if !question && !self.app.reconcile_mode() {
             return Ok(None);
         }
         let epoch = self.app.data_epoch();

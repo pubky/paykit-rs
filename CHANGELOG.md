@@ -65,7 +65,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the user's decision ends; reconcile mode goes on). Payments in doubt don't
   hold the end: they stay held on their own obligations, and a one-time request
   whose own attempt a restore left in doubt now shows
-  `RequestStatus::MayBePaid` instead of `BeingPaidHere`, `Open` or `Expired`.
+  `RequestStatus::MayBePaid` instead of `BeingPaidHere`,
+  `BeingHandledByOtherWallet`, `Open` or `Expired`.
   A Billing Period shows its doubt in the new `PeriodView::may_be_paid`
   (bindings `mayBePaid`), and the payer's view lists one that has no period
   record yet while it may be paid.
