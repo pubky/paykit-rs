@@ -581,6 +581,87 @@ protocol its last step, through `Paykit::end_reconcile_every_protocol`. Each
 step is safe to run again, so a confirmed end stopped before its last write
 leaves reconcile mode on and is made again. Paykit's own restore-held messages
 aren't settled by these steps: a later `receive` decides them.
+
+A host can instead let a restore finish by itself, with no user step: call
+`Paykit::finish_reconcile` after each `receive` until it answers `Done`
+(`finishReconciliation` in the wallet bindings), also once reconcile mode is
+over, as when the app stopped between the end and the call's last write: new
+payments may still wait for that `Done` (`RecoveryReason::PayerPassOwed`).
+After that it changes nothing, so a host may call it at every start, and once
+more when the app is given `paykit_pay` later. It never reads the feed or
+lists the records itself: `receive` does. Once those reads are done it
+reconciles as `reconcile` does, judges each cause in one place
+(`ReconcileWait::answer`), then answers:
+
+- `Done`: Paykit's part of reconcile mode is over, or there was nothing to
+  finish. Ask nothing. Payments the restore left in doubt don't hold it: from
+  the end on, uncertainty is per obligation (Dispatch spec 12.4 step 2.4).
+  `Done` carries the reconciliation's report, which lists them. Each stays
+  held from every automatic payment and repeat, and paid by hand only over its
+  doubt, until the user decides it, when they choose to (`resolve_attempt`). A
+  one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
+  Billing Period's view its own (`PeriodView::may_be_paid`). An unrequested
+  payment's is in the report. `Paykit::reconcile` lists the ones in doubt
+  again, after the end too. The finish
+  decides, acknowledges or clears nothing of them. A restore whose first read
+  gave no verdict counts as not clean, as at the confirmed end. Reconcile mode
+  ends once every protocol has ended its part: the finish never ends another
+  protocol's part.
+- `Later`: only this app's own next reads are missing: the restore's first
+  read, a read to the end of the feed, the records still listing, or a
+  provider loss's evidence upload. Nothing ended, sent or changed. Show
+  nothing and call again after the next `receive`.
+- `NeedsUser`: the restore question still open (`restore_question`),
+  continuity that can't be verified (`continuity_unverified`), a record sealed
+  under a scope key the app doesn't hold, or checks the client says only the
+  user's decision ends (`cause` names which, for the status to show).
+  Reconcile mode goes on, though Paykit's own steps before the end may have
+  run, as `prepare_end_reconcile` runs them: a restore with no verdict counts
+  as not clean, and its re-send requests are queued, once. The restore
+  question comes in or out of reconcile mode, as a later page of the feed can
+  open it, and is answered first (`Paykit::confirm_restored_registrations`),
+  since every confirmed end refuses while it is open; then call this again.
+  Show anything else and answer it with the confirmed end above.
+
+Each call answers from state only: a `Later` or `NeedsUser` stays the answer
+until the state changes. `Refusal::NotNow` (`RetryLater` in the bindings) means
+that this app's next reads may not be enough, as while the signer still has to
+store a scope key or the app's own directory entry doesn't verify: nothing
+ended, payments stay refused, and there is nothing to ask, so call again after
+a later `receive`. A transport, store or service failure stays an error,
+never `Later`: retry as for `receive`. So does a stopped wallet's refusal, as
+from any other call: an alarm, this app removed or having left, the account
+gone, or a recovery the provider requires. No read ends those, so handle them
+as elsewhere. Never pass a `UserConfirmed` the user didn't give to end a
+`Later` sooner: the payer pass then hasn't run, and payments stay refused
+(`RecoveryReason::PayerPassOwed`) until a finish answers `Done` or `reconcile`
+runs. A wallet that runs `swap` finishes it
+with `finishSwapReconciliation`, after the host's own swap steps. It judges
+the same causes, and also waits while a listing is owed and asks while the
+certificate lacks `swap` or its key, or a `swap.swaps` record is sealed under
+a key not held. When nothing holds its end, it ends the swap's part first and
+then settles the swap's held messages; otherwise it changes nothing. Call it
+until it has answered `Done`, also once reconcile mode is over: a call stopped
+after the end settles the messages then. A `NeedsUser` from either is answered
+by one confirmed call, which finishes both. The host's swap steps: it read
+`swap.swaps` and the swaps' claims and marked uncertain any own attempt
+missing from its journal (`specs/swap/spec.md` Section 9.3).
+
+After `Done`, these can still wait for the user, each where the host reads it
+today:
+
+- payments in doubt, as `reconcile` lists them, each decided with
+  `resolve_attempt`;
+- payment outcomes in `report.resolved`, acknowledged with
+  `acknowledge_payment_outcome`;
+- divergent records, in `divergent_records`, confirmed with
+  `confirm_divergent`;
+- held lists, in `held_lists`, confirmed with `confirm_held_list`;
+- a request held after a restore that wasn't clean, refused with
+  `Refusal::HeldAfterRestore` and paid with the user's confirmation;
+- an Allowance not resumed after the restore, refused with
+  `HeldForUserReason::AllowanceNotResumedAfterRestore` (Resuming an Allowance
+  after a restore).
 A missing receipt or an unavailable provider can leave the outcome unresolved.
 Read `Paykit::notices()` after the first receive and on subsequent loads. A
 `PossiblyDelivered` notice identifies an outgoing message whose recipient may
@@ -837,7 +918,8 @@ so no message can name any of its periods: `periods` then returns an error, as d
 `lookup` at any time from the first period's start, and `billing_period_at` returns none at
 every time. `first` returns an error only when the first period is out of range, and `last`
 only when the last one is, so a Rust host checks both before using either. The `periods` of
-either view list only the periods that already have a record.
+either view list only the periods that already have a record, and the payer's also one
+attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.

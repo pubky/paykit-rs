@@ -57,6 +57,31 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Allowance's acceptance, `None` while the record holds none. A host can apply
   its own rule on them, such as paying automatically only requests created
   after the acceptance; the SDK compares neither.
+- A restore finishes by itself: the new `Paykit::finish_reconcile` reconciles
+  and ends Paykit's part of reconcile mode with no confirmation, answering
+  `ReconcileFinish::Done(report)`, `Later` (only this app's next reads are
+  missing; nothing ended) or `NeedsUser(ReconcileNeeds)` (the restore question,
+  unverified continuity, a record sealed under a key not held, or checks only
+  the user's decision ends; reconcile mode goes on). Payments in doubt don't
+  hold the end: they stay held on their own obligations, and a one-time request
+  whose own attempt a restore left in doubt now shows
+  `RequestStatus::MayBePaid` instead of `BeingPaidHere`, `Open` or `Expired`.
+  A Billing Period shows its doubt in the new `PeriodView::may_be_paid`
+  (bindings `mayBePaid`), and the payer's view lists one that has no period
+  record yet while it may be paid.
+  The finish never reads the feed or lists records itself, and a stopped
+  wallet gets the client's own refusal. Where the next reads may not end the
+  wait, as while the own directory entry doesn't verify or a scope key isn't
+  stored yet, it is `Refusal::NotNow` instead of `Later`: nothing ended, and
+  the host calls again after a later receive. Each cause and its answer is
+  `ReconcileWait::answer`.
+  `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
+  host finish another protocol's part by the same judge. The wallet bindings
+  add `finishReconciliation` and `finishSwapReconciliation`, returning
+  `ReconciliationFinish` (`Done { report }`, `Later`, `NeedsUser`) with
+  `ReconciliationNeeds`, whose `cause` says why. New public types:
+  `ReconcileFinish`, `ReconcileNeeds`, `ReconcileWait`, `ReconcileAnswer`,
+  `ReconciliationFinish`, `ReconciliationNeeds`, `ReconciliationCause`.
 - The payment method is told who started an attempt (Paykit spec 7.2).
   `RailPayment` gains `user_started` and `allowance_record_key`, and the
   bindings' `MethodPayment` gains `userStarted` and `allowanceRecordKey`: whether
