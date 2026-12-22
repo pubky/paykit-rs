@@ -103,6 +103,42 @@ async fn test_offline_public_payment_rechecks_the_selected_transfer_before_hando
     assert!(world.rail.all_executions().is_empty());
 }
 
+#[tokio::test]
+async fn test_offline_public_recorded_payment_keeps_the_settled_mark_with_its_done() {
+    // A payment made offline is recorded on reconnect and its `done` written: the
+    // obligation's SETTLED mark is committed with that `done`, before any read of the feed
+    // (Paykit spec 7.2, Kept proofs; 8.4).
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let outcome = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(outcome, PayOutcome::PaidOutcomeUnwritten { .. }),
+        "{outcome:?}"
+    );
+    world.clock.advance_ms(30 * 60_000);
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    wallet.resume_payments().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    let entry = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(entry.stage, Stage::Finished);
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&entry.obligation));
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", mark.as_bytes())
+        .await
+        .unwrap()
+        .is_some());
+}
+
 pub(crate) async fn shop_with_endpoint(world: &World) -> paykit_sdk::Paykit {
     let mut shop = world
         .join_with(
@@ -468,6 +504,85 @@ async fn test_offline_public_existing_claim_keeps_its_original_deadline() {
         Outcome::Done
     );
     assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+/// The recording of an offline payment applies and its answer is lost, so its entry names no
+/// deadline yet. The user's `done` marks the obligation settled until the claim's own
+/// deadline and the time it is kept after, never until the longer time of a claim with no
+/// deadline: the mark never comes down, and a later bound would raise a false rollback alarm
+/// once the claim is gone (Paykit spec 7.2, Kept proofs). `restored`: the `done` is of a
+/// wallet restored from a backup taken before the method answered, whose entry holds no proof.
+async fn users_done_marks_the_claim_settled_by_its_own_deadline(restored: bool) {
+    use pubky_dispatch_client::app::UserConfirmed;
+    use pubky_dispatch_client::testing::Fault;
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let backup = wallet.backup().await.unwrap();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world.rail.settle(&id, true);
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    for _ in 0..2 {
+        world.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+    }
+    let _ = wallet.resume_payments().await;
+    if restored {
+        drop(wallet);
+        wallet = paykit_sdk::Paykit::restore(
+            world.env(&world.alice, store()),
+            PaykitConfig::default(),
+            &backup,
+            std::sync::Arc::clone(&world.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+            world.timer(),
+        )
+        .await
+        .unwrap();
+        crate::common::finish_listing(&mut wallet).await;
+    }
+    let entry = crate::local_state::held_json(&wallet, &crate::local_state::journal(&id)).await;
+    assert!(entry["d"]["deadline"].is_null(), "{entry}");
+    let stage = wallet.payments().await.unwrap()[0].stage;
+    assert_eq!(
+        stage,
+        if restored {
+            Stage::Paying
+        } else {
+            Stage::RailPaid
+        }
+    );
+    let deadline = crate::paid_after_failure::pinned_deadline(&mut wallet, &key).await;
+    wallet
+        .resolve_attempt(&key, id, paykit_sdk::Resolution::Done, UserConfirmed::new())
+        .await
+        .unwrap();
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&key));
+    assert_eq!(
+        crate::local_state::held_json(&wallet, &mark).await["d"]["deletable_from_ms"],
+        serde_json::json!(deadline + pubky_dispatch_core::claims::RECONCILIATION_MS)
+    );
+}
+
+#[tokio::test]
+async fn test_offline_public_users_done_restored_marks_settled_by_the_claims_deadline() {
+    users_done_marks_the_claim_settled_by_its_own_deadline(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_users_done_reported_made_marks_settled_by_the_claims_deadline() {
+    users_done_marks_the_claim_settled_by_its_own_deadline(false).await;
 }
 
 #[tokio::test]
