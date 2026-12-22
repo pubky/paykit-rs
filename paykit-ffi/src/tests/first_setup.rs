@@ -6,7 +6,8 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    SelfEnrollmentApproval, WalletEnrollment, WalletError, WalletFailure, WalletHost, WalletScopes,
+    self_enroll::map_signer_error, SelfEnrollmentApproval, WalletEnrollment, WalletError,
+    WalletFailure, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
     testing::{Fault, ScriptedDispatch},
@@ -14,6 +15,7 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::Refusal;
 use serde_json::{json, Value};
 use std::{collections::HashSet, error::Error, sync::Arc};
 
@@ -255,4 +257,19 @@ async fn overtaken_taken_over(world: &World) -> TestResult {
 #[test]
 fn test_first_setup_overtaken_goes_on_after_a_take_over() {
     run(Backend::Scripted, overtaken_taken_over);
+}
+
+/// Neither refusal ends by calling again: a pending set-up the service's new store doesn't
+/// allow is answered as another origin is, and a Homeserver copy that doesn't read as a stop.
+#[test]
+fn test_first_setup_names_a_refusal_that_lasts() {
+    let answer = |refusal: Refusal| map_signer_error(refusal.into());
+    assert!(matches!(
+        answer(Refusal::FirstEnrollmentUnavailable),
+        WalletError::EnrollmentConflict
+    ));
+    assert!(matches!(
+        answer(Refusal::HomeserverCopyUnreadable),
+        WalletError::Recovery { failure } if failure.code() == "stopped"
+    ));
 }

@@ -60,7 +60,7 @@ fn mark(w: &World, app: &App) -> usize {
 }
 
 /// What the client's store holds of a record it read from the Dispatch.
-const READ_CACHE: [&str; 4] = ["ocert/", "rec/", "recp/", "clwrite/"];
+const READ_CACHE: [&str; 4] = ["ocert/", "rec/", "recc/", "clwrite/"];
 
 /// `error` refuses the `kind` message for its size, and since `mark` `app` wrote nothing to
 /// its store and no Dispatch was asked to write anything. Period details are judged on the

@@ -15,7 +15,7 @@ totals
   rounds: 12
   wire bytes: up 20586, down 31319
   store calls: get 295, scan 90, commit 37, commit_if 0, acquire 0
-  store bytes: read 401980, scanned 114872, written 253216
+  store bytes: read 401980, scanned 114872, written 253399
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
