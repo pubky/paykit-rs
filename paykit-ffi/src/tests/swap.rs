@@ -10,7 +10,7 @@ use super::{
 use std::error::Error;
 
 /// A result whose error is any error.
-type Res<T> = Result<T, Box<dyn Error>>;
+pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
     NativeWallet, ReconciliationCause, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
     WalletEnrollment, WalletError, WalletHost, WalletScopes,
@@ -36,9 +36,10 @@ use swap_protocol::kinds::uuid_bytes;
 use swap_protocol::record::{KeptMessage, SwapRecord};
 use swap_protocol::{SwapProtocol, PROTOCOL};
 
-const QID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
-const PAYMENT_HASH: &str = "8ad1e5f1d0b8f5a39a4e1f0a6b7e4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f70";
-const KEY: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+pub(super) const QID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+pub(super) const PAYMENT_HASH: &str =
+    "8ad1e5f1d0b8f5a39a4e1f0a6b7e4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f70";
+pub(super) const KEY: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
 /// A wallet of `name` enrolled with Paykit, and with `swap` when `swap` is set.
 async fn wallet(world: &World, name: &str, swap: bool) -> Res<(Arc<NativeWallet>, [u8; 32])> {
@@ -159,6 +160,18 @@ async fn record_for(
     now_ms: u64,
     qid: &str,
 ) -> Res<String> {
+    let quote = quote_body(qid, now_ms / 1000 + 300);
+    record_with(wallet, provider, owner, now_ms, quote).await
+}
+
+/// The record of the swap `quote` offers, before its commit.
+pub(super) async fn record_with(
+    wallet: &NativeWallet,
+    provider: [u8; 32],
+    owner: [u8; 32],
+    now_ms: u64,
+    quote: Value,
+) -> Res<String> {
     let json = Message::new(
         "swap.quote",
         Sender {
@@ -168,10 +181,7 @@ async fn record_for(
         owner,
         now_ms,
         vec![[1; 32]],
-        quote_body(qid, now_ms / 1000 + 300)
-            .as_object()
-            .cloned()
-            .ok_or("quote")?,
+        quote.as_object().cloned().ok_or("quote")?,
     )?
     .to_json()?;
     // The frame's certificate and signature are the host's to check before it commits; any
@@ -188,14 +198,14 @@ async fn record_for(
         invite: None,
     };
     Ok(
-        json!({"v": 1, "provider": pubky_id(&provider), "dir": "reverse", "quote_id": qid,
-        "quote": b64(&serde_json::to_vec(&frame)?), "quote_checked_at": "2026-12-18T12:00:00.000Z",
+        json!({"v": 1, "provider": pubky_id(&provider), "dir": quote["dir"],
+        "quote_id": quote["quote_id"], "quote": b64(&serde_json::to_vec(&frame)?), "quote_checked_at": "2026-12-18T12:00:00.000Z",
         "owner_ref": "bitkit-swap-v4:test"})
         .to_string(),
     )
 }
 
-fn hash_of(hex: &str) -> Res<[u8; 32]> {
+pub(super) fn hash_of(hex: &str) -> Res<[u8; 32]> {
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2).ok_or("hash")?, 16)?;
@@ -203,12 +213,13 @@ fn hash_of(hex: &str) -> Res<[u8; 32]> {
     Ok(out)
 }
 
-fn refused_not_now(error: &WalletError) -> bool {
-    format!("{error:?}").contains("client_not_now")
+/// Whether the user must see `error`, a refusal with `code` that no repeat clears.
+pub(super) fn needs_user(error: &WalletError, code: &str) -> bool {
+    matches!(error, WalletError::NeedsUser { failure } if failure.code() == code)
 }
 
 /// The value swap's local store holds at `key`.
-async fn local(wallet: &NativeWallet, key: Vec<u8>) -> Res<Option<Vec<u8>>> {
+pub(super) async fn local(wallet: &NativeWallet, key: Vec<u8>) -> Res<Option<Vec<u8>>> {
     Ok(wallet
         .with_wallet(move |app| {
             Box::pin(async move { Ok(app.app().protocol_get(PROTOCOL, &key).await?) })
@@ -395,7 +406,7 @@ async fn record_writes_merge(world: &World) -> TestResult {
     other_swap["quote_id"] = json!("7c9e6679-7425-40de-944b-e07fc1f90ae7");
     assert!(matches!(
         wallet
-            .swap_write_record(Some(other_swap.to_string()), read.clone(), None)
+            .swap_write_record(Some(other_swap.to_string()), read.clone())
             .await,
         Err(WalletError::InvalidInput { .. })
     ));
@@ -406,15 +417,15 @@ async fn record_writes_merge(world: &World) -> TestResult {
     status["detail"] = json!("lockup_pending");
     status["state_at"] = json!("2026-12-18T12:00:05.000Z");
     let written = wallet
-        .swap_write_record(Some(read.clone()), status.to_string(), None)
+        .swap_write_record(Some(read.clone()), status.to_string())
         .await?;
     assert!(matches!(written, SwapWrite::Written { .. }));
 
     // A write built on the older version keeps the newer status and adds its own change.
     let mut funding: Value = serde_json::from_str(&read)?;
-    funding["funding_started"] = json!(true);
+    funded(&mut funding);
     let SwapWrite::Written { json } = wallet
-        .swap_write_record(Some(read.clone()), funding.to_string(), None)
+        .swap_write_record(Some(read.clone()), funding.to_string())
         .await?
     else {
         return Err("the merged write wasn't written".into());
@@ -431,13 +442,13 @@ async fn record_writes_merge(world: &World) -> TestResult {
     other["swap_id"] = json!("7c9e6679-7425-40de-944b-e07fc1f90ae8");
     assert!(matches!(
         wallet
-            .swap_write_record(Some(json.clone()), changed.to_string(), None)
+            .swap_write_record(Some(json.clone()), changed.to_string())
             .await?,
         SwapWrite::Written { .. }
     ));
     assert_eq!(
         wallet
-            .swap_write_record(Some(json), other.to_string(), None)
+            .swap_write_record(Some(json), other.to_string())
             .await?,
         SwapWrite::Conflict {
             member: "swap_id".into()
@@ -455,7 +466,7 @@ async fn record_writes_merge(world: &World) -> TestResult {
     other["swap_id"] = json!("7c9e6679-7425-40de-944b-e07fc1f90ae8");
     assert_eq!(
         wallet
-            .swap_write_record(Some(current.json.clone()), other.to_string(), None)
+            .swap_write_record(Some(current.json.clone()), other.to_string())
             .await?,
         SwapWrite::Conflict {
             member: "swap_id".into()
@@ -465,28 +476,13 @@ async fn record_writes_merge(world: &World) -> TestResult {
     cleared["funding_started"] = json!(false);
     cleared["swap_id"] = Value::Null;
     let SwapWrite::Written { json } = wallet
-        .swap_write_record(Some(current.json), cleared.to_string(), None)
+        .swap_write_record(Some(current.json), cleared.to_string())
         .await?
     else {
         return Err("the write clearing a flag wasn't written".into());
     };
     let kept: SwapRecord = serde_json::from_str(&json)?;
     assert!(kept.funding_started && kept.swap_id.is_some());
-
-    // A fenced write past its fence is refused with no newer record.
-    let read = wallet
-        .swap_read_record(pubky_id(&provider), QID.into())
-        .await?
-        .ok_or("no record")?
-        .json;
-    let mut late: Value = serde_json::from_str(&read)?;
-    late["unfunded"] = json!(true);
-    assert_eq!(
-        wallet
-            .swap_write_record(Some(read), late.to_string(), Some(now_ms.saturating_sub(1)))
-            .await?,
-        SwapWrite::FenceClosed
-    );
     Ok(())
 }
 
@@ -543,10 +539,16 @@ async fn refusals(world: &World) -> TestResult {
     let read = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await;
-    assert!(matches!(&read, Err(e) if refused_not_now(e)), "{read:?}");
+    assert!(
+        matches!(&read, Err(e) if needs_user(e, "swap_record_unreadable")),
+        "{read:?}"
+    );
     let record = record(&wallet, provider, asker, world.now_ms()).await?;
-    let write = wallet.swap_write_record(None, record.clone(), None).await;
-    assert!(matches!(&write, Err(e) if refused_not_now(e)), "{write:?}");
+    let write = wallet.swap_write_record(None, record.clone()).await;
+    assert!(
+        matches!(&write, Err(e) if needs_user(e, "swap_record_unreadable")),
+        "{write:?}"
+    );
     let commit = wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
         .await;
@@ -755,7 +757,7 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
 
     // Both apps write on the same version; the second one's write conflicts and goes again.
     let mut funding: Value = serde_json::from_str(&read)?;
-    funding["funding_started"] = json!(true);
+    funded(&mut funding);
     let mut status: Value = serde_json::from_str(&read)?;
     status["state"] = json!("in_transit");
     status["detail"] = json!("lockup_pending");
@@ -768,8 +770,8 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
         world.let_go();
     };
     let (first, second, ()) = tokio::join!(
-        one.swap_write_record(Some(read.clone()), funding.to_string(), None),
-        other.swap_write_record(Some(read), status.to_string(), None),
+        one.swap_write_record(Some(read.clone()), funding.to_string()),
+        other.swap_write_record(Some(read), status.to_string()),
         release
     );
     assert!(matches!(first?, SwapWrite::Written { .. }));
@@ -826,7 +828,7 @@ async fn lost_after_asking(
         let mut mine: Value = serde_json::from_str(&read)?;
         change(&mut mine);
         let SwapWrite::Written { .. } = wallet
-            .swap_write_record(Some(read), mine.to_string(), None)
+            .swap_write_record(Some(read), mine.to_string())
             .await?
         else {
             return Err("the write before the loss wasn't written".into());
@@ -874,7 +876,7 @@ async fn write_change(
     let mut mine: Value = serde_json::from_str(&read.json)?;
     change(&mut mine);
     let SwapWrite::Written { json } = wallet
-        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .swap_write_record(Some(read.json), mine.to_string())
         .await?
     else {
         return Err("the write wasn't written".into());
@@ -972,7 +974,7 @@ async fn awaits(
     let mut mine: Value = serde_json::from_str(&read.json)?;
     change(&mut mine);
     let written = wallet
-        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .swap_write_record(Some(read.json), mine.to_string())
         .await?;
     assert_eq!(
         written,
@@ -1039,7 +1041,7 @@ async fn contractless_upload(world: &World) -> TestResult {
     let mut mine: Value = serde_json::from_str(&read.json)?;
     mine["final_at"] = json!("2026-12-18T12:00:06.000Z");
     let SwapWrite::Written { .. } = wallet
-        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .swap_write_record(Some(read.json), mine.to_string())
         .await?
     else {
         return Err("final_at wasn't written".into());
@@ -1052,7 +1054,7 @@ async fn contractless_upload(world: &World) -> TestResult {
     mine["contract"] = mine["commit"].clone();
     mine["recovered"] = json!(true);
     let SwapWrite::Written { json } = wallet
-        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .swap_write_record(Some(read.json), mine.to_string())
         .await?
     else {
         return Err("the recovered contract wasn't written".into());
@@ -1097,7 +1099,7 @@ async fn recovered_contract(world: &World) -> TestResult {
     in_transit(&mut mine);
     assert!(matches!(
         wallet
-            .swap_write_record(Some(read.json), mine.to_string(), None)
+            .swap_write_record(Some(read.json), mine.to_string())
             .await?,
         SwapWrite::Written { .. }
     ));
@@ -1977,7 +1979,7 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
     let mut mine: Value = serde_json::from_str(&read)?;
     change(&mut mine);
     wallet
-        .swap_write_record(Some(read), mine.to_string(), None)
+        .swap_write_record(Some(read), mine.to_string())
         .await?;
     if case.asked_again {
         sent = wallet
@@ -2005,7 +2007,7 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
             let mut mine: Value = serde_json::from_str(&read)?;
             change(&mut mine);
             wallet
-                .swap_write_record(Some(read), mine.to_string(), None)
+                .swap_write_record(Some(read), mine.to_string())
                 .await?;
         }
     }

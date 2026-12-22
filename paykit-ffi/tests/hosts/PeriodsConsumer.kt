@@ -3,7 +3,7 @@ package com.synonym.paykit.tests
 import com.synonym.paykit.*
 
 // A wallet with no recurring request can list its subscriptions (Paykit spec 8.2).
-internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) {
+internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: CheckoutMethod) {
     // Payer reads wait for the wallet's first full read (Paykit spec 6).
     wallet.finishReceive()
     check(wallet.recurringRequests().entries.isEmpty())
@@ -51,7 +51,8 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
         }
     }
 
-    // The shop's recurring checkout is listed, accepted once and cancelled again (Paykit spec 8.2).
+    // The shop's recurring checkout is listed, accepted once, its first period paid, and cancelled
+    // (Paykit spec 8.2).
     val id = fixture.sendRecurringCheckout()
     wallet.finishReceive()
     val listed = wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }
@@ -82,7 +83,29 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     } catch (error: WalletException.Permanent) {
         error.failure.use { check(it.code() == "subscribed") }
     }
+    checkPeriodPayment(wallet, id, first, method)
     wallet.cancelRequest(id, "test subscription")
     check(wallet.recurringRequests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status ==
         RecurringRequestStatus.CANCELLED)
+}
+
+// The first period's approval screen, and the payment of only what it showed (Paykit spec 8.1, 8.2).
+private suspend fun checkPeriodPayment(wallet: NativeWallet, id: RequestId, period: BillingPeriod, method: CheckoutMethod) {
+    wallet.finishReceive()
+    val options = PaymentOptions(null, null, false, false, emptyList())
+    val calls = method.calls.get()
+    val destination = wallet.periodDestinationPreview(id, period, options).single()
+    check(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
+    check(destination.amount == Amount("btc", "7") && destination.confirmations.isEmpty())
+    val approved = options.copy(endpoint = destination.identifier, listApp = destination.appId,
+        expectedPayloadHash = destination.payloadHash, expectedAmount = destination.amount)
+    val other = wallet.payPeriod(id, period, approved.copy(expectedPayloadHash = ByteArray(32)))
+    ((other.decision as PaymentDecision.Error).error as WalletException.NeedsUser).failure.use {
+        check(it.code() == "destination_changed")
+    }
+    check(method.calls.get() == calls)
+    method.release.complete(Unit)
+    val paid = wallet.payPeriod(id, period, approved)
+    check((paid.decision as PaymentDecision.Outcome).outcome is PaymentOutcome.Paid)
+    check(method.calls.get() == calls + 1)
 }

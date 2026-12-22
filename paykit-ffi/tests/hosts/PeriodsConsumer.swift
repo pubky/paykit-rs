@@ -2,7 +2,7 @@ import Foundation
 import Paykit
 
 /// A wallet with no recurring request can list its subscriptions (Paykit spec 8.2).
-func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
+func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: CheckoutMethod) async throws {
     // Payer reads wait for the wallet's first full read (Paykit spec 6).
     try await wallet.finishReceive()
     let requests = try await wallet.recurringRequests().entries
@@ -59,7 +59,8 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let remaining = try await wallet.recurringRequests().entries
     precondition(remaining.isEmpty)
 
-    // The shop's recurring checkout is listed, accepted once and cancelled again (Paykit spec 8.2).
+    // The shop's recurring checkout is listed, accepted once, its first period paid, and cancelled
+    // (Paykit spec 8.2).
     let id = try await fixture.sendRecurringCheckout()
     try await wallet.finishReceive()
     func listed() async throws -> RecurringRequest {
@@ -105,7 +106,37 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     } catch WalletError.Permanent(let failure) {
         precondition(failure.code() == "subscribed")
     }
+    try await checkPeriodPayment(wallet: wallet, id: id, period: first, method: method)
     _ = try await wallet.cancelRequest(id: id, reason: "test subscription")
     let cancelled = try await listed()
     precondition(cancelled.status == .cancelled)
+}
+
+/// The first period's approval screen, and the payment of only what it showed (Paykit spec 8.1, 8.2).
+private func checkPeriodPayment(wallet: NativeWallet, id: RequestId, period: BillingPeriod,
+                                method: CheckoutMethod) async throws {
+    try await wallet.finishReceive()
+    func options(endpoint: String? = nil, listApp: Data? = nil, hash: Data? = nil, shown: Amount? = nil) -> PaymentOptions {
+        PaymentOptions(endpoint: endpoint, listApp: listApp, publicEndpointsConfirmed: false,
+                       unconfirmedIdentityConfirmed: false, confirmedRefusals: [],
+                       expectedPayloadHash: hash, expectedAmount: shown)
+    }
+    let calls = method.calls
+    let listed = try await wallet.periodDestinationPreview(id: id, period: period, options: options())
+    precondition(listed.count == 1 && listed[0].confirmations.isEmpty)
+    let destination = listed[0]
+    precondition(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
+    precondition(destination.amount == Amount(asset: "btc", value: "7"))
+    func approved(_ hash: Data) -> PaymentOptions {
+        options(endpoint: destination.identifier, listApp: destination.appId, hash: hash, shown: destination.amount)
+    }
+    let other = try await wallet.payPeriod(id: id, period: period, options: approved(Data(count: 32)))
+    guard case let .error(.NeedsUser(refusal)) = other.decision else {
+        preconditionFailure("paid another payload than the one shown")
+    }
+    precondition(refusal.code() == "destination_changed" && method.calls == calls)
+    await method.release.signal()
+    let paid = try await wallet.payPeriod(id: id, period: period, options: approved(destination.payloadHash))
+    guard case .outcome(.paid) = paid.decision else { preconditionFailure("the period was not paid") }
+    precondition(method.calls == calls + 1)
 }

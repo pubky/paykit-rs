@@ -208,7 +208,6 @@ impl WalletError {
     }
 
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
-    #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
             Self::NeedsUser { failure }
@@ -259,16 +258,26 @@ pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "back
 pub(crate) const BACKUP_UNUSABLE: (Category, &str) = (Category::NeedsUser, "backup_unusable");
 /// A swap quote the wallet committed to before: one commit per quote.
 pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
+/// A swap's record nobody funds on any more, such as one from before a provider loss.
+pub(crate) const SWAP_NOT_FUNDABLE: (Category, &str) = (Category::NeedsUser, "swap_not_fundable");
+/// A swap with no contract that the user resolved: the attempt that waits on it stays open.
+pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_resolved");
+/// A swap's record this build can't read, such as one a newer app wrote.
+pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
+    (Category::NeedsUser, "swap_record_unreadable");
 
-/// The answers one call gives of its own ([`not_now_as`]), for the host guide's table.
+/// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 6] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
     RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,
     SWAP_QUOTE_USED,
+    SWAP_NOT_FUNDABLE,
+    SWAP_RESOLVED,
+    SWAP_RECORD_UNREADABLE,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.
@@ -341,6 +350,11 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
         Category::Permanent => WalletError::Permanent { failure },
         Category::Recovery => WalletError::Recovery { failure },
     }
+}
+
+/// A failure one call finds itself, with the case and the code it gives of its own.
+pub(crate) fn own_failure((category, code): (Category, &str)) -> WalletError {
+    into_error(failure(category, code))
 }
 
 /// `error` as the host gets it, with `own` for the Dispatch client's refusal for now

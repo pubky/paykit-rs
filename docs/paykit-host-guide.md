@@ -238,9 +238,9 @@ spec 8.4). Call `contact_destination_preview` in private mode. If there is no
 private destination, call it again in `PaymentMode::Public` (bindings:
 `public_endpoints_confirmed`), where the mode only selects what to show. Each
 lists every destination of its mode, as for a request. The review shows the
-recipient, the amount, whether the destination is private or public, which is
-the mode previewed, and what the destination needs confirmed. The user's Pay on
-it is the confirmation. Then call `pay_without_request` with the options of the
+recipient, the amount and what the destination needs confirmed. Whether it says
+that the destination is private or public, which is the mode previewed, is the
+host's choice. The user's Pay on it is the confirmation. Then call `pay_without_request` with the options of the
 preview, naming the destination chosen as for a request, its amount and
 confirmations included. Keep the mode: a `ShownDestination` doesn't say whether
 it is private or public, and the payment pays in the mode it is given.
@@ -1094,6 +1094,10 @@ request the user's shop sent, or `end_allowance` for an Allowance. List them wit
 `requests`, where a request from a blocked payee shows `RequestStatus::Blocked`, with
 `payee_activity` for the requests the shop sent, and with `allowances`.
 
+To hide blocked contacts on your screens, take `blocked_counterparties`: it answers from
+the wallet's own copy of the list, with no network request. A `receive` reads the list
+again once it is due; for a fresh answer use `allow_list`.
+
 When the user unblocks a counterparty with `unblock`, show the subscriptions and
 Allowances with it that resume paying automatically, from the same calls, so the user
 can end any they no longer want before its next period is due. An unblocked subscription
@@ -1108,9 +1112,20 @@ the backup came from may have delivered it.
 
 ### Sending queued messages
 
-The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and can return `Ok` with messages still queued. `receive` retries some messages, such as the batches it keeps and a queued Private Payment List, but it doesn't drive the outbox. Call `flush` on a schedule of the host's choice, for example after each `receive`, when the app comes to the foreground, when it reconnects, and on a timer.
+The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and can return `Ok` with messages still queued. In the wallet bindings it tries Paykit's messages and the swap requests in turn, at most 20 seconds each. `receive` retries some messages, such as the batches it keeps and a queued Private Payment List, but it doesn't drive the outbox. Call `flush` on a schedule of the host's choice, for example after each `receive`, when the app comes to the foreground, when it reconnects, and on a timer.
 
 A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
+
+### Paying with a swap
+
+A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
+
+1. `swapOpenPayment` with the checked quote and the payment. It answers `Pending` with the attempt for the record's `paykit` member, and nothing is paid. The quote delivers to the payment's endpoint: a submarine quote's `amount_sat` is the payment's exact amount, a reverse one's is larger by your claim fee budget. That amount is what the payment method transfers, in whole satoshis: where the user confirms another transfer than asked, the confirmed one. Anything else is refused.
+2. `swapCommit` with that attempt and its claim key in the record's `paykit`, on a reverse swap with `pay_to` at the payee's exact amount. A record that names an attempt not opened for its quote, or leaves out its claim key, is refused.
+3. When the contract comes, verify it with its lockup and hold invoice, and write it with `swapWriteRecord`. The write is refused (`FenceClosed`) past the quote's `valid_until`: don't fund. Write `recovered: false` with it; `true` is taken only for a contract recovered after a provider loss.
+4. `swapFundPayment`, for a submarine swap with the signed lockup not yet broadcast. It records that funding starts, before the funding deadline or not at all, and only then calls the payment method's `pay` with the attempt ID. `pay` pays the hold invoice, or broadcasts exactly that lockup, and answers pending until the swap completes. A record that pays an attempt takes its first funding evidence from this call only.
+
+`Unfunded` from either ending call means that no payment was started and none will be: the attempt ended, and a record with a contract holds `unfunded`. Its outcome is `Pending` until the attempt's end reaches the claim, which `resumePayments` finishes. After an error, look at the attempt in `payments`: one with `commitPending` still waits, so call again. One without it was handed off or ended: a repeat of either call tells an ended one, and is refused for one handed off, which `resumePayments` finishes. `swapFailPayment` ends an attempt that will not be funded, only on proof read from the Dispatch: no commit was made, the provider refused it, the quote expired with no contract, or the funding deadline passed. Until then it answers `RetryLater`, also while the record waits for its recovery after a provider loss. Both calls answer that for an attempt that ended already too, while its commit may still land or its record is recovered: keep calling, so that a contract that comes back is recorded `unfunded`. These are no waits: `dispatch_client_hold` from `swapOpenPayment` and `swapCommit`, while the wallet reconciles after a restore; `swap_quote_used` from both, for a quote that was committed to already; `swap_not_fundable` from `swapFundPayment`, for a record that can't be funded on any more, so end the attempt with `swapFailPayment` past the funding deadline; `swap_resolved` from `swapFailPayment`, for a swap with no contract that the user resolved, whose attempt stays open; and `swap_record_unreadable` from any of them. After a restart, `payments` lists the attempts that still wait with `commitPending`; take each on with these two calls.
 
 ### Selling with a request
 
@@ -1647,7 +1662,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `held_for_user` | a `HeldForUserReason` the bindings don't know | `NeedsUser` | Show `reason()` to the user. |
 | `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
 | `reload_required` | `HeldForUserReason::ReloadRequired` | `NeedsUser` | The host reloads the wallet before editing its record. Show nothing. |
-| `dispatch_client_hold` | `HeldForUserReason::DispatchClient`, from a swap commit while the wallet reconciles too | `NeedsUser` | The Dispatch client holds the attempt. The bindings carry no subtype: tell the user the wallet holds payments for now, finish a reconciliation or a display read the host started, and check the device clock; then make the call again. |
+| `dispatch_client_hold` | `HeldForUserReason::DispatchClient`, from a swap commit or the opening of a swap's payment while the wallet reconciles too | `NeedsUser` | The Dispatch client holds the attempt. The bindings carry no subtype: tell the user the wallet holds payments for now, finish a reconciliation or a display read the host started, and check the device clock; then make the call again. |
 | `held_unresolved` | `HeldForUserReason::Unresolved` | `NeedsUser` | A hold on one request, publication or delivery that no wait clears as far as the wallet can tell: show `reason()`. |
 | `payer_pass_owed` | `RecoveryReason::PayerPassOwed` | `Recovery` | `reconcile` with pay runs the payer pass owed since the restore. |
 | `activity_base_changed` | `HeldForUserReason::ActivityBaseChanged` | `NeedsUser` | After a provider loss another write sits at this record's version: show it for that request; it goes on once the loss steps run or a write the app takes replaces it. |
@@ -1677,7 +1692,10 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `backup_outdated` | `AppRefusal::NotNow` from `WalletHost.restore` | `NeedsUser` | The installed wallet keeps later answers, or a later list recovery, of a provider loss than the backup (Dispatch spec 12.6). Nothing changed: open the installed wallet with `load`, or restore a later backup. |
 | `backup_unusable` | `AppError::InvalidData` from `WalletHost.restore` | `NeedsUser` | The backup, or the installed state it was restored over, doesn't verify, doesn't read or is of another version. Nothing was written: open the installed wallet with `load` if there is one; otherwise restore another backup, or restore into an empty store. |
 | `device_clock_off` | the signer's `ClockOff` | `NeedsUser` | The device's clock is too far from the Dispatch's to sign an approval: ask the user to set it, then approve again. |
-| `swap_quote_used` | a swap commit for a quote that has a record | `Permanent` | One commit goes to a quote: show the swap the wallet keeps, or ask for a new quote. |
+| `swap_quote_used` | a swap commit, or the opening of a swap's payment, for a quote that has a record | `Permanent` | One commit goes to a quote: show the swap the wallet keeps, or ask for a new quote. |
+| `swap_not_fundable` | funding evidence for a swap whose record nobody funds on | `NeedsUser` | The swap was resolved, recovered, or uploaded after a provider loss, and nothing was funded: show it, and end a waiting attempt with `swapFailPayment` past the funding deadline. |
+| `swap_resolved` | `swapFailPayment` for a swap with no contract that the user resolved | `NeedsUser` | Nothing proves that the commit made no swap, so the attempt stays open: show it. |
+| `swap_record_unreadable` | a swap call whose record this build can't read | `NeedsUser` | The record is damaged, or a newer version of the app wrote it. It is neither written over nor funded on: ask the user to update the app. |
 | `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch, named by `keptBatch`, was kept unsent behind earlier kept batches, which the wallet sends in order over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. A `KeptBatchesAhead` refusal with no `keptBatch` comes under the failed resend's code instead, as the rules above say. |
 | `client_usage` | `AppRefusal::Usage`, `ClientError::Usage` | `NotSent` | A value given breaks a Dispatch rule: fix the call. |
 | `carried_too_large` | `AppRefusal::CarriedTooLarge` | `NotSent` | Acknowledge the duty events acted on, then restore again. |

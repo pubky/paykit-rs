@@ -6,6 +6,23 @@ import com.synonym.paykit.*
 internal suspend fun checkPayer(fixture: CheckoutFixture, wallet: NativeWallet) {
     check(wallet.identity().contentEquals(fixture.identity()))
     checkPayWithoutRequest(fixture, wallet)
+    checkRejectRequest(fixture, wallet)
+}
+
+// The user dismisses a request to pay; dismissing it again changes nothing (Paykit spec 8.1).
+internal suspend fun checkRejectRequest(fixture: CheckoutFixture, wallet: NativeWallet) {
+    val id = fixture.sendCheckout()
+    wallet.finishReceive()
+    suspend fun status() = wallet.requests().single { it.id.requestHash.contentEquals(id.requestHash) }.status
+    check(java.util.UUID.fromString(wallet.rejectRequest(id, "not ordered")).version() == 4)
+    check(status() == OneTimeRequestStatus.REJECTED)
+    try {
+        wallet.rejectRequest(id, null)
+        error("rejected a request twice")
+    } catch (error: WalletException.Permanent) {
+        error.failure.use { check(it.code() == "rejected") }
+    }
+    check(status() == OneTimeRequestStatus.REJECTED)
 }
 
 // A payment without a request to the shop's public endpoints, which it doesn't publish, is
