@@ -24,7 +24,7 @@ use pubky_dispatch_signer::{
     AppReview, AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError,
     SignerStatus, UserConfirmed,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use swap_protocol::SwapScope;
 use zeroize::Zeroizing;
 
@@ -203,11 +203,14 @@ pub struct AppReviewView {
 
 /// An app's request to join the identity, checked by the identity's signer
 /// (`WalletHost::review_app`). Nothing is signed or sent for it before `ReviewedApp::approve`.
-/// It keeps the sign-in secret: let it go once the user has decided.
+/// It keeps the sign-in secret until `ReviewedApp::approve` uses the review up: let it go once
+/// the user has decided.
 #[derive(uniffi::Object)]
 pub struct ReviewedApp {
     summary: AppReviewView,
-    pub(crate) review: AppReview,
+    /// The review, until an approval takes it: one review is one yes of the user (Dispatch wire
+    /// 3.10.1).
+    pub(crate) review: Arc<Mutex<Option<AppReview>>>,
     pub(crate) host: WalletHost,
 }
 
@@ -538,7 +541,7 @@ impl WalletHost {
                         dispatch_origin,
                         renews: review.renews,
                     },
-                    review,
+                    review: Arc::new(Mutex::new(Some(review))),
                     host: this.clone(),
                 }))
             })

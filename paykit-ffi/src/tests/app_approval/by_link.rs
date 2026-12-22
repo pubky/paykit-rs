@@ -3,13 +3,15 @@
 
 use super::*;
 use crate::{
-    fixture_relay::Relay, link_approval::ask_for_grant, relay::Relays, AppApprovalOutcome,
-    GrantApprover, GrantError, ResumedAppApprovals, ReviewedApp,
+    fixture_relay::Relay, link_approval::ask_for_grant, relay::Relays, runtime::in_callback,
+    tests::host_calls::first_poll, AppApprovalOutcome, GrantApprover, GrantError,
+    ResumedAppApprovals, ReviewedApp,
 };
 use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_signer::GrantOutcome;
 use std::{
     sync::{atomic::AtomicUsize, Mutex},
+    task::Poll,
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -152,12 +154,10 @@ async fn approves_once(world: &World) -> TestResult {
     assert_eq!(rig.own.standing(&app_id).await?, listed);
     joins(world, &rig, &books).await?;
 
-    // The same request again, from this review and a new one: its one approval, nothing sent.
+    // The user reviews and approves the same request again: its one approval, nothing sent.
     let posts = rig.relay.posts();
     let again = rig.reviewed(&link).await?;
-    for app in [app, again] {
-        assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Completed);
-    }
+    assert_eq!(rig.approve(&again).await?, AppApprovalOutcome::Completed);
     assert_eq!(rig.resumed(app_id).await?, []);
     assert_eq!((rig.relay.posts(), rig.grants.count()), (posts, 1));
     Ok(())
@@ -249,8 +249,9 @@ async fn interrupted_after_each_step(world: &World) -> TestResult {
         }
         if !outcomes.is_empty() {
             joins(world, &rig, &books).await?;
-            // The same request says how it ended, and nothing more is granted.
-            assert_eq!([rig.approve(&app).await?], outcomes.as_slice());
+            // The same request, approved again, says how it ended, and nothing more is granted.
+            let again = rig.reviewed(&link).await?;
+            assert_eq!([rig.approve(&again).await?], outcomes.as_slice());
             assert_eq!(granted(), 1);
         }
         if seen.last() != Some(&outcomes) {
@@ -310,11 +311,86 @@ async fn finished_later(world: &World) -> TestResult {
     Ok(())
 }
 
+fn used_up<T>(answer: Result<T, WalletError>) -> bool {
+    matches!(answer, Err(WalletError::InvalidInput { field }) if field == "review")
+}
+
+/// One review is one yes of the user: a second call neither starts its hour again nor brings
+/// back an approval whose hour is over (Dispatch wire 3.10.1).
+async fn one_yes(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    let app = rig.reviewed(&rig.relay.link(&books)?).await?;
+
+    // Calls refused before the signer starts leave the review usable.
+    assert!(matches!(
+        app.approve(vec![1; 31], rig.grants.clone()).await,
+        Err(WalletError::InvalidInput { field }) if field == "identity secret"
+    ));
+    assert!(matches!(
+        in_callback(|| first_poll(rig.approve(&app))),
+        Poll::Ready(Err(WalletError::Reentrant))
+    ));
+    let turn = rig.own.host.signer_turn().await?;
+    assert!(matches!(
+        rig.approve(&app).await,
+        Err(WalletError::Storage {
+            failure: StorageError::InUse
+        })
+    ));
+    drop(turn);
+
+    rig.grants.answer(|| Err(GrantError::NotSent));
+    assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Pending);
+    let (posts, asked) = (rig.relay.posts(), rig.grants.count());
+    world.advance_ms(HOUR_MS / 2);
+    assert!(used_up(rig.approve(&app).await));
+    assert_eq!((rig.relay.posts(), rig.grants.count()), (posts, asked));
+
+    // The hour runs from the one yes: the grant is still asked for shortly before its end, and
+    // no more at its end.
+    world.advance_ms(HOUR_MS / 2 - 5 * 60 * 1000);
+    assert_eq!(rig.resumed(app_id).await?, [AppApprovalOutcome::Pending]);
+    let asked = rig.grants.count();
+    assert_eq!(asked, 2);
+    rig.grants.answer(|| Ok(()));
+    world.advance_ms(5 * 60 * 1000);
+    assert!(used_up(rig.approve(&app).await));
+    assert_eq!(rig.resumed(app_id).await?, [AppApprovalOutcome::Dropped]);
+    assert!(used_up(rig.approve(&app).await));
+    assert_eq!(rig.resumed(app_id).await?, []);
+    assert_eq!(rig.grants.count(), asked);
+
+    // It is listed and never joined, so its link is refused until the user revokes the app,
+    // which then asks with new keys.
+    let again = rig.reviewed(&rig.relay.link(&books)?).await?;
+    assert!(matches!(
+        rig.approve(&again).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+
+    // Two taps at once approve once.
+    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let app = rig.reviewed(&rig.relay.link(&films)?).await?;
+    let (one, other) = tokio::join!(rig.approve(&app), rig.approve(&app));
+    let (done, refused) = if one.is_ok() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    assert_eq!(done?, AppApprovalOutcome::Completed);
+    assert!(used_up(refused));
+    assert_eq!(rig.grants.count(), asked + 1);
+    joins(world, &rig, &films).await
+}
+
 /// A grant that may have been made is never asked for again.
 async fn unknown_grant(world: &World) -> TestResult {
     let rig = Rig::start(world).await?;
     let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
-    let app = rig.reviewed(&rig.relay.link(&books)?).await?;
+    let link = rig.relay.link(&books)?;
+    let app = rig.reviewed(&link).await?;
     rig.grants.answer(|| Err(GrantError::Unknown));
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Unconfirmed);
     rig.grants.answer(|| Ok(()));
@@ -323,7 +399,8 @@ async fn unknown_grant(world: &World) -> TestResult {
         let unconfirmed = [AppApprovalOutcome::Unconfirmed];
         assert_eq!(rig.resumed(app_id).await?, unconfirmed);
     }
-    assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Unconfirmed);
+    let again = rig.reviewed(&link).await?;
+    assert_eq!(rig.approve(&again).await?, AppApprovalOutcome::Unconfirmed);
     assert_eq!(rig.grants.count(), 1);
     joins(world, &rig, &books).await?;
 
@@ -374,10 +451,12 @@ fn counted(host: &WalletHost) -> (WalletHost, Arc<CountedReads>) {
 async fn only_the_signer_resumes(world: &World) -> TestResult {
     let rig = Rig::start(world).await?;
     let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
-    let app = rig.reviewed(&rig.relay.link(&books)?).await?;
+    let link = rig.relay.link(&books)?;
+    let app = rig.reviewed(&link).await?;
     rig.relay.stay_away(true);
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Pending);
     rig.relay.stay_away(false);
+    let app = rig.reviewed(&link).await?;
 
     let other_root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(other_root.path(), world.clock().clone()));
@@ -514,6 +593,11 @@ fn test_app_approval_by_link_interrupted_after_each_step_is_finished_once() {
 #[test]
 fn test_app_approval_by_link_is_finished_later_within_the_hour() {
     run(Backend::Scripted, finished_later);
+}
+
+#[test]
+fn test_app_approval_by_link_takes_one_yes_from_a_review() {
+    run(Backend::Scripted, one_yes);
 }
 
 #[test]
