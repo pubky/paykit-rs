@@ -733,6 +733,8 @@ impl NativeWallet {
     /// before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
     /// `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
     /// order's own Payment Reference in `payee_activity`: send again only if no record has it.
+    /// A replacement for a cancelled request needs a fresh reference, saved before this call;
+    /// keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,

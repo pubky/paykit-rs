@@ -865,6 +865,10 @@ impl Paykit {
     /// host doesn't send it again. No such record means the request never went out and won't,
     /// unless this app holds a record it can't open, which that list leaves out.
     ///
+    /// A replacement for a cancelled request needs a fresh reference, which the host saves
+    /// before it sends the replacement: with the same one, the cancelled request is the only
+    /// match after a stop. The host keeps the first request's hash for a late proof.
+    ///
     /// # Errors
     ///
     /// [`Refusal::HeldForUser`] while the deny list holds `to`, and [`Refusal::NotNow`] while
