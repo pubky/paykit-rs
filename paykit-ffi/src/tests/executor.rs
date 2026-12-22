@@ -280,6 +280,24 @@ async fn payments(world: &World) -> TestResult {
         return Err("expected only the paid attempt".into());
     };
     assert!(paid.attempt_id == attempt_id);
+    // The payment and its request name the Allowance, whose total holds the amount.
+    assert_eq!(paid.allowance.as_ref(), Some(&record));
+    let requests = p.payer.requests().await?;
+    let shown = requests
+        .iter()
+        .filter_map(|request| request.allowance.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(shown, [&record]);
+    let totals = p.payer.allowance(record.clone()).await?.totals;
+    let totals = totals.ok_or("expected the ledger's totals")?;
+    assert_eq!(
+        [&totals.paid, &totals.reserved]
+            .map(|amount| (amount.asset.as_str(), amount.value.as_str())),
+        [
+            (paid.amount.asset.as_str(), "2"),
+            (paid.amount.asset.as_str(), "0")
+        ]
+    );
 
     p.payer.end_allowance(record.clone()).await?;
     refusal(

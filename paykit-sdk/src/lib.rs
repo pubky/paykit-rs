@@ -111,7 +111,9 @@ mod timer;
 mod waiting;
 
 pub use activity::Role;
-pub use allowances::{AllowanceRole, AllowanceStatus, AllowanceView, SentAllowance};
+pub use allowances::{
+    AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
+};
 pub use approval::{AppScopes, RequestedScopes};
 pub use conversion::{PricedPayment, RateSource};
 pub use deletions::RetainedPayeeReceipt;
@@ -308,6 +310,7 @@ mod tests {
                         metadata: Some(proof()),
                         payment_reference: Some(SECRET.into()),
                     }),
+                    allowance: None,
                     manual_only: false,
                     periods: Vec::new(),
                 }

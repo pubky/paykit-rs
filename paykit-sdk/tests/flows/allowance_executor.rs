@@ -7,6 +7,7 @@ mod pending;
 mod refusals;
 mod regrant;
 mod resume;
+mod shown;
 mod sightings;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};

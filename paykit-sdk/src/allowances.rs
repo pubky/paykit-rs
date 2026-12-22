@@ -40,7 +40,7 @@
 //! record, or a record write that fails, never lifts it; the record's seen roles keep an own
 //! app from dropping a message another app recorded (Paykit wire 5.4, Dispatch spec 8.2).
 
-use paykit_lib::allowances::AllowanceTerms;
+use paykit_lib::allowances::{AllowanceTerms, Ledger};
 use paykit_lib::bodies::{
     AllowanceProposal, AllowanceReply, ExecutorNotice, NoticeReason, ProposerRole,
 };
@@ -50,7 +50,7 @@ use paykit_lib::kinds::Kind;
 use paykit_lib::records::{
     bounded_msg_ids, AllowanceRecord, PendingAllowanceRecord, StoredMessage,
 };
-use paykit_lib::{AllowanceId, Body};
+use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
     Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget, SignedMessage,
 };
@@ -195,6 +195,11 @@ pub struct AllowanceView {
     /// where this is false: after a resume, another installation of the App ID can move the
     /// ledger past the version it kept.
     pub resume_needed: bool,
+    /// What the Allowance has paid, from its ledger as this app's copy shows it. `None` where
+    /// no amount is known: on the Allowee's side, which holds no ledger, before an acceptance,
+    /// and for a ledger that is missing, can't be read or trusted, or whose sum overflows. It
+    /// is never a smaller amount instead.
+    pub totals: Option<AllowanceTotals>,
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
@@ -213,6 +218,18 @@ pub struct AllowanceView {
     /// or unblock settled since the last read, or a block in a copy due for a read. Sends are
     /// held then too, and the host can't show it as not blocked.
     pub blocked: Option<bool>,
+}
+
+/// What an Allowance's ledger states of the payments made under it (Paykit wire 5.5), in the
+/// asset of its terms and without fees: for display. A limit is checked against the usage
+/// [`Paykit::reconcile_allowance`] reconciles, never against these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AllowanceTotals {
+    /// The amount paid: the payments whose outcome the ledger holds as made.
+    pub paid: PaymentAmount,
+    /// The amount of the payments whose outcome the ledger doesn't hold yet, made or not.
+    pub reserved: PaymentAmount,
 }
 
 /// An Allowance proposal this app sent.
@@ -2851,6 +2868,7 @@ impl Paykit {
         let mut views = Box::pin(self.allowances_inner()).await?;
         for view in &mut views {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
+            view.totals = Box::pin(self.allowance_totals(view)).await?;
         }
         Ok(views)
     }
@@ -2884,11 +2902,70 @@ impl Paykit {
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
+        view.totals = Box::pin(self.allowance_totals(&view)).await?;
         Ok(view)
     }
 
-    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false:
-    /// for the payment and grant paths, which read the executor's state themselves.
+    /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]): the ledger
+    /// held under its own policy, with nothing in doubt about its write, that names this
+    /// Allowance and its acceptance.
+    async fn allowance_totals(&self, view: &AllowanceView) -> Result<Option<AllowanceTotals>> {
+        let (Some(AllowanceRole::Allower), Some(terms)) = (view.role, &view.terms) else {
+            return Ok(None);
+        };
+        let Some(record) = Box::pin(self.held_allowance(&view.record)).await? else {
+            return Ok(None);
+        };
+        let Some(accepted) = acceptance(&record) else {
+            return Ok(None);
+        };
+        let target = allowance_record_target(
+            Collection::AllowanceLedgers,
+            &view.counterparty,
+            &view.allowance_id,
+        );
+        let ledger_key = self.app.record_key(&target)?;
+        let Some(held) = self.app.shared_record(&ledger_key).await? else {
+            return Ok(None);
+        };
+        if !replies::qualified_unless_unauthenticated(&held, &target, &ledger_key) {
+            return Ok(None);
+        }
+        let amount = |value| PaymentAmount {
+            value,
+            asset: terms.asset.clone(),
+        };
+        Ok(held
+            .content
+            .value()
+            .and_then(|value| Ledger::from_json(value).ok())
+            .filter(|ledger| {
+                ledger.counterparty == view.counterparty
+                    && ledger.allowance_id == view.allowance_id
+                    && ledger.acceptance == accepted.hash()
+            })
+            .and_then(|ledger| ledger.totals(terms).ok())
+            .map(|totals| AllowanceTotals {
+                paid: amount(totals.paid),
+                reserved: amount(totals.reserved),
+            }))
+    }
+
+    /// The key every Allowance call takes ([`AllowanceView::record`]) for the Allowance
+    /// `allowance_id` with `counterparty`.
+    pub(crate) fn allowance_key(
+        &self,
+        counterparty: &[u8; 32],
+        allowance_id: &AllowanceId,
+    ) -> Result<[u8; 32]> {
+        Ok(self
+            .app
+            .record_key(&allowance_target(counterparty, allowance_id))?)
+    }
+
+    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false, and
+    /// [`AllowanceView::totals`]: for the payment and grant paths, which read the executor's
+    /// state themselves.
     pub(crate) async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         Box::pin(self.refuse_while_unlisted()).await?;
         Box::pin(self.refuse_while_awaiting_key(record)).await?;
@@ -2963,6 +3040,7 @@ impl Paykit {
             consented: false,
             confirmation_needed: false,
             resume_needed: false,
+            totals: None,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,
@@ -3073,6 +3151,7 @@ impl Paykit {
             consented: false,
             confirmation_needed: false,
             resume_needed: false,
+            totals: None,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,

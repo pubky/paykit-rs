@@ -504,7 +504,7 @@ pub(super) fn qualified_as(
     own.stands_for(held) && qualified_unless_unauthenticated(held, target, key)
 }
 
-fn qualified_unless_unauthenticated(
+pub(super) fn qualified_unless_unauthenticated(
     held: &SharedRecord,
     target: &pubky_dispatch_client::app::RecordTarget,
     key: &[u8; 32],

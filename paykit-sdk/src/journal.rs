@@ -1838,6 +1838,10 @@ pub struct PaymentView {
     /// The Billing Period paid, for a recurring request (Paykit spec 8.2); `None` for a
     /// one-time request and a payment without one.
     pub billing_period: Option<paykit_lib::periods::PeriodRef>,
+    /// The record key of the Allowance this payment was made under
+    /// ([`crate::AllowanceView::record`]), so the host shows it as automatic; `None` for a
+    /// payment the user or the host's own policy started.
+    pub allowance: Option<[u8; 32]>,
     /// The amount.
     pub amount: PaymentAmount,
     /// The identifier paid.
@@ -1882,6 +1886,7 @@ impl JournalEntry {
             payee: self.payee,
             request_hash: self.request_hash()?,
             billing_period: self.period()?,
+            allowance: None,
             amount: self.amount.amount()?,
             paid: self.paid_amount()?,
             rate: self.price.as_ref().map(KeptPrice::rate).transpose()?,

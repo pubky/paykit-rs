@@ -703,6 +703,15 @@ static LEDGER_SHAPE: Shape = Shape {
     ],
 };
 
+/// The amounts a ledger states by itself ([`Ledger::totals`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerTotals {
+    /// The amount paid: `totals.spent` and every `done` entry.
+    pub paid: Decimal,
+    /// The amount of the entries whose outcome the ledger doesn't state yet.
+    pub reserved: Decimal,
+}
+
 const LEDGER: &str = "Paykit wire 5.5: allowance_ledgers";
 
 #[derive(Serialize)]
@@ -970,6 +979,31 @@ impl Ledger {
             "Paykit wire 5.5: a ledger entry's at past the last time Dispatch wire 1.6 writes",
         )?;
         self.check_attempts_once()
+    }
+
+    /// The amounts the ledger states by itself, with no claim, proof or payment history read,
+    /// for display: an entry it holds as `failed` counts in neither. Limits are checked
+    /// against [`usage`], never against these.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ledger::check_valid`]; [`Error::Invalid`] for a sum that overflows, so no smaller
+    /// amount is shown.
+    pub fn totals(&self, terms: &AllowanceTerms) -> Result<LedgerTotals> {
+        self.check_valid(terms)?;
+        let mut paid = self.spent_scaled();
+        let mut reserved = 0;
+        for entry in &self.entries {
+            match entry.outcome {
+                Some(EntryOutcome::Done) => paid = add(paid, entry.value.scaled())?,
+                Some(EntryOutcome::Failed) => {}
+                None => reserved = add(reserved, entry.value.scaled())?,
+            }
+        }
+        Ok(LedgerTotals {
+            paid: Decimal::from_scaled(paid),
+            reserved: Decimal::from_scaled(reserved),
+        })
     }
 
     fn spent_scaled(&self) -> u128 {
@@ -2016,6 +2050,45 @@ mod tests {
                 [9; 32],
             )
         }
+    }
+
+    #[test]
+    fn test_ledger_totals_count_paid_and_reserved_apart_and_leave_out_failed() {
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let at = "2026-02-01T00:00:00.000Z";
+        let mut held = ledger(vec![
+            entry(1, "0.002", at, Some(EntryOutcome::Done)),
+            entry(2, "0.003", at, Some(EntryOutcome::Failed)),
+            entry(3, "0.004", at, None),
+        ]);
+        held.spent = Some(Decimal::parse("0.05").unwrap());
+        held.failed.push(CompactedFailed {
+            obligation: [4; 32],
+            attempt_id: AttemptId::from_bytes([4; 16]),
+            value: Decimal::parse("0.006").unwrap(),
+        });
+        let totals = held.totals(&terms).unwrap();
+        assert_eq!(totals.paid.as_str(), "0.052");
+        assert_eq!(totals.reserved.as_str(), "0.004");
+        let empty = ledger(Vec::new()).totals(&terms).unwrap();
+        assert_eq!((empty.paid.as_str(), empty.reserved.as_str()), ("0", "0"));
+    }
+
+    #[test]
+    fn test_ledger_totals_fail_closed() {
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let at = "2026-02-01T00:00:00.000Z";
+        // A sum that overflows is no amount, paid or reserved.
+        let mut held = ledger(vec![entry(1, "0.002", at, Some(EntryOutcome::Done))]);
+        held.spent = Some(Decimal::from_scaled(u128::MAX));
+        assert!(held.totals(&terms).is_err());
+        let mut held = ledger(vec![entry(1, "0.002", at, None), entry(2, "1", at, None)]);
+        held.entries[1].value = Decimal::from_scaled(u128::MAX);
+        assert!(held.totals(&terms).is_err());
+        // Nor is a ledger that isn't valid against the terms.
+        let mut held = ledger(vec![entry(1, "0.002", at, Some(EntryOutcome::Done))]);
+        held.entries[0].asset = Asset::parse("eur").unwrap();
+        assert!(held.totals(&terms).is_err());
     }
 
     /// Terms with the period limits `limits`.
