@@ -140,6 +140,11 @@ pub struct AppRequestView {
     pub scopes: Vec<AppScope>,
     /// The 32-byte public key of the identity the link is made to, if it names one.
     pub expected_signer: Option<Vec<u8>>,
+    /// The 32-byte hash of the signed request, by which its approval names it (Dispatch wire
+    /// 3.10). Where the app's service signs a statement about the request, such as which
+    /// account it is for, compare the hash the statement names with this one: every other
+    /// request, also of the same app, has another.
+    pub request_hash: Vec<u8>,
 }
 
 /// Read which app asks to join in a sign-in link, without the identity key: for a wallet whose
@@ -162,6 +167,7 @@ pub fn read_app_request(link: String) -> Result<AppRequestView, WalletError> {
         client_id: request.client_id.clone(),
         scopes: request.scopes.iter().map(AppScope::from).collect(),
         expected_signer: link.expected_signer().map(|identity| identity.to_vec()),
+        request_hash: link.request().hash().to_vec(),
     })
 }
 

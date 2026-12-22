@@ -20,10 +20,10 @@ use pubky_dispatch_core::{
     enc::{b64, pubky_id, zbase32_encode},
     keys::{AppKeys, IdentityKey},
     labels,
-    records::{app_record_path, AuthRequest, IdentityDoc, IDENTITY_PATH},
+    records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use pubky_dispatch_signer::{Refusal, SignerError};
+use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError};
 use std::{
     error::Error,
     path::Path,
@@ -92,14 +92,13 @@ pub(super) async fn approve(
     host: &WalletHost,
     id: &TestIdentity,
     asking: &Asking,
-) -> TestResult {
+) -> TestResult<ApprovedRequest> {
     let (request, auth) = (asking.request.signed().clone(), asking.auth.clone());
     Ok(host
         .with_signer(world.keyring(id)?, async |signer, _| {
             let refused = |_| WalletError::ApprovalRefused;
             let review = signer.review(&request, &auth).map_err(refused)?;
-            signer.approve(review).await.map_err(refused)?;
-            Ok(())
+            signer.approve(review).await.map_err(refused)
         })
         .await?)
 }
@@ -440,6 +439,25 @@ impl HomeserverReader for ReadOnce {
         }
         self.files.get(identity, path)
     }
+}
+
+async fn request_hash_is_the_approved_one(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let again = asking(world, &own.id, "books", LABELLED, 22)?;
+    let hash = read_app_request(asking_link(&books)?)?.request_hash;
+    let approved = approve(world, &own.host, &own.id, &books).await?;
+    // The claim is what the app receives, and it accepts it for this request only.
+    let claim = ApprovalClaim::from_plaintext(&approved.claim)?;
+    let approval: serde_json::Value =
+        serde_json::from_slice(claim.verify(&own.id.public(), &books.auth)?)?;
+    assert_eq!(approval["request"], b64(&hash));
+    // Another request of the same app is told apart.
+    let other = read_app_request(asking_link(&again)?)?;
+    assert_eq!(other.app_id, books.keys.app_id_bytes());
+    assert_ne!(other.request_hash, hash);
+    Ok(())
 }
 
 async fn removed_once_published(world: &World) -> TestResult {
@@ -797,6 +815,11 @@ fn test_app_approval_refuses_during_an_unfinished_take_over() {
 #[test]
 fn test_app_approval_answers_a_failed_release() {
     run(Backend::Scripted, failed_release_is_answered);
+}
+
+#[test]
+fn test_app_request_hash_is_the_one_its_approval_names() {
+    run(Backend::Scripted, request_hash_is_the_approved_one);
 }
 
 /// A request read from its link alone, with no identity key and no signer.
