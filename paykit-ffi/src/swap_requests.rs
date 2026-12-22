@@ -32,13 +32,14 @@ const ASKED_PREFIX: &[u8] = b"asked/";
 /// adds no restore hold to a message already held, so the wallet marks them itself.
 const CARRIED_PREFIX: &[u8] = b"carried/";
 
-/// The local keys of the requests made here whose reply grant isn't written yet,
-/// `waiting/<hash>`: [`WAITS`], [`WAITS_ON_EVIDENCE`] or [`RESTORED`], then the ID of the batch the client
-/// keeps with that grant, if it keeps one.
+/// The local keys of the requests each flush checks and grants for, `waiting/<hash>`:
+/// [`WAITS`], [`WAITS_ON_EVIDENCE`] or [`RESTORED`], then the ID of the batch the client keeps
+/// with that grant, if it keeps one. The mark outlives the release, so a request the outbox
+/// couldn't deliver is held and checked again at the next flush ([`finish_queued`]).
 const WAITING_PREFIX: &[u8] = b"waiting/";
 
 /// The local keys of the status requests made after the wallet saw their swap final,
-/// `after_final/<hash>`, which Section 6 keeps open past that end: [`end_seen`]'s byte.
+/// `after_final/<hash>`, which Section 6 keeps open past that end: the `final_at` it saw.
 const AFTER_FINAL_PREFIX: &[u8] = b"after_final/";
 
 /// The local key held from a restore until the wallet reconciles no more: only a restored app
@@ -112,14 +113,14 @@ pub(crate) async fn after_final(
     let read = ReadNow { record, upload };
     Ok(read.is_final().then(|| LocalWrite::Put {
         key: after_final_key(hash),
-        value: vec![end_seen(&read.record)],
+        value: end_seen(&read.record).to_vec(),
     }))
 }
 
-/// Which end of the swap `record` shows: a contract recovered after the end reopens a swap,
-/// whose second end closes the requests made after the first.
-fn end_seen(record: &SwapRecord) -> u8 {
-    u8::from(record.holds_contract())
+/// Which end of the swap `record` shows: its `final_at`, which every merge keeps until the
+/// swap reopens and then drops, so a second end closes the requests made after the first.
+fn end_seen(record: &SwapRecord) -> &[u8] {
+    record.final_at.as_deref().unwrap_or_default().as_bytes()
 }
 
 /// Whether the wallet made the status request `hash` after it saw the end `record` shows.
@@ -128,7 +129,7 @@ async fn made_after(app: &Paykit, record: &SwapRecord, hash: &[u8; 32]) -> Resul
         .app()
         .protocol_get(PROTOCOL, &after_final_key(hash))
         .await?
-        .is_some_and(|seen| seen == [end_seen(record)]))
+        .is_some_and(|seen| seen == end_seen(record)))
 }
 
 fn after_final_key(hash: &[u8; 32]) -> Vec<u8> {
@@ -231,9 +232,10 @@ pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
     }
 }
 
-/// Finish what a stop right after a message was queued left out: hold each request made here
-/// that isn't held yet, so none goes before its grant, and have the outbox add no grant to a
-/// commit, whose own batch carries it.
+/// Hold each request of the wallet's own flush again that isn't held, after a stop right after
+/// it was queued or a release that didn't deliver it, so none is sent, or sent again, before
+/// its checks and its grant; and have the outbox add no grant to a commit, whose own batch
+/// carries it.
 async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if queued.kind == "swap.commit" {
@@ -337,11 +339,24 @@ pub(crate) async fn release_requests(app: &mut Paykit) -> (bool, Result<(), Wall
 
 async fn release_each(app: &mut Paykit, released: &mut bool) -> Result<(), WalletError> {
     let mut failed = None;
+    let mut lists_read = false;
+    let mut granted = Vec::new();
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if !is_request(&queued.kind) || !queued.held || from_restore(app, &queued).await? {
             continue;
         }
-        match may_go(app, &queued).await {
+        // One read of the lists serves the pass, also one that failed.
+        let blocked = if lists_read {
+            app.counterparty_blocked_as_read(&queued.to).await
+        } else {
+            lists_read = true;
+            app.counterparty_blocked_now(&queued.to).await
+        };
+        let goes = match blocked {
+            Ok(blocked) => may_go(app, &queued, blocked, &mut granted).await,
+            Err(error) => Err(error.into()),
+        };
+        match goes {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {
@@ -354,28 +369,36 @@ async fn release_each(app: &mut Paykit, released: &mut bool) -> Result<(), Walle
         let swap = app.app_mut();
         swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
             .await?;
-        let gone = LocalWrite::Delete {
-            key: waiting_key(&queued.hash),
-        };
-        swap.protocol_commit(PROTOCOL, &[gone]).await?;
+        // The batch it waited for is done with: a later check writes the grant anew.
+        let key = waiting_key(&queued.hash);
+        if let Some([mark, _, ..]) = swap.protocol_get(PROTOCOL, &key).await?.as_deref() {
+            let value = vec![*mark];
+            swap.protocol_commit(PROTOCOL, &[LocalWrite::Put { key, value }])
+                .await?;
+        }
         *released = true;
     }
     failed.map_or(Ok(()), Err)
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
-/// One to a provider the user blocked waits, and so does any while the wallet's copy of the
-/// deny list can't tell. While the wallet reconciles after a restore, and for a request made
+/// One to a provider the user `blocked` waits, and so does any while the wallet's copy of the
+/// deny list can't tell (`None`). While the wallet reconciles after a restore, and for a request made
 /// then, the grant needs Section 9.3's evidence, and a request without it goes with no grant.
-async fn may_go(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, WalletError> {
+/// `granted` names the providers whose grant this pass wrote: one serves all their requests.
+async fn may_go(
+    app: &mut Paykit,
+    queued: &QueuedMessage,
+    blocked: Option<bool>,
+    granted: &mut Vec<[u8; 32]>,
+) -> Result<bool, WalletError> {
     let mark = app
         .app()
         .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
         .await?
         .and_then(|mark| mark.first().copied());
-    match app.counterparty_blocked_now(&queued.to).await? {
-        Some(false) => {}
-        blocked => return Ok(blocked.is_some() && mark == Some(RESTORED)),
+    if blocked != Some(false) {
+        return Ok(blocked.is_some() && mark == Some(RESTORED));
     }
     let grants = (mark == Some(WAITS) && !restoring(app).await?)
         || app
@@ -384,20 +407,37 @@ async fn may_go(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wallet
             .await?
             .is_some()
         || shows_need(app, queued).await?;
-    Ok(!grants || grant(app, queued).await?)
+    if !grants || granted.contains(&queued.to) {
+        return Ok(true);
+    }
+    let written = grant(app, queued).await?;
+    if written {
+        granted.push(queued.to);
+    }
+    Ok(written)
 }
 
 /// Settle the requests a restore brought back (Section 9.3): withdraw each one Section 6 doesn't keep
 /// open, and release the others, with the grant written first only where a record read now
-/// shows a swap that still needs the provider. Safe to run again.
+/// shows a swap that still needs the provider. One whose record can't be read now holds up no
+/// other: its error is returned once the rest had their turn. Safe to run again.
 pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError> {
+    let mut unread = None;
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if !is_request(&queued.kind) || !from_restore(app, &queued).await? {
             continue;
         }
-        if !still_open(app, &queued.to, &queued.hash).await? {
-            withdraw(app, &queued.hash).await?;
-            continue;
+        match still_open(app, &queued.to, &queued.hash).await {
+            Ok(true) => {}
+            Ok(false) => {
+                withdraw(app, &queued.hash).await?;
+                continue;
+            }
+            Err(error) if waits_after(&error) => {
+                unread.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
         }
         // It waits as one made here does, so a grant that can't be written now holds up
         // nothing but the request. Both marks go first: a stop at any step after leaves it
@@ -422,7 +462,8 @@ pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError>
         };
         swap.protocol_commit(PROTOCOL, &[settled]).await?;
     }
-    release_requests(app).await.1
+    release_requests(app).await.1?;
+    unread.map_or(Ok(()), Err)
 }
 
 /// Whether a request whose grant failed with `error` waits for the next flush.
