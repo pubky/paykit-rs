@@ -5267,27 +5267,26 @@ impl Paykit {
     ///
     /// A store failure.
     pub async fn blocked_counterparties(&self) -> crate::error::Result<Vec<[u8; 32]>> {
-        // The copy and this app's own marks name everyone `denied_with` can answer `true` for.
-        let mut named: std::collections::BTreeSet<[u8; 32]> = self
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(Vec::new());
+        }
+        let mut blocked: std::collections::BTreeSet<[u8; 32]> = self
             .local_get::<Vec<[u8; 32]>>(key::DENIED)
             .await?
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let mut denied = Some(named.iter().copied().collect());
-        for (rest, _) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
-            named.insert(
-                pubky_dispatch_core::enc::unb64_array::<32>(&rest)
-                    .map_err(|_| crate::error::PaykitError::corrupt())?,
-            );
-        }
-        let mut blocked = Vec::new();
-        for pubky in named {
-            if self.denied_with(&mut denied, &pubky).await? {
-                blocked.push(pubky);
+        // An own mark decides before the copy, as in `denied_with`.
+        for (rest, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
+            let pubky = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
+                .map_err(|_| crate::error::PaykitError::corrupt())?;
+            if self.own_change(&mark).await?.unwrap_or(true) {
+                blocked.insert(pubky);
+            } else {
+                blocked.remove(&pubky);
             }
         }
-        Ok(blocked)
+        Ok(blocked.into_iter().collect())
     }
 
     /// As [`Paykit::counterparty_blocked`], on a copy of the deny list read again first when it
