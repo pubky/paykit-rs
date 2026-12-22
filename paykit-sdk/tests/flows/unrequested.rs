@@ -54,6 +54,8 @@ async fn test_unrequested_payment_paid_proven_and_receipted() {
     assert_eq!(sales[0].request_hash, None);
     assert_eq!(sales[0].payment_reference, None);
     assert_eq!(sales[0].destination, None);
+    assert_eq!(sales[0].created_at_ms, None);
+    assert_eq!(sales[0].metadata, None);
     assert_eq!(sales[0].amount, Some(btc("0.0015")));
     assert_eq!(sales[0].payer, w.alice_id());
     assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
