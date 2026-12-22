@@ -105,6 +105,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- An accepted Allowance that waits for its conflict check
+  (`AllowanceStatus::AwaitingConflictCheck`) can be ended (Paykit spec 8.3,
+  Conflicted). That check may never settle, and until now it refused the user's
+  end, so the Allowance could be neither used nor ended. The counterparty's end
+  is now recorded meanwhile too, and an end already recorded is sent. If the
+  check later establishes the conflict, the record holds both and the Allowance
+  shows as conflicted.
 
 ## [0.2.0-rc2] - 2026-12-21
 

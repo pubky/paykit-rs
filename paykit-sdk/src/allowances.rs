@@ -119,7 +119,9 @@ pub enum AllowanceStatus {
     /// answered under it, for good (Paykit spec 8.3, "Conflicted"); the record holds the
     /// second message in `conflicted`, or this app keeps it as the stop, not yet there.
     Conflicted,
-    /// Ordinary placement expired while the record could still establish a conflict.
+    /// Ordinary placement expired while the record could still establish a conflict. Nothing
+    /// is paid automatically meanwhile, and the check may never settle; an accepted Allowance
+    /// can still be ended (Paykit spec 8.3, "Conflicted").
     AwaitingConflictCheck,
 }
 
@@ -2357,9 +2359,6 @@ impl Paykit {
             };
             // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted"), as
             // both parties already stop the Allowance on this conflict.
-            if self.unresolved_for_allowance(&owed.record, &held).await? {
-                continue;
-            }
             if self.past_replay_window(end)
                 || held.conflicted.is_some()
                 || Box::pin(self.conflict_kept(&owed.record)).await?
@@ -2532,7 +2531,8 @@ impl Paykit {
     /// then sent, with an `executor_notice` to the executor the record's grant names when
     /// that is another own app (Paykit wire 4.17). The records stay as history. Returns the
     /// end's `msg_id`. An app with `paykit_allowance` can end it even after the signer
-    /// removes its contacts permission.
+    /// removes its contacts permission, and while an accepted one waits for its conflict check
+    /// ([`AllowanceStatus::AwaitingConflictCheck`]).
     ///
     /// # Errors
     ///
@@ -2581,8 +2581,11 @@ impl Paykit {
                 .held_allowance(record)
                 .await?
                 .ok_or(Refusal::NotFound)?;
-            // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
-            if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
+            // Nothing is sent for a conflicted Allowance. Evidence that may still establish a
+            // conflict holds no end, which only stops payment (Paykit spec 8.3, "Conflicted").
+            if kind != Kind::AllowanceEnd
+                && on_heap(|| self.unresolved_for_allowance(record, &held)).await?
+            {
                 // The check may never settle, as when the earlier lifetime can't be
                 // established: shown, not waited on.
                 return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
@@ -3606,9 +3609,6 @@ impl Paykit {
             return self
                 .submit_with_record(target, &next, Vec::new(), locals, None)
                 .await;
-        }
-        if self.unresolved_for_allowance(&record, &held).await? {
-            return Ok(());
         }
         let conflicted = held.conflicted.is_some() || Box::pin(self.conflict_kept(&record)).await?;
         let mut next = held.clone();
