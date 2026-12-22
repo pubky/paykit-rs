@@ -2858,7 +2858,7 @@ async fn test_stored_key_wait_mark_and_notice_carried_through_a_restore() {
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
     }
-    // Taken, and held as a restore holds every open request.
+    // Taken, and held where the restore's hold covers it.
     let status = wallet.request(&request).await.unwrap().status;
     assert!(
         matches!(status, RequestStatus::Open | RequestStatus::Held),

@@ -924,7 +924,9 @@ fn test_app_request_reads_the_app_from_its_link() -> TestResult {
 }
 
 #[test]
-fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult {
+fn test_app_request_refuses_another_sign_in_and_another_apps_key() -> TestResult {
+    // The link names its app by the signing key alone, which the App ID derives from. With
+    // another app's key, or another sign-in's secret, the signature no longer fits it.
     let keys = AppKeys::from_secrets([3; 32], [4; 32]);
     let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
     let whole = asking_link(&asking)?;
@@ -941,10 +943,14 @@ fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult
     assert_eq!(signed_as(asking.keys.app_id_bytes())?, whole);
     read_app_request(whole.clone())?;
 
-    let foreign = AppKeys::from_secrets([6; 32], [7; 32]).app_id_bytes();
-    let foreign_app = signed_as(foreign)?;
+    let foreign = AppKeys::from_secrets([6; 32], [7; 32]);
+    let foreign_app = signed_as(foreign.app_id_bytes())?;
+    let other_key = whole.replace(
+        &b64(&asking.keys.signing_public()),
+        &b64(&foreign.signing_public()),
+    );
     let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
-    for link in [foreign_app, other_sign_in] {
+    for link in [foreign_app, other_key, other_sign_in] {
         assert_ne!(link, whole);
         assert!(matches!(
             read_app_request(link),

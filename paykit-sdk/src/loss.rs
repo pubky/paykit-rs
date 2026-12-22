@@ -34,16 +34,14 @@
 //!
 //! **An app added after the loss** keeps no recorded loss of its own and can't verify when the
 //! loss was declared: it takes the service time of the first answer it verified after it
-//! joined, plus the residual window with the largest offset Dispatch wire 7.3 allows between
-//! two services' times, four tolerances and one minute, as the end of the loss's window, and
+//! joined, plus the residual window, as the end of the loss's window, and
 //! keeps it, in its backup too, never moving it ([`Paykit::keep_added_app_loss`]). Until it
 //! has it, every obligation is in doubt. An app restored from a backup taken after its
-//! client moved to the new generation but before its registration measured the window holds
-//! nothing that tells it from an added app, and takes the same window: from a service time
-//! after the declaration, with the widest offset, so never shorter than the window its
-//! registration would have measured within that offset.
-//! An app that followed the loss keeps its loss bound: the later of the window it keeps plus
-//! the clock tolerance and the declaration plus that widest residual window, never lowered.
+//! client moved to the new generation but before its registration there holds nothing that
+//! tells it from an added app, and takes the same window: from a service time after the
+//! declaration, so never one that ends before the loss's own.
+//! An app that followed the loss keeps its loss bound: the end of the window it keeps plus
+//! the clock tolerance, never lowered.
 //! The block floor needs rewriting while it is below that bound (`crate::floor`), which holds
 //! every automatic one-time payment until it is rewritten; and while the declaration time
 //! isn't known, so is the bound, and the floor needs rewriting until it is.
@@ -52,7 +50,7 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::StoredMessage;
 use pubky_dispatch_client::app::{
     LocalView, LocalWrite, ProviderLoss, ReceiveContext, StoreFailure, UserConfirmed,
-    RESIDUAL_WINDOW_MS,
+    LOSS_WINDOW_MS,
 };
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
@@ -70,11 +68,6 @@ pub use reports::{RecoveryMembers, RecoveryReport};
 /// in doubt.
 pub(crate) const LOSS_DOUBT: &str =
     "Paykit spec 7.3: payable before a provider loss, and not SETTLED at the new service";
-
-/// The residual window with the largest offset Dispatch wire 7.3 allows between two
-/// services' times, four clock tolerances and one minute (Dispatch spec 12.6, Residual
-/// risk): 120 seconds and five tolerances.
-const WIDEST_WINDOW_MS: u64 = RESIDUAL_WINDOW_MS + 4 * CLOCK_TOLERANCE_MS + 60_000;
 
 /// Whether the loss bound of `window`, the loss window the app keeps or the client's view of
 /// the loss it follows, is unknown: its declaration time isn't known, so no bound holds, and
@@ -101,8 +94,9 @@ pub struct LossBoundary {
     /// ([`Paykit::keep_added_app_loss`]), the service time of the first answer it verified
     /// stands for it.
     pub(crate) declared_at_ms: u64,
-    /// Until when an attempt could have been authorized at the old service: the declaration
-    /// plus the residual window and the offset between the services' clocks.
+    /// Until when an attempt could have been authorized at the old service, by that
+    /// service's time: the declaration plus the residual window, which has both services'
+    /// clocks in it ([`LOSS_WINDOW_MS`]).
     pub(crate) uncertain_until_ms: u64,
 }
 
@@ -126,14 +120,10 @@ impl LossBoundary {
     }
 
     /// The loss bound this window gives an app that followed a loss (Paykit wire 5.6,
-    /// Rewriting the floor): the later of its `uncertain_until_ms` plus the clock tolerance
-    /// and the declaration plus the residual window with the largest offset Dispatch wire 7.3
-    /// allows between two services' times, four tolerances and one minute. The rewrite to it
-    /// holds every one-time request created before an unblock at the lost service by a payee
-    /// whose clock was less than four tolerances and one minute fast, whatever that service's
-    /// clock showed; it covers the value of that unblock's floor only while the lost service
-    /// stamped within its trusted-time range (Paykit wire 5.6, Why the rewrite is enough, and
-    /// Not covered).
+    /// Rewriting the floor): its `uncertain_until_ms` plus the clock tolerance. A floor an
+    /// unblock raised at the lost service within the window is that service's time then plus
+    /// the tolerance, so the bound is never below it while that service stamped within its
+    /// trusted-time range (Paykit wire 5.6, Why the rewrite is enough, and Not covered).
     ///
     /// `None` while the declaration time isn't known, or on overflow: the bound is then
     /// unknown, and the floor needs rewriting until it is known ([`bound_unknown`]).
@@ -141,22 +131,18 @@ impl LossBoundary {
         if self.declared_at_ms == 0 {
             return None;
         }
-        Some(
-            self.uncertain_until_ms
-                .checked_add(CLOCK_TOLERANCE_MS)?
-                .max(self.declared_at_ms.checked_add(WIDEST_WINDOW_MS)?),
-        )
+        self.uncertain_until_ms.checked_add(CLOCK_TOLERANCE_MS)
     }
 
     /// The boundary an app added after a provider loss takes (Paykit spec 7.3): one at
     /// `generation`, the one it follows, from `first_ms`, the service time of the first
-    /// answer it verified after it joined, plus the residual window with the largest offset
-    /// Dispatch wire 7.3 allows between two services' times, four tolerances and one minute.
+    /// answer it verified after it joined, plus the residual window (Dispatch spec 12.6,
+    /// Residual risk).
     pub(crate) fn added_after(generation: u64, first_ms: u64) -> Self {
         Self {
             generation,
             declared_at_ms: first_ms,
-            uncertain_until_ms: first_ms.saturating_add(WIDEST_WINDOW_MS),
+            uncertain_until_ms: first_ms.saturating_add(LOSS_WINDOW_MS),
         }
     }
 
@@ -166,13 +152,13 @@ impl LossBoundary {
     }
 
     /// The boundary of `loss`, as the client tells of it, its window never ending before the
-    /// declaration plus 60 seconds and the clock tolerance, the residual window (Paykit spec
-    /// 7.3).
+    /// declaration plus the residual window (Paykit spec 7.3; Dispatch spec 12.6, Residual
+    /// risk).
     pub(crate) fn of(loss: &ProviderLoss) -> Self {
         let least = if loss.declared_at_ms == 0 {
             0
         } else {
-            loss.declared_at_ms.saturating_add(RESIDUAL_WINDOW_MS)
+            loss.declared_at_ms.saturating_add(LOSS_WINDOW_MS)
         };
         Self {
             generation: loss.generation,
@@ -1235,8 +1221,8 @@ mod tests {
 
     #[test]
     fn test_loss_bound_is_the_later_window_end_plus_the_tolerance() {
-        // Paykit wire 5.6, Rewriting the floor: a window wider than the declaration plus the
-        // widest residual window gives its end plus one tolerance.
+        // Paykit wire 5.6, Rewriting the floor: a window kept from another loss, wider than
+        // this one's own, gives its end plus one tolerance.
         let loss = LossBoundary {
             generation: 2,
             declared_at_ms: UNTIL,
@@ -1260,29 +1246,27 @@ mod tests {
     }
 
     #[test]
-    fn test_loss_bound_with_no_offset_measured_is_the_declaration_plus_the_widest_window() {
-        // Paykit wire 5.6, Rewriting the floor: an app that measured an offset of 0 keeps a
-        // window ending 60 s and one tolerance after the declaration; its bound is still the
-        // declaration plus 120 s and five tolerances. With the conformance numbers: declared
-        // at 9710, the window ending at 10070, the bound 11330.
-        let loss = in_seconds(9_710, 10_070);
-        assert_eq!(loss.uncertain_until_ms, 10_070_000);
-        assert_eq!(loss.bound_ms(), Some(11_330_000));
-        assert_eq!(
-            loss.bound_ms(),
-            Some(loss.declared_at_ms + 120_000 + 5 * CLOCK_TOLERANCE_MS)
-        );
-    }
-
-    #[test]
-    fn test_loss_bound_with_an_offset_measured_is_never_below_the_widest_window() {
-        // Paykit wire 5.6, Rewriting the floor, the conformance numbers: declared at 9460, an
-        // offset of 540 measured, the window ending at 10360; the bound is 11080, and a
-        // request created at 11070 is dated before the rewritten floor plus the tolerance.
-        let loss = in_seconds(9_460, 10_360);
-        assert_eq!(loss.uncertain_until_ms, 10_360_000);
-        assert_eq!(loss.bound_ms(), Some(11_080_000));
-        assert!(11_070_000 < loss.bound_ms().unwrap() + CLOCK_TOLERANCE_MS);
+    fn test_loss_bound_covers_a_floor_raised_within_the_loss_window() {
+        // Dispatch spec 12.6, Residual risk: the window is 35 minutes from the declaration,
+        // with both services' clocks in it; Paykit wire 5.6, Rewriting the floor: the bound is
+        // its end plus one tolerance. Declared at 9710, the window ends at 11810, the bound is
+        // 12110, above a floor of 10580 raised at the lost service. Declared at 9460, the
+        // bound is 11860, so a request dated 11070 stays before the rewritten floor.
+        for (declared, window, bound, before) in [
+            (9_710, 11_810, 12_110_000, 10_580_000),
+            (9_460, 11_560, 11_860_000, 11_070_000),
+        ] {
+            let loss = in_seconds(declared, window);
+            assert_eq!(loss.uncertain_until_ms, window * 1_000);
+            assert_eq!(
+                loss.uncertain_until_ms,
+                loss.declared_at_ms + LOSS_WINDOW_MS
+            );
+            assert_eq!(loss.bound_ms(), Some(bound));
+            assert!(before < bound);
+        }
+        // A window told shorter than that never shortens the one kept.
+        assert_eq!(in_seconds(9_710, 10_070), in_seconds(9_710, 11_810));
     }
 
     #[test]
@@ -1292,7 +1276,7 @@ mod tests {
         let undeclared = LossBoundary {
             generation: 2,
             declared_at_ms: 0,
-            uncertain_until_ms: RESIDUAL_WINDOW_MS,
+            uncertain_until_ms: LOSS_WINDOW_MS,
         };
         assert_eq!(undeclared.bound_ms(), None);
         assert!(bound_unknown(Some(&undeclared)));
@@ -1319,7 +1303,7 @@ mod tests {
         let second = LossBoundary {
             generation: 3,
             declared_at_ms: UNTIL + 1_000,
-            uncertain_until_ms: UNTIL + 1_000 + RESIDUAL_WINDOW_MS + CLOCK_TOLERANCE_MS,
+            uncertain_until_ms: UNTIL + LOSS_WINDOW_MS - 1,
         };
         let kept = LossBoundary {
             uncertain_until_ms: joined.uncertain_until_ms,
@@ -1355,12 +1339,12 @@ mod tests {
         };
         let kept = bound_kept(crate::floor::FloorKept::default(), &first).unwrap();
         assert_eq!(kept.loss_bound_ms, first.bound_ms());
-        // A second loss whose window ends earlier, as a smaller clock offset gives, keeps
-        // the first's bound: nothing changes.
+        // A second loss whose window ends earlier than the one kept keeps the first's bound:
+        // nothing changes.
         let second = LossBoundary {
             generation: 3,
             declared_at_ms: UNTIL + 1,
-            uncertain_until_ms: UNTIL + 1 + RESIDUAL_WINDOW_MS,
+            uncertain_until_ms: UNTIL + 1 + LOSS_WINDOW_MS,
         };
         assert!(second.bound_ms() < first.bound_ms());
         assert_eq!(bound_kept(kept, &second), None);
@@ -1386,22 +1370,19 @@ mod tests {
 
     #[test]
     fn test_loss_added_app_window_from_its_first_verified_time() {
-        // Paykit spec 7.3: the first verified service time, plus the residual window with the
-        // largest offset between two services' times: 120 s and five tolerances.
+        // Paykit spec 7.3; Dispatch spec 12.6, Residual risk: the first verified service time
+        // plus the residual window, 35 minutes.
         let added = LossBoundary::added_after(3, UNTIL);
         assert_eq!(added.generation, 3);
-        assert_eq!(
-            added.uncertain_until_ms,
-            UNTIL + 120_000 + 5 * CLOCK_TOLERANCE_MS
-        );
-        // The conformance numbers: an app joining at 9470 keeps 11090, and holds in doubt a
-        // request accepted at 10800 and created at 11070, below 11390.
+        assert_eq!(added.uncertain_until_ms, UNTIL + LOSS_WINDOW_MS);
+        // In seconds: an app joining at 9470 keeps 11570, and holds in doubt a request
+        // accepted at 10800 and one created before 11870.
         let joined = LossBoundary::added_after(3, 9_470_000);
-        assert_eq!(joined.uncertain_until_ms, 11_090_000);
+        assert_eq!(joined.uncertain_until_ms, 11_570_000);
         assert!(10_800_000 < joined.uncertain_until_ms);
         assert!(joined.occurrence_uncertain(Some(11_070_000)));
-        assert!(joined.occurrence_uncertain(Some(11_389_999)));
-        assert!(!joined.occurrence_uncertain(Some(11_390_000)));
+        assert!(joined.occurrence_uncertain(Some(11_869_999)));
+        assert!(!joined.occurrence_uncertain(Some(11_870_000)));
         assert!(added.valid());
         // An obligation dated before it is in doubt; one after it plus the tolerance isn't.
         assert!(added.occurrence_uncertain(Some(added.uncertain_until_ms)));

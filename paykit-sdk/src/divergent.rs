@@ -68,8 +68,8 @@
 //!   reads as paused and names nothing. Every gate holds the record, a stop goes over it
 //!   with no mark written, the user's confirmation replaces it at the write held, and every
 //!   other record goes on. A kept message that doesn't point to its record, kept over a
-//!   later write or of another settlement than the rail's names now, isn't written, holds
-//!   nothing back, and is given up at its 30 days as any kept message.
+//!   later write, isn't written, holds nothing back, and is given up at its 30 days as any
+//!   kept message.
 //!
 //! **Seen at every read.** A view is taken wherever the SDK reads a record to act on it, in
 //! the receive step with the cursor move and in its calls. The client's report that a view
@@ -95,6 +95,7 @@
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
@@ -108,7 +109,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::{ActivityTarget, Role};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::paykit::Paykit;
-use crate::receive::{Fail, Settlement};
+use crate::receive::Fail;
 use crate::records::{list_target, KeptMessage};
 use crate::state::{self, key, Tx};
 
@@ -672,9 +673,9 @@ impl WriteRole {
 /// ([`points_to`]).
 ///
 /// A proof of a payment without a request goes into the payee's record of its settlement:
-/// the settlement its rail named when it was kept persists with it, the proof that the
-/// record is that proof's, which binds the value without the rail, and is checked against
-/// the rail's again before the message is written ([`DivergentWrite::kept`]).
+/// the settlement its rail named when it was kept persists with it and binds the value, as
+/// the one a record names binds the record (Paykit wire 5.3), whatever the rail can answer
+/// later.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DivergentWrite {
     #[serde(with = "serde_b64")]
@@ -694,11 +695,11 @@ impl DivergentWrite {
         self.message.order()
     }
 
-    /// The settlement kept, as bytes.
-    fn settlement(&self) -> Result<Option<Vec<u8>>> {
+    /// The settlement kept.
+    fn settlement(&self) -> Result<Option<SettlementId>> {
         self.settlement
             .as_deref()
-            .map(pubky_dispatch_core::enc::unb64)
+            .map(SettlementId::parse)
             .transpose()
             .map_err(|_| PaykitError::corrupt())
     }
@@ -733,40 +734,26 @@ impl DivergentWrite {
         {
             return Err(PaykitError::corrupt());
         }
-        let target = write_target(&stored, own, &|_, _| settlement.clone())
-            .ok_or_else(PaykitError::corrupt)?;
+        let target =
+            write_target(&stored, own, settlement.as_ref()).ok_or_else(PaykitError::corrupt)?;
         if target.collection().is_none() || record_key(&target.record_target())? != *record {
             return Err(PaykitError::corrupt());
         }
         Ok(())
     }
 
-    /// The kept write, read bound, as it is written: its message, where it goes by the
-    /// app's rail, `settlement`, and the write it was kept over. `None` when the rail names
-    /// another settlement, or none, than the one kept: the value points to another record
-    /// than the one the rail's would: as one kept over a later write than the record held,
-    /// it isn't written, and is given up at its 30 days ([`Paykit::place_divergent_writes`]).
-    pub(crate) fn kept(
-        &self,
-        own: &[u8; 32],
-        settlement: Settlement<'_>,
-    ) -> Result<Option<KeptWrite>> {
+    /// The kept write, read bound, as it is written: its message, where it goes, and the
+    /// write it was kept over.
+    pub(crate) fn kept(&self, own: &[u8; 32]) -> Result<KeptWrite> {
         let message = self.message.stored(own)?;
-        if let Body::PaymentProof(proof) = message.body() {
-            if message.message().refs.is_empty()
-                && settlement(&proof.payment_endpoint_identifier, &proof.proof)
-                    != self.settlement()?
-            {
-                return Ok(None);
-            }
-        }
-        let target = write_target(&message, own, settlement).ok_or_else(PaykitError::corrupt)?;
-        Ok(Some(KeptWrite {
+        let target = write_target(&message, own, self.settlement()?.as_ref())
+            .ok_or_else(PaykitError::corrupt)?;
+        Ok(KeptWrite {
             order: self.order()?,
             message,
             target,
             seen: self.seen,
-        }))
+        })
     }
 }
 
@@ -817,11 +804,12 @@ impl WriteTarget {
 /// The record `stored`, a kept message, goes into, as the receive step places it: a request
 /// into the payer's request record, an acceptance or a proof into the payee's record of the
 /// request it names, a proof of a payment without a request into the payee's record of its
-/// settlement, a receipt into the payer's record, a list into its `payment_lists` record.
+/// settlement, `settlement`, a receipt into the payer's record, a list into its
+/// `payment_lists` record.
 pub(crate) fn write_target(
     stored: &StoredMessage,
     own: &[u8; 32],
-    settlement: Settlement<'_>,
+    settlement: Option<&SettlementId>,
 ) -> Option<WriteTarget> {
     let sender = stored.sender();
     let first = stored.message().refs.first().copied();
@@ -838,20 +826,14 @@ pub(crate) fn write_target(
             Role::Request,
             true,
         ),
-        Body::PaymentProof(proof) if first.is_none() => {
-            let settlement = settlement(&proof.payment_endpoint_identifier, &proof.proof)?;
-            activity(
-                ActivityTarget::payee(
-                    natural_key::payee_payment_record(
-                        &proof.payment_endpoint_identifier,
-                        &settlement,
-                    ),
-                    None,
-                ),
-                Role::Proof,
-                true,
-            )
-        }
+        Body::PaymentProof(proof) if first.is_none() => activity(
+            ActivityTarget::payment_received(
+                &proof.payment_endpoint_identifier,
+                settlement?.clone(),
+            ),
+            Role::Proof,
+            true,
+        ),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_) => {
             let role = Role::of(stored.body())?;
             activity(
@@ -999,15 +981,12 @@ fn kept_after(
 fn waits_behind(
     kept: impl IntoIterator<Item = DivergentWrite>,
     own: &[u8; 32],
-    settlement: Settlement<'_>,
     view: Option<&View>,
     behind: Option<(&StoredMessage, Option<Order>)>,
 ) -> Result<bool> {
     let mut pointing = Vec::new();
     for kept in kept {
-        let Some(kept) = kept.kept(own, settlement)? else {
-            continue;
-        };
+        let kept = kept.kept(own)?;
         let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
         if points_to(view, collection, kept.seen) {
             pointing.push(kept);
@@ -1091,7 +1070,6 @@ pub(crate) fn step_write_waits(
     held: &SharedRecord,
     stored: &StoredMessage,
     seq: u64,
-    settlement: Settlement<'_>,
 ) -> std::result::Result<bool, Fail> {
     let pause = step_pause(cx, held)?;
     if adds_stop(stored) {
@@ -1108,7 +1086,6 @@ pub(crate) fn step_write_waits(
     waits_behind(
         kept.into_iter().map(|(_, kept)| kept),
         &cx.identity(),
-        settlement,
         Some(&view),
         Some((stored, Some((at, seq)))),
     )
@@ -1118,12 +1095,13 @@ pub(crate) fn step_write_waits(
 /// In the receive step: keep `stored`, a message whose write over `held`, a divergent
 /// record, waits for the user's confirmation, with the cursor move (Paykit spec 6, 8.1
 /// "Stored entries"). One kept already for the record and role stays, but for a newer list.
+/// `settlement` is the one a proof of a payment without a request names, kept with it.
 pub(crate) fn step_keep(
     cx: &mut ReceiveContext<'_>,
     held: &SharedRecord,
     stored: &StoredMessage,
     seq: u64,
-    settlement: Settlement<'_>,
+    settlement: Option<&SettlementId>,
     reads: bool,
 ) -> std::result::Result<(), Fail> {
     // A message no kept write holds for this record, such as period details, or a period's
@@ -1147,17 +1125,12 @@ pub(crate) fn step_keep(
     // The messages kept already for the record are read bound, and those of the role checked
     // against the record, before anything is decided on them: one that doesn't read holds
     // the entry, and is never a reason to drop this one. One that doesn't point to the
-    // record, kept over a later write or of another settlement than the rail's, decides
-    // nothing here; this one is kept beside it, in its own order ([`Order`]).
+    // record, kept over a later write, decides nothing here; this one is kept beside it, in
+    // its own order ([`Order`]).
     let values = state::cx_scan::<DivergentWrite>(cx, &key::divergent_writes_at(&record))?;
     let mut held_messages = Vec::new();
     for (_, kept) in values.iter().filter(|(_, kept)| kept.role == role) {
-        let Some(kept) = kept
-            .kept(&cx.identity(), settlement)
-            .map_err(|_| Fail::corrupt())?
-        else {
-            continue;
-        };
+        let kept = kept.kept(&cx.identity()).map_err(|_| Fail::corrupt())?;
         let collection = kept.target.collection().ok_or_else(Fail::corrupt)?;
         if points_to(Some(&view), collection, kept.seen) {
             held_messages.push((kept.message, kept.order));
@@ -1199,20 +1172,11 @@ pub(crate) fn step_keep(
         return Ok(());
     }
     let kept_key = key::divergent_write(&record, role, &stored.sender(), &stored.message().msg_id);
-    let kept_settlement = match stored.body() {
-        Body::PaymentProof(proof) if stored.message().refs.is_empty() => {
-            Some(pubky_dispatch_core::enc::b64(
-                &settlement(&proof.payment_endpoint_identifier, &proof.proof)
-                    .ok_or_else(Fail::corrupt)?,
-            ))
-        }
-        _ => None,
-    };
     let kept = DivergentWrite {
         record,
         role,
         seen: view.version,
-        settlement: kept_settlement,
+        settlement: settlement.map(SettlementId::to_text),
         message: KeptMessage::taken(stored, seq),
     };
     let write = state::local_put(&kept_key, &kept).map_err(|_| Fail::corrupt())?;
@@ -1320,7 +1284,6 @@ impl Paykit {
         waits_behind(
             kept.into_iter().map(|(_, kept)| kept),
             &self.identity(),
-            &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             view,
             behind,
         )
@@ -1671,11 +1634,7 @@ impl Paykit {
         {
             let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
             let stored = value.message.stored(&own)?;
-            // `None` for one of another settlement than the rail's names now: it doesn't
-            // point to its record.
-            let kept = value.kept(&own, &|endpoint, proof| {
-                self.rail.settlement_id(endpoint, proof)
-            })?;
+            let kept = value.kept(&own)?;
             let order = value.order()?;
             all.push((value.record, order, value.role, kept_key, stored, kept));
         }
@@ -1704,13 +1663,8 @@ impl Paykit {
                 continue;
             }
             let view = held.as_ref().and_then(View::of);
-            let kept = match kept {
-                Some(kept) => {
-                    let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
-                    points_to(view.as_ref(), collection, kept.seen).then_some(kept)
-                }
-                None => None,
-            };
+            let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
+            let kept = points_to(view.as_ref(), collection, kept.seen).then_some(kept);
             // A record that reads names its counterparty: a message kept over it from anyone
             // else, kept while the record didn't read, is never written and holds nothing
             // back. It goes now, as the receive step drops it over a record that reads
@@ -1761,9 +1715,8 @@ impl Paykit {
                 }
             } else {
                 // One that doesn't point to its record any more, kept over a later write than
-                // the one held or of another settlement than the rail's names now, isn't
-                // written: it is given up at its 30 days as any kept message, and nothing
-                // waits for it meanwhile ([`waits_behind`]).
+                // the one held, isn't written: it is given up at its 30 days as any kept
+                // message, and nothing waits for it meanwhile ([`waits_behind`]).
                 crate::stored::Placed::Not
             };
             if crate::stored::later_write(placed, accepted_at, self.service_time())
@@ -1803,12 +1756,7 @@ impl Paykit {
             .await?;
         let mut held_messages = Vec::new();
         for (_, kept) in values.iter().filter(|(_, kept)| kept.role == role) {
-            let Some(kept) = kept.kept(&own, &|endpoint, proof| {
-                self.rail.settlement_id(endpoint, proof)
-            })?
-            else {
-                continue;
-            };
+            let kept = kept.kept(&own)?;
             let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
             if points_to(Some(&view), collection, kept.seen) {
                 held_messages.push((kept.message, kept.order));
@@ -1844,21 +1792,12 @@ impl Paykit {
         let mut tx = Tx::default();
         tx.delete(kept_key);
         if !kept_already && (keep || gone.contains(&id)) {
-            let settlement = match stored.body() {
-                Body::PaymentProof(proof) if stored.message().refs.is_empty() => {
-                    let settled = self
-                        .rail
-                        .settlement_id(&proof.payment_endpoint_identifier, &proof.proof)
-                        .ok_or_else(PaykitError::corrupt)?;
-                    Some(pubky_dispatch_core::enc::b64(&settled))
-                }
-                _ => None,
-            };
             let kept = DivergentWrite {
                 record,
                 role,
                 seen: view.version,
-                settlement,
+                // Only a proof of a payment without a request is kept with one.
+                settlement: None,
                 message: KeptMessage::taken(stored, order.1),
             };
             tx.put(&key::divergent_write(&record, role, &id.0, &id.1), &kept)?;
@@ -2387,7 +2326,7 @@ mod tests {
     }
 
     #[test]
-    fn test_divergent_kept_proof_of_another_settlement_than_the_rails_points_elsewhere() {
+    fn test_divergent_kept_proof_points_to_the_settlement_it_was_kept_with() {
         let alice =
             crate::testkit::Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
         let bob = crate::testkit::Party::new(
@@ -2407,24 +2346,25 @@ mod tests {
                 "proof": { "rail": "fake", "tx": "t1" },
             })),
         );
-        let kept = DivergentWrite {
+        let settlement = SettlementId::new(b"t1".to_vec()).unwrap();
+        let kept = |settlement: Option<String>| DivergentWrite {
             record: RECORD,
             role: WriteRole::Proof,
             seen: view(true, 3).version,
-            settlement: Some(pubky_dispatch_core::enc::b64(b"fake:t1")),
+            settlement,
             message: KeptMessage::taken(&proof, 0),
         };
-        let rail = |_: &paykit_lib::PaymentEndpointIdentifier,
-                    proof: &serde_json::Map<String, serde_json::Value>| {
-            crate::rail::fake_settlement_id(proof)
+        // Read with no payment method: what one can answer later moves nothing.
+        let write = kept(Some(settlement.to_text())).kept(&bob.id()).unwrap();
+        let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap();
+        let WriteTarget::Activity { target, .. } = write.target else {
+            panic!("a proof goes into an activity record");
         };
-        assert!(kept.kept(&bob.id(), &rail).unwrap().is_some());
-        // The rail names another settlement now, or none: it doesn't point, no error.
-        assert!(kept
-            .kept(&bob.id(), &|_, _| Some(b"t2".to_vec()))
-            .unwrap()
-            .is_none());
-        assert!(kept.kept(&bob.id(), &|_, _| None).unwrap().is_none());
+        assert!(target == ActivityTarget::payment_received(&endpoint, settlement));
+        // Without the settlement it was kept with, or with one that isn't one, the copy is
+        // corrupt: it names no record.
+        assert!(kept(None).kept(&bob.id()).is_err());
+        assert!(kept(Some(String::new())).kept(&bob.id()).is_err());
     }
 
     #[test]
@@ -2512,8 +2452,7 @@ mod tests {
             vec![[4; 32]],
             crate::testkit::object(serde_json::json!({})),
         );
-        let Some(WriteTarget::Activity { target, .. }) =
-            write_target(&reply, &bob.id(), &|_, _| None)
+        let Some(WriteTarget::Activity { target, .. }) = write_target(&reply, &bob.id(), None)
         else {
             panic!("an acceptance goes into an activity record");
         };

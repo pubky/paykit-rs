@@ -23,7 +23,7 @@ async fn test_provider_loss_floor_rewritten_once_for_every_wallet() -> TestResul
 }
 
 /// Follow the declared loss: the newer `identity.json`, the reads at the new service and the
-/// payment reconciliation the loss owes. Returns the end of its residual window.
+/// payment reconciliation the loss owes. Returns the end of its window.
 async fn follow(app: &mut Paykit) -> TestResult<u64> {
     Box::pin(app.app_mut().refresh_identity()).await?;
     for _ in 0..4 {
@@ -110,8 +110,8 @@ async fn rewritten_after_loss(world: &World) -> TestResult {
     assert!(rail.all_pay_calls().is_empty());
 
     // Past the rewritten floor, a new request goes automatically: the floor is at most the
-    // loss bound, the declaration plus 120 s and five tolerances (Paykit wire 5.6).
-    world.advance_ms(until.saturating_sub(world.now_ms()) + 60_000 + 6 * CLOCK_TOLERANCE_MS);
+    // loss bound, the end of the loss's window plus the tolerance (Paykit wire 5.6).
+    world.advance_ms(until.saturating_sub(world.now_ms()) + 60_000 + 2 * CLOCK_TOLERANCE_MS);
     let after = Box::pin(shop.send_request(
         wallet.identity(),
         invoice("0.00025", "order-after-loss", "lnbc-order-after-loss")?,
@@ -152,7 +152,7 @@ async fn rewritten_after_loss(world: &World) -> TestResult {
         matches!(doubt.refusal(), Some(Refusal::MayBePaid { .. })),
         "{doubt}"
     );
-    world.advance_ms(pubky_dispatch_client::app::RESIDUAL_WINDOW_MS + 6 * CLOCK_TOLERANCE_MS);
+    world.advance_ms(pubky_dispatch_client::app::LOSS_WINDOW_MS + 2 * CLOCK_TOLERANCE_MS);
     let sent = Box::pin(shop.send_request(
         wallet.identity(),
         invoice(

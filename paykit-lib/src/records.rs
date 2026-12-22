@@ -39,7 +39,7 @@ use crate::derive::{
 use crate::error::{ensure, invalid, Error, Result};
 use crate::grant::{ExecutorGrant, LedgerHandoff};
 use crate::identifiers::{
-    AllowanceId, AttemptId, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    AllowanceId, AttemptId, PaymentEndpointIdentifier, PaymentEndpointPayload, SettlementId,
 };
 use crate::json::{bad, check_v1, parse_object, Obj};
 use crate::kinds::{check_sender_for_request, check_sender_scopes, Kind, Side, OPAQUE_MEMBERS};
@@ -560,6 +560,7 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("billing_period", Member::Object(&BILLING_PERIOD)),
         ("attempt_id", Member::Leaf),
         ("unrequested", Member::Object(&UNREQUESTED)),
+        ("settlement_id", Member::Leaf),
         ("msg_ids", Member::Leaf),
         ("status", Member::Leaf),
         ("allowance_id", Member::Leaf),
@@ -1006,6 +1007,27 @@ pub enum RecordBinding {
     Unrequested,
 }
 
+/// The settlement a payee's activity record names (Paykit wire 5.3, Settlement credited).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordedSettlement {
+    /// The settlement the receipt is for, or, in the record of a payment without a request,
+    /// the one received.
+    Named(SettlementId),
+    /// Beside the receipt of a request or a Billing Period: the payment method of the app that
+    /// credited it named no settlement for the proof. `null` on the wire.
+    NoneNamed,
+}
+
+impl RecordedSettlement {
+    /// The settlement ID, where the record names one.
+    pub fn id(&self) -> Option<&SettlementId> {
+        match self {
+            Self::Named(id) => Some(id),
+            Self::NoneNamed => None,
+        }
+    }
+}
+
 /// An activity record value of `payer_activity` or `payee_activity` (Paykit wire 5.3): one
 /// message per role.
 #[derive(Clone, Debug)]
@@ -1034,6 +1056,9 @@ pub struct ActivityRecord {
     pub attempt_id: Option<AttemptId>,
     /// A payment without a request's destination.
     pub unrequested: Option<UnrequestedDestination>,
+    /// A payee's record: the settlement its receipt is for, always there beside one, or, in
+    /// the record of a payment without a request, the one received, from its first write.
+    pub settlement: Option<RecordedSettlement>,
     /// The `msg_id`s the record reflects.
     pub msg_ids: Vec<String>,
     /// Informational, written by the last writer, never trusted.
@@ -1112,6 +1137,9 @@ struct ActivityOut<'a> {
     receipt: Option<StoredOut>,
     unrequested: Option<Value>,
     attempt_id: Option<String>,
+    /// Left out when absent; `null` says that the method named none (Paykit wire 5.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settlement_id: Option<Option<String>>,
     msg_ids: &'a [String],
     status: Option<&'a str>,
     period_details: Option<StoredOut>,
@@ -1346,6 +1374,7 @@ impl ActivityRecord {
             billing_period: None,
             attempt_id: None,
             unrequested: None,
+            settlement: None,
             msg_ids: Vec::new(),
             status: None,
             allowance_id: None,
@@ -1492,6 +1521,17 @@ impl ActivityRecord {
             Some(true) => true,
             Some(false) => return Err(bad(ACTIVITY, "manual_only", "is true or absent")),
         };
+        // `null` has its own meaning only beside a payee's receipt; anywhere else it is an
+        // absent member, as every other `null` (Paykit wire 5.3, Conventions).
+        let settlement = match map.get("settlement_id") {
+            Some(Value::Null) if side == ActivitySide::Payee && receipt.is_some() => {
+                Some(RecordedSettlement::NoneNamed)
+            }
+            _ => obj
+                .opt_str("settlement_id")?
+                .map(|text| SettlementId::parse(text).map(RecordedSettlement::Named))
+                .transpose()?,
+        };
         let record = Self {
             side,
             counterparty,
@@ -1508,6 +1548,7 @@ impl ActivityRecord {
                 .transpose()?,
             attempt_id: obj.opt_b64::<16>("attempt_id")?.map(AttemptId::from_bytes),
             unrequested: obj.opt("unrequested").map(read_unrequested).transpose()?,
+            settlement,
             msg_ids: Vec::new(),
             status: obj.opt_str("status")?.map(str::to_owned),
             allowance_id: obj
@@ -1529,7 +1570,8 @@ impl ActivityRecord {
     /// The record's rules (Paykit wire 5.3), the same for the reader and the writer: the
     /// stored messages are between the counterparty and one other identity, each of its
     /// role's kind, from the side that sends it and addressed to the other; the members'
-    /// shapes; the binding; the members only some records carry; the `refs` that tie the
+    /// shapes; the binding; the members only some records carry, the settlement a payee's
+    /// record names among them; the `refs` that tie the
     /// messages together; `attempt_id` and `unrequested.amount`, the stored proof's;
     /// `attempted_periods`, only in a payer's request record of a recurring request,
     /// ascending, each once, at most 16; `reassociations`, there too, beside `allowance_id`,
@@ -1621,6 +1663,7 @@ impl ActivityRecord {
         }
         let binding = self.binding()?;
         self.check_members(&binding)?;
+        self.check_settlement(&binding)?;
         self.check_details()?;
         self.check_refs(&binding)?;
         if let (RecordBinding::Unrequested, Some(a), Some(Body::PaymentProof(p))) = (
@@ -1875,6 +1918,40 @@ impl ActivityRecord {
         )
     }
 
+    /// The settlement the record names (Paykit wire 5.3, Settlement credited): one, whatever
+    /// the receipt, in a payee's record of a payment without a request; one, or that the
+    /// method named none, exactly beside the receipt in a payee's request or period record;
+    /// and none in a payer's.
+    ///
+    /// Security: a receipt whose record doesn't say what it was for is refused, never read as
+    /// a credit of no settlement: a reader would miss it and credit the settlement again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] naming the member: the record is invalid.
+    fn check_settlement(&self, binding: &RecordBinding) -> Result<()> {
+        if self.side == ActivitySide::Payer {
+            return ensure(
+                self.settlement.is_none(),
+                "Paykit wire 5.3: settlement_id only in a payee's record",
+            );
+        }
+        if matches!(binding, RecordBinding::Unrequested) {
+            return ensure(
+                matches!(self.settlement, Some(RecordedSettlement::Named(_))),
+                "Paykit wire 5.3: a payee's record of a payment without a request names its settlement_id",
+            );
+        }
+        ensure(
+            self.receipt.is_none() || self.settlement.is_some(),
+            "Paykit wire 5.3: a payee's record with a receipt has settlement_id",
+        )?;
+        ensure(
+            self.receipt.is_some() || self.settlement.is_none(),
+            "Paykit wire 5.3: a payee's request or period record has settlement_id only with its receipt",
+        )
+    }
+
     /// `refs` (Paykit wire 4.3): a response, cancellation and period details name the
     /// request first; a proof the request, then the period details it used; a receipt the
     /// proof, then the request.
@@ -1926,19 +2003,15 @@ impl ActivityRecord {
     /// The natural key the record sits at (Paykit wire 1.5, 5.3), from its binding: a
     /// request record at `lp(payee, request hash)`, a period record at `lp(payee, request
     /// hash, u64(period start))`, a payer's payment without a request at `lp(own, attempt
-    /// ID)`, and a payee's at `lp(Payment Endpoint Identifier, settlement ID)` of its proof.
-    /// The settlement ID is read from the proof's `proof` object by `settlement`, the reader
-    /// of the payment method's rail: Paykit reads no proof itself (Paykit wire 1.5).
+    /// ID)`, and a payee's at `lp(Payment Endpoint Identifier, settlement ID)`, of its proof's
+    /// endpoint and the settlement the record names. No payment method is asked: one that
+    /// names another settlement, or can't say now, leaves the record at its key.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a record without what its key needs, such as a proof whose
-    /// method gives no settlement ID, which isn't credited.
-    pub fn natural_key_with(
-        &self,
-        own: &[u8; 32],
-        settlement: &crate::derive::SettlementIdReader<'_>,
-    ) -> Result<Vec<u8>> {
+    /// [`Error::Invalid`] for a record without what its key needs, such as a payee's of a
+    /// payment without a request that holds no proof.
+    pub fn natural_key(&self, own: &[u8; 32]) -> Result<Vec<u8>> {
         let (_, payee) = self.payer_payee(own);
         Ok(match self.binding()? {
             RecordBinding::Request { request_hash } => {
@@ -1965,14 +2038,16 @@ impl ActivityRecord {
                             "Paykit wire 5.3: a payee's record of a payment without a request holds its proof",
                         );
                     };
-                    let settlement = settlement(&proof.payment_endpoint_identifier, &proof.proof).ok_or_else(|| {
-                        Error::Invalid(
-                            "Paykit wire 1.5: a proof whose method gives no settlement ID isn't credited".into(),
-                        )
-                    })?;
+                    let Some(settlement) =
+                        self.settlement.as_ref().and_then(RecordedSettlement::id)
+                    else {
+                        return invalid(
+                            "Paykit wire 5.3: a payee's record of a payment without a request names its settlement_id",
+                        );
+                    };
                     natural_key::payee_payment_record(
                         &proof.payment_endpoint_identifier,
-                        &settlement,
+                        settlement.as_bytes(),
                     )
                 }
             },
@@ -1985,20 +2060,16 @@ impl ActivityRecord {
     ///
     /// # Errors
     ///
-    /// As [`ActivityRecord::natural_key_with`], whose `settlement` this takes.
+    /// As [`ActivityRecord::natural_key`].
     pub fn record_key(
         &self,
         own: &[u8; 32],
         naming_key: &NamingKey,
         label: Option<&Label>,
-        settlement: &crate::derive::SettlementIdReader<'_>,
     ) -> Result<[u8; 32]> {
-        self.side.collection().record_key(
-            own,
-            naming_key,
-            &self.natural_key_with(own, settlement)?,
-            label,
-        )
+        self.side
+            .collection()
+            .record_key(own, naming_key, &self.natural_key(own)?, label)
     }
 
     /// "Labels" (Paykit spec 6, Paykit wire 5.3): in a `payee_activity` record under the
@@ -2027,8 +2098,7 @@ impl ActivityRecord {
 
     /// Read an activity record at `key` under `policy_label` (Paykit wire 5.1, 5.3): the
     /// record reads, its labels are its policy's, and it sits at the key recomputed with the
-    /// reader's own naming key, a payee's settlement ID read by `settlement` (Paykit wire
-    /// 1.5).
+    /// reader's own naming key ([`ActivityRecord::natural_key`]).
     ///
     /// # Errors
     ///
@@ -2040,12 +2110,11 @@ impl ActivityRecord {
         naming_key: &NamingKey,
         key: &[u8; 32],
         policy_label: Option<&Label>,
-        settlement: &crate::derive::SettlementIdReader<'_>,
     ) -> Result<Self> {
         let record = Self::read(json, own, side)?;
         record.check_label(policy_label)?;
         ensure(
-            &record.record_key(own, naming_key, policy_label, settlement)? == key,
+            &record.record_key(own, naming_key, policy_label)? == key,
             "Paykit wire 5.3: the record isn't at the key its messages name",
         )?;
         Ok(record)
@@ -2084,7 +2153,8 @@ impl ActivityRecord {
     /// record that drops or replaces a message in a role it saw; that drops period details it
     /// saw, in `period_details` or `earlier_details`; that changes or drops the
     /// `allowance_id` or an entry of `reassociations` it saw, or adds an entry not after the
-    /// last it saw; or that drops a `manual_only` it saw. These hold whatever version the
+    /// last it saw; that changes or drops the settlement it saw the record name, or that none
+    /// was named; or that drops a `manual_only` it saw. These hold whatever version the
     /// write builds on, so they apply to
     /// a reader that holds an older one too. A later write moves `period_details` only to
     /// later details, or, when it stores the proof, to the details the proof names: both
@@ -2131,6 +2201,12 @@ impl ActivityRecord {
             ensure(
                 later.allowance_id.as_ref() == Some(seen),
                 "Paykit wire 5.3: a later write changes or drops the allowance_id seen",
+            )?;
+        }
+        if let Some(seen) = &self.settlement {
+            ensure(
+                later.settlement.as_ref() == Some(seen),
+                "Paykit wire 5.3: a later write changes or drops the settlement_id seen",
             )?;
         }
         // Entries only follow those seen: the list is strictly ascending, so an entry added
@@ -2240,8 +2316,8 @@ impl ActivityRecord {
         Ok(dropped)
     }
 
-    /// Write the record value: every member, `null` for absent, but `allowance_id` when
-    /// absent, `manual_only` when false, and `attempted_periods`, `earlier_details`,
+    /// Write the record value: every member, `null` for absent, but `allowance_id` and
+    /// `settlement_id` when absent, `manual_only` when false, and `attempted_periods`, `earlier_details`,
     /// and `reassociations` when empty, which are left out; `msg_ids` as its
     /// canonical list, [`bounded_msg_ids`] of the stored messages and `msg_ids`; and the
     /// members it doesn't know as it read them, [`ActivityRecord::unknown`] (Paykit wire 5,
@@ -2277,6 +2353,10 @@ impl ActivityRecord {
             receipt: self.receipt.as_ref().map(StoredMessage::out),
             unrequested: self.unrequested.as_ref().map(unrequested_json),
             attempt_id: self.attempt_id.map(AttemptId::to_text),
+            settlement_id: self
+                .settlement
+                .as_ref()
+                .map(|s| s.id().map(SettlementId::to_text)),
             msg_ids: &msg_ids,
             status: self.status.as_deref(),
             period_details: self.period_details.as_ref().map(StoredMessage::out),

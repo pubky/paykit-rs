@@ -340,14 +340,13 @@ mod tests {
         };
 
         let app_id = [7; 16];
-        let paths = paykit().grant_paths(&app_id, &names(&EXECUTOR)).unwrap();
-        let extra: Vec<_> = paths.iter().map(|path| path.path.as_str()).collect();
         let record = format!("{}:rw", app_record_path(&app_id));
-        check_caps(&record, &app_id, &extra).unwrap();
+        assert!(check_caps(&record, &app_id).unwrap().is_empty());
         let backup = app_backup_path(&app_id);
-        check_caps(&format!("{record},{backup}:rw"), &app_id, &extra).unwrap();
+        let caps = format!("{record},{backup}:rw");
+        assert!(check_caps(&caps, &app_id).unwrap().is_empty());
         for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH, "/pub/"] {
-            assert!(check_caps(&format!("{record},{path}:rw"), &app_id, &extra).is_err());
+            assert!(check_caps(&format!("{record},{path}:rw"), &app_id).is_err());
         }
     }
 

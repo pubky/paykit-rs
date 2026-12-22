@@ -1141,6 +1141,19 @@ pub fn draft(value: &str, now: u64) -> RequestDraft {
     .with_proposal_expires_at_ms(now + 24 * HOUR_MS)
 }
 
+/// The settlement a payee's record names beside the receipt of `proof`, by what the fake rail
+/// names for it (Paykit wire 5.3, Settlement credited).
+pub fn recorded_settlement(
+    proof: &paykit_lib::records::StoredMessage,
+) -> Option<paykit_lib::records::RecordedSettlement> {
+    let paykit_lib::Body::PaymentProof(proof) = proof.body() else {
+        panic!("not a proof")
+    };
+    let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
+    let id = paykit_lib::SettlementId::new(id).unwrap();
+    Some(paykit_lib::records::RecordedSettlement::Named(id))
+}
+
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.
 pub async fn request_from(shop: &mut Paykit, alice: [u8; 32], draft: RequestDraft) -> RequestRef {
     let sent = shop.send_request(alice, draft).await.unwrap();
@@ -1723,6 +1736,12 @@ pub async fn held(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_sdk:
         .unwrap()
         .held
         .expect("the request is held")
+}
+
+/// Whether `refusal` leaves a request to the user, no hold covering it: it may be an old one
+/// sent again after a restore or a `missed` item (Paykit spec 7.2).
+pub fn may_be_sent_again(refusal: &paykit_sdk::Refusal) -> bool {
+    matches!(refusal, paykit_sdk::Refusal::NotAutomatic(why) if why.contains("Paykit spec 7.2"))
 }
 
 /// Options confirming the current hold when this request can be shown as held.
