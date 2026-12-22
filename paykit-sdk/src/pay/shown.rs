@@ -231,7 +231,8 @@ impl Named {
     /// another payload: the payee replaced it since it was shown. Judged before the payment
     /// method is asked to select or price any of them, so a replaced payload is held as
     /// changed, never refused for a transfer or a price the user wasn't shown (Paykit spec
-    /// 8.4).
+    /// 8.4). Only a Billing Period's signed details are asked about first, since those the
+    /// method can't pay leave the earlier ones to be paid (Paykit spec 8.2).
     pub(crate) fn refuse_replaced(&self, gathered: &[Choice]) -> Result<()> {
         for choice in gathered {
             let destination = &choice.destination;
@@ -506,8 +507,9 @@ impl Paykit {
     /// They are those a payment naming none would choose from: the request's destination, or
     /// for a later period of a request with `per_period_endpoints` the endpoints of its latest
     /// signed details that offer one it can use. The user's payment is made to the destination
-    /// shown while the details carrying it are valid, and is refused before any write once
-    /// later ones offer another payload under that app and identifier. Under per-period
+    /// shown while the details carrying it are valid. It is refused before any write once
+    /// later ones offer another payload under that app and identifier that the method can pay,
+    /// unless it authorizes a rate of the details shown: it stays with those. Under per-period
     /// conversion terms the [`Refusal::PricedByRate`] of a destination names the signed details
     /// its rate comes from, and the payment is made at that rate.
     ///

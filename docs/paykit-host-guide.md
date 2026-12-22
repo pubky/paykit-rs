@@ -203,9 +203,10 @@ period, and pay with `pay_period` for the same period, its options built as
 above. When the request has `per_period_endpoints`, a later period shows the
 endpoints of its latest signed details the method can pay. The payment is made
 to the destination shown while the details carrying it are valid, and is refused
-with `DestinationChanged` once later ones give another payload under that app and
-identifier. A rate from the period's details comes as `Refusal::PricedByRate` in
-`confirmations`, and the payment is made at the rate shown. A period that hasn't
+with `DestinationChanged` once later ones the method can pay give another payload
+under that app and identifier. A rate from the period's details comes as
+`Refusal::PricedByRate` in `confirmations`, and the payment is made at the rate
+shown, to the details that carry it, also after later ones. A period that hasn't
 started is refused with `PeriodNotStarted`, as its payment is. With 16 periods of
 the subscription under way, only the payment is refused
 (`AttemptedPeriodsFull`), before any write.

@@ -3492,6 +3492,12 @@ impl Paykit {
                 .named
                 .as_ref()
                 .map_or(Ok(()), |named| named.refuse_replaced(&gathered));
+            if !period_destination {
+                replaced?;
+                return self
+                    .choose(payee, gathered, pricing, options, identity.as_ref())?
+                    .ok_or_else(|| unsupported("the signed endpoints"));
+            }
             let chosen = self
                 .choose(payee, gathered, pricing, options, identity.as_ref())
                 .and_then(|found| found.ok_or_else(|| unsupported("the signed endpoints")));
@@ -3499,10 +3505,7 @@ impl Paykit {
                 // Later period details replace none (Paykit spec 8.2): where the method can
                 // pay none of theirs, the payment goes on to the earlier ones, which may
                 // carry the one named.
-                Err(error)
-                    if period_destination
-                        && matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) =>
-                {
+                Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
                     chosen
                 }
                 _ => replaced.and(chosen),
