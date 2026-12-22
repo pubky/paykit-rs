@@ -231,7 +231,7 @@ async fn check_conflicts(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestRes
     let refused = issue(8, REFUSED_ID, 5);
     let history = |floor: &Value| {
         json!({
-            "floor": floor, "missing_since": null, "acknowledged": false,
+            "floor": floor, "acknowledged": false,
             "conflict": { "application_hash": b64(&[6; 32]), "other_applications": true,
                           "held": held, "refused": refused },
         })

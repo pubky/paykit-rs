@@ -238,6 +238,10 @@ impl NativeWallet {
     /// endpoints again send nothing new, and no other recipient's list changes. No endpoints
     /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
     ///
+    /// While another installation with the same App ID published this recipient's newest list
+    /// or withdrew it, this one neither renews the list nor answers the recipient's list
+    /// requests; changed endpoints or a withdrawal still go (Paykit spec 8.4.1).
+    ///
     /// A list with a single-use endpoint is signed once: a changed list needs a new payload
     /// for each of them, and one that a list this app holds now already has, or that stands
     /// twice in this one, is refused as `EndpointReused`, naming its identifier (Paykit spec

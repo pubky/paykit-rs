@@ -106,25 +106,23 @@ impl ListReservation {
 }
 
 impl Paykit {
-    /// What a version that repeats what `expected` offered or withdrew is built on: the
-    /// record of `expected`'s own generation, read now and still naming exactly it, with the
-    /// condition that the batch applies only while it does. After a move the version is the
-    /// first of `generation`, and goes only when no generation after `expected`'s holds one.
-    /// `None` when the app reserved a newer version since: another copy of it replaced or
-    /// withdrew the list, and a version built here would put back what that one ended
-    /// (Paykit spec 8.4.1). `expected` is a version of `prior`'s recipient and generation,
-    /// this copy's or another's.
+    /// What a version that repeats what `prior` offered or withdrew is built on: the record
+    /// of `prior`'s own generation, read now and still naming exactly it, with the condition
+    /// that the batch applies only while it does. After a move the version is the first of
+    /// `generation`, and goes only when no generation after `prior`'s holds one. `None` when
+    /// the app reserved a newer version since: another copy of it replaced or withdrew the
+    /// list, its counter doesn't tell which, and a version built here could put back what
+    /// that copy ended (Paykit spec 8.4.1).
     pub(super) async fn repeated_base(
         &mut self,
         prior: &ListReservation,
-        expected: ListVersion,
         generation: u64,
         report: Option<&ReceiveReport>,
     ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>)>> {
-        if generation < expected.generation() {
+        if generation < prior.generation {
             return Err(counter_unavailable().into());
         }
-        let target = target(&self.app_id(), &prior.recipient, expected.generation());
+        let target = target(&self.app_id(), &prior.recipient, prior.generation);
         let Some(RecordApplication {
             record: held,
             application,
@@ -133,13 +131,13 @@ impl Paykit {
         else {
             return Err(counter_unavailable().into());
         };
-        // Its generation is `expected`'s, which its key names, and at this copy's own
-        // counter it is this copy's own message.
+        // Its generation is `prior`'s, which its key names, and at `prior`'s counter it is
+        // `prior`'s own message.
         let current = self.publication_at(&held).await?;
-        if current.counter > expected.counter() {
+        if current.counter > prior.counter {
             return Ok(None);
         }
-        if current.counter < expected.counter() {
+        if current.counter < prior.counter {
             return Err(counter_unavailable().into());
         }
         let conditions = vec![Condition::RecordCurrent {
@@ -147,7 +145,7 @@ impl Paykit {
             revision: application,
             deleted: false,
         }];
-        if generation == expected.generation() {
+        if generation == prior.generation {
             return Ok(Some((current.counter, current.unknown, conditions)));
         }
         if self.newer_list_reserved(prior, generation, report).await? {

@@ -11,7 +11,7 @@ use paykit_lib::bodies::{PaymentProof, PrivatePaymentListRequest, PRIVATE_LIST_M
 use paykit_lib::records::StoredMessage;
 use paykit_lib::{Kind, ListVersion};
 use pubky_dispatch_client::app::{
-    AppError, Delivery, ReceiveContext, ReceiveReport, RecordRead, Refusal, WontDeliver,
+    AppError, Delivery, ReceiveContext, ReceiveReport, Refusal, WontDeliver,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,8 +95,9 @@ pub(super) struct Answers {
 }
 
 /// A verified permanent counter advanced beyond this installation's per-recipient
-/// answer history. The missing publications could have spent the hourly/daily or
-/// named-version bounds. The first covering service read dates that uncertainty.
+/// answer history before it published again. The missing publications could have spent the
+/// hourly/daily or named-version bounds. The service read its own version was built on
+/// dates that uncertainty.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MissingAnswers {
@@ -633,51 +634,12 @@ pub(crate) fn note(
 }
 
 impl Paykit {
-    /// Reconcile the local accepted issue with the permanent counter before spending
-    /// any answer capacity. Its signed record identifies a sibling's publication,
-    /// but only the installation holding the original can resend it unchanged.
-    pub(super) async fn current_list_for_request(
-        &mut self,
-        prior: &ListReservation,
-        accepted: bool,
-    ) -> Result<(ListVersion, Option<MissingAnswers>)> {
-        let local = ListVersion::new(prior.generation, prior.counter)?;
-        self.own_identity_confirmed(false).await??;
-        if self.app.own_identity().generation() != prior.generation {
-            return Ok((local, prior.missing));
-        }
-        let target = target(&self.app_id(), &prior.recipient, prior.generation);
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(counter_unavailable().into());
-        };
-        let current = self.publication_at(&held).await?;
-        if prior.matches(&current) {
-            return Ok((local, prior.missing));
-        }
-        let at = key::publication_history(&held.key);
-        let mut history = self
-            .local_get::<super::PublicationHistory>(&at)
-            .await?
-            .ok_or_else(counter_unavailable)?;
-        let seen = match history.missing_since {
-            Some(seen) => seen,
-            None => {
-                let seen = self.service_time().ok_or_else(counter_unavailable)?;
-                history.missing_since = Some(seen);
-                self.local_put(&at, &history).await?;
-                seen
-            }
-        };
-        Ok((
-            ListVersion::new(current.generation, current.counter)?,
-            MissingAnswers::after(
-                Some(prior),
-                current.generation,
-                current.counter,
-                seen,
-                accepted,
-            )?,
-        ))
+    /// Drop the requests held from `recipient`: another copy of the app replaced or withdrew
+    /// its list since, so they are that copy's to answer ([`Paykit::repeated_base`]).
+    pub(super) async fn leave_requests(&mut self, recipient: &mut ListRecipient) -> Result<()> {
+        recipient.answers.clear_hints();
+        self.local_put(&key::list_recipient(&recipient.recipient), recipient)
+            .await
     }
 
     /// A restore can cross a provider generation. A new counter starts at one, while
@@ -794,13 +756,13 @@ impl Paykit {
         Ok(accepted)
     }
 
-    /// A repeat can expose only the newest signed version of this recipient's
-    /// current permanent counter, including after another installation published.
+    /// Send `issue` again for the requests it answers, while it is still the newest version
+    /// the app reserved for this recipient. Once another copy of the app reserved a newer
+    /// one, the requests are left to that copy.
     pub(super) async fn repeat_list(
         &mut self,
         recipient: &mut ListRecipient,
         issue: &ListReservation,
-        now: u64,
         report: Option<&ReceiveReport>,
     ) -> Result<()> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
@@ -820,19 +782,15 @@ impl Paykit {
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
-        if issue.generation > generation
-            || (issue.generation < generation
-                && self.newer_list_reserved(issue, generation, report).await?)
+        if self
+            .repeated_base(issue, generation, report)
+            .await?
+            .is_none()
         {
-            return Err(counter_unavailable().into());
+            return self.leave_requests(recipient).await;
         }
-        let target = target(&self.app_id(), &recipient.recipient, issue.generation);
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(counter_unavailable().into());
-        };
-        if !issue.matches(&self.publication_at(&held).await?) {
-            return Err(counter_unavailable().into());
-        }
+        // The reads above can have shown a later service time.
+        let now = self.service_time().ok_or_else(counter_unavailable)?;
         let sent = self.app.sent_to(&recipient.recipient, 0, u64::MAX).await?;
         let last_repeat = sent
             .iter()

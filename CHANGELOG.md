@@ -29,6 +29,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   delivery is unknown still waits for the user. A list's `expires_at` is now
   30 days after the service's time instead of the device clock's. No call
   changes.
+- An app answers a request for a Private Payment List only while the newest
+  version is its own (Paykit spec 8.4.1). Once another copy of the app, with
+  the same App ID, replaced or withdrew the list, this one drops the request:
+  its answer could put back endpoints that copy had ended. A changed set or a
+  withdrawal still goes.
 - Paykit's local state is at schema version 6: the stored state of a Private
   Payment List says which endpoints are single-use. A store or backup holding
   Paykit state of another version, such as one release candidate 3 wrote, is

@@ -10,11 +10,11 @@ use crate::publishing::{
 use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
 use paykit_lib::ListVersion;
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
+use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig};
 use pubky_dispatch_client::app::RecordApplication;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::json::MAX_INT;
 use pubky_dispatch_core::ops::{Condition, OpKind};
@@ -57,10 +57,23 @@ enum Asked {
     Renewal,
     /// The payer names the list the shop published as used.
     Request,
+    /// The payer names no list.
+    Unnamed,
+}
+
+impl Asked {
+    /// The version a request names.
+    fn held(self) -> Option<ListVersion> {
+        matches!(self, Self::Request).then(|| version(1))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Ended {
+    /// The other copy withdraws the list. The account doesn't move.
+    Withdrawn,
+    /// The other copy replaces the list. The account doesn't move.
+    Replaced,
     /// The account moves, then the other copy withdraws the list.
     WithdrawnAfterAMove,
     /// The other copy withdraws the list, then the account moves.
@@ -72,9 +85,9 @@ enum Ended {
 }
 
 /// A shop shares a list, and another copy of the app ends it, before the shop's own version
-/// would go again under a newer generation. With `read`, the shop receives in between. With
-/// `deleted`, the other copy also deletes the counter of the first generation, as it may
-/// after the move, so nothing shows the shop that its list is the newest one there.
+/// would go again. With `read`, the shop receives in between. With `deleted`, the other copy
+/// also deletes the counter of the first generation, as it may after the move, so nothing
+/// shows the shop that its list is the newest one there.
 async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: bool) {
     let case = format!("{ended:?}, {asked:?}, read {read}, deleted {deleted}");
     let w = World::new();
@@ -109,7 +122,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     // A restored copy owes the payer a withdrawal; its host may then set a list.
     other.receive(None).await.unwrap();
     let mut left = None;
-    if matches!(ended, Ended::ReplacedThenMoved) {
+    if matches!(ended, Ended::Replaced | Ended::ReplacedThenMoved) {
         other
             .publish_list_to(payer, offered("lno1new"))
             .await
@@ -120,7 +133,10 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     if read {
         shop.receive(None).await.unwrap();
     }
-    if !matches!(ended, Ended::WithdrawnAfterAMove) {
+    if matches!(
+        ended,
+        Ended::WithdrawnThenMoved | Ended::ReplacedThenMoved | Ended::WithdrawnBetweenMoves
+    ) {
         moved(&w, &service, generation + 1);
         follow(&mut shop).await;
     }
@@ -134,9 +150,9 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
             .unwrap();
     }
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
-    if matches!(asked, Asked::Request) {
+    if !matches!(asked, Asked::Renewal) {
         let publisher = shop.app_id();
-        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        request_list(&mut buyer, &mut shop, publisher, asked.held()).await;
     }
     for _ in 0..3 {
         shop.receive(None).await.unwrap();
@@ -148,12 +164,202 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     }
     buyer.receive(None).await.unwrap();
     assert_eq!(paid(&w, &mut buyer).await, left, "{case}");
+    // Nor once every bound on its answers has passed: a version named is remembered longest.
+    w.clock.advance_ms(2 * PRIVATE_LIST_MAX_AGE_MS);
+    shop.receive(None).await.unwrap();
+    let signed = lists_signed_to(&shop, &payer).await;
+    assert!(signed.iter().all(|(v, ..)| *v == version(1)), "{case}");
 }
 
 async fn stays_ended(ended: Ended, asked: Asked) {
     for (read, deleted) in [(true, false), (false, false), (true, true), (false, true)] {
+        // The counter of the account's current generation can't be deleted.
+        if deleted && matches!(ended, Ended::Withdrawn | Ended::Replaced) {
+            continue;
+        }
         ended_by_another_copy(ended, asked, read, deleted).await;
     }
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_withdrew() {
+    stays_ended(Ended::Withdrawn, Asked::Request).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_naming_no_version_never_puts_back_a_list_another_copy_withdrew() {
+    stays_ended(Ended::Withdrawn, Asked::Unnamed).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_replaced() {
+    stays_ended(Ended::Replaced, Asked::Request).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_naming_no_version_never_puts_back_a_list_another_copy_replaced() {
+    stays_ended(Ended::Replaced, Asked::Unnamed).await;
+}
+
+/// How often a receive of `shop` reads the counter `key` at its service.
+async fn counter_reads(w: &World, shop: &mut Paykit, key: &[u8; 32]) -> usize {
+    let name = pubky_dispatch_core::enc::b64(key);
+    let before = w.router.log().len();
+    shop.receive(None).await.unwrap();
+    w.router.log()[before..]
+        .iter()
+        .filter(|line| line.starts_with("GET ") && line.contains(&name))
+        .count()
+}
+
+/// Another copy of the shop, restored from `backup`, replaces the payer's list.
+async fn replaced_by_another_copy(w: &World, backup: &PaykitBackup, payer: [u8; 32]) -> Paykit {
+    let mut other = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    other.receive(None).await.unwrap();
+    other
+        .publish_list_to(payer, offered("lno1new"))
+        .await
+        .unwrap();
+    other
+}
+
+/// A request both copies receive is answered once, by the one whose version is the newest.
+#[tokio::test]
+async fn test_list_request_is_answered_only_by_the_copy_that_published_last() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1old"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    let mut other = replaced_by_another_copy(&w, &backup, payer).await;
+    ask_shop(&w, &shop, None);
+    shop.receive(None).await.unwrap();
+    other.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        lists_signed_to(&shop, &payer).await,
+        [(version(1), vec!["lno1old".to_owned()], true)]
+    );
+    assert_eq!(
+        lists_signed_to(&other, &payer).await.pop().unwrap(),
+        (version(4), vec!["lno1new".to_owned()], true)
+    );
+    buyer.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1new"));
+}
+
+/// A request held for its bound is left to the copy that published since: the shop reads the
+/// counter once, when it would answer, and nothing after that.
+#[tokio::test]
+async fn test_list_request_held_past_the_daily_bound_is_left_to_the_copy_that_published_since() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1old"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    // Four requests naming the newest version each get a newer one: the daily bound.
+    for counter in 1..=4 {
+        ask_shop(&w, &shop, Some(version(counter)));
+        shop.receive(None).await.unwrap();
+    }
+    ask_shop(&w, &shop, None);
+    shop.receive(None).await.unwrap();
+    let signed = published(&shop, &buyer).await;
+    assert_eq!(signed.last().unwrap().version, version(5));
+    replaced_by_another_copy(&w, &backup, payer).await;
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    shop.receive(None).await.unwrap();
+    for (later, reads) in [(HOUR_MS, 0), (24 * HOUR_MS, 1), (HOUR_MS, 0)] {
+        w.clock.advance_ms(later);
+        assert_eq!(counter_reads(&w, &mut shop, &key).await, reads, "{later}");
+        assert_eq!(published(&shop, &buyer).await, signed);
+    }
+    buyer.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1new"));
+    // The host's own change still goes, over the other copy's version.
+    shop.publish_list_to(payer, offered("lno1changed"))
+        .await
+        .unwrap();
+    buyer.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1changed"));
+}
+
+/// A request that the shop's newest list would answer sent again is left to the copy that
+/// published since, too.
+#[tokio::test]
+async fn test_list_repeat_is_left_to_the_copy_that_published_since() {
+    let w = World::new();
+    let buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    for offer in ["lno1first", "lno1second"] {
+        shop.publish_list_to(payer, offered(offer)).await.unwrap();
+    }
+    let signed = published(&shop, &buyer).await;
+    let backup = shop.backup().await.unwrap();
+    replaced_by_another_copy(&w, &backup, payer).await;
+    shop.receive(None).await.unwrap();
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    ask_shop(&w, &shop, Some(version(1)));
+    for reads in [1, 0] {
+        w.clock.advance_ms(2 * HOUR_MS);
+        assert_eq!(counter_reads(&w, &mut shop, &key).await, reads);
+        assert_eq!(published(&shop, &buyer).await, signed);
+    }
+}
+
+/// An answer the service applied, but whose result was lost, is the shop's own version: the
+/// next request is answered over it.
+#[tokio::test]
+async fn test_list_answer_whose_result_was_lost_still_counts_as_the_shops_own() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    w.bob.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    ask_shop(&w, &shop, None);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2, "applied");
+    assert_eq!(
+        lists_signed_to(&shop, &payer).await.len(),
+        1,
+        "not yet told"
+    );
+    ask_shop(&w, &shop, None);
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    let offer = |counter| (version(counter), vec!["lno1offer".to_owned()], true);
+    assert_eq!(
+        lists_signed_to(&shop, &payer).await,
+        [offer(1), offer(2), offer(3)]
+    );
+    buyer.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1offer"));
 }
 
 #[tokio::test]
@@ -232,9 +438,9 @@ async fn continued_after(moves: u64, asked: Asked) {
     };
     match asked {
         Asked::Renewal => w.clock.advance_ms(HALF_LIFETIME_MS + 1),
-        Asked::Request => {
+        Asked::Request | Asked::Unnamed => {
             let publisher = shop.app_id();
-            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            request_list(&mut buyer, &mut shop, publisher, asked.held()).await;
         }
     }
     // After several moves the first receive can still owe the listing that shows every
@@ -286,9 +492,9 @@ async fn withdrawn_after_a_move(asked: Asked, expired: bool) {
     follow(&mut shop).await;
     match asked {
         Asked::Renewal => w.clock.advance_ms(HALF_LIFETIME_MS + 1),
-        Asked::Request => {
+        Asked::Request | Asked::Unnamed => {
             let publisher = shop.app_id();
-            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            request_list(&mut buyer, &mut shop, publisher, asked.held()).await;
         }
     }
     shop.receive(None).await.unwrap();

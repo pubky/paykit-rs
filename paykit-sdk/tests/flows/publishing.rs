@@ -1981,22 +1981,27 @@ async fn contemporaneous_publishers(
     (wallet, shop, second, storage)
 }
 
+/// The other installation may have answered a request naming a version it published, so this
+/// one signs nothing newer for that request alone, and its next renewal answers it.
 #[tokio::test]
 async fn test_publication_retains_a_named_request_after_another_installation_publishes() {
-    use paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS;
     use paykit_sdk::PaykitConfig;
+    const DAY: u64 = 24 * 3_600_000;
     let w = World::new();
     let (mut wallet, mut shop, second, storage) = contemporaneous_publishers(&w).await;
     let publisher = shop.app_id();
-    let first = published(&shop, &wallet).await;
-    let winner = published(&second, &wallet).await;
+    let recipient = wallet.identity();
+    let theirs = published(&second, &wallet).await[0].version;
     let key = shop
         .app()
-        .record_key(&target(&shop, &wallet.identity(), 1))
+        .record_key(&target(&shop, &recipient, 1))
         .unwrap();
-    request_list(&mut wallet, &mut shop, publisher, Some(first[0].version)).await;
-    assert_eq!(published(&shop, &wallet).await, first);
-    assert_eq!(w.record_writes(&w.bob, &key), 2);
+    // This installation's host changes its set, so the newest version is its own again.
+    shop.publish_list_to(recipient, offered("lno1third"))
+        .await
+        .unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 3);
+    request_list(&mut wallet, &mut shop, publisher, Some(theirs)).await;
     drop(shop);
     let mut shop = Paykit::load(
         w.env(&w.bob, storage),
@@ -2007,23 +2012,16 @@ async fn test_publication_retains_a_named_request_after_another_installation_pub
     )
     .await
     .unwrap();
-    w.clock.advance_ms(2 * PRIVATE_LIST_MAX_AGE_MS - 1);
-    shop.receive(None).await.unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 2);
-    w.clock.advance_ms(1);
-    shop.receive(None).await.unwrap();
-    assert_eq!(
-        w.record_writes(&w.bob, &key),
-        3,
-        "the retained named request became eligible"
-    );
+    for (later, writes) in [(DAY, 3), (HALF_LIFETIME_MS - DAY + 1, 4), (1, 4)] {
+        w.clock.advance_ms(later);
+        shop.receive(None).await.unwrap();
+        assert_eq!(w.record_writes(&w.bob, &key), writes);
+    }
     let newest = published(&shop, &wallet).await.pop().unwrap();
-    assert_eq!(newest.version, winner[0].version.next().unwrap());
-    assert!(!newest.withdrawn);
-    // The recipient's signed append time distinguishes a repeat from its first acceptance.
-    w.clock.advance_ms(1);
-    request_list(&mut wallet, &mut shop, publisher, Some(first[0].version)).await;
-    assert_eq!(w.record_writes(&w.bob, &key), 3);
+    assert_eq!(newest.version, version(4));
+    // The renewal answered the version named: naming it again gets that same list again.
+    request_list(&mut wallet, &mut shop, publisher, Some(theirs)).await;
+    assert_eq!(w.record_writes(&w.bob, &key), 4);
     let repeated = published(&shop, &wallet).await.pop().unwrap();
     assert_eq!(
         (repeated.id, repeated.hash, repeated.repeats),
@@ -2051,8 +2049,19 @@ async fn test_publication_missing_answers_age_once_across_reload_and_withdrawal(
                 .unwrap();
         }
         assert_eq!(w.record_writes(&w.bob, &key), 5);
+        // The host's change goes over the other installation's versions, each of which may
+        // have answered a request today.
+        if withdraw {
+            shop.withdraw_list_from(recipient).await.unwrap();
+        } else {
+            shop.publish_list_to(recipient, offered("lno1sixth"))
+                .await
+                .unwrap();
+        }
+        let newest = published(&shop, &wallet).await.pop().unwrap();
+        assert_eq!((newest.version, newest.withdrawn), (version(6), withdraw));
         request_list(&mut wallet, &mut shop, publisher, None).await;
-        assert_eq!(w.record_writes(&w.bob, &key), 5);
+        assert_eq!(w.record_writes(&w.bob, &key), 6);
         drop(shop);
         let mut shop = Paykit::load(
             w.env(&w.bob, storage),
@@ -2065,24 +2074,14 @@ async fn test_publication_missing_answers_age_once_across_reload_and_withdrawal(
         .unwrap();
         w.clock.advance_ms(DAY - 1);
         shop.receive(None).await.unwrap();
-        assert_eq!(w.record_writes(&w.bob, &key), 5);
-        if withdraw {
-            shop.withdraw_list_from(recipient).await.unwrap();
-        }
+        assert_eq!(w.record_writes(&w.bob, &key), 6);
         w.clock.advance_ms(1);
         shop.receive(None).await.unwrap();
         assert_eq!(
             w.record_writes(&w.bob, &key),
-            6,
+            if withdraw { 6 } else { 7 },
             "the original daily window elapsed"
         );
-        let newest = published(&shop, &wallet).await.pop().unwrap();
-        assert_eq!(newest.version.counter(), 6);
-        assert_eq!(newest.withdrawn, withdraw);
-        if withdraw {
-            request_list(&mut wallet, &mut shop, publisher, None).await;
-            assert_eq!(w.record_writes(&w.bob, &key), 6);
-        }
     }
 }
 
