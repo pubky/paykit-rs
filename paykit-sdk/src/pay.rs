@@ -3650,8 +3650,8 @@ impl Paykit {
         self.require_pay()?;
         self.app.may_attempt(false).map_err(held_back)?;
         self.refuse_while_payer_pass_owed().await?;
-        // Its proof carries this amount, and is signed once the money has moved, when it can't
-        // be refused for its size any more: any number of leading zeros goes here
+        // Its proof carries this amount and is recorded once the money has moved, when a proof
+        // over the size limit can't be written: any number of leading zeros goes here
         // (Paykit wire 1.2, 4.1, 4.10).
         payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
         let options = payment.options;

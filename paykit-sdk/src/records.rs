@@ -639,9 +639,10 @@ impl Paykit {
     }
 
     /// Sign `message` once, as [`Paykit::sign`]. Every message Paykit sends is signed here, so
-    /// one its recipient would drop for its size is refused before it is written or queued
-    /// (Paykit wire 4.1). A payment proof is signed whatever its size: the money has moved,
-    /// and refusing it would leave the payment open.
+    /// one its recipient would drop for its size is refused as the caller's input, before it is
+    /// written or queued (Paykit wire 4.1). A payment proof isn't refused here: it is signed
+    /// once the money has moved, when the caller has nothing left to shorten. Its stored copy
+    /// still has to pass the size rule.
     ///
     /// # Errors
     ///

@@ -209,16 +209,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
   `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
   The host guide says when to save, accept and acknowledge.
-- A message its recipient would drop for its size is refused before anything is
-  written or queued: a request, acceptance, rejection, cancellation, period
-  details or receipt over 16,384 bytes of JSON (Paykit wire 4.1) fails with
+- A message over its recipient's size limit has a refusal of its own,
   `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
-  `NotSent` with code `message_too_large`. A Swift or Kotlin host that matches
-  every `RefusalKind` adds the case. Before, `send_request` reported such a
-  request as sent, and the payer never saw it. A payment proof is still signed
-  whatever its size, since the money has moved. A payment without a request
-  spells its amount without needless zeros, so a long spelling can't make its
-  proof too large.
+  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
+  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
+  wire 4.1). Such a call already failed with nothing written or sent, as a
+  library or client error that a host now gets no more for this (`Permanent` in
+  the bindings for the library's). A Swift or Kotlin host that matches every
+  `RefusalKind` adds the case. A payment without a request now spells its amount
+  without needless zeros: before, one spelled long enough to take its proof over
+  the limit was paid, and its outcome then couldn't be written.
 
 ## [0.2.0-rc2] - 2026-12-21
 
