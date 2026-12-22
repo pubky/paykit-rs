@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 #![recursion_limit = "512"]
 mod allowances;
+mod approval;
 #[cfg(feature = "test-wallet")]
 #[path = "../tests/hosts/checkout.rs"]
 mod checkout;
@@ -46,6 +47,7 @@ mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use allowances::*;
+pub use approval::*;
 #[cfg(feature = "test-wallet")]
 pub use checkout::{enrolled_test_checkout, CheckoutFixture};
 pub use config::*;

@@ -63,6 +63,7 @@ mod divergent;
 mod error;
 mod executor;
 mod extensions;
+mod feed_reads;
 mod floor;
 mod heap;
 mod hold;
@@ -126,7 +127,7 @@ pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
     BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
-    StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
+    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
@@ -152,7 +153,10 @@ pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
     HeldList, KEPT_MESSAGE_MS, LISTS_REFRESH_MS, MAX_KEPT_REPLIES, MAX_KEPT_REPLIES_PER_SENDER,
 };
-pub use reconcile::{Doubtful, ReconcileReport, Resolution};
+pub use reconcile::{
+    Doubtful, ReconcileAnswer, ReconcileFinish, ReconcileNeeds, ReconcileReport, ReconcileWait,
+    Resolution,
+};
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
     AcceptOptions, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft, RequestRef,

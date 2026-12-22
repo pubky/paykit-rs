@@ -518,7 +518,7 @@ async fn test_divergent_two_own_apps_each_pause_until_their_own_user_confirms() 
 }
 
 /// The `payment_lists` record of bob's shop at `wallet`.
-fn list_record(w: &World, wallet: &Paykit, shop: &Paykit) -> [u8; 32] {
+pub(crate) fn list_record(w: &World, wallet: &Paykit, shop: &Paykit) -> [u8; 32] {
     let target = RecordTarget::new(
         DispatchCollection::new(
             Collection::PaymentLists.name(),

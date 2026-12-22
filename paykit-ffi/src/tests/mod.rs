@@ -4,6 +4,7 @@ use pubky_dispatch_harness::{Backend, World};
 use std::{error::Error, sync::Arc};
 
 mod allowances;
+mod approval;
 mod bindings_script;
 mod caller_stack;
 mod contacts;
