@@ -11,7 +11,7 @@ use crate::{
     SelfEnrollmentApproval, StorageError, WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
-    app::HomeserverWriter,
+    app::{HomeserverReader, HomeserverWriter},
     approval::ApprovalLink,
     testing::TestIdentity,
     transport::{BoxFuture, TransportError},
@@ -23,7 +23,15 @@ use pubky_dispatch_core::{
     records::{app_record_path, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use std::{error::Error, path::Path, sync::Arc};
+use pubky_dispatch_signer::{Refusal, SignerError};
+use std::{
+    error::Error,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 pub(super) mod by_link;
 
@@ -417,6 +425,25 @@ fn unpublished(host: &WalletHost, failure: TransportError) -> WalletHost {
     unpublished
 }
 
+/// A Homeserver that answers one read of `identity.json` and fails the later ones.
+struct ReadOnce {
+    files: Arc<dyn HomeserverReader>,
+    read: AtomicBool,
+}
+
+impl HomeserverReader for ReadOnce {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if path == IDENTITY_PATH && self.read.swap(true, Ordering::SeqCst) {
+            return Box::pin(async { Err(TransportError::Connect("away".into())) });
+        }
+        self.files.get(identity, path)
+    }
+}
+
 async fn removed_once_published(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let own = OwnSigner::start(world, root.path()).await?;
@@ -519,8 +546,54 @@ async fn alarm_over_an_unpublished_removal(world: &World) -> TestResult {
     for _ in 0..2 {
         assert!(alarmed().await);
     }
-    // A restore keeps the alarm, and its own unfinished step doesn't hide it.
+    // A restore is refused while the alarm is held, so it is no way around it.
     assert!(own.host.restore_own_signer(own.secret()).await.is_err());
+    assert!(alarmed().await);
+    Ok(())
+}
+
+/// An alarm raised while a restore in place is unfinished is what the host gets, also where the
+/// signer names the unfinished step first.
+async fn alarm_over_a_step_in_the_way(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+
+    // The restore takes the backup's records, and stops before it signs the version it owes.
+    let mut cut_off = WalletHost::clone(&own.host);
+    cut_off.home = Arc::new(ReadOnce {
+        files: own.host.home.clone(),
+        read: AtomicBool::new(false),
+    });
+    assert!(cut_off.restore_own_signer(own.secret()).await.is_err());
+
+    // The Homeserver then shows another document at the version it restored.
+    let files = world.files();
+    let published = files.identity_doc(&own.id.public()).ok_or("no identity")?;
+    let mut body = published.body().clone();
+    body.record_max_age = Some(86_400);
+    files.publish(&IdentityDoc::sign(own.id.key(), body)?)?;
+    let alarmed = async || {
+        matches!(
+            own.host.revoke_app(own.secret(), app_id.into()).await,
+            Err(WalletError::Recovery { failure }) if failure.code == "stopped"
+        )
+    };
+    assert!(alarmed().await);
+    // That document is gone and the alarm is still held. The signer now names the restore.
+    files.publish(&published)?;
+    let named = own
+        .host
+        .with_signer(world.keyring(&own.id)?, async |signer, _| {
+            Ok(signer.complete_removals().await.err())
+        })
+        .await?;
+    assert!(matches!(
+        named,
+        Some(SignerError::Refused(Refusal::FlowInProgress))
+    ));
     assert!(alarmed().await);
     Ok(())
 }
@@ -706,6 +779,11 @@ fn test_app_revocation_publishes_a_lost_removal_again() {
 #[test]
 fn test_app_revocation_answers_an_alarm_over_its_publication() {
     run(Backend::Scripted, alarm_over_an_unpublished_removal);
+}
+
+#[test]
+fn test_app_revocation_answers_an_alarm_over_a_step_in_its_way() {
+    run(Backend::Scripted, alarm_over_a_step_in_the_way);
 }
 
 #[test]
