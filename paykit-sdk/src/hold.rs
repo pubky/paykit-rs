@@ -2164,7 +2164,7 @@ pub(crate) fn own_to_send_again<'a>(
 }
 
 /// Whether `stored` is a message this app, `app_id` of identity `own`, signed.
-fn own_signed(
+pub(crate) fn own_signed(
     stored: &paykit_lib::records::StoredMessage,
     own: &[u8; 32],
     app_id: &[u8; 16],
