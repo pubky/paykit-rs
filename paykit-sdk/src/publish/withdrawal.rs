@@ -82,8 +82,12 @@ impl ListReservation {
     /// unknown delivery is never renewed: another version waits for the user (Paykit spec
     /// 8.4, "Publishing"; 9).
     pub(super) fn renewal_due(&self, accepted: Option<u64>, now: u64) -> bool {
-        (accepted.is_some() || self.delivery != FirstDelivery::Unknown)
-            && now > self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS / 2)
+        (accepted.is_some() || self.delivery != FirstDelivery::Unknown) && self.aging(now)
+    }
+
+    /// Whether less than half of this list's lifetime is left at the service time `now`.
+    pub(super) fn aging(&self, now: u64) -> bool {
+        now > self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS / 2)
     }
 
     pub(super) fn withdrawal_due(&self, now: u64) -> bool {

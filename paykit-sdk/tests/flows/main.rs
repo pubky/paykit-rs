@@ -29,6 +29,7 @@ mod hold_confirmation;
 mod labels;
 mod list_reads;
 mod list_renewals;
+mod lists_waiting;
 mod local_state;
 mod local_version;
 mod message_size;

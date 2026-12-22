@@ -348,6 +348,8 @@ impl Answers {
         self.repeat = None;
         if issue.answer.requested {
             self.daily.push((version, first));
+            // The host may set a list past the bound: the latest ones decide it.
+            self.daily.drain(..self.daily.len().saturating_sub(DAILY));
         }
         if let Some(request) = &issue.answer.last {
             self.last = Some(LastAnswer {
@@ -410,10 +412,7 @@ impl Answers {
         newer: bool,
     ) -> Reply {
         self.prune(now);
-        let unknown = missing
-            .filter(|gap| now < gap.seen.saturating_add(DAY))
-            .map_or(0, |gap| gap.possible);
-        let capacity = newer && self.daily.len() + unknown < DAILY;
+        let capacity = newer && self.has_capacity(now, missing);
         let mut repeat = self.repeat.is_some();
         for hint in &self.hints {
             if !self.needs_newer(hint, newest) {
@@ -427,6 +426,56 @@ impl Answers {
         } else {
             Reply::Wait
         }
+    }
+
+    /// Whether the daily bound on newer versions in answer to a recipient lets another go.
+    fn has_capacity(&self, now: u64, missing: Option<MissingAnswers>) -> bool {
+        let unknown = missing
+            .filter(|gap| now < gap.seen.saturating_add(DAY))
+            .map_or(0, |gap| gap.possible);
+        self.daily.len() + unknown < DAILY
+    }
+
+    /// The requests held that `issue`, of version `newest`, answers neither as it was signed
+    /// nor sent again.
+    fn unanswered<'a>(
+        &'a self,
+        issue: &'a ListReservation,
+        newest: ListVersion,
+    ) -> impl Iterator<Item = &'a Hint> {
+        self.hints
+            .iter()
+            .filter(move |hint| hint.seq > issue.answer.through && self.needs_newer(hint, newest))
+    }
+
+    /// Whether the counterparty asked for or paid from its list since `issue` was signed, and
+    /// only a newer one answers it.
+    pub(super) fn asked_since(&self, issue: &ListReservation) -> Result<bool> {
+        let newest = ListVersion::new(issue.generation, issue.counter)?;
+        Ok(self.unanswered(issue, newest).next().is_some())
+    }
+
+    /// Whether the counterparty is owed a version newer than `issue`, of version `newest`,
+    /// within the bounds on answers: `Some(true)` when it named `issue` itself as used. No
+    /// version that may be missing here can have answered for that one, which this copy signed
+    /// after them, so only the daily bound holds it.
+    pub(super) fn owes_newer(
+        &mut self,
+        now: u64,
+        issue: &ListReservation,
+        newest: ListVersion,
+        missing: Option<MissingAnswers>,
+    ) -> Option<bool> {
+        self.prune(now);
+        if !self.has_capacity(now, missing) {
+            return None;
+        }
+        self.unanswered(issue, newest)
+            .filter_map(|hint| {
+                let used = hint.version == Some(newest);
+                (used || !missing.is_some_and(|gap| gap.holds(hint, now))).then_some(used)
+            })
+            .max()
     }
 
     /// Whether sending `newest` again answers a request held.
@@ -519,17 +568,19 @@ fn observe_named(
 /// A payer's proof of a payment to an endpoint of this app's list names the exact version
 /// it paid from, bound to this app and that payer (Paykit wire 4.10): like a list request
 /// naming it, it shows that version arrived (Paykit spec 9, "Deliveries of unknown
-/// outcome"), whether or not the payment is credited.
+/// outcome"), whether or not the payment is credited. One that names a single-use endpoint of
+/// the current list is owed a newer list as a request naming that version is, under the same
+/// bounds (Paykit spec 8.4, "Answering a list request"), so it is held as one.
 pub(crate) fn note_proof(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     proof: &PaymentProof,
+    seq: u64,
 ) -> std::result::Result<(), Fail> {
     let Some(version) = proof.list_version else {
         return Ok(());
     };
-    // Only a payee app holding plain `paykit_request` takes a proof without a request this
-    // far (Dispatch wire 5.1 check 10; `writes_payee_label`).
+    // Only an app holding plain `paykit_request` has a list recipient (`Paykit::publish_list_to`).
     if proof.payment_app_id != cx.app_id() {
         return Ok(());
     }
@@ -543,7 +594,31 @@ pub(crate) fn note_proof(
     // next without having it.
     let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?
         .filter(|issue| issue.revision.is_some());
-    if observe_version(&mut recipient, held.as_ref(), Some(version), stored)? {
+    let mut changed = observe_version(&mut recipient, held.as_ref(), Some(version), stored)?;
+    let current = held.is_some_and(|issue| {
+        issue.choice == recipient.choice
+            && issue.revision == recipient.revision()
+            && ListVersion::new(issue.generation, issue.counter).ok() == Some(version)
+    });
+    // Paying a reusable endpoint of the list uses nothing up.
+    let used = recipient
+        .endpoints
+        .get(proof.payment_endpoint_identifier.as_str())
+        .is_some_and(|endpoint| endpoint.single_use);
+    if current && used {
+        recipient.answers.note(
+            Hint {
+                version: Some(version),
+                id: stored.message().msg_id.clone(),
+                hash: stored.hash(),
+                at: stored.accepted_at().ok_or_else(Fail::corrupt)?,
+                seq,
+            },
+            Some(version),
+        );
+        changed = true;
+    }
+    if changed {
         keep_local(cx, local(&at, &recipient)?);
     }
     Ok(())

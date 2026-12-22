@@ -1957,6 +1957,15 @@ fn payer_reply(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
             }
+            // A request can be paid from this app's list too (Paykit spec 8.4). As for a
+            // payment without a request, only a sender admitted now gives evidence.
+            if let Body::PaymentProof(proof) = stored.body() {
+                if proof.list_version.is_some()
+                    && sender_admitted(cx, &sender, scopes)? == Some(true)
+                {
+                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                }
+            }
             if disputed {
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
@@ -2013,7 +2022,7 @@ fn payer_reply(
             // (Paykit spec 8.4, "Who paid"; 9).
             if !states_payer {
                 if sender_admitted(cx, &sender, scopes)? == Some(true) {
-                    crate::publish::answers::note_proof(cx, stored, proof)?;
+                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
                 }
                 return Ok(true);
             }
@@ -2029,7 +2038,7 @@ fn payer_reply(
                     hold_while_unlisted(cx, RecordSide::Payee)?;
                     if admits_new_state(cx, &sender, scopes, stored)? {
                         keep_reply_at(cx, NO_RECORD_YET, stored, position)?;
-                        crate::publish::answers::note_proof(cx, stored, proof)?;
+                        crate::publish::answers::note_proof(cx, stored, proof, seq)?;
                     }
                     return Ok(true);
                 }
@@ -2055,7 +2064,7 @@ fn payer_reply(
             if held_request(cx, &target)? && held_bound(cx, &target, settlement)?.is_none() {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
-                    crate::publish::answers::note_proof(cx, stored, proof)?;
+                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
                 }
                 return Ok(true);
             }
@@ -2087,7 +2096,7 @@ fn payer_reply(
                 None => false,
             };
             if evidence {
-                crate::publish::answers::note_proof(cx, stored, proof)?;
+                crate::publish::answers::note_proof(cx, stored, proof, seq)?;
             }
             Ok(true)
         }

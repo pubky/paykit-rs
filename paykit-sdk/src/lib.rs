@@ -145,6 +145,7 @@ pub use pubky_dispatch_client::app::{
     App, AppConfig, AppEnv, JoinRequest, ProtocolSet, UserConfirmed,
 };
 pub use publish::history::PublicationConflict;
+pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
 pub use publish::UnknownListDelivery;
 pub use rail::{
     CandidateError, CandidateId, EndpointSelection, PaymentEndpointCandidate, Rail,

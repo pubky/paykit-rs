@@ -8,6 +8,7 @@
 
 pub(crate) mod answers;
 pub(crate) mod history;
+pub(crate) mod waiting;
 mod withdrawal;
 
 use history::PublicationHistory;
@@ -1173,17 +1174,7 @@ impl Paykit {
         if due.is_empty() {
             return Ok(());
         }
-        let publisher = self.app_id();
-        let mut newest = BTreeMap::<[u8; 32], u64>::new();
-        for (_, history) in self
-            .local_scan::<PublicationHistory>(key::PUBLICATION_HISTORY)
-            .await?
-        {
-            if history.floor.publisher == publisher {
-                let newest = newest.entry(history.floor.recipient).or_default();
-                *newest = history.floor.generation.max(*newest);
-            }
-        }
+        let newest = self.newest_list_generations().await?;
         due.retain(|due| {
             newest
                 .get(&due.recipient)
@@ -1225,6 +1216,23 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// The latest generation in which this app or another copy of it published each
+    /// recipient's list, as far as the store shows.
+    async fn newest_list_generations(&self) -> Result<BTreeMap<[u8; 32], u64>> {
+        let publisher = self.app_id();
+        let mut newest = BTreeMap::<[u8; 32], u64>::new();
+        for (_, history) in self
+            .local_scan::<PublicationHistory>(key::PUBLICATION_HISTORY)
+            .await?
+        {
+            if history.floor.publisher == publisher {
+                let newest = newest.entry(history.floor.recipient).or_default();
+                *newest = history.floor.generation.max(*newest);
+            }
+        }
+        Ok(newest)
     }
 
     /// Whether the store shows that `issue` isn't this app's to renew: its counter is used up
@@ -1606,8 +1614,16 @@ impl Paykit {
             .record_op(&target, Some(&publication.to_json()?), conditions)
             .await?;
         let at = key::list_reservation(&recipient);
+        // The host's next set in place of a single-use one answers what the counterparty
+        // asked or paid since, and counts within the same daily bound (Paykit spec 8.4,
+        // "Answering a list request").
+        let answers = reason == IssueFor::Answer
+            || match previous.filter(|prior| prior.single_use) {
+                Some(prior) => choice.answers.asked_since(prior)?,
+                None => false,
+            };
         let reservation = ListReservation {
-            answer: choice.answers.answer(reason == IssueFor::Answer),
+            answer: choice.answers.answer(answers),
             missing,
             expires: list.expires_at,
             publisher,

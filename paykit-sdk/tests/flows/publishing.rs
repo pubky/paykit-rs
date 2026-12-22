@@ -3839,7 +3839,7 @@ async fn test_publication_takes_a_list_request_naming_the_unknown_withdrawal_as_
 
 /// The shop `shop`, holding `paykit_request` and `paykit_contacts` on `store`: it reads the
 /// lists, so it can block the payer.
-async fn contacts_shop(
+pub(crate) async fn contacts_shop(
     w: &World,
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
 ) -> Paykit {
@@ -3859,7 +3859,7 @@ async fn contacts_shop(
 
 /// Alice's wallet's proof of a payment without a request to the shop app `shop`, of the fake
 /// rail's settlement `tx`, naming `version` of that app's list. Returns its `msg_id`.
-fn proof_naming(
+pub(crate) fn proof_naming(
     w: &World,
     shop: [u8; 16],
     version: Option<paykit_sdk::ListVersion>,
