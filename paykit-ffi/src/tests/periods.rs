@@ -6,6 +6,7 @@ use super::{
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
 };
+use crate::WalletHost;
 use crate::{
     billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
     NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
@@ -56,7 +57,7 @@ fn decision(result: PaymentResult) -> Result<PaymentOutcome, WalletError> {
     }
 }
 
-async fn receive(wallet: &NativeWallet) -> TestResult {
+pub(super) async fn receive(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
         let report = wallet.receive().await?;
         if !report.more && report.records_unlisted.is_none() {
@@ -79,10 +80,12 @@ fn paid(result: PaymentResult) -> TestResult<String> {
     Ok(attempt_id)
 }
 
-struct Wallets {
+pub(super) struct Wallets {
     _directory: tempfile::TempDir,
-    payer: Arc<NativeWallet>,
-    seller: Arc<NativeWallet>,
+    pub(super) host: Arc<WalletHost>,
+    pub(super) app_id: Vec<u8>,
+    pub(super) payer: Arc<NativeWallet>,
+    pub(super) seller: Arc<NativeWallet>,
     account: Arc<Account>,
     buyer: [u8; 32],
     schedule: Recurrence,
@@ -91,7 +94,7 @@ struct Wallets {
 type OpenAccount = fn(&std::path::Path, Arc<dyn pubky_dispatch_client::clock::Clock>) -> Account;
 
 impl Wallets {
-    async fn open(world: &World, allowance: bool) -> TestResult<Self> {
+    pub(super) async fn open(world: &World, allowance: bool) -> TestResult<Self> {
         Box::pin(Self::open_with(world, allowance, Account::open)).await
     }
 
@@ -103,7 +106,7 @@ impl Wallets {
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(open_account(directory.path(), world.clock().clone()));
-        let (_, payer, _, _) = Box::pin(enrolled_wallet(
+        let (host, payer, app_id, _) = Box::pin(enrolled_wallet(
             world,
             directory.path(),
             account.clone(),
@@ -151,6 +154,8 @@ impl Wallets {
         let schedule = Recurrence::new(AnchoredRule::new(start, 1, Unit::Hour)?, start, None)?;
         Ok(Self {
             _directory: directory,
+            host,
+            app_id,
             payer,
             seller,
             account,
@@ -163,7 +168,7 @@ impl Wallets {
         Ok(PeriodRef::from(self.schedule.first()?).into())
     }
 
-    async fn send_request(&self, asset: &str, recurring: bool) -> TestResult<RequestId> {
+    pub(super) async fn send_request(&self, asset: &str, recurring: bool) -> TestResult<RequestId> {
         let expiry = self.schedule.first()?.ends_at;
         let invite = self
             .payer
@@ -365,9 +370,42 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(sent.endpoint_ids, [ENDPOINT]);
     assert!(sent.rates.is_empty());
 
+    let shown = payer
+        .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+        .await?;
+    let [shown] = shown.as_slice() else {
+        return Err("expected one destination".into());
+    };
+    assert_eq!(shown.identifier, ENDPOINT);
+    assert!(shown.confirmations.is_empty());
+    let named = |value: &str| PaymentOptions {
+        endpoint: Some(shown.identifier.clone()),
+        list_app: Some(shown.app_id.clone()),
+        expected_payload_hash: Some(shown.payload_hash.clone()),
+        expected_amount: Some(crate::Amount {
+            asset: "btc".into(),
+            value: value.into(),
+        }),
+        ..PaymentOptions::default()
+    };
+    let again = payer
+        .period_destination_preview(id.clone(), period.clone(), named("7"))
+        .await;
+    assert!(
+        matches!(again, Err(WalletError::InvalidInput { field }) if field == "preview options")
+    );
+    refusal(
+        decision(
+            payer
+                .pay_period(id.clone(), period.clone(), named("8"))
+                .await?,
+        ),
+        "needs_user",
+        "destination_changed",
+    )?;
     let attempt = paid(
         payer
-            .pay_period(id.clone(), period.clone(), PaymentOptions::default())
+            .pay_period(id.clone(), period.clone(), named("7"))
             .await?,
     )?;
     let sale = w.sale(&id).await?;
@@ -600,6 +638,13 @@ async fn payment_guards(world: &World) -> TestResult {
             Err(WalletError::PaymentMethodWithoutLookup)
         ));
     }
+    let previewed = wallet
+        .period_destination_preview(id.clone(), period.clone(), PaymentOptions::default())
+        .await;
+    assert!(matches!(
+        previewed,
+        Err(WalletError::PaymentMethodWithoutLookup)
+    ));
     // A bad price choice is the host's input error before the method's lookup is checked.
     let choice = wallet
         .pay_period_automatically(

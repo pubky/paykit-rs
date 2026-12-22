@@ -25,6 +25,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Paykit's local state is at schema version 7: the stored hold of a restore has
   two more required members. A store or backup of another version is refused at
   every way in, as before.
+- The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
+  can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
+  shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
+  request not yet answered it still shows `Cancelled`.
+- `Paykit::payee_activity_left_out` (`payee_activity_left_out` in the bindings)
+  counts the `payee_activity` records the app holds that
+  `Paykit::payee_activity` leaves out because it can't open or bind them. A
+  host sends a request again only while it is zero (host guide, "Selling with a
+  request"). `payee_activity` is unchanged.
 - A Private Payment List can hold single-use endpoints, such as an address
   reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
   `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
@@ -91,6 +100,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   passes them back with the payment. A destination whose amount the method can't
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
+  In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
+  holds objects. A preview for a contact leaves out a destination that turned
+  out unusable while the method chose, as a preview for a request does.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
@@ -148,15 +160,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the
-  wallet's copy of the lists shows one. No grant goes to a provider the user
-  blocked, and no new commit or request; `swap_release` withdraws a request
-  still queued. After a restore the swap's end withdraws the held requests the
-  swap no longer keeps open and writes the grant again only where a record read
-  then shows a swap that still needs the provider. `swap_request_list` takes
-  `user_chose`, the choice that grants a listing while the wallet reconciles;
-  `swap_take` refuses `Refusal`, as it does `Status`;
-  `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
-  new. `swap-protocol` moves to `cb40261`.
+  wallet's copy of the lists shows one; one not delivered is checked and
+  granted for again at each flush. A flush tries them for at most 20 seconds,
+  the least tried first. No grant goes to a provider the user blocked, and no
+  new commit or request; `swap_release` withdraws a request still queued.
+  After a restore the swap's end withdraws the held requests the swap no
+  longer keeps open and leaves the others to the next flush, which writes the
+  grant only where a record read then shows a swap that still needs the
+  provider. One goes with no grant to a provider the user blocked. A finish
+  that can't read one record settles the other requests and answers
+  `RetryLater`. `swap_request_list` takes `user_chose`, the choice that grants
+  a listing while the wallet reconciles after a restore; `swap_take` refuses
+  `Refusal`, as it does `Status`; `Paykit::counterparty_blocked`,
+  `Paykit::counterparty_blocked_now` and
+  `Paykit::counterparty_blocked_as_read` are new. `swap-protocol` moves to
+  `cb40261`.
 - An Allowance's reservation is no longer released on the payment method's
   silence about an attempt this installation didn't make (Paykit spec 8.3, Own
   lookups outside a restore). When the wallet supplies no complete history, an
@@ -169,6 +187,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   kept for as long as the attempt isn't paid. A failure the wallet decided for
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
+
+- New: `Paykit::period_destination_preview(request, period, options)`, and the
+  call of the same name on `NativeWallet`, list the destinations a payment of one
+  Billing Period can be made to, as `request_destination_preview` does for a
+  one-time request: those of the request, or of the period's latest signed
+  details the method can pay, each with its amount and what it needs confirmed
+  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
+  `expected_amount` for a period's signed details, the request's own endpoints
+  and a Private Payment List, no longer only the hash for a public endpoint: it
+  pays only the destination named and only that amount, or is refused with
+  `HeldForUserReason::DestinationChanged` before any write.
+- A Billing Period whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
+  automatically and under an Allowance, as a one-time request is.
 
 ## [0.2.0-rc3] - 2026-12-22
 

@@ -88,8 +88,13 @@ impl NativeWallet {
     /// Reconcile the journal and claims against method history and shared records.
     /// Return the outcomes and payments still in doubt (Paykit spec 7.3).
     pub async fn reconcile(&self) -> Result<WalletReconciliation, WalletError> {
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.reconcile().await?.into()) }))
-            .await
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                crate::swap_requests::ready_outbox(app).await?;
+                Ok(app.reconcile().await?.into())
+            })
+        })
+        .await
     }
 
     /// The user states that this one-time obligation was not paid before the loss they saw.
@@ -206,18 +211,17 @@ impl NativeWallet {
     /// the user's confirmation where the client refuses a protocol's own end for now. Either
     /// call alone finishes both.
     ///
-    /// The swap's steps settle what the restore held of its messages, as Section 9.3 says:
-    /// each `swap.commit` from before the restore is withdrawn, if the restore or a load
-    /// didn't withdraw it already (`withdraw_swap_commits`), and so is each held
-    /// `swap.status_request` and `swap.list_request` that Section 6 doesn't keep open, such as
-    /// one for a compacted record. The other held requests are released, with the reply grant
-    /// written first only where a record read now shows a swap that still needs the provider,
-    /// and never for one the user blocked. Every step is
-    /// safe to run again: a call stopped before its last write leaves reconcile mode on, and
-    /// is made again. Outside reconcile mode, with nothing the restore held, it changes
-    /// nothing. While the restore question is open (`RestoreQuestionOpen`) or a provider
-    /// loss's evidence upload is owed it is refused before it changes anything. A wallet
-    /// that doesn't run `swap` refuses it as invalid input.
+    /// The swap's steps settle what the restore held of its messages, as Section 9.3 says: each
+    /// `swap.commit` from before the restore is withdrawn, if the restore or a load didn't
+    /// withdraw it already (`withdraw_swap_commits`), and so is each held `swap.status_request`
+    /// and `swap.list_request` that Section 6 doesn't keep open, such as one for a compacted
+    /// record. The next flush sends the other held requests, with the reply grant written first
+    /// only where a record read then shows a swap that still needs the provider, and never for one
+    /// the user blocked. Every step is safe to run again: a call stopped before its last write
+    /// leaves reconcile mode on, and is made again. Outside reconcile mode, with nothing the
+    /// restore held, it changes nothing. While the restore question is open
+    /// (`RestoreQuestionOpen`) or a provider loss's evidence upload is owed it is refused before
+    /// it changes anything. A wallet that doesn't run `swap` refuses it as invalid input.
     pub async fn end_swap_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -260,6 +264,7 @@ impl NativeWallet {
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                crate::swap_requests::ready_outbox(app).await?;
                 let end = app.finish_reconcile().await?;
                 crate::swap_requests::end_restored(app).await?;
                 Ok(end.into())
@@ -351,9 +356,9 @@ async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), Wal
 }
 
 /// The swap's own restore steps (`specs/swap/spec.md` Section 9.3): each `swap.commit` from
-/// before the restore is withdrawn, and each held request withdrawn or released
-/// ([`crate::swap_requests::settle_requests`]). They go by what the restore still holds of the
-/// swap's messages, so they run again harmlessly.
+/// before the restore is withdrawn, and each held request withdrawn or left
+/// to the next flush ([`crate::swap_requests::settle_requests`]). They go by what the restore
+/// still holds of the swap's messages, so they run again harmlessly.
 pub(crate) async fn settle_swap_held(app: &mut paykit_sdk::Paykit) -> Result<(), WalletError> {
     withdraw_swap_commits(app).await?;
     crate::swap_requests::settle_requests(app).await?;

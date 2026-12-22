@@ -6,7 +6,7 @@ use crate::{
     payee::{deadlines, identifiers},
     Amount, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet,
     PaymentOptions, PaymentRefusal, PaymentResult, PeriodView, Receipt, Recurrence,
-    RequestConversion, RequestDestination, RequestId, WalletError,
+    RequestConversion, RequestDestination, RequestId, ShownDestination, WalletError,
 };
 use paykit_lib::{bodies, periods::PeriodRef, PaymentEndpointIdentifier, Rate};
 use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
@@ -466,6 +466,44 @@ impl NativeWallet {
                     .accept_subscription_under_allowance(&request, &allowance)
                     .await?
                     .into())
+            })
+        })
+        .await
+    }
+
+    /// The destinations a payment of the period can be made to now, in the payment method's
+    /// order, for the approval screen (Paykit spec 8.1, "Showing the destination"; 8.2): the
+    /// request's, or for a later period of a request with `per_period_endpoints` those of its
+    /// latest signed details with one the method can pay. Preview with the payment's `options`,
+    /// then pay the period with `pay_period`, naming the one the user chose with its
+    /// `confirmations`, as for a one-time request (`request_destination_preview`): only that
+    /// destination is paid, and only that amount. Under per-period conversion terms the
+    /// `priced_by_rate` of a destination names the signed details its rate comes from.
+    ///
+    /// It writes and sends what `request_destination_preview` does, and judges the period's
+    /// start and deadline by the service time the wallet keeps: call `receive` first. Refusals
+    /// and invalid input are as there and for `pay_period`; that a subscription has too many
+    /// periods under way is only known to the payment.
+    pub async fn period_destination_preview(
+        &self,
+        id: RequestId,
+        period: BillingPeriod,
+        options: PaymentOptions,
+    ) -> Result<Vec<ShownDestination>, WalletError> {
+        let options = options.for_preview()?;
+        let request = id.try_into()?;
+        let period = period.try_into()?;
+        let rail = self.rail();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
+                let shown = app
+                    .period_destination_preview(&request, &period, options)
+                    .await?;
+                Ok(shown.into_iter().map(Into::into).collect())
             })
         })
         .await
