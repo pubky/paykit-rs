@@ -3375,9 +3375,25 @@ impl Protocol for PaykitProtocol {
             return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
-            return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
-                self.settlement_id(endpoint, proof)
-            });
+            let Some((activity, label)) =
+                crate::records::observed_payee(observation.record, &context.identity())
+            else {
+                return Ok(Vec::new());
+            };
+            let mut writes = crate::send_holds::observe_cancelled(
+                observation,
+                &activity,
+                label.as_ref(),
+                context,
+            )?;
+            writes.extend(crate::deletions::observe_receipt(
+                observation,
+                &activity,
+                label.as_ref(),
+                context,
+                &|endpoint, proof| self.settlement_id(endpoint, proof),
+            )?);
+            return Ok(writes);
         }
         if observation.record.collection == Collection::BlockFloor.name() {
             // What the app has seen of the floor goes with the client's commit that takes

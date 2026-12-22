@@ -1108,7 +1108,8 @@ impl Stored for crate::restore_held::HeldPass {
 }
 impl sealed::Sealed for bool {}
 
-/// A mark, which every writer sets `true`.
+/// A mark, which every writer sets `true`, but the one of an event taken: it says whether the
+/// host is shown the event.
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1129,11 +1130,11 @@ impl Stored for bool {
             | StateKey::LeftOut { .. }
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
-            | StateKey::Taken(_)
                 if *self =>
             {
                 Ok(())
             }
+            StateKey::Taken(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -2926,7 +2927,7 @@ pub(crate) mod key {
     pub(crate) const OWN_BLOCKS: &str = "bk/";
     pub(crate) const TAKEN: &str = "dt/";
 
-    /// The mark of the duty event `id`, taken.
+    /// The mark of the duty event `id`, taken: whether the host is shown it.
     pub(crate) fn taken(id: &pubky_dispatch_client::app::EventId) -> String {
         format!("{TAKEN}{id}")
     }
@@ -4604,6 +4605,9 @@ mod tests {
             key::MISSED_END_UNKNOWN,
             serde_json::json!(false)
         ));
+        let taken = format!("{}{}-7", key::TAKEN, "05".repeat(16));
+        assert!(reads::<bool>(&taken, serde_json::json!(true)));
+        assert!(reads::<bool>(&taken, serde_json::json!(false)));
         assert!(reads::<MissedHold>(
             key::MISSED_HOLD,
             serde_json::json!({ "bound_ms": 9 })

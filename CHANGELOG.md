@@ -129,6 +129,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- A payment request its payee cancelled while it still waited to be delivered,
+  such as one to a payer who hadn't admitted the payee yet, no longer goes
+  once it can. It was delivered ahead of its cancellation, and could look
+  payable, or be paid under an Allowance, until that came. The app that owes
+  the request gives it up, with its period details, when it or another own
+  app cancels it (Paykit spec 8.1, "Cancelled before delivery"). When no try
+  of the request can have reached the payer's Dispatch, its cancellation
+  isn't sent either: `Paykit::cancel_sent_request` still returns its message
+  ID, and `Paykit::message_delivery` answers `None` for it. The host is told
+  nothing of these deliveries: receive reports leave them out, and so does the
+  new `Paykit::unacknowledged_events`, to call in place of the client's.
 
 ## [0.2.0-rc2] - 2026-12-21
 

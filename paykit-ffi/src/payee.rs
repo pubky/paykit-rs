@@ -722,6 +722,8 @@ impl NativeWallet {
 
     /// Cancel the sent request and return the cancellation's message ID. It goes to the payer's
     /// paying apps without a label. A crossing proof still counts (Paykit spec 3.4, 8.1, Paykit wire 4.8).
+    /// A request still waiting to be delivered never goes, and the cancellation isn't sent when no
+    /// try of the request can have reached the payer.
     pub async fn cancel_sent_request(
         &self,
         record: Vec<u8>,

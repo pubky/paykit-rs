@@ -62,7 +62,9 @@
 //! taken, one by one (`App::ack_event_with`), so they don't pile up for a host that
 //! acknowledges only its own: housekeeping, which decides nothing. An event it doesn't take,
 //! such as `AppEvent::ListsUnverified`, which the host shows the user, stays for the host,
-//! and never holds back the acknowledgement of a later one Paykit took.
+//! and never holds back the acknowledgement of a later one Paykit took. The mark
+//! says whether the host is shown the event: the end of a delivery that a request's
+//! cancellation gave up is left out of what it reads (Paykit spec 8.1).
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -600,8 +602,9 @@ impl Paykit {
     /// Keep what a duty event about a stored entry says, with its mark `mark`, in one
     /// commit (module docs). Whether it was taken: `false` for an event of another kind, or
     /// one whose message can't be kept, which stays for the host.
-    async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
+    pub(crate) async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
         let mut tx = Tx::default();
+        let mut shown = true;
         let taken = match event {
             AppEvent::MessagesHeldAtRestore { .. } => {
                 let owed = self
@@ -683,6 +686,10 @@ impl Paykit {
             {
                 true
             }
+            _ if self.ended_by_cancellation(event).await? => {
+                shown = false;
+                true
+            }
             // A `resend_request` given up settles its delivery evidence in the same commit,
             // so an overlapping recovery request may go (Paykit spec 7.2).
             _ if self.take_expired_stop(&mut tx, event).await? => {
@@ -692,7 +699,7 @@ impl Paykit {
             _ => self.take_reply_ask_duty(&mut tx, event).await?,
         };
         if taken {
-            tx.put(mark, &true)?;
+            tx.put(mark, &shown)?;
             self.local_commit(tx).await?;
         }
         Ok(taken)

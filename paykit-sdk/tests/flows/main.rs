@@ -10,6 +10,7 @@ mod allowances;
 mod answer_state;
 mod blocked;
 mod blocked_return;
+mod cancelled_request;
 mod certificate;
 mod common;
 mod conversion;

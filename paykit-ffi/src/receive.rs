@@ -209,12 +209,11 @@ impl NativeWallet {
             Box::pin(async move {
                 // A wallet that runs `swap` lists that protocol's duties too: these bindings
                 // acknowledge them with Paykit's (`acknowledge_events`).
-                let client = app.app_mut();
-                let events = if client.protocols().contains(swap_protocol::PROTOCOL) {
-                    client.unacknowledged_events().await?
-                } else {
-                    client.unacknowledged_events_for("paykit").await?
-                };
+                let mut events = app.unacknowledged_events().await?;
+                let client = app.app();
+                if !client.protocols().contains(swap_protocol::PROTOCOL) {
+                    events.retain(|event| client.event_is_for(event, "paykit"));
+                }
                 Ok(events.into_iter().map(|e| event(app, e)).collect())
             })
         })
