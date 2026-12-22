@@ -180,8 +180,9 @@ pub struct PaymentOptions {
     /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
     /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
     /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
-    /// the one offered, whatever the new one needs, or, when no destination can be paid at
-    /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+    /// the one offered, whatever the new one needs, also when the method now pays nothing the
+    /// payee offers. When the payee offers nothing to pay any more, it is refused with what a
+    /// payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
     /// as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
     /// with `usage` for a request that requires another app than `list_app`.
     #[uniffi(default = None)]

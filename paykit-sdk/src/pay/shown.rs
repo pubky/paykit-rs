@@ -303,9 +303,11 @@ pub(crate) struct NotOffered {
 impl NotOffered {
     /// The refusal of the payment, where one naming nothing ends with `current`. Another
     /// destination offered holds it as changed, also one that needs a confirmation or that
-    /// the method couldn't judge: the user was shown neither. With no destination to pay at
-    /// all, it is refused for that; and with the one named itself offered, also where its
-    /// transfer needs confirming, for what the lookup found (Paykit spec 8.4).
+    /// the method couldn't judge: the user was shown neither. So does a method that pays none
+    /// of those offered: what the user reviewed is gone, and a new preview says what is left.
+    /// With no destination offered at all, it is refused for that; and with the one named
+    /// itself offered, also where its transfer needs confirming, for what the lookup found
+    /// (Paykit spec 8.4).
     pub(crate) fn refusal(self, current: Result<Found>) -> PaykitError {
         match current {
             Ok(found) if self.named.refuse_other(&found.first).is_ok() => self.lookup,
@@ -316,7 +318,11 @@ impl NotOffered {
                 {
                     self.lookup
                 }
-                Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. }) => Named::changed(),
+                Some(
+                    Refusal::PricedByRate { .. }
+                    | Refusal::Transfer { .. }
+                    | Refusal::UnsupportedEndpoint(_),
+                ) => Named::changed(),
                 _ => error,
             },
         }

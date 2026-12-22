@@ -149,14 +149,14 @@ the first that needs no confirmation, which needn't be the first listed.
 The payment is made only to that destination, and only for the amount shown:
 `amount` is what the payment method transfers, excluding its fee, and goes back
 unchanged as `expected_amount`. When the destination is no longer offered and
-another is, or the method would now transfer another amount, the payment is refused
+another is, the method pays nothing the payee offers any more, or it would now
+transfer another amount, the payment is refused
 with `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
 before any write, whatever the new one needs, also when the rate authorized for
-it now gives another amount. Preview again and show the new list. A preview
-takes no destination and no rate, transfer or block confirmed
-(`Refusal::Usage`; bindings: invalid input): each destination lists what it
-needs. When nothing can be paid at all, the payment is
-refused for that instead, such as with `WaitingForList`. A request paid to
+it now gives another amount. Preview again and show the new list, or the
+preview's refusal. A preview takes no destination either (`Refusal::Usage`;
+bindings: invalid input). When the payee offers nothing to pay any more, the
+payment is refused for that instead, such as with `WaitingForList`. A request paid to
 public endpoints keeps the public endpoints' rule for a payload replaced,
 `PublicEndpointChanged`.
 
@@ -249,7 +249,7 @@ The payment is made only to that destination and for that amount. When it is
 refused with
 `DestinationChanged`, `PublicEndpointChanged` or `NoDestination`, nothing was
 paid: preview again and show a new review. Never retry a private payment in
-public mode without one. When nothing can be paid any more, the refusal is the
+public mode without one. When the contact offers nothing to pay any more, the refusal is the
 one of a payment naming nothing, such as `WaitingForList` once the contact was
 asked for a list. A change found after the attempt was recorded refuses it with
 `AttemptFailed`: nothing was paid either.
@@ -1614,7 +1614,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `identity_unavailable` | `Refusal::IdentityUnavailable` | `RetryLater` | `receive` refreshes the identity; call again after it. |
 | `attempted_periods_full` | `Refusal::AttemptedPeriodsFull` | `RetryLater` | Wait for an open period attempt to finish. |
 | `no_destination` | `Refusal::NoDestination` | `NotSent` | No endpoint could be used; the payment result's public failures name the payee apps that couldn't be read. Pay again when the payee has one, or choose another destination. |
-| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | Choose an endpoint or method that pays it. |
+| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | The payee offers endpoints, and the payment method pays none of them. Choose an endpoint or method that pays it. A payment naming a destination the user was shown answers `destination_changed` instead. |
 | `endpoint_reused` | `Refusal::EndpointReused` | `NotSent` | The changed set offers the single-use payload under `identifier` again, or twice: take a new payload for each single-use endpoint, then publish the set. |
 | `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before any attempt was made. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed`, the check failed after the attempt was recorded and nothing was handed off; for a public endpoint, the payee replaced or withdrew it, or its record expired: read the payee's public endpoints again and ask the user again. |
 | `label` | `Refusal::Label` | `NotSent` | Send under a selling label the app holds. |
@@ -1652,7 +1652,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, the method pays nothing the payee offers any more, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

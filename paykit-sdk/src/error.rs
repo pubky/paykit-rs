@@ -231,7 +231,8 @@ pub enum Refusal {
     NoDestination(String),
     /// The destination offers endpoints the payment may use, but the payment method pays
     /// none of them ([`crate::Rail::select_endpoints`]), or the caller named one it doesn't
-    /// pay. Nothing was written. Another list or request from the payee, or another payment
+    /// pay. A payment naming a destination a preview showed is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] instead. Nothing was written. Another list or request from the payee, or another payment
     /// method, may serve.
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),

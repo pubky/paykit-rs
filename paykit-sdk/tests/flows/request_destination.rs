@@ -926,8 +926,10 @@ async fn test_request_destination_public_endpoint_chosen_by_the_caller_paid() {
 async fn test_request_destination_public_endpoint_no_longer_payable_held() {
     // The method stops paying the public endpoint shown, and would pay bob's other one: the
     // payment naming it is refused as changed before any write, and a new preview shows the
-    // other. With neither payable, it is refused for that; and one the user picked without a
-    // preview keeps the refusal of an endpoint the method doesn't pay (Paykit spec 8.4).
+    // other. With neither payable, what was shown is gone all the same: it is refused as
+    // changed too, and the new preview says that nothing is payable. One the user picked
+    // without a preview keeps the refusal of an endpoint the method doesn't pay (Paykit spec
+    // 8.4).
     let w = World::new();
     w.rail
         .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ONCHAIN)]);
@@ -971,6 +973,11 @@ async fn test_request_destination_public_endpoint_no_longer_payable_held() {
         .await
         .outcome
         .unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    let refused = wallet
+        .request_destination_preview(&request, public())
+        .await
+        .unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
         "{refused:?}"
@@ -984,6 +991,58 @@ async fn test_request_destination_public_endpoint_no_longer_payable_held() {
     let outcome = wallet.pay_request(&request, named).await.outcome.unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     assert_eq!(paid_payload(&w, &wallet).await, "bc1qtips");
+}
+
+#[tokio::test]
+async fn test_request_destination_shown_held_once_the_method_pays_nothing_offered() {
+    // The method stops paying the one destination shown, of bob's list, then of a request's
+    // own endpoints, and pays nothing else offered: the payment naming it is refused as
+    // changed before any write, as when another took its place. One naming nothing is refused
+    // for the endpoint (Paykit spec 8.4).
+    let w = World::new();
+    w.rail.set_endpoint_identifiers(vec![endpoint(LIGHTNING)]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    list_of(
+        &w,
+        &mut shop,
+        &wallets,
+        list_version(1, 1),
+        LIGHTNING,
+        "lno1shop",
+    )
+    .await;
+    let listed = any_list_request(&w, &mut shop, &mut wallet).await;
+    let mut own = draft("1", w.clock.now_ms());
+    own.destination = RequestDestination::Endpoints(BTreeMap::from([(
+        endpoint(LIGHTNING),
+        PaymentEndpointPayload::new("lno1request").unwrap(),
+    )]));
+    let own = request_from(&mut shop, w.alice_id(), own).await;
+    wallet.receive(None).await.unwrap();
+    for request in [listed, own] {
+        w.rail.set_endpoint_identifiers(vec![endpoint(LIGHTNING)]);
+        let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+        let applied = w.alice.dispatch().applied().len();
+        w.rail.set_endpoint_identifiers(vec![endpoint(ONCHAIN)]);
+        let refused = wallet
+            .pay_request(&request, naming(&shown))
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(held_changed(&refused), "{refused:?}");
+        let refused = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
+            "{refused:?}"
+        );
+        nothing_written(&w, &wallet, &request, applied).await;
+    }
 }
 
 #[tokio::test]

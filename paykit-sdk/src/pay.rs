@@ -140,8 +140,9 @@ pub struct PayOptions {
     /// made only when the destination selected offers that payload under that app and
     /// identifier; otherwise it is refused before an attempt, an activity record or a journal
     /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], whatever the
-    /// destination offered instead needs, or, when a payment naming nothing would find no
-    /// destination to pay either, with that answer (Paykit spec 8.1, 8.4). `rate_authorized`
+    /// destination offered instead needs, also when the method now pays nothing the payee
+    /// offers. When the payee offers nothing to pay any more, it is refused as a payment naming
+    /// nothing is (Paykit spec 8.1, 8.4). `rate_authorized`
     /// and `transfer_confirmed` count only for the destination named. Naming never widens
     /// what may be paid: every check runs as without it, and a resumed attempt pays the
     /// destination its journal entry holds. A payment to public endpoints binds the read as above.
@@ -3790,8 +3791,8 @@ impl Paykit {
     /// to it and for that amount. When that can't be paid as shown any more, it is refused
     /// before any write with [`crate::HeldForUserReason::DestinationChanged`], or
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
-    /// nothing can be paid any more, it is refused as a payment naming nothing is, such as with
-    /// [`Refusal::WaitingForList`] once the payee was asked for a list, or
+    /// the payee offers nothing to pay any more, it is refused as a payment naming nothing is,
+    /// such as with [`Refusal::WaitingForList`] once the payee was asked for a list, or
     /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
     /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
     /// never changes between private and public on its own: the caller passes the mode it
