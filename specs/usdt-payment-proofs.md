@@ -211,7 +211,8 @@ This is the payee's setting:
 
 After a reorganization, a bundler can also include the same payment in another
 transaction, whose transfer has another settlement ID. Waiting for `finalized` closes
-that too.
+that too. [The payer's side](#the-payers-side) says what it means for a proof already
+sent.
 
 ### One transfer, one payee
 
@@ -252,9 +253,23 @@ Then:
 3. While it can't sign yet, the method's outcome is pending, never failed, and the
    transfer is never sent again.
 
-Signing again gives a proof with the same settlement ID, and so does sending a proof
-again. Neither pays again, and neither leads to a second credit with a settlement mark
-([One transfer, one payee](#one-transfer-one-payee)).
+Signing again for the same transfer gives a proof with the same settlement ID, and so
+does sending a proof again. Neither pays again, and neither leads to a second credit
+with a settlement mark ([One transfer, one payee](#one-transfer-one-payee)).
+
+**A proof can't be replaced.** Once the method has returned a proof for an attempt, the
+SDK doesn't ask it for another (Paykit spec 7.2), and the payee's record of a request or
+a Billing Period stores only the first proof (Paykit spec 6). So if a reorganization
+removes the transaction a proof names, and a bundler includes the payment in another
+one, check 3 keeps answering "can't say yet". The payee has the money, but Paykit
+doesn't credit it, not even by hand: that also needs the method to confirm the proof
+(Paykit spec 8.1 step 4). The payee's app can show the money as received, and the two
+settle it outside Paykit.
+
+This is rare on Arbitrum One. An app that wants to rule it out returns the proof only
+once the transfer is in a `finalized` block. Until then the outcome is pending, and the
+app signs for the transfer that ended up on the chain. The longest completion time its
+method declares must cover that wait (Paykit spec 7.2).
 
 ## Size
 
