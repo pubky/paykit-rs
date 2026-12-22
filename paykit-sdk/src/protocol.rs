@@ -1037,6 +1037,15 @@ pub(crate) fn restore_paykit_layer(
             .map_err(|_| "the installation holds an invalid queued stop")?;
         previous_stops.insert(k, stop);
     }
+    // With the marks of its cancelled requests, by which those reports aren't shown.
+    for (key, value) in restoring
+        .previous_local_scan(key::CANCELLED_REQUESTS.as_bytes())
+        .map_err(|_| "the installation's cancelled request marks cannot be read")?
+    {
+        state::restored::<bool>(&key, &value, &binder)
+            .map_err(|_| "the installation holds an invalid cancelled request mark")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
     // Each sender's latest notice time of requests not recorded: an in-place restore keeps
     // the later of the installation's and the backup's, a sender the backup lacks included,
     // so no notice raised after the backup is raised again at its time and ID, which an
@@ -1644,6 +1653,13 @@ pub(crate) fn restore_paykit_layer(
                     _ => carried,
                 };
                 let value = state::encode(&stop).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
+            // The mark of a cancelled request holds back the copies the restored outbox carries
+            // of it, and says what a carried report of their end tells (Paykit spec 8.1).
+            StateKey::CancelledRequest(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -3276,7 +3292,20 @@ impl Protocol for PaykitProtocol {
             return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
-            return crate::deletions::observe_receipt(observation, context);
+            let Some((activity, label)) =
+                crate::records::observed_payee(observation.record, &context.identity())
+            else {
+                return Ok(Vec::new());
+            };
+            let mut writes =
+                crate::deletions::observe_receipt(observation, &activity, label.as_ref(), context)?;
+            writes.extend(crate::send_holds::observe_cancelled(
+                observation,
+                &activity,
+                label.as_ref(),
+                context,
+            )?);
+            return Ok(writes);
         }
         if observation.record.collection == Collection::BlockFloor.name() {
             // What the app has seen of the floor goes with the client's commit that takes
