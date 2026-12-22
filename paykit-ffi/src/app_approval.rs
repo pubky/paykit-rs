@@ -24,7 +24,7 @@ use pubky_dispatch_signer::{
     AppReview, AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError,
     SignerStatus, UserConfirmed,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use swap_protocol::SwapScope;
 use zeroize::Zeroizing;
 
@@ -203,11 +203,14 @@ pub struct AppReviewView {
 
 /// An app's request to join the identity, checked by the identity's signer
 /// (`WalletHost::review_app`). Nothing is signed or sent for it before `ReviewedApp::approve`.
-/// It keeps the sign-in secret: let it go once the user has decided.
+/// It keeps the sign-in secret until `ReviewedApp::approve` uses the review up: let it go once
+/// the user has decided.
 #[derive(uniffi::Object)]
 pub struct ReviewedApp {
     summary: AppReviewView,
-    pub(crate) review: AppReview,
+    /// The review, until an approval takes it: one review is one yes of the user (Dispatch wire
+    /// 3.10.1).
+    pub(crate) review: Arc<Mutex<Option<AppReview>>>,
     pub(crate) host: WalletHost,
 }
 
@@ -309,7 +312,8 @@ pub(crate) fn call_error(error: SignerError) -> WalletError {
 
 /// Why no call goes on where the signer stands at `status`; `None` where this device signs.
 /// An alarm holds signing back, but never a revocation (Dispatch spec 12.2), so it holds
-/// nothing back here: the signer refuses by itself what it can't do meanwhile.
+/// nothing back here: the signer refuses by itself what it can't do meanwhile, and
+/// [`refuse_on_alarm`] the calls that lead to an approval.
 fn held_back(status: SignerStatus) -> Option<SignerError> {
     let refusal = match status {
         SignerStatus::Signing | SignerStatus::Alarm => return None,
@@ -348,10 +352,23 @@ fn check_signing(signer: &Signer) -> Result<(), WalletError> {
     }
 }
 
+/// Refuse to review or approve an app while the signer holds an alarm: it signs no approval
+/// meanwhile, so one the user confirmed would only be kept until its hour is over (Dispatch wire
+/// 3.10.1). The answer is the one the signer's periodic work gives for the alarm.
+pub(crate) fn refuse_on_alarm(signer: &Signer) -> Result<(), WalletError> {
+    match signer.status() {
+        SignerStatus::Alarm => Err(AppError::Refused(AppRefusal::Stopped).into()),
+        _ => Ok(()),
+    }
+}
+
 /// Refuse the wallet's own app, installed by `WalletHost::complete_enrollment`: its client
 /// records are kept under its App ID. Revoking it would cut the wallet off for good. Before
 /// that an enrollment is kept under the host's reference only, which its App ID doesn't lead to.
-async fn refuse_own_app(store: &Arc<SignerStore>, app_id: &[u8; 16]) -> Result<(), WalletError> {
+pub(crate) async fn refuse_own_app(
+    store: &Arc<SignerStore>,
+    app_id: &[u8; 16],
+) -> Result<(), WalletError> {
     let records = StoreHandle::new(store.clone())
         .scan(&client_namespace(app_id), &[], None, 1)
         .await?;
@@ -502,7 +519,8 @@ impl WalletHost {
     /// restore as `RetryLater` with the code `dispatch_unavailable`, which calling this again
     /// doesn't finish. This reads the device's own
     /// records, so a take-over by another signer it hasn't seen yet passes here, and the signer
-    /// refuses it at the approval, before it signs.
+    /// refuses it at the approval, before it signs. `Recovery` with the code `stopped` answers a
+    /// signer that holds an alarm, which approves nothing meanwhile.
     ///
     /// The link holds the sign-in secret: keep it out of logs. The wallet can stay open. The
     /// identity secret is handled as in `WalletHost::approve_own_enrollment`.
@@ -523,6 +541,7 @@ impl WalletHost {
         let this = self.clone();
         crate::runtime::run(move || async move {
             this.with_signer(keyring, async |signer, store| {
+                refuse_on_alarm(signer)?;
                 refuse_own_app(store, &link.request().body().app_id).await?;
                 let review = signer.review_link(&text).map_err(call_error)?;
                 let dispatch_origin = stored_origin(signer)
@@ -538,7 +557,7 @@ impl WalletHost {
                         dispatch_origin,
                         renews: review.renews,
                     },
-                    review,
+                    review: Arc::new(Mutex::new(Some(review))),
                     host: this.clone(),
                 }))
             })
