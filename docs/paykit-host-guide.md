@@ -1092,6 +1092,16 @@ Paykit's calls are deeply nested futures. They run on the stack of the thread th
 
 The Kotlin and Swift wallet bindings run every wallet call on their own runtime threads, each with a 4 MiB stack, so their hosts set nothing.
 
+### Calls into the host that take too long
+
+This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
+
+- **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
+- **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.
+- **Give every request some limit of its own.** A write that never ends blocks every later write of that file until the app restarts.
+
+A Homeserver `put` or `delete` that Paykit stopped waiting for may still take effect, so its outcome is unknown and Paykit makes the write again later. It starts a write of a file only once the earlier ones of that file have ended, so a late one never lands over a newer one. A write that doesn't get its turn within the 10 seconds isn't made and counts as timed out. The [bindings' README](../paykit-ffi/README.md#threads-waiting-and-the-payment-method) has the details.
+
 ## After a restore or a provider loss
 
 ### Restoring a backup

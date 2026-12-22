@@ -674,7 +674,7 @@ pub async fn test_callback_answers(
     home: Arc<dyn crate::WalletHomeserver>,
     method: Arc<dyn PaymentMethod>,
 ) -> Result<Vec<String>, WalletError> {
-    use crate::{HomeserverError, MethodError, StorageError};
+    use crate::{runtime::host_call, HomeserverError, MethodError, StorageError};
     fn stored<T>(answer: Result<T, StorageError>) -> &'static str {
         match answer {
             Ok(_) => "answered",
@@ -682,17 +682,15 @@ pub async fn test_callback_answers(
             Err(_) => "refused",
         }
     }
-    fn served<T>(
-        answer: Result<Result<T, HomeserverError>, tokio::time::error::Elapsed>,
-    ) -> &'static str {
+    fn served<T>(answer: Option<Result<T, HomeserverError>>) -> &'static str {
         match answer {
-            Err(_) => "no_answer",
-            Ok(Ok(_)) => "answered",
-            Ok(Err(HomeserverError::Unavailable)) => "unknown",
-            Ok(Err(_)) => "refused",
+            None => "no_answer",
+            Some(Ok(_)) => "answered",
+            Some(Err(HomeserverError::Unavailable)) => "unknown",
+            Some(Err(_)) => "refused",
         }
     }
-    let limit = Duration::from_secs(2);
+    let until = || tokio::time::Instant::now() + Duration::from_secs(2);
     crate::runtime::run(move || async move {
         let space = String::from("callback-check");
         let owner = vec![7; 32];
@@ -714,20 +712,22 @@ pub async fn test_callback_answers(
         ];
         let identity = vec![5; 32];
         let path = String::from("/pub/example");
+        let (host, id, file) = (home.clone(), identity.clone(), path.clone());
+        let call = async move { host.get(id, file).await };
         answers.push(format!(
             "home.get={}",
-            served(tokio::time::timeout(limit, home.get(identity.clone(), path.clone())).await)
+            served(host_call(until(), call).await)
         ));
+        let (host, id, file) = (home.clone(), identity.clone(), path.clone());
+        let call = async move { host.put(id, file, vec![1]).await };
         answers.push(format!(
             "home.put={}",
-            served(
-                tokio::time::timeout(limit, home.put(identity.clone(), path.clone(), vec![1]))
-                    .await
-            )
+            served(host_call(until(), call).await)
         ));
+        let call = async move { home.delete(identity, path).await };
         answers.push(format!(
             "home.delete={}",
-            served(tokio::time::timeout(limit, home.delete(identity, path)).await)
+            served(host_call(until(), call).await)
         ));
         let payment = crate::MethodPayment {
             endpoint: "btc-lightning-bolt11".into(),
@@ -743,25 +743,28 @@ pub async fn test_callback_answers(
         };
         // A `pay` that fails is possibly sent: the wallet keeps the attempt open and asks
         // the lookup later (Paykit spec 7.2).
+        let host = method.clone();
+        let call = async move { host.pay(payment).await };
         answers.push(format!(
             "method.pay={}",
-            match tokio::time::timeout(limit, method.pay(payment)).await {
-                Err(_) => "no_answer",
-                Ok(Ok(_)) => "answered",
-                Ok(Err(error)) => match paykit_sdk::RailError::from(error) {
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(Ok(_)) => "answered",
+                Some(Err(error)) => match paykit_sdk::RailError::from(error) {
                     paykit_sdk::RailError::Unavailable(_) => "possibly_sent",
                     _ => "refused",
                 },
             }
         ));
+        let host = method.clone();
+        let call = async move { host.payment("AAAAAAAAAAAAAAAAAAAAAA".into()).await };
         answers.push(format!(
             "method.payment={}",
-            match tokio::time::timeout(limit, method.payment("AAAAAAAAAAAAAAAAAAAAAA".into())).await
-            {
-                Err(_) => "no_answer",
-                Ok(Ok(_)) => "answered",
-                Ok(Err(MethodError::Unknown { .. })) => "unknown",
-                Ok(Err(_)) => "refused",
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(Ok(_)) => "answered",
+                Some(Err(MethodError::Unknown { .. })) => "unknown",
+                Some(Err(_)) => "refused",
             }
         ));
         let unknown = |answer: Result<_, MethodError>| match answer {
@@ -769,11 +772,13 @@ pub async fn test_callback_answers(
             Err(MethodError::Unknown { .. }) => "unknown",
             Err(_) => "refused",
         };
+        let host = method.clone();
+        let call = async move { host.allowance_history(vec![5; 32]).await };
         answers.push(format!(
             "method.allowance_history={}",
-            match tokio::time::timeout(limit, method.allowance_history(vec![5; 32])).await {
-                Err(_) => "no_answer",
-                Ok(answer) => unknown(answer.map(|_| ())),
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(answer) => unknown(answer.map(|_| ())),
             }
         ));
         let proof = crate::MethodProof {
@@ -786,11 +791,12 @@ pub async fn test_callback_answers(
             attempt_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             proof_json: b"{}".to_vec(),
         };
+        let call = async move { method.verify(proof).await };
         answers.push(format!(
             "method.verify={}",
-            match tokio::time::timeout(limit, method.verify(proof)).await {
-                Err(_) => "no_answer",
-                Ok(answer) => unknown(answer.map(|_| ())),
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(answer) => unknown(answer.map(|_| ())),
             }
         ));
         Ok(answers)
