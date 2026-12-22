@@ -1807,12 +1807,24 @@ impl Body {
 ///
 /// As [`Body::parse`], and [`Error::Invalid`] for a recorded kind over 16 KiB.
 pub fn check_body(message: &Message, json: &[u8]) -> Result<Body> {
-    if Kind::from_kind(&message.kind).is_some_and(Kind::is_recorded_in_activity)
-        && json.len() > MAX_RECORDED_KIND_LEN
+    check_size(&message.kind, json.len())?;
+    Body::parse(message)
+}
+
+/// The size rule of check 10 (Paykit wire 4.1) for a message of `kind` whose JSON is
+/// `json_len` bytes: a kind that activity records store has at most 16 KiB. A sender checks
+/// it too, since a recipient drops a larger message without an answer.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a recorded kind over 16 KiB.
+pub fn check_size(kind: &str, json_len: usize) -> Result<()> {
+    if Kind::from_kind(kind).is_some_and(Kind::is_recorded_in_activity)
+        && json_len > MAX_RECORDED_KIND_LEN
     {
         return invalid("Paykit wire 4.1: a recorded kind is at most 16384 bytes of JSON");
     }
-    Body::parse(message)
+    Ok(())
 }
 
 /// What check 10 hands on (Paykit wire 4.1).
@@ -2665,6 +2677,15 @@ mod tests {
         let mut long = r;
         long["payment_reference"] = json!("a".repeat(257));
         assert!(PaymentReceipt::from_body(&body(long), 1).is_err());
+    }
+
+    #[test]
+    fn test_bodies_check_size_bounds_only_the_recorded_kinds() {
+        check_size("paykit.payment_request", MAX_RECORDED_KIND_LEN).unwrap();
+        let refused = check_size("paykit.payment_request", MAX_RECORDED_KIND_LEN + 1).unwrap_err();
+        assert!(refused.to_string().contains("Paykit wire 4.1"), "{refused}");
+        check_size("paykit.private_payment_list", MAX_RECORDED_KIND_LEN + 1).unwrap();
+        check_size("paykit-cap.offer", MAX_RECORDED_KIND_LEN + 1).unwrap();
     }
 
     #[test]

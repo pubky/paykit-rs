@@ -418,11 +418,12 @@ pub enum RequestStatus {
     /// This app's attempt is open, and no restore left it in doubt.
     BeingPaidHere,
     /// "Being handled by your other wallet": another own app's attempt is open and not
-    /// orphaned.
+    /// orphaned, and no restore left an attempt of this app's in doubt.
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, an own
-    /// open attempt a restore left in doubt, or a one-time request whose payer record lost
-    /// its payment history to deletion (Paykit spec 6, 7.1, 7.2, 8.3).
+    /// open attempt a restore left in doubt, also while another own app's attempt is open,
+    /// or a one-time request whose payer record lost its payment history to deletion (Paykit
+    /// spec 6, 7.1, 7.2, 8.3).
     MayBePaid,
     /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
     Paid,
@@ -460,7 +461,8 @@ pub enum RequestStatus {
     Ended,
 }
 
-/// A request the payer holds. Its `Debug` shows the payment reference's length only.
+/// A request the payer holds. Its `Debug` shows only the length of the payment reference,
+/// the stop reason and the metadata.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RequestView {
@@ -487,6 +489,35 @@ pub struct RequestView {
     pub recurring: bool,
     /// A recurring request's Billing Periods (Paykit spec 8.2).
     pub recurrence: Option<Recurrence>,
+    /// Where the request is paid (Paykit wire 4.5). Unless
+    /// [`RequestView::per_period_endpoints`] is set, it serves every Billing Period of a
+    /// recurring request (Paykit spec 8.2): before the user accepts, the host checks that its
+    /// payment method can pay one of these endpoints more than once, since otherwise only one
+    /// period could be credited.
+    pub destination: RequestDestination,
+    /// Whether a recurring request's endpoints serve only its first Billing Period, each later
+    /// one being paid to the endpoints of its period details (Paykit spec 8.2). `false` when
+    /// the request doesn't say, and for a one-time request.
+    pub per_period_endpoints: bool,
+    /// The signed `created_at` of this identity's acceptance, in Unix milliseconds: the time
+    /// the accepting app put on it, by its own clock, informational (Dispatch spec 5.3). Read
+    /// from the request record, so it is the same at every own app and after a restore.
+    /// `None` while the record holds no acceptance.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The payee's reason, if any, when the status is [`RequestStatus::Cancelled`] and the
+    /// payee cancelled the request (Paykit wire 4.8). Otherwise `None`. Show it as free text
+    /// from the payee and never take it as proof of a payment.
+    pub stop_reason: Option<String>,
+    /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
+    /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
+    pub payment_deadline: Option<PaymentDeadline>,
+    /// The only identifiers the payer may use, `None` for no limit (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<PaymentEndpointIdentifier>>,
+    /// The signed conversion terms (Paykit wire 4.4), `None` for none. With
+    /// [`Conversion::PerPeriod`], each period's rates are in [`PeriodView::details`].
+    pub conversion: Option<Conversion>,
+    /// The payee's opaque metadata: untrusted, whatever the payee's app wrote.
+    pub metadata: Option<Map<String, Value>>,
     /// What the user sees.
     pub status: RequestStatus,
     /// The current restore or missed-item hold to show before confirmation. A later restore
@@ -534,6 +565,17 @@ impl std::fmt::Debug for RequestView {
             .field("created_at_ms", &self.created_at_ms)
             .field("recurring", &self.recurring)
             .field("recurrence", &self.recurrence)
+            .field("destination", &self.destination)
+            .field("per_period_endpoints", &self.per_period_endpoints)
+            .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
+            .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("payment_deadline", &self.payment_deadline)
+            .field(
+                "accepted_endpoint_identifiers",
+                &self.accepted_endpoint_identifiers,
+            )
+            .field("conversion", &self.conversion)
+            .field("metadata", &self.metadata.as_ref().map(Map::len))
             .field("status", &self.status)
             .field("held", &self.held)
             .field("divergent", &self.divergent)
@@ -565,8 +607,9 @@ pub enum PayeeStatus {
 }
 
 /// A request this identity sent, or a payment without a request it received, as the payee
-/// sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// sees it. The request's own terms are `None` for a payment without a request. Its `Debug`
+/// shows only the length of the stop reason and the metadata.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PayeeActivity {
     /// The record key of the payee's record.
@@ -575,6 +618,12 @@ pub struct PayeeActivity {
     pub payer: [u8; 32],
     /// The request, `None` for a payment without one.
     pub request_hash: Option<[u8; 32]>,
+    /// The signed request's Payment Reference (Paykit wire 4.5), `None` for a payment
+    /// without a request.
+    pub payment_reference: Option<PaymentReference>,
+    /// Where the signed request is paid (Paykit wire 4.5), `None` for a payment without a
+    /// request.
+    pub destination: Option<RequestDestination>,
     /// The amount: the request's, or the proof's for a payment without a request.
     pub amount: Option<PaymentAmount>,
     /// The label the request was sent under.
@@ -589,9 +638,71 @@ pub struct PayeeActivity {
     pub divergent: bool,
     /// Whether the request is recurring.
     pub recurring: bool,
+    /// A recurring request's Billing Periods (Paykit spec 8.2).
+    pub recurrence: Option<Recurrence>,
+    /// Whether a recurring request's endpoints serve only its first Billing Period, each later
+    /// one being paid to the endpoints of its period details (Paykit spec 8.2). `false` when
+    /// the request doesn't say, and without a recurring request.
+    pub per_period_endpoints: bool,
+    /// The request's signed `created_at`, in Unix milliseconds: the time the app that sent it
+    /// put on it, by its own clock, informational (Dispatch spec 5.3).
+    pub created_at_ms: Option<u64>,
+    /// The signed `created_at` of the payer's acceptance, in Unix milliseconds: the time the
+    /// payer's app put on it, by its own clock, informational (Dispatch spec 5.3). `None`
+    /// while the record holds no acceptance.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The payer's reason, if any, for [`PayeeStatus::Rejected`] or for
+    /// [`PayeeStatus::Cancelled`] when the payer cancelled the request (Paykit wire 4.7,
+    /// 4.8). Otherwise `None`. Show it as free text from the payer and never take it as
+    /// proof of a payment.
+    pub stop_reason: Option<String>,
+    /// The proposal expiry. It bounds when the payer may start paying a one-time request or
+    /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
+    pub proposal_expires_at_ms: Option<u64>,
+    /// The payment deadline (Paykit wire 4.4). Enforced: a payment dated after it isn't
+    /// credited (Paykit spec 7.1).
+    pub payment_deadline: Option<PaymentDeadline>,
+    /// The only identifiers the payer may use, `None` for no limit (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<PaymentEndpointIdentifier>>,
+    /// The signed conversion terms (Paykit wire 4.4).
+    pub conversion: Option<Conversion>,
+    /// The request's opaque metadata, as the app of this identity that sent it wrote it.
+    pub metadata: Option<Map<String, Value>>,
     /// A recurring request's period records this app holds, in period order, each with
     /// its details, proof and receipt.
     pub periods: Vec<PeriodView>,
+}
+
+impl std::fmt::Debug for PayeeActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayeeActivity")
+            .field("record", &self.record)
+            .field("payer", &self.payer)
+            .field("request_hash", &self.request_hash)
+            .field("payment_reference", &self.payment_reference)
+            .field("destination", &self.destination)
+            .field("amount", &self.amount)
+            .field("label", &self.label)
+            .field("attempt_id", &self.attempt_id)
+            .field("status", &self.status)
+            .field("divergent", &self.divergent)
+            .field("recurring", &self.recurring)
+            .field("recurrence", &self.recurrence)
+            .field("per_period_endpoints", &self.per_period_endpoints)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
+            .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("proposal_expires_at_ms", &self.proposal_expires_at_ms)
+            .field("payment_deadline", &self.payment_deadline)
+            .field(
+                "accepted_endpoint_identifiers",
+                &self.accepted_endpoint_identifiers,
+            )
+            .field("conversion", &self.conversion)
+            .field("metadata", &self.metadata.as_ref().map(Map::len))
+            .field("periods", &self.periods)
+            .finish()
+    }
 }
 
 /// Whether `stop`, a payee's cancellation kept as the stop for the payer's request record that
@@ -645,12 +756,30 @@ pub(crate) fn request_of(record: &ActivityRecord) -> Option<(&StoredMessage, &Pa
     }
 }
 
+/// The payer's acceptance the record holds (Paykit spec 8.1).
+fn acceptance(record: &ActivityRecord) -> Option<&StoredMessage> {
+    record
+        .response
+        .as_ref()
+        .filter(|response| matches!(response.body(), Body::PaymentRequestAcceptance(_)))
+}
+
 /// The record holds this identity's acceptance (Paykit spec 8.1).
 pub(crate) fn accepted(record: &ActivityRecord) -> bool {
-    matches!(
-        record.response.as_ref().map(StoredMessage::body),
-        Some(Body::PaymentRequestAcceptance(_))
-    )
+    acceptance(record).is_some()
+}
+
+/// The counterparty's reason for the stop shown in this view (Paykit wire 4.7, 4.8).
+fn stop_reason(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<String> {
+    let stop = stop?;
+    match stop.body() {
+        Body::PaymentRequestCancellation(reply) | Body::PaymentRequestRejection(reply)
+            if stop.sender() == record.counterparty =>
+        {
+            reply.reason.clone()
+        }
+        _ => None,
+    }
 }
 
 /// The record holds this identity's rejection (Paykit spec 8.1). Status comes from the
@@ -731,14 +860,27 @@ impl Paykit {
     /// the lists is tried for first (Paykit spec 8.1, "Blocked counterparties"). An app
     /// without `paykit_contacts` reads no lists, and holds nothing.
     ///
+    /// A host that stopped during the call finds the request by its Payment Reference, so it
+    /// gives each order a reference of its own. It loads the app again and calls
+    /// [`Paykit::receive`] until a read reaches the end of the feed and reports no
+    /// [`pubky_dispatch_client::app::AppEvent::KeptBatchesWaiting`]. A record in
+    /// [`Paykit::payee_activity`] with that reference then means the request is recorded: the
+    /// host doesn't send it again. No such record means the request never went out and won't,
+    /// unless this app holds a record it can't open, which that list leaves out.
+    ///
+    /// A replacement for a cancelled request needs a fresh reference, which the host saves
+    /// before it sends the replacement: with the same one, the cancelled request is the only
+    /// match after a stop. The host keeps the first request's hash for a late proof.
+    ///
     /// # Errors
     ///
     /// [`Refusal::HeldForUser`] while the deny list holds `to`, and [`Refusal::NotNow`] while
     /// its copy isn't known, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
-    /// as a payment deadline of the other kind of request, or both kinds; the
-    /// client's errors. A failure that leaves the request's batch kept (the network, `429`,
+    /// as a payment deadline of the other kind of request, or both kinds;
+    /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
+    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
     /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
     /// and queued by the app's next write or read, so the host doesn't send a second one.
     /// After any other error but a store failure nothing of the request was kept, and the
@@ -796,7 +938,7 @@ impl Paykit {
         let body = request.to_body()?;
         let mut message = OutgoingMessage::new(to, Kind::PaymentRequest.as_str(), body);
         message.invite_code = draft.invite_code;
-        let signed = self.app.sign_message(message)?;
+        let signed = self.sign_message(message)?;
         let msg_id = signed.msg_id().to_owned();
         let hash = signed.hash();
         // The payee's request record, from the signed request, in the batch that queues it
@@ -929,11 +1071,13 @@ impl Paykit {
 
     /// Every request this identity sent and payment without a request it received, from the
     /// `payee_activity` records this app holds (Paykit spec 6). A record that doesn't bind is
-    /// left out, as a reader doesn't act on it (Paykit wire 5.3).
+    /// left out, as a reader doesn't act on it (Paykit wire 5.3). An app that has just joined
+    /// calls [`Paykit::receive`] first, which lists the records.
     ///
     /// # Errors
     ///
-    /// A store failure: the list is never partial.
+    /// [`Refusal::NotNow`] while the records aren't listed yet; a store failure. The list is
+    /// never partial.
     pub async fn payee_activity(&self) -> Result<Vec<PayeeActivity>> {
         self.refuse_while_unlisted().await?;
         // Each record is read and bound once, under the label its policy gives it, and its
@@ -2393,7 +2537,20 @@ impl Paykit {
         // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
         // while it may be paid.
         let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
-        for start in &record.attempted_periods {
+        let mut attempted = record.attempted_periods.clone();
+        // A restored attempt may have no batch at the Dispatch: only its journal entry then
+        // names the period (Paykit spec 7.2, "What a restore loses").
+        for entry in self.open_payments(reads).await? {
+            if !entry.restored || entry.payee != payee || entry.request_hash()? != Some(hash) {
+                continue;
+            }
+            if let Some(period) = entry.period()? {
+                attempted.push(period.start_secs());
+            }
+        }
+        attempted.sort_unstable();
+        attempted.dedup();
+        for start in &attempted {
             let recurrence = request.recurrence.as_ref();
             let period = recurrence.and_then(|r| r.by_start_secs(*start).ok().flatten());
             let target = ActivityTarget::payer(natural_key::period_record(&payee, &hash, *start));
@@ -2428,8 +2585,12 @@ impl Paykit {
         let target = ActivityTarget::payer(natural_key::request_record(&payee, &hash));
         // Once the bound record contains the cancellation, its view no longer needs to
         // order any remaining local copies from before the record was readable.
-        let stopped = !cancelled(record) && self.kept_stop(&target).await?;
-        if live(&status) && stopped {
+        let kept_stop = if cancelled(record) {
+            None
+        } else {
+            self.kept_stop_message(&target).await?
+        };
+        if live(&status) && kept_stop.is_some() {
             status = RequestStatus::Cancelled;
         }
         // Whether the request is still open, taken before the status is overlaid for display
@@ -2479,6 +2640,18 @@ impl Paykit {
             created_at_ms: stored.message().created_at_ms,
             recurring: request.is_recurring(),
             recurrence: request.recurrence,
+            destination: request.destination.clone(),
+            per_period_endpoints: request.per_period_endpoints,
+            acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
+            stop_reason: if status == RequestStatus::Cancelled {
+                stop_reason(record, record.cancellation.as_ref().or(kept_stop.as_ref()))
+            } else {
+                None
+            },
+            payment_deadline: request.payment_deadline,
+            accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
+            conversion: request.conversion.clone(),
+            metadata: request.metadata.clone(),
             status,
             held,
             divergent,
@@ -2611,6 +2784,19 @@ impl Paykit {
         })
     }
 
+    /// This app's open journal entries, read once for all of `reads`.
+    async fn open_payments<'a>(
+        &self,
+        reads: &'a mut ListReads,
+    ) -> Result<&'a [crate::journal::JournalEntry]> {
+        if reads.open_payments.is_none() {
+            let mut journal = self.journal().await?;
+            journal.retain(crate::journal::JournalEntry::open);
+            reads.open_payments = Some(journal);
+        }
+        Ok(reads.open_payments.as_deref().unwrap_or_default())
+    }
+
     /// Whether a restore left a payment of `obligation` by this app in doubt (Paykit spec 7.2,
     /// What a restore loses): a restored journal entry still open with no proof from the
     /// method, whether or not a claim lists its attempt, or an own open attempt of `view` no
@@ -2622,18 +2808,13 @@ impl Paykit {
         view: Option<&pubky_dispatch_core::claims::ClaimView>,
         reads: &mut ListReads,
     ) -> Result<bool> {
-        if reads.open_payments.is_none() {
-            let mut journal = self.journal().await?;
-            journal.retain(crate::journal::JournalEntry::open);
-            reads.open_payments = Some(journal);
-        }
-        let open: Vec<&crate::journal::JournalEntry> = reads
-            .open_payments
+        let open: Vec<&crate::journal::JournalEntry> = self
+            .open_payments(reads)
+            .await?
             .iter()
-            .flatten()
             .filter(|e| &e.obligation == obligation)
             .collect();
-        if open.iter().any(|e| e.restored && e.rail_proof.is_none()) {
+        if open.iter().any(|e| e.left_in_doubt_by_restore()) {
             return Ok(true);
         }
         let Some(view) = view else {
@@ -2648,11 +2829,9 @@ impl Paykit {
             .attempts
             .iter()
             .any(|a| a.owner == me && a.outcome == Outcome::Open && !held.contains(&a.attempt_id));
-        Ok(unjournaled
-            && self
-                .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
-                .await?
-                .is_some())
+        // After a clean restore too: its verdict covers the feed entries passed since the
+        // backup, not the payments made (Dispatch spec 12.4, "The held cursor").
+        Ok(unjournaled && reads.hold.restore_hold(self).await?.is_some())
     }
 
     async fn request_status(
@@ -2720,15 +2899,18 @@ impl Paykit {
         if let Some(view) = view {
             match view.status {
                 ClaimStatus::Settled => return Ok(Some(RequestStatus::Paid)),
-                ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
-                    let doubt = self.left_in_doubt_by_restore(obligation, Some(&view), reads);
-                    return Ok(Some(if doubt.await? {
-                        RequestStatus::MayBePaid
-                    } else {
-                        RequestStatus::BeingPaidHere
-                    }));
-                }
                 ClaimStatus::Attempting => {
+                    // This app's own attempt a restore left in doubt may have paid, whichever
+                    // app's attempt the claim shows open (Paykit spec 7.2).
+                    if self
+                        .left_in_doubt_by_restore(obligation, Some(&view), reads)
+                        .await?
+                    {
+                        return Ok(Some(RequestStatus::MayBePaid));
+                    }
+                    if view.owner == Some(self.app_id()) {
+                        return Ok(Some(RequestStatus::BeingPaidHere));
+                    }
                     // Another own app's attempt stays open once orphaned, until it is
                     // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
                     // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
@@ -3481,12 +3663,19 @@ fn payee_view(
     } else {
         PayeeStatus::Requested
     };
+    let stop = match status {
+        PayeeStatus::Cancelled => record.cancellation.as_ref(),
+        PayeeStatus::Rejected => record.response.as_ref(),
+        _ => None,
+    };
     PayeeActivity {
         record: record_key,
         payer: record.counterparty,
         request_hash: request
             .map(|(stored, _)| stored.hash())
             .or(record.request_hash),
+        payment_reference: request.map(|(_, r)| r.payment_reference.clone()),
+        destination: request.map(|(_, r)| r.destination.clone()),
         amount: request
             .map(|(_, r)| r.amount.clone())
             .or_else(|| proof.and_then(|p| p.amount.clone())),
@@ -3495,6 +3684,17 @@ fn payee_view(
         status,
         divergent: false,
         recurring: request.is_some_and(|(_, r)| r.is_recurring()),
+        recurrence: request.and_then(|(_, r)| r.recurrence),
+        per_period_endpoints: request.is_some_and(|(_, r)| r.per_period_endpoints),
+        created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
+        acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
+        stop_reason: stop_reason(record, stop),
+        proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
+        payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
+        accepted_endpoint_identifiers: request
+            .and_then(|(_, r)| r.accepted_payment_endpoint_identifiers.clone()),
+        conversion: request.and_then(|(_, r)| r.conversion.clone()),
+        metadata: request.and_then(|(_, r)| r.metadata.clone()),
         periods: Vec::new(),
     }
 }
@@ -3804,6 +4004,50 @@ mod stop_order_tests {
             Some(accepted_at),
         )
         .unwrap()
+    }
+
+    /// Every message Paykit sends is signed by `sign`: each kind activity records store is
+    /// signed at exactly 16384 bytes of JSON and refused one byte over, or too large for any
+    /// envelope, a payment proof and every other kind are signed past it (Paykit wire 4.1).
+    #[tokio::test]
+    async fn test_requests_sign_refuses_each_recorded_kind_over_its_size() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let shop = w.join(&w.bob, "shop", scopes).await;
+        let alice = w.alice.identity().public();
+        let bounded = [
+            Kind::PaymentRequest,
+            Kind::PaymentRequestAcceptance,
+            Kind::PaymentRequestRejection,
+            Kind::PaymentRequestCancellation,
+            Kind::PaymentPeriodDetails,
+            Kind::PaymentReceipt,
+        ];
+        let limit = paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
+        for kind in Kind::ALL {
+            let sign = |padding: usize| {
+                let body = serde_json::json!({ "padding": "x".repeat(padding) });
+                shop.sign(alice, kind, Vec::new(), crate::testkit::object(body))
+            };
+            let len = |padding| sign(padding).unwrap().plaintext().json().len();
+            let fill = limit - len(0);
+            assert_eq!(len(fill), limit, "{kind:?}");
+            if !bounded.contains(&kind) {
+                assert_eq!(len(fill + 1), limit + 1, "{kind:?}");
+                continue;
+            }
+            for padding in [fill + 1, 100_000] {
+                let refused = sign(padding).map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(
+                        refused.refusal(),
+                        Some(Refusal::MessageTooLarge { kind: named, rule })
+                            if named == kind.as_str() && rule.contains("Paykit wire 4.1")
+                    ),
+                    "{kind:?}: {refused:?}"
+                );
+            }
+        }
     }
 
     /// Two valid stops of one request, from two of the payee's apps, accepted in the same

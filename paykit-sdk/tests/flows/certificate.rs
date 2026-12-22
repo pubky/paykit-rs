@@ -311,6 +311,40 @@ async fn test_certificate_restore_then_renewal_paykit_refuses_takes_no_action() 
 }
 
 #[tokio::test]
+async fn test_certificate_refused_is_what_a_finish_answers_however_short_the_reads() {
+    // A restored wallet took a certificate Paykit refuses and was reopened, and no read gets to
+    // the end of the feed since: a `missed` item owes a listing, and the signer stored no key
+    // of the newest data epoch. The finish names the certificate, which no read makes good,
+    // however many reads stopped short (Paykit wire 3.1; Dispatch spec 3.5, 8.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    list(&w, me, &old, &refused);
+    let storage = store();
+    let mut restored = crate::finish_reconcile::restore_on(&w, &backup, Arc::clone(&storage)).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.app().cert().hash(), refused.hash());
+    drop(restored);
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    let mut restored = w
+        .load_on_clock(&w.alice, storage, me, Arc::clone(&w.clock))
+        .await;
+    for read in 0..8 {
+        restored.receive(None).await.unwrap();
+        w.clock.advance_ms(1_000);
+        let error = restored.finish_reconcile().await.unwrap_err();
+        assert!(is_cert_refused(&error), "{read}: {error:?}");
+    }
+    assert!(restored.app().reconcile_mode());
+}
+
+#[tokio::test]
 async fn test_certificate_renewal_paykit_refuses_reads_no_lists() {
     // A wallet holding `paykit_contacts` reads its lists at each receive once they are due. Renewed
     // with `paykit_contacts` but without the `lists.read` it needs, a certificate the Dispatch takes
@@ -361,9 +395,9 @@ async fn test_certificate_renewal_paykit_refuses_reads_no_lists() {
 
 /// A store that records the key of every write it commits.
 #[derive(Default)]
-struct Recording {
+pub(crate) struct Recording {
     inner: pubky_dispatch_client::store::MemoryStore,
-    keys: std::sync::Mutex<Vec<String>>,
+    pub(crate) keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl StateStore for Recording {

@@ -7,8 +7,8 @@ use super::{
     TestResult,
 };
 use crate::{
-    fixed, ListEndpoint, ListPublicationConflict, ListPublicationRecord, NativeWallet, RefusalKind,
-    StorageError, WalletError,
+    fixed, ListPublicationConflict, ListPublicationRecord, NativeWallet, PrivateListEndpoint,
+    RefusalKind, StorageError, WalletError,
 };
 use paykit_lib::{bodies::PrivatePaymentList, collections::Collection, derive::natural_key};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, LocalWrite, RecordTarget};
@@ -22,37 +22,54 @@ use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn endpoint(identifier: &str, payload: &str) -> ListEndpoint {
-    ListEndpoint {
+fn endpoint(identifier: &str, payload: &str) -> PrivateListEndpoint {
+    PrivateListEndpoint {
         identifier: identifier.into(),
         payload: payload.into(),
+        single_use: false,
+    }
+}
+
+fn single_use(identifier: &str, payload: &str) -> PrivateListEndpoint {
+    PrivateListEndpoint {
+        single_use: true,
+        ..endpoint(identifier, payload)
     }
 }
 
 #[test]
 fn test_list_endpoint_debug_shows_only_payload_length() {
-    let value = endpoint("btc-lightning-bolt11", "private-\u{e9}");
+    let payload = String::from("private-\u{e9}");
+    let value = crate::ListEndpoint {
+        identifier: "btc-lightning-bolt11".into(),
+        payload: payload.clone(),
+    };
     assert_eq!(format!("{value:?}"), "ListEndpoint { payload_bytes: 10 }");
+    let value = single_use("btc-lightning-bolt11", &payload);
+    assert_eq!(
+        format!("{value:?}"),
+        "PrivateListEndpoint { payload_bytes: 10, single_use: true }"
+    );
 }
 
 #[test]
 fn test_lists_set_endpoints_preserves_each_payload_and_accepts_an_empty_list() -> TestResult {
-    let endpoints = crate::lists::list_endpoints(vec![
-        endpoint("btc-onchain", "address"),
-        endpoint("btc-lightning-bolt11", "invoice"),
+    let endpoints = crate::lists::private_list_endpoints(vec![
+        single_use("btc-onchain", "address"),
+        endpoint("btc-lightning-bolt12", "offer"),
     ])?;
-    let pairs: Vec<_> = endpoints
+    let offered: Vec<_> = endpoints
         .iter()
-        .map(|(id, payload)| (id.as_str(), payload.as_str()))
+        .map(|(id, offered)| (id.as_str(), offered.payload.as_str(), offered.single_use))
         .collect();
     assert_eq!(
-        pairs,
+        offered,
         [
-            ("btc-lightning-bolt11", "invoice"),
-            ("btc-onchain", "address")
+            ("btc-lightning-bolt12", "offer", false),
+            ("btc-onchain", "address", true)
         ]
     );
-    assert!(crate::lists::list_endpoints(Vec::new())?.is_empty());
+    assert!(crate::lists::private_list_endpoints(Vec::new())?.is_empty());
     Ok(())
 }
 
@@ -115,7 +132,7 @@ async fn retain(
             let record = app.app().record_key(target)?;
             let write = LocalWrite::Put {
                 key: format!("{family}/{}", b64(&record)).into_bytes(),
-                value: serde_json::to_vec(&json!({ "v": 5, "d": data }))?,
+                value: serde_json::to_vec(&json!({ "v": 6, "d": data }))?,
             };
             app.app_mut().protocol_commit("paykit", &[write]).await?;
             Ok(())
@@ -214,7 +231,7 @@ async fn check_conflicts(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestRes
     let refused = issue(8, REFUSED_ID, 5);
     let history = |floor: &Value| {
         json!({
-            "floor": floor, "missing_since": null, "acknowledged": false,
+            "floor": floor, "acknowledged": false,
             "conflict": { "application_hash": b64(&[6; 32]), "other_applications": true,
                           "held": held, "refused": refused },
         })
@@ -430,6 +447,31 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     assert_eq!(ids.len(), 2);
     assert_eq!(ids.first(), Some(&msg_id));
     assert_ne!(ids.first(), ids.last());
+
+    // A single-use payload goes in one list: a changed one that keeps it is refused, naming
+    // its identifier (Paykit spec 8.4, "Reusable and single-use endpoints").
+    let to = || Vec::from(peer.public());
+    let reserved = |invoice| {
+        vec![
+            single_use("btc-onchain", "address"),
+            single_use("btc-lightning-bolt11", invoice),
+        ]
+    };
+    seller.publish_list_to(to(), reserved("lnbc1one")).await?;
+    let error = seller
+        .publish_list_to(to(), reserved("lnbc1two"))
+        .await
+        .err()
+        .ok_or("a changed list kept a single-use payload")?;
+    let (case, failure) = categorized(error).ok_or("expected a refusal")?;
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("not_sent", "endpoint_reused")
+    );
+    assert!(matches!(
+        failure.refusal().map(|refusal| refusal.kind()),
+        Some(RefusalKind::EndpointReused { identifier }) if identifier == "btc-onchain"
+    ));
     seller.shutdown().await?;
     Ok(())
 }

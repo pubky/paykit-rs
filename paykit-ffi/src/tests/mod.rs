@@ -4,6 +4,8 @@ use pubky_dispatch_harness::{Backend, World};
 use std::{error::Error, sync::Arc};
 
 mod allowances;
+mod app_approval;
+mod approval;
 mod bindings_script;
 mod caller_stack;
 mod contacts;
@@ -22,6 +24,7 @@ mod reconcile;
 mod refusal;
 mod self_enroll;
 use crate::fixture_signer as signer;
+mod statement;
 mod storage;
 mod swap;
 mod wallet;

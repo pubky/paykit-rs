@@ -1291,7 +1291,10 @@ impl Paykit {
     }
 
     /// The user's confirmed end: it answers a payer pass whose report the host was handed,
-    /// so the mark goes. One no pass ran for, or whose report nobody saw, stays.
+    /// so the mark goes. One no pass ran for, or whose report nobody saw, stays. It goes
+    /// before reconcile mode ends, so the mode's end is the confirmed end's last write:
+    /// stopped before it, the mode still refuses payments, as after a [`Paykit::reconcile`],
+    /// and the end is made again; stopped after it, nothing is left to ask or finish.
     pub(crate) async fn payer_pass_answered(&mut self) -> Result<()> {
         if self.local_get::<bool>(key::PAYER_PASS_OWED).await? == Some(false) {
             self.local_delete(key::PAYER_PASS_OWED).await?;
@@ -2136,7 +2139,7 @@ pub(crate) fn unlisted() -> crate::error::PaykitError {
 }
 
 /// The refusal while a wider certificate's scope keys are missing.
-fn keys_awaited() -> crate::error::PaykitError {
+pub(crate) fn keys_awaited() -> crate::error::PaykitError {
     Refusal::NotNow(crate::NotNowReason::ScopeKeysAwaited).into()
 }
 
@@ -2184,7 +2187,7 @@ pub(crate) struct HoldReads {
 }
 
 impl HoldReads {
-    async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
+    pub(crate) async fn restore_hold(&mut self, app: &Paykit) -> Result<Option<RestoreHold>> {
         if self.restore_hold.is_none() {
             self.restore_hold = Some(app.local_get::<RestoreHold>(key::RESTORE_HOLD).await?);
         }

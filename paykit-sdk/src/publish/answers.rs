@@ -11,7 +11,7 @@ use paykit_lib::bodies::{PaymentProof, PrivatePaymentListRequest, PRIVATE_LIST_M
 use paykit_lib::records::StoredMessage;
 use paykit_lib::{Kind, ListVersion};
 use pubky_dispatch_client::app::{
-    AppError, Delivery, ReceiveContext, ReceiveReport, RecordRead, Refusal, WontDeliver,
+    AppError, Delivery, ReceiveContext, ReceiveReport, Refusal, WontDeliver,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,8 +95,9 @@ pub(super) struct Answers {
 }
 
 /// A verified permanent counter advanced beyond this installation's per-recipient
-/// answer history. The missing publications could have spent the hourly/daily or
-/// named-version bounds. The first covering service read dates that uncertainty.
+/// answer history before it published again. The missing publications could have spent the
+/// hourly/daily or named-version bounds. The service read its own version was built on
+/// dates that uncertainty.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MissingAnswers {
@@ -398,17 +399,21 @@ impl Answers {
             })
     }
 
+    /// What the requests held are owed. `newer` is false for a list whose newer version only
+    /// the host's change signs: a request that needs one then waits for it, and hides no
+    /// repeat owed to another.
     pub(super) fn decision(
         &mut self,
         now: u64,
         newest: ListVersion,
         missing: Option<MissingAnswers>,
+        newer: bool,
     ) -> Reply {
         self.prune(now);
         let unknown = missing
             .filter(|gap| now < gap.seen.saturating_add(DAY))
             .map_or(0, |gap| gap.possible);
-        let capacity = self.daily.len() + unknown < DAILY;
+        let capacity = newer && self.daily.len() + unknown < DAILY;
         let mut repeat = self.repeat.is_some();
         for hint in &self.hints {
             if !self.needs_newer(hint, newest) {
@@ -422,6 +427,15 @@ impl Answers {
         } else {
             Reply::Wait
         }
+    }
+
+    /// Whether sending `newest` again answers a request held.
+    pub(super) fn repeats(&self, newest: ListVersion) -> bool {
+        self.repeat.is_some()
+            || self
+                .hints
+                .iter()
+                .any(|hint| !self.needs_newer(hint, newest))
     }
 
     /// A repeat satisfies live older or already answered hints while an independent
@@ -620,51 +634,12 @@ pub(crate) fn note(
 }
 
 impl Paykit {
-    /// Reconcile the local accepted issue with the permanent counter before spending
-    /// any answer capacity. Its signed record identifies a sibling's publication,
-    /// but only the installation holding the original can resend it unchanged.
-    pub(super) async fn current_list_for_request(
-        &mut self,
-        prior: &ListReservation,
-        accepted: bool,
-    ) -> Result<(ListVersion, Option<MissingAnswers>)> {
-        let local = ListVersion::new(prior.generation, prior.counter)?;
-        self.own_identity_confirmed(false).await??;
-        if self.app.own_identity().generation() != prior.generation {
-            return Ok((local, prior.missing));
-        }
-        let target = target(&self.app_id(), &prior.recipient, prior.generation);
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(counter_unavailable().into());
-        };
-        let current = self.publication_at(&held).await?;
-        if prior.matches(&current) {
-            return Ok((local, prior.missing));
-        }
-        let at = key::publication_history(&held.key);
-        let mut history = self
-            .local_get::<super::PublicationHistory>(&at)
-            .await?
-            .ok_or_else(counter_unavailable)?;
-        let seen = match history.missing_since {
-            Some(seen) => seen,
-            None => {
-                let seen = self.service_time().ok_or_else(counter_unavailable)?;
-                history.missing_since = Some(seen);
-                self.local_put(&at, &history).await?;
-                seen
-            }
-        };
-        Ok((
-            ListVersion::new(current.generation, current.counter)?,
-            MissingAnswers::after(
-                Some(prior),
-                current.generation,
-                current.counter,
-                seen,
-                accepted,
-            )?,
-        ))
+    /// Drop the requests held from `recipient`: another copy of the app replaced or withdrew
+    /// its list since, so they are that copy's to answer ([`Paykit::repeated_base`]).
+    pub(super) async fn leave_requests(&mut self, recipient: &mut ListRecipient) -> Result<()> {
+        recipient.answers.clear_hints();
+        self.local_put(&key::list_recipient(&recipient.recipient), recipient)
+            .await
     }
 
     /// A restore can cross a provider generation. A new counter starts at one, while
@@ -781,37 +756,41 @@ impl Paykit {
         Ok(accepted)
     }
 
-    /// A repeat can expose only the newest signed version of this recipient's
-    /// current permanent counter, including after another installation published.
+    /// Send `issue` again for the requests it answers, while it is still the newest version
+    /// the app reserved for this recipient. Once another copy of the app reserved a newer
+    /// one, the requests are left to that copy.
     pub(super) async fn repeat_list(
         &mut self,
         recipient: &mut ListRecipient,
         issue: &ListReservation,
-        now: u64,
         report: Option<&ReceiveReport>,
     ) -> Result<()> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
-        if !matches!(
-            self.app.delivery(&issue.id).await?,
-            Some(Delivery::Accepted { .. })
-        ) {
-            return Ok(());
+        match self.app.delivery(&issue.id).await? {
+            Some(Delivery::Accepted { .. }) => {}
+            Some(_) => return Ok(()),
+            // The client dropped its copy of the accepted list, so nothing sends it again: no
+            // repeat is owed any more, neither one begun nor one a request held asks for.
+            None => {
+                let version = ListVersion::new(issue.generation, issue.counter)?;
+                recipient.answers.repeat = None;
+                recipient.answers.take_repeat_hints(version);
+                return self
+                    .local_put(&key::list_recipient(&recipient.recipient), recipient)
+                    .await;
+            }
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
-        if issue.generation > generation
-            || (issue.generation < generation
-                && self.newer_list_reserved(issue, generation, report).await?)
+        if self
+            .repeated_base(issue, generation, report)
+            .await?
+            .is_none()
         {
-            return Err(counter_unavailable().into());
+            return self.leave_requests(recipient).await;
         }
-        let target = target(&self.app_id(), &recipient.recipient, issue.generation);
-        let RecordRead::Fresh(held) = self.app.read_record_fresh(&target).await? else {
-            return Err(counter_unavailable().into());
-        };
-        if !issue.matches(&self.publication_at(&held).await?) {
-            return Err(counter_unavailable().into());
-        }
+        // The reads above can have shown a later service time.
+        let now = self.service_time().ok_or_else(counter_unavailable)?;
         let sent = self.app.sent_to(&recipient.recipient, 0, u64::MAX).await?;
         let last_repeat = sent
             .iter()
@@ -834,6 +813,9 @@ impl Paykit {
         if self.app.own_identity().generation() != generation || !self.holds(SCOPE) {
             return Err(counter_unavailable().into());
         }
+        // The reads above can have shown a later service time, which judges the list's expiry
+        // ([`super::may_send`]).
+        self.note_service_time().await?;
         match self.send_again(&issue.id).await {
             Ok(_) => {}
             Err(AppError::Refused(Refusal::WontDeliver(WontDeliver::GivenUp))) => {
@@ -885,7 +867,7 @@ mod tests {
             answers.clear_hints();
             answers.note(hint(named, 20), Some(newest));
             assert_eq!(
-                matches!(answers.decision(2 * DAY, newest, None), Reply::Repeat),
+                matches!(answers.decision(2 * DAY, newest, None, true), Reply::Repeat),
                 repeats
             );
         }
@@ -894,7 +876,7 @@ mod tests {
         answers.clear_hints();
         answers.note(hint(18, 21), None);
         assert!(matches!(
-            answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None),
+            answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None, true),
             Reply::Newer
         ));
     }
@@ -912,25 +894,25 @@ mod tests {
         request.version = None;
         answers.note(request, None);
         assert!(matches!(
-            answers.decision(DAY - 1, version(3), gap),
+            answers.decision(DAY - 1, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(2 * DAY - 1, version(3), gap),
+            answers.decision(2 * DAY - 1, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap),
+            answers.decision(2 * DAY, version(3), gap, true),
             Reply::Newer
         ));
         answers.clear_hints();
         answers.note(hint(2, 5), None);
         assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap),
+            answers.decision(2 * DAY, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(DAY + 2 * PRIVATE_LIST_MAX_AGE_MS, version(3), gap),
+            answers.decision(DAY + 2 * PRIVATE_LIST_MAX_AGE_MS, version(3), gap, true),
             Reply::Newer
         ));
     }

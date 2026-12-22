@@ -1597,7 +1597,9 @@ async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_open
             .protocol_reconcile_held("chat", "chat.items")
             .await
             .unwrap();
-        for finish in [Some(paykit), other] {
+        // The other protocol's own end asks too, though the client's answers success here.
+        let ended = app.end_protocol_reconcile("paykit").await.unwrap();
+        for finish in [Some(paykit), other, Some(ended)] {
             assert!(
                 matches!(
                     &finish,
@@ -1801,6 +1803,25 @@ async fn test_mixed_protocols_held_end_asks_without_the_scope_or_its_key() {
                 .unwrap()
         ),
         ReconcileWait::ProtocolKeyNotHeld
+    );
+    // The same once a read waits for that key and gets no further, and Paykit's own end then
+    // waits for the rest of the feed.
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    for _ in 0..2 {
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        held(
+            app.protocol_reconcile_held("chat", "chat.items")
+                .await
+                .unwrap()
+        ),
+        ReconcileWait::ProtocolKeyNotHeld
+    );
+    assert_eq!(
+        app.finish_reconcile().await.unwrap(),
+        ReconcileFinish::Later
     );
     assert!(app.app().reconcile_mode());
 }

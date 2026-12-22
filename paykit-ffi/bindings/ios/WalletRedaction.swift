@@ -83,6 +83,18 @@ extension DenyListChange: CustomStringConvertible, CustomDebugStringConvertible,
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension DispatchApproval: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "DispatchApproval(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension DispatchApprovalReceipt: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "DispatchApprovalReceipt(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension Divergence: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "Divergence(<redacted>)" }
     public var debugDescription: String { description }
@@ -329,6 +341,12 @@ extension ReceiptDetails: CustomStringConvertible, CustomDebugStringConvertible,
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ReconciliationNeeds: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ReconciliationNeeds(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension RecoveryMembers: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RecoveryMembers(<redacted>)" }
     public var debugDescription: String { description }
@@ -425,6 +443,12 @@ extension SettlementMark: CustomStringConvertible, CustomDebugStringConvertible,
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ShownDestination: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ShownDestination(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension ShownWrite: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ShownWrite(<redacted>)" }
     public var debugDescription: String { description }
@@ -433,6 +457,12 @@ extension ShownWrite: CustomStringConvertible, CustomDebugStringConvertible, Cus
 
 extension SignedReceipt: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SignedReceipt(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SignedStatement: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SignedStatement(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -475,12 +505,6 @@ extension SwapSent: CustomStringConvertible, CustomDebugStringConvertible, Custo
 
 extension Version: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "Version(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
-extension WaitingProof: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "WaitingProof(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -587,8 +611,20 @@ extension DeliveryEvent: CustomStringConvertible, CustomDebugStringConvertible, 
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension DispatchAcknowledgment: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "DispatchAcknowledgment(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension DispatchAlarm: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "DispatchAlarm(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension DispatchApprovalError: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "DispatchApprovalError(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -677,12 +713,6 @@ extension PeriodPriceChoice: CustomStringConvertible, CustomDebugStringConvertib
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-extension ProofWait: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "ProofWait(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
 extension PublicationState: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "PublicationState(<redacted>)" }
     public var debugDescription: String { description }
@@ -691,6 +721,12 @@ extension PublicationState: CustomStringConvertible, CustomDebugStringConvertibl
 
 extension PushPlatform: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "PushPlatform(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension ReconciliationFinish: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ReconciliationFinish(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

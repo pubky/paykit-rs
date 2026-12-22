@@ -448,16 +448,12 @@ impl crate::Paykit {
         // stops; during a resume the recheck then writes its outcome and sends the proof, in
         // the same resume (Paykit spec 7.2). A writer of this attempt's failure finds the
         // sighting above and writes nothing.
-        let finished = entry.stage == crate::journal::Stage::Finished;
-        if finished {
+        if entry.stage == crate::journal::Stage::Finished {
             entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
         }
         let deadline = entry.deadline;
         self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, false)
             .await?;
-        if finished {
-            self.resume_lookups.learn(attempt);
-        }
         Ok(true)
     }
 }

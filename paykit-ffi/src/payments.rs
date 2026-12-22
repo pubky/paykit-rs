@@ -99,7 +99,12 @@ pub enum PaymentOutcome {
         /// The signed proof message ID, when its delivery has been recorded.
         proof_message_id: Option<String>,
     },
-    /// Paid, but the outcome couldn't be written: the app isn't current any more.
+    /// Paid by the method, but the wallet as a whole stopped before the outcome was recorded:
+    /// the app isn't current any more, its certificate expired, the account awaits a recovery,
+    /// the store failed, a restore question is open, or an alarm. Show it as paid, still being
+    /// recorded, never as refused, and ask the user nothing. A stop that still stands comes
+    /// with the next call that meets it, such as `receive`, and a resume after it records the
+    /// payment.
     PaidUnreported {
         /// The attempt.
         attempt_id: String,
@@ -284,7 +289,7 @@ pub struct PaymentEntry {
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
     /// At `Finished` it tells a payment made, its outcome written, from one written failed.
-    /// After a call returned a wallet-wide stop, it is how the host learns of a payment made
+    /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that

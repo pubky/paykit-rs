@@ -1682,11 +1682,7 @@ async fn test_wire_privacy_no_paykit_collection_names_on_the_wire() {
     wallet.receive(None).await.unwrap();
 
     // 3. Private payment list publication (`private_list_publications`, `payment_lists`).
-    let mut endpoints = std::collections::BTreeMap::new();
-    endpoints.insert(
-        crate::common::endpoint("btc-lightning-bolt12"),
-        PaymentEndpointPayload::new("lno1wireprivacy").unwrap(),
-    );
+    let endpoints = crate::publishing::offered("lno1wireprivacy");
     shop.publish_list_to(w.alice_id(), endpoints).await.unwrap();
     wallet.receive(None).await.unwrap();
 

@@ -313,9 +313,32 @@ pub enum Refusal {
     /// A recovery step clears this, as the reason names; no wait does.
     #[error("recovery needed: {0}")]
     RecoveryNeeded(crate::RecoveryReason),
+    /// A changed Private Payment List offers a payload again that is single-use: the
+    /// counterparty's current set, another counterparty's or another endpoint of the changed
+    /// list holds it, and it is marked single-use there or here. Every changed list needs a
+    /// new payload for each single-use endpoint (Paykit spec 8.4, "Reusable and single-use
+    /// endpoints"). Nothing was stored or sent.
+    #[error(
+        "Paykit spec 8.4: the payload under {} is offered more than once: a changed list needs \
+         a new payload for each single-use endpoint",
+        identifier.as_str()
+    )]
+    EndpointReused {
+        /// The Payment Endpoint Identifier of the payload offered again.
+        identifier: paykit_lib::PaymentEndpointIdentifier,
+    },
     /// A value the caller gave breaks a rule: the text names it.
     #[error("usage: {0}")]
     Usage(String),
+    /// The message the call would send is larger than its recipient takes (Paykit wire 4.1):
+    /// the values the caller gave are too long. Nothing was written or queued.
+    #[error("the {kind} message is too large: {rule}")]
+    MessageTooLarge {
+        /// The message's kind.
+        kind: String,
+        /// The rule it breaks.
+        rule: String,
+    },
     /// `done` waits for the payer's activity record, which it never goes without (Paykit
     /// spec 7.2 step 3): the record holds a value that doesn't read, with no copy this app
     /// trusts, or is gone with nothing to rebuild it from. Nothing was written.

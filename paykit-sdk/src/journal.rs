@@ -393,11 +393,12 @@ pub(crate) struct JournalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unconfirmed_identity: Option<String>,
     /// The earlier attempts of the obligation, by their IDs, whose payment the user confirmed
-    /// may still be made when this staged attempt was opened: those still pending at the
-    /// payment method, other own apps' failures and those the claim showed `unknown` (Paykit
-    /// spec 7.1). A doubt the renewed
-    /// view finds beyond them was never confirmed. Retained only while `commit_pending` is
-    /// true.
+    /// may still be made when this attempt was opened: those still pending at the payment
+    /// method, other own apps' failures and those the claim showed `unknown` (Paykit spec
+    /// 7.1). A doubt a staged attempt's renewed view, or a repeat's check of the earlier
+    /// attempts, finds beyond them was never confirmed. Only on a user's payment, and
+    /// retained while the attempt is open before or at its handoff (`Attempted` or
+    /// `Paying`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) staged_doubt_confirmed: Vec<String>,
     /// The attempt waited before its handoff (`commit_pending`) and ended there, with no
@@ -901,9 +902,7 @@ impl JournalEntry {
             && !self.failed_before_call
             && !self.never_dispatched
             && !self.ended_unfunded;
-        if self.stage != Stage::Attempted {
-            self.clear_staged_commit();
-        }
+        self.enter_stage(self.stage);
         Ok(self)
     }
 
@@ -947,11 +946,12 @@ impl JournalEntry {
     fn record_sent(&mut self) -> Result<()> {
         self.step = None;
         self.record_held = false;
-        self.stage = if self.owes_acceptance()? {
+        let stage = if self.owes_acceptance()? {
             Stage::AcceptanceOwed
         } else {
             Stage::Finished
         };
+        self.enter_stage(stage);
         Ok(())
     }
 }
@@ -1058,6 +1058,30 @@ impl JournalEntry {
         self.staged_doubt_confirmed = Vec::new();
     }
 
+    /// Move the entry to `stage`, dropping the staged marks that stage can't hold
+    /// ([`JournalEntry::state_holds`]). Every change of stage goes through here, so none
+    /// leaves an entry the journal refuses: an attempt before its handoff (`Attempted`) keeps
+    /// them all; one handed off (`Paying`) keeps only the doubt the user confirmed when it was
+    /// opened, which a repeat of the handoff is judged by (Paykit spec 7.1, No automatic
+    /// payment of doubtful claims); any other stage keeps none.
+    pub(crate) fn enter_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        match stage {
+            Stage::Attempted => {}
+            Stage::Paying => {
+                let confirmed = std::mem::take(&mut self.staged_doubt_confirmed);
+                self.clear_staged_commit();
+                self.staged_doubt_confirmed = confirmed;
+            }
+            Stage::Recorded
+            | Stage::RailPaid
+            | Stage::RailFailed
+            | Stage::AcceptanceOwed
+            | Stage::Finished
+            | Stage::Abandoned => self.clear_staged_commit(),
+        }
+    }
+
     /// Whether the entry's stage and flags hold together as the journal's writers leave
     /// them: the part of [`JournalEntry::check`] that a read's overlay of the method's word
     /// ([`JournalEntry::with_facts`]) can change, so it is checked on its own as well.
@@ -1068,7 +1092,8 @@ impl JournalEntry {
     ///   owed;
     /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
-    ///   waiting payment;
+    ///   waiting payment, and a confirmed doubt only on a user's payment open before or at
+    ///   its handoff;
     /// - the member rules ([`members_hold`]);
     /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
     /// - `history_vouched` only on a restored entry.
@@ -1092,10 +1117,10 @@ impl JournalEntry {
                 && !self.failed_by_method
                 && !self.failed_before_call
                 && self.rail_proof.is_none();
-        let staged = !(self.staged_blocked_confirmed
-            || self.staged_unconfirmed_identity.is_some()
-            || !self.staged_doubt_confirmed.is_empty())
+        let staged = !(self.staged_blocked_confirmed || self.staged_unconfirmed_identity.is_some())
             || self.commit_pending && self.user_started;
+        let doubt_confirmed = self.staged_doubt_confirmed.is_empty()
+            || self.user_started && matches!(self.stage, Stage::Attempted | Stage::Paying);
         // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
         let bound = self.transfer_bound.is_some()
             || self.restored
@@ -1110,6 +1135,7 @@ impl JournalEntry {
             && waiting
             && self.ended_unfunded_holds()
             && staged
+            && doubt_confirmed
             && members_hold(&self.members())
             && bound
             && (!self.history_vouched || self.restored)
@@ -1172,6 +1198,15 @@ impl JournalEntry {
                 pubky_dispatch_core::enc::unb64_array::<32>(h).map_err(|_| PaykitError::corrupt())
             })
             .transpose()
+    }
+
+    /// The earlier attempts whose doubt the user confirmed
+    /// ([`JournalEntry::staged_doubt_confirmed`]), each an attempt ID, or a corrupt store.
+    pub(crate) fn doubt_confirmed(&self) -> Result<Vec<paykit_lib::AttemptId>> {
+        self.staged_doubt_confirmed
+            .iter()
+            .map(|id| paykit_lib::AttemptId::parse(id).map_err(|_| PaykitError::corrupt()))
+            .collect()
     }
 
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
@@ -1457,6 +1492,7 @@ impl JournalEntry {
             return bad();
         }
         self.staged_identity_confirmed()?;
+        self.doubt_confirmed()?;
         if !self.state_holds() {
             return bad();
         }
@@ -1731,9 +1767,33 @@ impl JournalEntry {
         self.open() && self.stage != Stage::RailFailed && self.rail_proof.is_none()
     }
 
+    /// Whether a restore left this entry's payment in doubt (Paykit spec 7.2, "What a restore
+    /// loses"): restored while still in progress. One whose failure the method reported before
+    /// the backup only has its outcome to write.
+    pub(crate) fn left_in_doubt_by_restore(&self) -> bool {
+        self.restored && self.payment_in_progress()
+    }
+
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).
     pub(crate) fn may_have_handed_off(&self) -> bool {
         handed_off(self.stage, self.restored)
+    }
+
+    /// Whether this entry's attempt is past its wait before the handoff, so a payment the
+    /// method shows running for it may be its handoff: not ended unfunded, refused before the
+    /// call or never dispatched, and handed off or ended after a stage that may have handed it
+    /// off. A staged attempt a host's funding record lists is none of them (Paykit spec 7.2
+    /// step 1, "Waiting before the handoff"), unless a restore brought it back: the
+    /// installation the backup is of may have handed it off since (Paykit spec 7.2, "What a
+    /// restore loses").
+    pub(crate) fn past_staging(&self) -> bool {
+        let before_handoff =
+            matches!(self.stage, Stage::Recorded | Stage::Attempted) && !self.restored;
+        !(self.ended_unfunded
+            || self.failed_before_call
+            || self.never_dispatched
+            || before_handoff
+            || self.stage == Stage::Abandoned)
     }
 
     /// The request's acceptance is this entry's to send and place: owed, queued or not yet
@@ -1777,7 +1837,7 @@ pub struct PaymentView {
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
     /// At `Finished` it tells a payment made, its outcome written, from one written failed.
-    /// After a call returned a wallet-wide stop, it is how the host learns of a payment made
+    /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that
@@ -2722,6 +2782,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_journal_restore_leaves_only_a_payment_in_progress_in_doubt() {
+        // Money may have moved for a restored payment that hadn't ended. One the method
+        // reported failed only has its outcome to write, and one never restored is this
+        // installation's own (Paykit spec 7.2).
+        for (stage, doubt) in [
+            (Stage::Recorded, true),
+            (Stage::Attempted, true),
+            (Stage::Paying, true),
+            (Stage::RailFailed, false),
+            (Stage::AcceptanceOwed, false),
+            (Stage::Finished, false),
+            (Stage::Abandoned, false),
+        ] {
+            let mut entry = an_entry(stage);
+            entry.restored = true;
+            assert_eq!(entry.left_in_doubt_by_restore(), doubt, "{stage:?}");
+            entry.restored = false;
+            assert!(!entry.left_in_doubt_by_restore(), "{stage:?}");
+        }
+    }
+
+    #[test]
     fn test_journal_destination_debug_hides_the_payload() {
         let destination = Destination::new(
             [1; 16],
@@ -2851,6 +2933,97 @@ pub(crate) mod tests {
         let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read, seen);
         read.check().unwrap();
+    }
+
+    /// The doubt the user confirmed is held only on a user's payment open before or at its
+    /// handoff, and only as attempt IDs: any other entry holding it is a corrupt store.
+    #[test]
+    fn test_journal_confirmed_doubt_only_on_a_users_open_payment() {
+        let confirmed = vec![paykit_lib::AttemptId::from_bytes([9; 16]).to_text()];
+        let mut entry = an_entry(Stage::Paying);
+        entry.transfer_bound = Some(TransferBound::Asked {});
+        assert!(entry.state_holds());
+        entry.staged_doubt_confirmed = confirmed.clone();
+        assert!(entry.state_holds());
+        entry.user_started = false;
+        assert!(!entry.state_holds());
+        for stage in [Stage::RailFailed, Stage::Finished, Stage::Abandoned] {
+            let mut entry = an_entry(stage);
+            entry.transfer_bound = Some(TransferBound::Asked {});
+            assert!(entry.state_holds(), "{stage:?}");
+            entry.staged_doubt_confirmed = confirmed.clone();
+            assert!(!entry.state_holds(), "{stage:?}");
+        }
+    }
+
+    /// Whatever stage an entry waiting before its handoff moves to, it is one the journal
+    /// accepts: the staged marks go but for the confirmed doubt, which a payment handed off
+    /// keeps for its repeat.
+    #[test]
+    fn test_journal_enter_stage_keeps_what_the_stage_holds() {
+        let confirmed = vec![paykit_lib::AttemptId::from_bytes([9; 16]).to_text()];
+        for stage in [
+            Stage::Recorded,
+            Stage::Attempted,
+            Stage::Paying,
+            Stage::RailPaid,
+            Stage::RailFailed,
+            Stage::AcceptanceOwed,
+            Stage::Finished,
+            Stage::Abandoned,
+        ] {
+            let mut entry = an_entry(Stage::Attempted);
+            entry.transfer_bound = Some(TransferBound::Asked {});
+            entry.acceptance_owed = stage == Stage::AcceptanceOwed;
+            entry.commit_pending = true;
+            entry.staged_blocked_confirmed = true;
+            entry.staged_unconfirmed_identity = Some("identity".into());
+            entry.staged_doubt_confirmed = confirmed.clone();
+            assert!(entry.state_holds(), "{stage:?}");
+            entry.enter_stage(stage);
+            assert_eq!(entry.stage, stage);
+            // The proof both of these stages stand on, which none of the staged marks is.
+            if matches!(stage, Stage::RailPaid | Stage::AcceptanceOwed) {
+                entry.rail_proof = Some(Map::new());
+            }
+            assert!(entry.state_holds(), "{stage:?}");
+            assert_eq!(entry.commit_pending, stage == Stage::Attempted, "{stage:?}");
+            let kept = matches!(stage, Stage::Attempted | Stage::Paying);
+            assert_eq!(
+                entry.staged_doubt_confirmed,
+                if kept { confirmed.clone() } else { Vec::new() },
+                "{stage:?}"
+            );
+        }
+    }
+
+    /// A payment the method lists as running may be the handoff of an attempt journaled
+    /// before one only where another installation may have made it: a restored entry, waiting
+    /// or not, never one this installation still holds back or ended before its handoff.
+    #[test]
+    fn test_journal_past_staging_of_a_waiting_entry_only_once_restored() {
+        for commit_pending in [false, true] {
+            let mut entry = an_entry(Stage::Attempted);
+            entry.commit_pending = commit_pending;
+            assert!(!entry.past_staging(), "{commit_pending}");
+            entry.restored = true;
+            assert!(entry.past_staging(), "{commit_pending}");
+            entry.enter_stage(Stage::Finished);
+            entry.ended_unfunded = true;
+            assert!(!entry.past_staging(), "{commit_pending}");
+        }
+        assert!(an_entry(Stage::Paying).past_staging());
+    }
+
+    /// A confirmed doubt that doesn't name an attempt ID refuses the entry as corrupt.
+    #[test]
+    fn test_journal_confirmed_doubt_refused_unless_attempt_ids() {
+        let attempt = paykit_lib::AttemptId::from_bytes([9; 16]);
+        let mut entry = an_entry(Stage::Paying);
+        entry.staged_doubt_confirmed = vec![attempt.to_text()];
+        assert_eq!(entry.doubt_confirmed().unwrap(), [attempt]);
+        entry.staged_doubt_confirmed = vec!["not an attempt".into()];
+        assert!(entry.doubt_confirmed().is_err());
     }
 
     /// A rebuilt entry vouched for by the method's history stays restored for everything but

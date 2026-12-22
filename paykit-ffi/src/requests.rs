@@ -1,6 +1,9 @@
 //! Original one-time payment requests, choices and outcomes for the host.
 use crate::{
-    fixed, Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestId, WalletError,
+    fixed,
+    payee::{deadlines, identifiers},
+    Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestConversion, RequestId,
+    WalletError,
 };
 use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
@@ -18,7 +21,8 @@ pub struct OneTimeRequest {
     pub payment_reference: String,
     /// The label of the selling scope it was sent under.
     pub label: Option<String>,
-    /// The proposal expiry in Unix milliseconds, when present.
+    /// The proposal expiry in Unix milliseconds, when present. The payee signed it, and it is
+    /// enforced: no attempt starts after it (Paykit spec 7.1, Paykit wire 4.5).
     pub proposal_expires_at_ms: Option<u64>,
     /// The request's signed creation time, in Unix milliseconds, by the payee app's clock;
     /// informational (Dispatch spec 5.3). It and `AllowanceView::acceptance_created_at_ms` are
@@ -26,8 +30,25 @@ pub struct OneTimeRequest {
     /// clock tolerance; a payee can always date its own request later, so the comparison keeps
     /// older requests out of automatic payment and is no proof. The SDK compares neither.
     pub created_at_ms: u64,
+    /// The payment deadline in Unix milliseconds, when present. The payee signed it, and it is
+    /// enforced: no attempt starts after it, and the payee credits no payment dated after it
+    /// (Paykit spec 7.1, Paykit wire 4.4).
+    pub payment_deadline_ms: Option<u64>,
+    /// The only Payment Endpoint Identifiers the payer may use, when the request limits them
+    /// (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<String>>,
+    /// The payee's signed terms for endpoints in other assets, when present (Paykit wire 4.4).
+    pub conversion: Option<RequestConversion>,
+    /// The payee's metadata encoded as a JSON object, when present (Paykit wire 4.5). The
+    /// payee wrote it: treat it as untrusted text. A number the wallet can't hold exactly
+    /// reads with other digits than the payee signed.
+    pub metadata_json: Option<Vec<u8>>,
     /// What the user sees.
     pub status: OneTimeRequestStatus,
+    /// The reason the payee gave when it cancelled the request, absent when it gave none or
+    /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
+    /// take it as proof of a payment.
+    pub stop_reason: Option<String>,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
@@ -48,12 +69,14 @@ pub enum OneTimeRequestStatus {
     Open,
     /// This app's attempt is open.
     BeingPaidHere,
-    /// "Being handled by your other wallet": another own app's attempt is open.
+    /// "Being handled by your other wallet": another own app's attempt is open, and no
+    /// restore left an attempt of this app's in doubt.
     BeingHandledByOtherWallet,
     /// An attempt has an unknown outcome or is orphaned, or one another of the user's apps
-    /// made was recorded failed, or the payer's one-time request lost its payment history to
-    /// deletion. The wallet offers no confirmation to pay a deletion-marked request (Paykit
-    /// spec 6, 7.1, 8.3).
+    /// made was recorded failed, or a restore left an open attempt of this app's in doubt,
+    /// or the payer's one-time request lost its payment history to deletion. The wallet
+    /// offers no confirmation to pay a deletion-marked request (Paykit spec 6, 7.1, 7.2,
+    /// 8.3).
     MayBePaid,
     /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
     Paid,
@@ -134,50 +157,157 @@ pub struct PaymentOptions {
     /// paid stays open instead.
     /// On each, the host reads the endpoints again, shows the current row and asks again
     /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
-    /// `list_app` or `endpoint`, and as `NotSent` with `usage` for a request that names its
-    /// own endpoints or requires another app than `list_app`.
+    /// `list_app` or `endpoint`.
+    ///
+    /// For `pay_request` or `pay_without_request` to a Private Payment List, or to the request's
+    /// own endpoints, without `public_endpoints_confirmed`, the `payload_hash` of the
+    /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
+    /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
+    /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
+    /// the one offered, whatever the new one needs, or, when no destination can be paid at
+    /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+    /// as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
+    /// with `usage` for a request that requires another app than `list_app`.
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
+    /// The `amount` of the `ShownDestination` the user was shown, as `request_destination_preview`
+    /// or `contact_destination_preview` gave it: the amount and asset the payment method
+    /// transfers, excluding its fee. For `pay_request` and `pay_without_request` with
+    /// `expected_payload_hash`: when the method would now transfer another
+    /// amount, or one it can't say, the payment is refused before any write as `NeedsUser`
+    /// with `destination_changed` (Paykit spec 7.2, 8.1). An endpoint a rate prices asks for
+    /// its rate first. Refused as invalid input when it is missing beside a hash without
+    /// `public_endpoints_confirmed`, without a hash, and for any other payment. With
+    /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
+    /// without a preview. When it is set there and the method no longer pays that endpoint but
+    /// would pay another public one, the payment is refused with `destination_changed` too.
+    #[uniffi(default = None)]
+    pub expected_amount: Option<Amount>,
 }
 impl TryFrom<PaymentOptions> for PayOptions {
     type Error = WalletError;
     fn try_from(o: PaymentOptions) -> Result<Self, Self::Error> {
-        let mut p = Self::default();
-        p.endpoint = o
-            .endpoint
-            .as_deref()
-            .map(paykit_lib::PaymentEndpointIdentifier::new)
-            .transpose()
-            .map_err(|_| WalletError::invalid("endpoint identifier"))?;
-        p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
-        if let Some(hash) = o.expected_payload_hash {
-            // A reviewed payload is one app's under one identifier (Paykit spec 8.4).
-            if !o.public_endpoints_confirmed || p.list_app.is_none() || p.endpoint.is_none() {
-                return Err(WalletError::invalid("expected payload hash"));
+        pay_options(o, false)
+    }
+}
+impl PaymentOptions {
+    /// The options of a payment of a one-time request or without a request, which may name the
+    /// destination its user was shown in either mode (Paykit spec 8.1, 8.4).
+    pub(crate) fn naming_shown(self) -> Result<PayOptions, WalletError> {
+        pay_options(self, true)
+    }
+    /// The options of a preview, which shows the payment's own choice of destination and so
+    /// takes none that names one (Paykit spec 8.1, "Showing the destination").
+    pub(crate) fn for_preview(self) -> Result<PayOptions, WalletError> {
+        if self.list_app.is_some()
+            || self.endpoint.is_some()
+            || self.expected_payload_hash.is_some()
+            || self.expected_amount.is_some()
+        {
+            return Err(WalletError::invalid("preview options"));
+        }
+        self.naming_shown()
+    }
+}
+fn pay_options(o: PaymentOptions, names_shown: bool) -> Result<PayOptions, WalletError> {
+    let mut p = PayOptions::default();
+    p.endpoint = o
+        .endpoint
+        .as_deref()
+        .map(paykit_lib::PaymentEndpointIdentifier::new)
+        .transpose()
+        .map_err(|_| WalletError::invalid("endpoint identifier"))?;
+    p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
+    if let Some(hash) = o.expected_payload_hash {
+        // A reviewed payload is one app's under one identifier (Paykit spec 8.4); of a
+        // Billing Period's payment, only a public endpoint's.
+        if !(o.public_endpoints_confirmed || names_shown)
+            || p.list_app.is_none()
+            || p.endpoint.is_none()
+        {
+            return Err(WalletError::invalid("expected payload hash"));
+        }
+        p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
+    }
+    // The amount shown goes with the hash it was shown with, never for a Billing Period; only a
+    // public endpoint may be named without one, chosen without a preview (Paykit spec 8.1).
+    let named = names_shown && p.expected_payload_hash.is_some();
+    let fits = match &o.expected_amount {
+        Some(_) => named,
+        None => !named || o.public_endpoints_confirmed,
+    };
+    if !fits {
+        return Err(WalletError::invalid("expected amount"));
+    }
+    p.expected_amount = o
+        .expected_amount
+        .map(TryInto::try_into)
+        .transpose()
+        .map_err(|_| WalletError::invalid("expected amount"))?;
+    if o.public_endpoints_confirmed {
+        p.mode = PaymentMode::Public(UserConfirmed::new())
+    }
+    if o.unconfirmed_identity_confirmed {
+        p.unconfirmed_identity_confirmed = Some(UserConfirmed::new())
+    }
+    for confirmed in o.confirmed_refusals {
+        match &confirmed.0 {
+            Refusal::HeldAfterRestore { held } => {
+                p.possibly_cancelled_confirmed = Some(*held.clone())
             }
-            p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
+            Refusal::MayBePaid {
+                doubt: Some(doubt), ..
+            } => p.may_be_paid_confirmed = Some(*doubt.clone()),
+            Refusal::Blocked { payment } => p.blocked_confirmed = Some(*payment.clone()),
+            Refusal::Transfer { quote, .. } => p.transfer_confirmed = Some(*quote.clone()),
+            Refusal::PricedByRate { payment } => p.rate_authorized = Some(*payment.clone()),
+            _ => return Err(WalletError::invalid("payment confirmation")),
         }
-        if o.public_endpoints_confirmed {
-            p.mode = PaymentMode::Public(UserConfirmed::new())
+    }
+    Ok(p)
+}
+
+/// The destination a payment would use now (Paykit spec 8.1, "Showing the destination"), from
+/// `request_destination_preview` or `contact_destination_preview`. To pay only it, pass
+/// `PaymentOptions` with `list_app` set to `app_id`, `endpoint` to `identifier`,
+/// `expected_payload_hash` to `payload_hash` and `expected_amount` to `amount` (Paykit spec
+/// 8.4).
+#[derive(uniffi::Record)]
+pub struct ShownDestination {
+    /// The payee app whose endpoint it is, for `PaymentOptions.list_app`.
+    pub app_id: Vec<u8>,
+    /// The Payment Endpoint Identifier (Paykit wire 1.4), for `PaymentOptions.endpoint`.
+    pub identifier: String,
+    /// The opaque Payment Endpoint Payload (Paykit wire 1.4), which only the payment method
+    /// interprets: the host's method shows it, such as an address.
+    pub payload: String,
+    /// The 32-byte hash of `payload`, for `PaymentOptions.expected_payload_hash`.
+    pub payload_hash: Vec<u8>,
+    /// The amount the payment moves to this endpoint, excluding the method's fee: the amount
+    /// asked or computed by the request's rate, or the amount of a transfer the user
+    /// confirmed (`PaymentOptions.transfer_confirmed`). A confirmed transfer whose amount the
+    /// method can't say is never shown: the preview is refused instead. It goes back
+    /// unchanged as `PaymentOptions.expected_amount`.
+    pub amount: Amount,
+}
+impl std::fmt::Debug for ShownDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShownDestination")
+            .field("app_id", &self.app_id)
+            .field("identifier", &self.identifier)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
+}
+impl From<paykit_sdk::ShownDestination> for ShownDestination {
+    fn from(d: paykit_sdk::ShownDestination) -> Self {
+        Self {
+            app_id: d.app_id.into(),
+            identifier: d.endpoint_id.as_str().into(),
+            payload: d.payload.as_str().into(),
+            payload_hash: d.payload_hash.into(),
+            amount: (&d.amount).into(),
         }
-        if o.unconfirmed_identity_confirmed {
-            p.unconfirmed_identity_confirmed = Some(UserConfirmed::new())
-        }
-        for confirmed in o.confirmed_refusals {
-            match &confirmed.0 {
-                Refusal::HeldAfterRestore { held } => {
-                    p.possibly_cancelled_confirmed = Some(*held.clone())
-                }
-                Refusal::MayBePaid {
-                    doubt: Some(doubt), ..
-                } => p.may_be_paid_confirmed = Some(*doubt.clone()),
-                Refusal::Blocked { payment } => p.blocked_confirmed = Some(*payment.clone()),
-                Refusal::Transfer { quote, .. } => p.transfer_confirmed = Some(*quote.clone()),
-                Refusal::PricedByRate { payment } => p.rate_authorized = Some(*payment.clone()),
-                _ => return Err(WalletError::invalid("payment confirmation")),
-            }
-        }
-        Ok(p)
     }
 }
 
@@ -288,6 +418,7 @@ impl NativeWallet {
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(|r| {
+                        let (payment_deadline_ms, _) = deadlines(r.payment_deadline);
                         Ok(OneTimeRequest {
                             id: r.request.into(),
                             record: r.record.into(),
@@ -296,6 +427,12 @@ impl NativeWallet {
                             label: r.label,
                             proposal_expires_at_ms: r.proposal_expires_at_ms,
                             created_at_ms: r.created_at_ms,
+                            payment_deadline_ms,
+                            accepted_endpoint_identifiers: r
+                                .accepted_endpoint_identifiers
+                                .map(identifiers),
+                            conversion: r.conversion.map(Into::into),
+                            metadata_json: r.metadata.map(crate::opaque::text),
                             held: r.held.map(|held| {
                                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                                     held: Box::new(held),
@@ -303,6 +440,7 @@ impl NativeWallet {
                             }),
                             manual_only: r.manual_only,
                             status: r.status.into(),
+                            stop_reason: r.stop_reason,
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                         })
@@ -325,6 +463,46 @@ impl NativeWallet {
         })
         .await
     }
+    /// The destination a payment of the request would use now, for the approval screen
+    /// (Paykit spec 8.1, "Showing the destination"). Build the payment's `options` once,
+    /// preview with them, then set `list_app`, `endpoint`, `expected_payload_hash` and
+    /// `expected_amount` from what was shown and pay with `pay_request`: only that destination
+    /// is paid, only that amount, and
+    /// `destination_changed` asks for a new preview, made without the rate and transfer
+    /// confirmations given for the old one.
+    ///
+    /// The preview never calls the payment method to pay or look a payment up, and writes no
+    /// payment state; it answers from what the wallet keeps (paid, or a payment in progress)
+    /// and keeps only the public records it saw and a divergence it found. With no usable
+    /// list it sends a list request only when one is due, as any list request is sent, and
+    /// answers `waiting_for_list`. A request the payment would hold answers with the same
+    /// refusal; a payee the deny list held names as blocked answers `blocked`, or
+    /// `counterparty_blocked` when it would have to be asked for a list, without a new
+    /// read of it. As `pay_request`, a method without a history lookup is refused. Invalid
+    /// input with `list_app`, `endpoint`, `expected_payload_hash` or `expected_amount` set:
+    /// the preview shows the payment's own choice.
+    pub async fn request_destination_preview(
+        &self,
+        id: RequestId,
+        options: PaymentOptions,
+    ) -> Result<ShownDestination, WalletError> {
+        let options = options.for_preview()?;
+        let request = id.try_into()?;
+        let rail = self.rail();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
+                Ok(app
+                    .request_destination_preview(&request, options)
+                    .await?
+                    .into())
+            })
+        })
+        .await
+    }
     /// Pay the original request by identity and hash under the supplied confirmations.
     pub async fn pay_request(
         &self,
@@ -332,7 +510,7 @@ impl NativeWallet {
         options: PaymentOptions,
     ) -> Result<PaymentResult, WalletError> {
         let request = id.try_into()?;
-        let options = options.try_into()?;
+        let options = options.naming_shown()?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {

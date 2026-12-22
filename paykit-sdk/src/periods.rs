@@ -1438,7 +1438,7 @@ impl Paykit {
             self.denied_for_user(&request.payee).await?
         };
         let restored = self.restored_attempts(&obligation).await?;
-        let claim = self
+        let (claim, doubt_confirmed) = self
             .payable_claim(
                 &obligation,
                 &stored,
@@ -1628,7 +1628,9 @@ impl Paykit {
         }
         // A Billing Period paid to its signed details is paid to their endpoints, never to a
         // reviewed public endpoint, even when none is current yet (Paykit spec 8.4).
-        if per_period_destination && options.expected_payload_hash.is_some() {
+        if per_period_destination
+            && (options.expected_payload_hash.is_some() || options.expected_amount.is_some())
+        {
             return Err(Refusal::Usage(
                 "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
                     .into(),
@@ -1784,7 +1786,7 @@ impl Paykit {
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
-            doubt_confirmed: crate::pay::doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
+            doubt_confirmed,
             end_hold,
             conditions,
             record_writes,
