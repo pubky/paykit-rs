@@ -154,6 +154,32 @@ async fn test_lists_waiting_names_a_list_the_counterparty_asks_to_replace() {
 }
 
 #[tokio::test]
+async fn test_lists_waiting_leaves_out_a_list_on_its_way_when_asked_for_one() {
+    // The counterparty asks while the list signed last is still on its way. The host is asked
+    // for the next set only once that list arrived, so no payload is spent before.
+    for (held, reason) in [
+        (None, ListWaitReason::Requested),
+        (Some(version(1)), ListWaitReason::Used),
+    ] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&payer).await.unwrap();
+        shop.app_mut().hold_queued(&payer).await.unwrap();
+        shop.publish_list_to(payer, reserved("lno1first"))
+            .await
+            .unwrap();
+        // It names no app, so naming the version doesn't show that the list arrived.
+        request_list(&mut buyer, &mut shop, None, held).await;
+        assert_eq!(waiting(&w, &shop).await, [], "{held:?}");
+        shop.app_mut().release_queued(&payer).await.unwrap();
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [(payer, reason)], "{held:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_lists_waiting_names_an_expiring_list_from_the_moment_others_are_renewed() {
     let w = World::new();
     let (mut shop, buyer) = shared(&w).await;

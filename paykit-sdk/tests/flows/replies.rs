@@ -176,6 +176,61 @@ async fn test_replies_kept_proof_uses_up_its_list_once_placed() {
 }
 
 #[tokio::test]
+async fn test_replies_kept_proof_of_a_payer_the_lists_do_not_show_uses_up_no_list() {
+    // The lists can't be read when the kept proof is placed. As at a proof's arrival, a payer
+    // whose standing isn't known gives no evidence of a list.
+    for readable in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = crate::publishing::contacts_shop(&w, store()).await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        shop.receive(None).await.unwrap();
+        shop.publish_list_to(w.alice_id(), crate::single_use_lists::reserved("lno1first"))
+            .await
+            .unwrap();
+        let body = json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": "order-1",
+            "proposal_expires_at": null
+        });
+        let signed = body_sent_alone(&w, &mut wallet, &mut shop, body).await;
+        let request = RequestRef {
+            payee: w.bob_id(),
+            request_hash: signed.hash(),
+        };
+        let paid = wallet.pay_request(&request, PayOptions::default()).await;
+        assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+        shop.receive(None).await.unwrap();
+        record_request(&w, &mut shop, &signed).await;
+        // The copy of the lists is marked behind them, so the receive reads them first.
+        shop.app_mut()
+            .protocol_commit(
+                "paykit",
+                &[pubky_dispatch_client::app::LocalWrite::Put {
+                    key: b"lf".to_vec(),
+                    value: serde_json::to_vec(&json!({ "v": 7, "d": true })).unwrap(),
+                }],
+            )
+            .await
+            .unwrap();
+        if !readable {
+            w.bob
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                    path: "/allow".into(),
+                    code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+        }
+        let _ = shop.receive(None).await;
+        let sales = shop.payee_activity().await.unwrap();
+        assert_eq!(sales[0].status, PayeeStatus::ProofReceived, "{readable}");
+        let waiting = shop.lists_waiting_for_endpoints().await.unwrap();
+        assert_eq!(waiting.len(), usize::from(readable), "{waiting:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_replies_kept_no_longer_than_their_sender_keeps_them() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

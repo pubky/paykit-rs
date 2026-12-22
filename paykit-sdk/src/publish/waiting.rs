@@ -123,15 +123,22 @@ impl Paykit {
         } else {
             issue.missing
         };
-        let owed = recipient.answers.owes_newer(now, issue, version, missing);
-        Ok(if owed == Some(true) {
+        // As at a publication, no request asks for more while the version signed last is still
+        // on its way, and only one that arrived was used (Paykit spec 8.4).
+        let arrived = recipient.answers.first(issue).is_some();
+        let on_its_way = !arrived && issue.delivery == FirstDelivery::Open;
+        let owed = if on_its_way {
+            None
+        } else {
+            recipient.answers.owes_newer(now, issue, version, missing)
+        };
+        Ok(if arrived && owed == Some(true) {
             Some(ListWaitReason::Used)
         } else if issue.aging(now) {
             Some(ListWaitReason::Expiring)
         } else if owed.is_some() {
             Some(ListWaitReason::Requested)
-        } else if issue.delivery != FirstDelivery::Open && recipient.answers.first(issue).is_none()
-        {
+        } else if !arrived && !on_its_way {
             Some(ListWaitReason::NotDelivered)
         } else {
             None
