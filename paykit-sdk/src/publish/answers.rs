@@ -339,6 +339,15 @@ impl Answers {
             .map(|offer| offer.first)
     }
 
+    /// Whether the version before `version` arrived, or there was none in its generation.
+    pub(super) fn arrived_before(&self, version: ListVersion) -> bool {
+        version.counter() == 1
+            || self.offers.last().is_some_and(|offer| {
+                offer.version.generation() == version.generation()
+                    && offer.version.counter() == version.counter() - 1
+            })
+    }
+
     pub(super) fn observe(
         &mut self,
         issue: &ListReservation,

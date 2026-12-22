@@ -14,6 +14,7 @@ use paykit_lib::bodies::{
 use paykit_sdk::{ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
 
 /// The counterparties waiting for endpoints. Asking makes no request.
@@ -265,6 +266,9 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
             })
             .await;
             shop.receive(None).await.unwrap();
+            // The second in a row that may not have arrived waits for the day to end.
+            assert_eq!(waiting(&w, &shop).await, []);
+            w.clock.advance_ms(24 * HOUR_MS);
             assert_eq!(waiting(&w, &shop).await.len(), 1);
             proof_naming(&w, shop.app_id(), Some(version(2)), "t1");
             shop.receive(None).await.unwrap();
@@ -275,6 +279,79 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
         }
         assert_eq!(waiting(&w, &shop).await, [], "{unknown}");
     }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_a_counterparty_that_refuses_every_list_once_a_day() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    let refuse = || {
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        })
+    };
+    let named = [(payer, ListWaitReason::NotDelivered)];
+    refuse();
+    shop.publish_list_to(payer, reserved("lno1set1"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    // The first refusal is answered at once, each one after it a day later.
+    for n in 2..=4 {
+        assert_eq!(waiting(&w, &shop).await, named, "{n}");
+        refuse();
+        shop.publish_list_to(payer, reserved(&format!("lno1set{n}")))
+            .await
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [], "{n}");
+        w.clock.advance_ms(24 * HOUR_MS - 1);
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [], "{n}");
+        w.clock.advance_ms(1);
+        shop.receive(None).await.unwrap();
+    }
+    // A list that arrives ends the wait: a refusal after it is answered at once again.
+    shop.publish_list_to(payer, reserved("lno1arrives"))
+        .await
+        .unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+    buyer.receive(None).await.unwrap();
+    refuse();
+    shop.publish_list_to(payer, reserved("lno1refused"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, named);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_leaves_out_a_contact_without_an_identity_until_its_list_expires() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let contact = ed25519_dalek::SigningKey::from_bytes(&[77; 32])
+        .verifying_key()
+        .to_bytes();
+    shop.publish_list_to(contact, reserved("lno1first"))
+        .await
+        .unwrap();
+    // The list stays queued, so it waits for no other.
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, []);
+        w.clock.advance_ms(HALF_LIFETIME_MS / 2);
+    }
+    w.clock.advance_ms(1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(contact, ListWaitReason::Expiring)]
+    );
 }
 
 #[tokio::test]

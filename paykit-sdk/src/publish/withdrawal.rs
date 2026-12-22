@@ -85,6 +85,11 @@ impl ListReservation {
         (accepted.is_some() || self.delivery != FirstDelivery::Unknown) && self.aging(now)
     }
 
+    /// The service time this list was signed at.
+    pub(super) fn signed_at(&self) -> u64 {
+        self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS)
+    }
+
     /// Whether less than half of this list's lifetime is left at the service time `now`.
     pub(super) fn aging(&self, now: u64) -> bool {
         now > self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS / 2)

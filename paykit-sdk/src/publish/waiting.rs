@@ -1,7 +1,7 @@
 //! The counterparties whose single-use list waits for the host's next endpoints (Paykit
 //! spec 8.4, "Reusable and single-use endpoints").
 
-use super::{FirstDelivery, ListRecipient, ListReservation, SCOPE};
+use super::{FirstDelivery, ListRecipient, ListReservation, DAY, SCOPE};
 use crate::error::Result;
 use crate::state::key;
 use crate::Paykit;
@@ -23,6 +23,8 @@ pub enum ListWaitReason {
     /// for it.
     Requested,
     /// The list never reached the counterparty, or may not have: its delivery was given up.
+    /// While the list before it didn't arrive either, this waits until a day after the
+    /// newest was signed.
     NotDelivered,
 }
 
@@ -53,7 +55,9 @@ impl Paykit {
     ///
     /// What a counterparty's proofs and list requests ask for is bounded, so that it can't
     /// use up the host's addresses: once four sets answered them within 24 hours, `Used` and
-    /// `Requested` wait until fewer did (Paykit spec 8.4, "Answering a list request").
+    /// `Requested` wait until fewer did (Paykit spec 8.4, "Answering a list request"). One
+    /// whose Dispatch refuses every list can't either: after two in a row that didn't arrive,
+    /// `NotDelivered` names it once a day.
     ///
     /// The SDK learns of a payment from the counterparty's proof or list request. An address
     /// paid without either shows only in the host's wallet, which then publishes a new set
@@ -138,7 +142,11 @@ impl Paykit {
             Some(ListWaitReason::Expiring)
         } else if owed.is_some() {
             Some(ListWaitReason::Requested)
-        } else if !arrived && !on_its_way {
+        } else if !arrived
+            && !on_its_way
+            && (recipient.answers.arrived_before(version)
+                || now >= issue.signed_at().saturating_add(DAY))
+        {
             Some(ListWaitReason::NotDelivered)
         } else {
             None
