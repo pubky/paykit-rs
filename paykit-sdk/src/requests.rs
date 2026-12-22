@@ -544,7 +544,11 @@ pub struct RequestView {
     /// back after the user's block is opened so (Paykit spec 8.1, "Blocked counterparties"):
     /// the host shows that it came from a sender the user had blocked. No app pays it
     /// automatically, a resume's repeat of a payment the user started included; the user
-    /// pays it with [`Paykit::pay_request`].
+    /// pays it with [`Paykit::pay_request`]. After a restore that isn't clean, or a `missed`
+    /// item, it is also set for a request past the hold that may be an old one sent again:
+    /// one the inbox accepted more than 5 minutes before or after its `created_at` (Paykit
+    /// spec 7.2, "What a restore loses"). This app never pays or accepts that one
+    /// automatically; the user does, with no confirmation for the hold.
     pub manual_only: bool,
     /// A recurring request's period records this app holds, in period order, as its copy
     /// shows them, and each period attempted with no record yet that may be paid
@@ -2630,10 +2634,13 @@ impl Paykit {
         if live(&status) && self.denied_with(&mut reads.denied, &payee).await? {
             status = RequestStatus::Blocked;
         }
-        // The record's mark, or, for a request still open, the block floor (`crate::floor`):
-        // no automatic attempt is made on it either way.
-        let manual_only =
-            record.manual_only || (open && self.floor_holds_with(&mut reads.floor, stored).await?);
+        // The record's mark, or, for a request still open, the block floor (`crate::floor`) or
+        // what a restore or a `missed` item leaves to the user (`crate::hold`): no automatic
+        // attempt is made on it either way.
+        let manual_only = record.manual_only
+            || (open
+                && (self.floor_holds_with(&mut reads.floor, stored).await?
+                    || self.left_to_the_user_with(&mut reads.hold, record).await?));
         // Divergent shows on its own field whatever the status, so a request held after a
         // restore or blocked shows that too; the status says so only when nothing else holds
         // the request.
@@ -3176,7 +3183,9 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
-    /// do not cover the request refuse automatic acceptance.
+    /// do not cover the request refuse automatic acceptance. So does a request that may be an
+    /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
+    /// spec 7.2): the user may accept it by hand.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3302,6 +3311,12 @@ impl Paykit {
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
             Box::pin(reservation.subscription(self, request, &record)).await?;
+            // One that may be an old one sent again after a restore or a `missed` item is
+            // accepted only by hand (Paykit spec 7.2, "What a restore loses"). Judged once
+            // nothing else stops it, so the refusal names what does.
+            if self.left_to_the_user(&record).await? {
+                return Err(crate::hold::may_be_sent_again().into());
+            }
             Some((reservation, conditions))
         } else {
             None
