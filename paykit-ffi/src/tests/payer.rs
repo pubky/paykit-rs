@@ -325,7 +325,10 @@ async fn pay_without_request(world: &World) -> TestResult {
         buyer,
         BTreeMap::from([(
             identifier.clone(),
-            PaymentEndpointPayload::new("lnbc1list")?,
+            paykit_lib::bodies::ListEndpoint {
+                payload: PaymentEndpointPayload::new("lnbc1list")?,
+                single_use: false,
+            },
         )]),
     ))
     .await?;

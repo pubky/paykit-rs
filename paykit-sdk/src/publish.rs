@@ -117,13 +117,46 @@ fn unresolved_for_good() -> Refusal {
     Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(PREVIOUS_UNRESOLVED))
 }
 
-/// The revision of a reusable list is derived from its endpoints, so the same list set
-/// again is the same revision: a change that is undone before it went out sends nothing
-/// in place of a list of unknown delivery (Paykit spec 8.4).
-fn list_revision(endpoints: &BTreeMap<String, String>) -> [u8; 16] {
+/// One endpoint of the list a host chose for a counterparty, as stored (Paykit wire 4.13).
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ChosenEndpoint {
+    payload: String,
+    single_use: bool,
+}
+
+impl From<&ListEndpoint> for ChosenEndpoint {
+    fn from(endpoint: &ListEndpoint) -> Self {
+        Self {
+            payload: endpoint.payload.as_str().to_owned(),
+            single_use: endpoint.single_use,
+        }
+    }
+}
+
+/// The endpoints a host chose for a counterparty's list, by Payment Endpoint Identifier.
+type ChosenEndpoints = BTreeMap<String, ChosenEndpoint>;
+
+fn chosen_endpoints(
+    endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+) -> ChosenEndpoints {
+    endpoints
+        .iter()
+        .map(|(id, endpoint)| (id.as_str().to_owned(), endpoint.into()))
+        .collect()
+}
+
+/// The revision of a list is derived from its endpoints, single-use or not, so the same
+/// list set again is the same revision: a change that is undone before it went out sends
+/// nothing in place of a list of unknown delivery (Paykit spec 8.4).
+fn list_revision(endpoints: &ChosenEndpoints) -> [u8; 16] {
     let mut parts: Vec<&[u8]> = vec![b"paykit/v1/list-revision"];
-    for (id, payload) in endpoints {
-        parts.extend([id.as_bytes(), payload.as_bytes()]);
+    for (id, endpoint) in endpoints {
+        parts.extend([
+            id.as_bytes(),
+            endpoint.payload.as_bytes(),
+            if endpoint.single_use { b"1" } else { b"0" },
+        ]);
     }
     let digest = pubky_dispatch_core::enc::hash(&pubky_dispatch_core::enc::lp(&parts));
     let mut revision = [0; 16];
@@ -189,7 +222,7 @@ pub(crate) struct ListRecipient {
     restored_generation: Option<(u64, u64)>,
     /// The Payment Endpoints the host chose for this counterparty's list: nonempty exactly
     /// while it is chosen, and erased by a withdrawal (Paykit spec 8.4, "Publishing").
-    endpoints: BTreeMap<String, String>,
+    endpoints: ChosenEndpoints,
 }
 
 impl ListRecipient {
@@ -211,23 +244,42 @@ impl ListRecipient {
         (self.chosen && !self.withdraw).then(|| list_revision(&self.endpoints))
     }
 
-    fn endpoints(&self) -> Result<BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>> {
+    fn endpoints(&self) -> Result<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
         self.endpoints
             .iter()
-            .map(|(id, payload)| {
+            .map(|(id, endpoint)| {
                 Ok((
                     PaymentEndpointIdentifier::parse(id)?,
-                    PaymentEndpointPayload::parse(payload)?,
+                    ListEndpoint {
+                        payload: PaymentEndpointPayload::parse(&endpoint.payload)?,
+                        single_use: endpoint.single_use,
+                    },
                 ))
             })
             .collect()
+    }
+
+    /// Whether the chosen list holds a single-use endpoint. Such a set is signed in one
+    /// version only: a newer version would offer the counterparty, as unused, an endpoint
+    /// it may have paid (Paykit spec 8.4, "Reusable and single-use endpoints").
+    fn single_use(&self) -> bool {
+        self.endpoints.values().any(|endpoint| endpoint.single_use)
+    }
+
+    /// Whether `issue` carries this counterparty's chosen list as it is now, and that list
+    /// holds a single-use endpoint.
+    fn single_use_issue(&self, issue: &ListReservation) -> bool {
+        self.single_use()
+            && issue.choice == self.choice
+            && issue.revision.is_some()
+            && issue.revision == self.revision()
     }
 
     /// The counterparty chosen with `endpoints`, or withdrawn when they are empty.
     fn choose(
         previous: Option<Self>,
         recipient: [u8; 32],
-        endpoints: BTreeMap<String, String>,
+        endpoints: ChosenEndpoints,
     ) -> Result<Self> {
         let mut next = Self::new(recipient, endpoints)?;
         if let Some(previous) = previous {
@@ -245,7 +297,7 @@ impl ListRecipient {
         Ok(state)
     }
 
-    fn new(recipient: [u8; 32], endpoints: BTreeMap<String, String>) -> Result<Self> {
+    fn new(recipient: [u8; 32], endpoints: ChosenEndpoints) -> Result<Self> {
         let chosen = !endpoints.is_empty();
         Ok(Self {
             recipient,
@@ -542,15 +594,7 @@ pub(crate) fn may_send(view: &DeliveryView<'_>) -> std::result::Result<bool, Sto
         // its reservation and its signed body both carry that revision, so a list queued
         // before a change, or carrying another counterparty's endpoints, never goes
         // (Paykit spec 8.4, "Publishing").
-        let sent = list_revision(
-            &list
-                .payment_endpoints
-                .iter()
-                .map(|(id, endpoint)| {
-                    (id.as_str().to_owned(), endpoint.payload.as_str().to_owned())
-                })
-                .collect(),
-        );
+        let sent = list_revision(&chosen_endpoints(&list.payment_endpoints));
         if recipient
             .revision()
             .is_none_or(|current| current != sent || issue.revision != Some(current))
@@ -760,6 +804,15 @@ impl Paykit {
     /// does work already owed to it, such as delivering a queued list or answering a list
     /// request.
     ///
+    /// An endpoint marked `single_use` is offered to one counterparty, in one version of its
+    /// list: the counterparty pays that version at most once, whichever endpoint it pays. So
+    /// a set holding one is signed once. A list request, a restore or a delivery of unknown
+    /// outcome never signs it again; the counterparty gets a newer list only when the host
+    /// sets another one, whose single-use payloads are all new (Paykit spec 8.4, "Reusable
+    /// and single-use endpoints"). The SDK compares a changed set with the sets it holds now;
+    /// it doesn't remember a payload that an earlier change, a withdrawal or a restore
+    /// removed, so the host never supplies a single-use payload twice.
+    ///
     /// What a refused call leaves depends on where it is refused. The refusals made before
     /// the set is looked at (the first read after a restore, no endpoints, a missing scope)
     /// store nothing and leave an earlier set as it was. While sends to the counterparty are
@@ -774,8 +827,12 @@ impl Paykit {
     /// [`Refusal::ListDeliveryUnknown`] when the counterparty's current list is one the
     /// client gave up with an unknown outcome and this call leaves it current: nothing sends
     /// it again without the user's confirmation ([`Paykit::send_list_again`]; Paykit spec 9),
-    /// while a changed set goes. [`Refusal::Usage`] for the app's own identity or no
-    /// endpoints (withdraw with [`Paykit::withdraw_list_from`] instead);
+    /// while a changed set goes. A list with a single-use endpoint isn't reported: it is
+    /// never sent again, only replaced by a changed set. [`Refusal::Usage`] for the app's own
+    /// identity or no endpoints (withdraw with [`Paykit::withdraw_list_from`] instead);
+    /// [`Refusal::EndpointReused`] when a changed set offers a payload again that is
+    /// single-use, naming its identifier: nothing is stored, and the set needs a new payload
+    /// for each single-use endpoint;
     /// [`Refusal::ScopeMissing`] without `paykit_request`. [`Refusal::HeldForUser`] while the
     /// deny list holds the recipient; [`Refusal::NotNow`] while its copy isn't known, or
     /// while an earlier publication is unresolved. A store or client failure. The call makes
@@ -788,7 +845,7 @@ impl Paykit {
     pub async fn publish_list_to(
         &mut self,
         recipient: [u8; 32],
-        endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
+        endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
     ) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -809,13 +866,18 @@ impl Paykit {
         if !self.holds(SCOPE) {
             return Err(Refusal::ScopeMissing(SCOPE.into()).into());
         }
-        let endpoints: BTreeMap<String, String> = endpoints
-            .into_iter()
-            .map(|(id, payload)| (id.as_str().to_owned(), payload.as_str().to_owned()))
-            .collect();
+        let offered = chosen_endpoints(&endpoints);
         let at = key::list_recipient(&recipient);
-        let choice = match self.local_get::<ListRecipient>(&at).await? {
-            Some(prior) if prior.chosen && prior.endpoints == endpoints => prior,
+        let prior = self.local_get::<ListRecipient>(&at).await?;
+        let unchanged = prior
+            .as_ref()
+            .is_some_and(|prior| prior.chosen && prior.endpoints == offered);
+        if !unchanged {
+            self.refuse_reused_endpoint(&recipient, &endpoints).await?;
+        }
+        let endpoints = offered;
+        let choice = match prior {
+            Some(prior) if unchanged => prior,
             // A change owed to a counterparty already chosen is kept whatever holds it now
             // (Paykit spec 8.4, "Blocked counterparties").
             Some(mut prior) if prior.chosen => {
@@ -832,6 +894,36 @@ impl Paykit {
         };
         Box::pin(self.publish_recipient(choice, None)).await?;
         self.refuse_unknown_list(&recipient).await
+    }
+
+    /// Refuse a changed set that offers a single-use payload already in a list this app
+    /// holds: two payers, or one payer twice, would be offered the same payload, and its
+    /// payment could be credited to the wrong one (Paykit spec 8.4, "Reusable and single-use
+    /// endpoints"). A payload another counterparty holds as single-use is refused however
+    /// this set marks it.
+    async fn refuse_reused_endpoint(
+        &self,
+        recipient: &[u8; 32],
+        endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+    ) -> Result<()> {
+        for (_, held) in self
+            .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
+            .await?
+        {
+            let another = held.recipient != *recipient;
+            for (identifier, endpoint) in endpoints {
+                if held.endpoints.values().any(|other| {
+                    other.payload == endpoint.payload.as_str()
+                        && (endpoint.single_use || another && other.single_use)
+                }) {
+                    return Err(Refusal::EndpointReused {
+                        identifier: identifier.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stop sharing with this counterparty. A fresh, empty list supersedes what it may hold.
@@ -1114,6 +1206,12 @@ impl Paykit {
         {
             return Ok(());
         }
+        // A single-use endpoint is offered in one signed version. The counterparty may have
+        // paid it, so nothing but another set from the host signs a newer version: no list
+        // request and no confirmation (Paykit spec 8.4, "Reusable and single-use endpoints").
+        if reason != IssueFor::Change && revision.is_some() && recipient.single_use() {
+            return Ok(());
+        }
         // The endpoints and the addressee come from this one record (Paykit spec 8.4).
         let endpoints = match revision {
             Some(_) => recipient.endpoints()?,
@@ -1265,7 +1363,7 @@ impl Paykit {
         &mut self,
         choice: &mut ListRecipient,
         revision: Option<[u8; 16]>,
-        endpoints: &BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
+        endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
         previous: Option<&ListReservation>,
         report: Option<&ReceiveReport>,
@@ -1332,18 +1430,7 @@ impl Paykit {
         let version = ListVersion::new(generation, counter + 1)?;
         let list = PrivatePaymentList {
             version,
-            payment_endpoints: endpoints
-                .iter()
-                .map(|(id, payload)| {
-                    (
-                        id.clone(),
-                        ListEndpoint {
-                            payload: payload.clone(),
-                            single_use: false,
-                        },
-                    )
-                })
-                .collect(),
+            payment_endpoints: endpoints.clone(),
             expires_at: self.now().saturating_add(PRIVATE_LIST_MAX_AGE_MS),
         };
         self.own_identity_confirmed(false).await??;
@@ -1682,13 +1769,34 @@ mod tests {
         assert_eq!(current_publication(&held).unwrap(), issued);
     }
 
+    fn set(id: &str, payload: &str, single_use: bool) -> ChosenEndpoints {
+        let payload = payload.into();
+        BTreeMap::from([(
+            id.into(),
+            ChosenEndpoint {
+                payload,
+                single_use,
+            },
+        )])
+    }
+
+    #[test]
+    fn test_publication_revision_covers_whether_an_endpoint_is_single_use() {
+        let reusable = list_revision(&set("btc-onchain", "address", false));
+        assert_eq!(
+            reusable,
+            list_revision(&set("btc-onchain", "address", false))
+        );
+        assert_ne!(
+            reusable,
+            list_revision(&set("btc-onchain", "address", true))
+        );
+    }
+
     #[test]
     fn test_publication_recipient_endpoints_match_its_choice() {
-        let chosen = ListRecipient::new(
-            [2; 32],
-            BTreeMap::from([("btc-lightning-bolt12".into(), "lno1first".into())]),
-        )
-        .unwrap();
+        let chosen =
+            ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         assert!(chosen.check().is_ok() && chosen.chosen && chosen.revision().is_some());
         let withdrawn = ListRecipient::choose(Some(chosen), [2; 32], BTreeMap::new()).unwrap();
         assert!(withdrawn.check().is_ok() && !withdrawn.chosen && withdrawn.endpoints.is_empty());
@@ -1697,28 +1805,18 @@ mod tests {
         let mut empty = ListRecipient::restored([2; 32]).unwrap();
         empty.chosen = true;
         assert!(empty.check().is_err());
-        let mut unchosen = ListRecipient::new(
-            [2; 32],
-            BTreeMap::from([("btc-lightning-bolt12".into(), "lno1first".into())]),
-        )
-        .unwrap();
+        let mut unchosen =
+            ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         unchosen.chosen = false;
         assert!(unchosen.check().is_err());
         // A chosen counterparty is owed its list, never also a withdrawal.
-        let mut both = ListRecipient::new(
-            [2; 32],
-            BTreeMap::from([("btc-lightning-bolt12".into(), "lno1first".into())]),
-        )
-        .unwrap();
+        let mut both =
+            ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         both.withdraw = true;
         assert!(both.check().is_err());
-        let mut malformed = ListRecipient::new(
-            [2; 32],
-            BTreeMap::from([("bad/id".into(), "lno1first".into())]),
-        )
-        .unwrap();
+        let mut malformed = ListRecipient::new([2; 32], set("bad/id", "lno1first", false)).unwrap();
         assert!(malformed.check().is_err());
-        malformed.endpoints = BTreeMap::from([("btc-lightning-bolt12".into(), String::new())]);
+        malformed.endpoints = set("btc-lightning-bolt12", "", false);
         assert!(malformed.check().is_err());
     }
 

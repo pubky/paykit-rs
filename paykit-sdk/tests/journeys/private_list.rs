@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use paykit_lib::identifiers::{PaymentEndpointIdentifier, PaymentEndpointPayload};
+use paykit_lib::bodies::ListEndpoint;
+use paykit_lib::identifiers::PaymentEndpointIdentifier;
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{Paykit, PaykitConfig, Refusal, UnrequestedPayment};
 use pubky_dispatch_harness::World;
@@ -23,8 +24,12 @@ async fn test_private_list_updated_then_withdrawn() -> TestResult {
     on_both_backends(updated_then_withdrawn).await
 }
 
-fn offer(text: &str) -> TestResult<BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>> {
-    Ok([(endpoint("btc-lightning-bolt12")?, payload(text)?)]
+fn offer(text: &str) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
+    let offered = ListEndpoint {
+        payload: payload(text)?,
+        single_use: false,
+    };
+    Ok([(endpoint("btc-lightning-bolt12")?, offered)]
         .into_iter()
         .collect())
 }

@@ -1,6 +1,7 @@
 //! A merchant updates the reusable endpoint it shares with a chosen contact.
 
 use crate::common::{btc, endpoint, World};
+use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::ListPublicationRecord;
 use paykit_lib::PaymentEndpointPayload;
@@ -18,15 +19,21 @@ pub(super) fn target(shop: &Paykit, recipient: &[u8; 32], generation: u64) -> Re
     )
 }
 
-pub(crate) fn offered(
-    offer: &str,
-) -> std::collections::BTreeMap<paykit_lib::PaymentEndpointIdentifier, PaymentEndpointPayload> {
-    [(
-        endpoint("btc-lightning-bolt12"),
-        PaymentEndpointPayload::new(offer).unwrap(),
-    )]
-    .into_iter()
-    .collect()
+/// The endpoints of a Private Payment List, as a host sets them.
+pub(crate) type Endpoints =
+    std::collections::BTreeMap<paykit_lib::PaymentEndpointIdentifier, ListEndpoint>;
+
+pub(crate) fn offered(offer: &str) -> Endpoints {
+    [(endpoint("btc-lightning-bolt12"), reusable(offer))]
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn reusable(payload: &str) -> ListEndpoint {
+    ListEndpoint {
+        payload: PaymentEndpointPayload::new(payload).unwrap(),
+        single_use: false,
+    }
 }
 
 #[tokio::test]
@@ -754,12 +761,9 @@ async fn interrupted_keep(after_commit: bool) {
     let err = shop
         .publish_list_to(
             w.alice_id(),
-            [(
-                endpoint("btc-lightning-bolt12"),
-                paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
-            )]
-            .into_iter()
-            .collect(),
+            [(endpoint("btc-lightning-bolt12"), reusable("lno1unsent"))]
+                .into_iter()
+                .collect(),
         )
         .await
         .unwrap_err();
@@ -777,12 +781,9 @@ async fn interrupted_keep(after_commit: bool) {
         let pending = shop
             .publish_list_to(
                 w.alice_id(),
-                [(
-                    endpoint("btc-lightning-bolt12"),
-                    paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
-                )]
-                .into_iter()
-                .collect(),
+                [(endpoint("btc-lightning-bolt12"), reusable("lno1unsent"))]
+                    .into_iter()
+                    .collect(),
             )
             .await
             .unwrap_err();
@@ -800,12 +801,9 @@ async fn interrupted_keep(after_commit: bool) {
     shop.receive(None).await.unwrap();
     shop.publish_list_to(
         w.alice_id(),
-        [(
-            endpoint("btc-lightning-bolt12"),
-            paykit_lib::PaymentEndpointPayload::new("lno1unsent").unwrap(),
-        )]
-        .into_iter()
-        .collect(),
+        [(endpoint("btc-lightning-bolt12"), reusable("lno1unsent"))]
+            .into_iter()
+            .collect(),
     )
     .await
     .unwrap();
@@ -1541,7 +1539,7 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     assert_eq!(body["body"]["payment_endpoints"], serde_json::json!({}));
 }
 
-async fn request_list(
+pub(crate) async fn request_list(
     wallet: &mut Paykit,
     shop: &mut Paykit,
     app_id: impl Into<Option<[u8; 16]>>,
@@ -1583,15 +1581,15 @@ async fn send_list_request(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Published {
-    version: paykit_lib::ListVersion,
+pub(crate) struct Published {
+    pub(crate) version: paykit_lib::ListVersion,
     id: String,
     hash: [u8; 32],
-    repeats: usize,
+    pub(crate) repeats: usize,
     withdrawn: bool,
 }
 
-async fn published(shop: &Paykit, wallet: &Paykit) -> Vec<Published> {
+pub(crate) async fn published(shop: &Paykit, wallet: &Paykit) -> Vec<Published> {
     let mut issues = Vec::new();
     for sent in shop
         .app()
@@ -2908,7 +2906,7 @@ async fn test_publication_keeps_an_unknown_withdrawal_and_a_failed_resend_from_a
 /// The shop's current list to `payer`, which `send` reserves while the payer's inbox
 /// takes nothing, then the client gives up: its delivery is unknown. Returns the
 /// publication and its record key.
-async fn unknown_list(
+pub(crate) async fn unknown_list(
     w: &World,
     shop: &mut Paykit,
     payer: [u8; 32],
@@ -2932,7 +2930,7 @@ async fn unknown_list(
 }
 
 /// The list notices `shop` keeps, acknowledged or not (`nt/outgoing/`).
-async fn list_notices(shop: &Paykit) -> Vec<Vec<u8>> {
+pub(crate) async fn list_notices(shop: &Paykit) -> Vec<Vec<u8>> {
     shop.app()
         .protocol_scan("paykit", b"nt/outgoing/")
         .await
@@ -2977,7 +2975,7 @@ async fn test_publication_acknowledged_list_notice_goes_once_its_list_expires() 
 }
 
 /// The value of the refusal reporting a list of unknown delivery.
-fn unknown_shown(error: paykit_sdk::PaykitError) -> paykit_sdk::UnknownListDelivery {
+pub(crate) fn unknown_shown(error: paykit_sdk::PaykitError) -> paykit_sdk::UnknownListDelivery {
     match error.refusal() {
         Some(paykit_sdk::Refusal::ListDeliveryUnknown(shown)) => (**shown).clone(),
         _ => panic!("the call must report the unknown delivery: {error:?}"),
@@ -2985,7 +2983,7 @@ fn unknown_shown(error: paykit_sdk::PaykitError) -> paykit_sdk::UnknownListDeliv
 }
 
 /// Whether `buyer` can pay the shop now without a request.
-async fn pays(w: &World, buyer: &mut Paykit) -> bool {
+pub(crate) async fn pays(w: &World, buyer: &mut Paykit) -> bool {
     let pay = buyer
         .pay_without_request(UnrequestedPayment::new(w.bob_id(), btc("0.001")))
         .await;
@@ -3359,7 +3357,7 @@ async fn test_publication_change_undone_before_it_went_sends_nothing_over_an_unk
 }
 
 /// Inject a list request from alice's wallet to `shop`, naming `held`.
-fn ask_shop(w: &World, shop: &Paykit, held: Option<paykit_sdk::ListVersion>) {
+pub(crate) fn ask_shop(w: &World, shop: &Paykit, held: Option<paykit_sdk::ListVersion>) {
     let body = paykit_lib::bodies::PrivatePaymentListRequest {
         held_version: held,
         app_id: Some(shop.app_id()),
@@ -4431,7 +4429,7 @@ async fn test_publication_proof_with_no_stated_payer_from_a_held_sender_shows_no
 
 /// Bob's shop with alice's and carol's wallets, each chosen with a list of its own:
 /// `lno1alice` and `lno1carol`, received by both.
-async fn two_recipients(
+pub(crate) async fn two_recipients(
     w: &World,
     storage: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
 ) -> (Paykit, Paykit, Paykit) {
@@ -4461,7 +4459,7 @@ async fn two_recipients(
 
 /// Each Private Payment List `shop` signed to `to`, by version: its payloads, and whether
 /// the recipient's inbox accepted it.
-async fn lists_signed_to(
+pub(crate) async fn lists_signed_to(
     shop: &Paykit,
     to: &[u8; 32],
 ) -> Vec<(paykit_lib::ListVersion, Vec<String>, bool)> {
@@ -4502,7 +4500,7 @@ async fn recipient_state(shop: &Paykit, recipient: &[u8; 32]) -> Vec<Option<Vec<
     state
 }
 
-fn version(counter: u64) -> paykit_lib::ListVersion {
+pub(crate) fn version(counter: u64) -> paykit_lib::ListVersion {
     paykit_lib::ListVersion::new(1, counter).unwrap()
 }
 

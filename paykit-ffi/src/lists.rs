@@ -1,6 +1,7 @@
 //! Sharing and receiving Private Payment Lists (Paykit spec 8.4.1).
 
 use crate::{fixed, NativeWallet, PaymentRefusal, WalletError};
+use paykit_lib::bodies::ListEndpoint as Offered;
 use paykit_lib::records::ListPublicationRecord as Publication;
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_sdk::PublicationConflict;
@@ -11,7 +12,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{collections::BTreeMap, fmt};
 
-/// A reusable Payment Endpoint in a Private Payment List (Paykit wire 4.13).
+/// A Payment Endpoint of a request or of a Billing Period's payment details (Paykit wire 1.4).
+/// A Private Payment List takes [`PrivateListEndpoint`].
 #[derive(uniffi::Record)]
 pub struct ListEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
@@ -28,21 +30,74 @@ impl fmt::Debug for ListEndpoint {
     }
 }
 
-/// Validate the endpoint pairs of a counterparty's list (Paykit wire 1.4, 4.13).
-pub(crate) fn list_endpoints(
-    endpoints: Vec<ListEndpoint>,
-) -> Result<BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>, WalletError> {
+/// A Payment Endpoint of a Private Payment List (Paykit wire 4.13).
+#[derive(uniffi::Record)]
+pub struct PrivateListEndpoint {
+    /// The Payment Endpoint Identifier (Paykit wire 1.4).
+    pub identifier: String,
+    /// The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+    pub payload: String,
+    /// Whether the payload can be paid only once, such as an address or an invoice reserved
+    /// for this counterparty. Paying it consumes the whole list, and a changed list needs a
+    /// new payload for it (Paykit spec 8.4, "Reusable and single-use endpoints").
+    pub single_use: bool,
+}
+
+impl fmt::Debug for PrivateListEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateListEndpoint")
+            .field("payload_bytes", &self.payload.len())
+            .field("single_use", &self.single_use)
+            .finish()
+    }
+}
+
+/// Validate identifier and payload pairs, each identifier once (Paykit wire 1.4).
+fn endpoint_pairs<T>(
+    endpoints: impl Iterator<Item = (String, String, T)>,
+) -> Result<BTreeMap<PaymentEndpointIdentifier, (PaymentEndpointPayload, T)>, WalletError> {
     let mut values = BTreeMap::new();
-    for endpoint in endpoints {
-        let identifier = PaymentEndpointIdentifier::new(&endpoint.identifier)
+    for (identifier, payload, with) in endpoints {
+        let identifier = PaymentEndpointIdentifier::new(&identifier)
             .map_err(|_| WalletError::invalid("identifier"))?;
-        let payload = PaymentEndpointPayload::new(&endpoint.payload)
-            .map_err(|_| WalletError::invalid("payload"))?;
-        if values.insert(identifier, payload).is_some() {
+        let payload =
+            PaymentEndpointPayload::new(&payload).map_err(|_| WalletError::invalid("payload"))?;
+        if values.insert(identifier, (payload, with)).is_some() {
             return Err(WalletError::invalid("identifier"));
         }
     }
     Ok(values)
+}
+
+/// Validate the endpoints of a request or of a Billing Period's payment details (Paykit
+/// wire 1.4).
+pub(crate) fn list_endpoints(
+    endpoints: Vec<ListEndpoint>,
+) -> Result<BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>, WalletError> {
+    let pairs = endpoints.into_iter().map(|e| (e.identifier, e.payload, ()));
+    Ok(endpoint_pairs(pairs)?
+        .into_iter()
+        .map(|(identifier, (payload, ()))| (identifier, payload))
+        .collect())
+}
+
+/// Validate the endpoints of a counterparty's list (Paykit wire 1.4, 4.13).
+pub(crate) fn private_list_endpoints(
+    endpoints: Vec<PrivateListEndpoint>,
+) -> Result<BTreeMap<PaymentEndpointIdentifier, Offered>, WalletError> {
+    let pairs = endpoints
+        .into_iter()
+        .map(|e| (e.identifier, e.payload, e.single_use));
+    Ok(endpoint_pairs(pairs)?
+        .into_iter()
+        .map(|(identifier, (payload, single_use))| {
+            let offered = Offered {
+                payload,
+                single_use,
+            };
+            (identifier, offered)
+        })
+        .collect())
 }
 
 /// The ordered version of a Private Payment List (Paykit wire 4.13).
@@ -182,13 +237,17 @@ impl NativeWallet {
     /// Set this recipient's Private Payment List to `endpoints` and share it; the same
     /// endpoints again send nothing new, and no other recipient's list changes. No endpoints
     /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
+    ///
+    /// A list with a single-use endpoint is signed once: a changed list needs a new payload
+    /// for each of them, and one offered before is refused as `EndpointReused`, naming its
+    /// identifier (Paykit spec 8.4, "Reusable and single-use endpoints").
     pub async fn publish_list_to(
         &self,
         recipient: Vec<u8>,
-        endpoints: Vec<ListEndpoint>,
+        endpoints: Vec<PrivateListEndpoint>,
     ) -> Result<(), WalletError> {
         let recipient = fixed(recipient, "recipient")?;
-        let endpoints = list_endpoints(endpoints)?;
+        let endpoints = private_list_endpoints(endpoints)?;
         if endpoints.is_empty() {
             return Err(WalletError::invalid("endpoints"));
         }
@@ -334,9 +393,10 @@ pub(crate) async fn restored_list_seller(
     seller
         .publish_list_to(
             recipient.into(),
-            vec![ListEndpoint {
+            vec![PrivateListEndpoint {
                 identifier: "btc-lightning-bolt11".into(),
                 payload: "lnbc1example".into(),
+                single_use: false,
             }],
         )
         .await?;

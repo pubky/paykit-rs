@@ -534,6 +534,9 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AttemptFailed,
         RefusalKind::NoDestination,
         RefusalKind::UnsupportedEndpoint,
+        RefusalKind::EndpointReused {
+            identifier: String::new(),
+        },
         RefusalKind::WaitingForList {
             device_clock_behind: false,
         },
@@ -652,6 +655,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AttemptFailed
             | K::NoDestination
             | K::UnsupportedEndpoint
+            | K::EndpointReused { .. }
             | K::WaitingForList { .. }
             | K::IdentityUnavailable
             | K::IdentityUnconfirmed

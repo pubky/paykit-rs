@@ -7,6 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A Private Payment List can hold single-use endpoints, such as an address
+  reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
+  `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
+  payload with `single_use`, and the bindings' `publish_list_to` takes the new
+  `PrivateListEndpoint` (`identifier`, `payload`, `single_use`). `ListEndpoint`
+  in the bindings is unchanged and stays the endpoint of a request or of a
+  Billing Period's details. A set with a single-use endpoint is signed once: a
+  list request, a restore or a delivery of unknown outcome never signs it
+  again, and it raises no `ListDeliveryUnknown`. A changed set needs a new
+  payload for each single-use endpoint; one that a list this app holds already
+  has is refused with the new `Refusal::EndpointReused` (bindings
+  `RefusalKind::EndpointReused`, code `endpoint_reused`), naming its
+  identifier. The host guide's section "Single-use endpoints" has the rules.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings

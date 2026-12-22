@@ -357,6 +357,7 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // Refused before anything was written.
         K::NoDestination => (NotSent, "no_destination"),
         K::UnsupportedEndpoint => (NotSent, "unsupported_endpoint"),
+        K::EndpointReused { .. } => (NotSent, "endpoint_reused"),
         K::Destination => (NotSent, "destination"),
         K::Label => (NotSent, "label"),
         K::Recurring => (NotSent, "recurring"),

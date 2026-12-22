@@ -146,8 +146,9 @@ impl Paykit {
     /// schedule replace an empty list. An unknown outcome is kept with a notice for the
     /// host while the list is the counterparty's current one and its outcome still
     /// matters ([`ListReservation::unknown_matters`]): only the user can authorize
-    /// another version ([`Paykit::send_list_again`]; Paykit spec 8.4, 9). A failed
-    /// resend or permanent refusal records nothing. Whether `id` is the recipient's
+    /// another version ([`Paykit::send_list_again`]; Paykit spec 8.4, 9). A list with a
+    /// single-use endpoint is never sent again, so its outcome is kept without a notice. A
+    /// failed resend or permanent refusal records nothing. Whether `id` is the recipient's
     /// current issue.
     pub(crate) async fn take_list_delivery(
         &self,
@@ -171,6 +172,7 @@ impl Paykit {
                     .filter(|recipient| {
                         recipient.choice == issue.choice
                             && recipient.answers.first(&issue).is_none()
+                            && !recipient.single_use_issue(&issue)
                     });
                 let now = self.service_time().unwrap_or(0);
                 let at = key::restored_delivery(&issue.recipient, &issue.id, &issue.hash);
@@ -270,7 +272,8 @@ impl Paykit {
 
     /// The recipient's current list, under its current choice, whose delivery ended
     /// unknown and whose outcome still matters, unless the recipient has accepted it
-    /// since or the user already confirmed another version.
+    /// since or the user already confirmed another version. A list with a single-use
+    /// endpoint is none: no confirmation sends it again (Paykit spec 8.4).
     pub(super) async fn unknown_issue(
         &mut self,
         recipient: &mut ListRecipient,
@@ -292,6 +295,7 @@ impl Paykit {
         if issue.delivery != FirstDelivery::Unknown
             || issue.confirmed
             || !issue.unknown_matters(now)
+            || recipient.single_use_issue(&issue)
             || self
                 .observe_list_acceptance(recipient, &issue)
                 .await?

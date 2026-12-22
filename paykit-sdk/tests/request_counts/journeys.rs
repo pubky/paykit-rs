@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::allowances::AllowanceTerms;
-use paykit_lib::bodies::RequestDestination;
+use paykit_lib::bodies::{ListEndpoint, RequestDestination};
 use paykit_lib::identifiers::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{Asset, Decimal, PaymentAmount, PaymentReference};
@@ -214,6 +214,23 @@ fn endpoints(
     )]
     .into_iter()
     .collect())
+}
+
+/// The reusable endpoints of a Private Payment List.
+fn list(id: &str, payload: &str) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
+    let single_use = false;
+    Ok(endpoints(id, payload)?
+        .into_iter()
+        .map(|(id, payload)| {
+            (
+                id,
+                ListEndpoint {
+                    payload,
+                    single_use,
+                },
+            )
+        })
+        .collect())
 }
 
 /// The config of an app that publishes its app record.
@@ -625,7 +642,7 @@ async fn private_list(lab: &Lab) -> TestResult {
     let payer = wallet.identity();
     Box::pin(lab.measure(&PUBLISH_LIST_TO, async {
         Ok(
-            Box::pin(shop.publish_list_to(payer, endpoints("btc-lightning-bolt12", "lno1shop")?))
+            Box::pin(shop.publish_list_to(payer, list("btc-lightning-bolt12", "lno1shop")?))
                 .await?,
         )
     }))
