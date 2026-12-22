@@ -207,7 +207,7 @@ fn device_rail(method: &Method) -> HostRail {
 struct Method {
     method: Arc<dyn PaymentMethod>,
     declaration: MethodDeclaration,
-    endpoints: Vec<(PaymentEndpointIdentifier, Option<u32>)>,
+    endpoints: Vec<crate::method::SupportedEndpoint>,
 }
 
 fn invoice() -> paykit_lib::Result<RequestDraft> {
@@ -749,6 +749,8 @@ pub async fn test_callback_answers(
             served(host_call(until(), call).await)
         ));
         let payment = crate::MethodPayment {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: "lnbc1checkout".into(),
             amount: Amount {
@@ -800,19 +802,31 @@ pub async fn test_callback_answers(
                 Some(answer) => unknown(answer.map(|_| ())),
             }
         ));
-        let proof = crate::MethodProof {
+        let proof = || crate::MethodProof {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: None,
             amount: Amount {
                 asset: "btc".into(),
                 value: "7".into(),
             },
+            paid_for: crate::PaidFor::Request,
             attempt_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             proof_json: b"{}".to_vec(),
         };
-        let call = async move { method.verify(proof).await };
+        let (host, checked) = (method.clone(), proof());
+        let call = async move { host.verify(checked).await };
         answers.push(format!(
             "method.verify={}",
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(answer) => unknown(answer.map(|_| ())),
+            }
+        ));
+        let call = async move { method.paid_by(proof(), vec![5; 32]).await };
+        answers.push(format!(
+            "method.paid_by={}",
             match host_call(until(), call).await {
                 None => "no_answer",
                 Some(answer) => unknown(answer.map(|_| ())),

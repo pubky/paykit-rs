@@ -1,17 +1,17 @@
 //! The payee's requests and receipts through the bindings (Paykit spec 6, 8.1, 9).
 
 use super::{
-    method::Account,
+    method::{Account, PayerQuestion},
     refusal::categorized,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
     TestResult,
 };
 use crate::{
-    Amount, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet, PayeeRequest, PayeeStatus,
-    ReceiptDetails, Recurrence as RecurrenceRule, RecurrenceUnit, RequestConversion,
-    RequestDestination, RequestDraft, ResendSelection, RuntimeTimer, StorageError, WalletConfig,
-    WalletError, WalletScopes,
+    Amount, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet, PaidFor, PayeeRequest,
+    PayeeStatus, PrivateListEndpoint, ReceiptDetails, Recurrence as RecurrenceRule, RecurrenceUnit,
+    RequestConversion, RequestDestination, RequestDraft, ResendSelection, RuntimeTimer,
+    StorageError, WalletConfig, WalletError, WalletScopes,
 };
 use paykit_lib::{
     bodies::Conversion,
@@ -28,7 +28,10 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::{json::check_uuid_v4, message::MessagePlaintext, sig::SignedDoc};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use std::{error::Error, sync::Arc};
+use std::{
+    error::Error,
+    sync::{atomic::Ordering, Arc},
+};
 
 const ENDPOINT: &str = "btc-lightning-bolt11";
 
@@ -482,6 +485,8 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         .await?
         .ok_or("missing receipt ID")?;
     check_uuid_v4(&receipt_id)?;
+    let checked_for = *account.checked_for.lock().unwrap();
+    assert_eq!(checked_for, Some(PaidFor::Request));
     assert_eq!(
         wallet
             .confirm_payment(record.clone(), None)
@@ -700,6 +705,178 @@ async fn cancellations(world: &World) -> TestResult {
 fn test_payee_cancellation_and_recurring_activity() {
     run(Backend::Scripted, cancellations);
     run(Backend::Service, cancellations);
+}
+
+/// A payee's wallet over `account`, and a payer that holds the wallet's list and can pay it
+/// without a request.
+async fn unrequested_sale(
+    world: &World,
+    root: &std::path::Path,
+    account: &Arc<Account>,
+) -> Result<(Arc<NativeWallet>, Paykit), Box<dyn Error>> {
+    let (_, wallet, _, _) = Box::pin(enrolled_wallet(
+        world,
+        root,
+        account.clone(),
+        WalletScopes {
+            request: true,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    let mut issuer = Box::pin(signer::serving(world, "shop")).await?;
+    let mut payer = Box::pin(join(
+        world,
+        &mut issuer,
+        "shop",
+        "payer",
+        AppScopes::new().pay().build()?,
+        &wallet,
+    ))
+    .await?;
+    Box::pin(receive(&mut payer)).await?;
+    Box::pin(payer.allow_connect(&world.identity("buyer")?.public())).await?;
+    while wallet.receive().await?.more {}
+    let peer = payer.identity();
+    wallet.allow_connect(peer.into()).await?;
+    let list = vec![PrivateListEndpoint {
+        identifier: ENDPOINT.into(),
+        payload: "lnbc1unrequested".into(),
+        single_use: false,
+    }];
+    wallet.publish_list_to(peer.into(), list).await?;
+    Box::pin(receive(&mut payer)).await?;
+    Ok((wallet, payer))
+}
+
+/// Pay the wallet of [`unrequested_sale`] `value` without a request.
+async fn pay_unrequested(world: &World, payer: &mut Paykit, value: &str) -> TestResult {
+    let payee = world.identity("buyer")?.public();
+    let amount = paykit_lib::PaymentAmount {
+        asset: paykit_lib::Asset::new("btc")?,
+        value: paykit_lib::Decimal::new(value)?,
+    };
+    let payment = sdk::UnrequestedPayment::new(payee, amount);
+    let paid = Box::pin(payer.pay_without_request(payment)).await.outcome?;
+    assert!(matches!(paid, sdk::PayOutcome::Paid { .. }));
+    Ok(())
+}
+
+/// The host's method states who paid (Paykit spec 8.4, "Who paid"). While its answer fails or
+/// comes too late, the proof of a payment without a request waits and nothing shows. Once it
+/// states that the sender paid, the payment is listed and credited. A payment it states the
+/// sender didn't make is gone, and isn't asked about again.
+async fn stated_payers(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open(root.path(), world.clock().clone()).stating_payers();
+    let account = Arc::new(account);
+    let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
+    let peer: Vec<u8> = payer.identity().into();
+    let asked = || account.payers_asked.lock().unwrap().len();
+
+    // The answer throws: not now.
+    Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
+    while wallet.receive().await?.more {}
+    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(asked() > 0);
+    // The answer never comes: the wallet stops waiting at the lookup limit, and asks later.
+    // The guard only turns a missing limit into a failure.
+    account.stall_payer_answer.store(true, Ordering::SeqCst);
+    let before = asked();
+    tokio::time::timeout(crate::runtime::HOST_CALL_LIMIT * 3, wallet.receive())
+        .await
+        .map_err(|_| "a stalled answer about the payer was not cut off")??;
+    assert!(asked() > before);
+    assert!(wallet.payee_activity().await?.is_empty());
+    account.stall_payer_answer.store(false, Ordering::SeqCst);
+
+    // The sender paid: the payment is listed under it, and credited.
+    *account.payer_answer.lock().unwrap() = Some(true);
+    while wallet.receive().await?.more {}
+    let sales = wallet.payee_activity().await?;
+    let [sale] = sales.as_slice() else {
+        return Err("missing the payment without a request".into());
+    };
+    assert_eq!(sale.status, PayeeStatus::ProofReceived);
+    assert_eq!(sale.payer, peer);
+    assert_eq!(sale.request_hash, None);
+    let details = ReceiptDetails {
+        payment_reference: Some("counter-4".into()),
+        ..Default::default()
+    };
+    let receipt = wallet
+        .confirm_payment(sale.record.clone(), Some(details))
+        .await?
+        .ok_or("missing the receipt of the payment without a request")?;
+    Box::pin(receive(&mut payer)).await?;
+    let received = payer.receipts(sdk::ReceiptsOf::All).await?;
+    let [credit] = received.as_slice() else {
+        return Err("expected the receipt at the payer".into());
+    };
+    assert_eq!(credit.msg_id, receipt);
+    assert_eq!(credit.payment_reference.as_deref(), Some("counter-4"));
+    assert_eq!(
+        wallet.payee_activity().await?[0].status,
+        PayeeStatus::Receipted
+    );
+
+    // The sender didn't pay: nothing is kept, so a later answer is never asked for.
+    *account.payer_answer.lock().unwrap() = Some(false);
+    let before = asked();
+    Box::pin(pay_unrequested(world, &mut payer, "0.002")).await?;
+    while wallet.receive().await?.more {}
+    let after = asked();
+    assert!(after > before);
+    *account.payer_answer.lock().unwrap() = Some(true);
+    while wallet.receive().await?.more {}
+    assert_eq!(asked(), after);
+    assert_eq!(wallet.payee_activity().await?.len(), 1);
+
+    // Each question names the sender, the two parties and what the payment is for.
+    let payee: Vec<u8> = world.identity("buyer")?.public().into();
+    let question = PayerQuestion {
+        sender: peer.clone(),
+        payer: peer,
+        payee,
+        paid_for: PaidFor::Unrequested,
+    };
+    assert!(account
+        .payers_asked
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|asked| *asked == question));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_unrequested_payment_credited_once_the_method_states_its_payer() {
+    run(Backend::Scripted, stated_payers);
+    run(Backend::Service, stated_payers);
+}
+
+/// On an endpoint whose payer the method can't state, nothing is kept of a payment without a
+/// request, and the method is asked nothing about it (Paykit spec 8.4, "Who paid").
+async fn unstated_payers(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    *account.payer_answer.lock().unwrap() = Some(true);
+    let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
+    Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
+    while wallet.receive().await?.more {}
+    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(account.payers_asked.lock().unwrap().is_empty());
+    assert_eq!(*account.checked_for.lock().unwrap(), None);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_unrequested_payment_leaves_nothing_where_its_payer_cannot_be_stated() {
+    run(Backend::Scripted, unstated_payers);
+    run(Backend::Service, unstated_payers);
 }
 
 async fn refusals(world: &World) -> TestResult {
