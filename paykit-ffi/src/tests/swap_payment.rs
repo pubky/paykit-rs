@@ -1110,16 +1110,20 @@ fn compacted(cancelled: bool, funds: bool, outcome: &'static str) {
                 record["uploaded"] = json!(true);
             })
             .await?;
+        // A failure that didn't come through leaves the attempt matched to its swap.
+        if !cancelled {
+            world.unreachable("GET", "/claims");
+            assert!(buyer.fail(&attempt).await.is_err());
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+        }
         let result = if funds {
             buyer.fund(world, &attempt).await
         } else {
             buyer.fail(&attempt).await
         };
         assert_eq!(ended(result)?, ("unfunded", outcome));
-        if !cancelled {
-            let key = format!("committed/{attempt}").into_bytes();
-            assert!(local(&buyer.wallet, key).await?.is_none());
-        }
+        let key = format!("committed/{attempt}").into_bytes();
+        assert!(local(&buyer.wallet, key).await?.is_none());
         buyer.assert_never_paid(&attempt).await
     });
 }
@@ -1283,8 +1287,8 @@ fn test_swap_write_record_takes_no_recovered_mark_on_a_live_record() {
 fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
     run(Backend::Scripted, async |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
-        let attempt = buyer.open().await?;
-        let commit = buyer.commit(&attempt).await?;
+        // As rebuilt from the provider's listing, the record names no attempt.
+        let commit = buyer.commit_with(Value::Null).await?;
         let contract = buyer.contract(world, &commit).await?;
         buyer.put(|record| record["uploaded"] = json!(true)).await?;
         world.advance_ms(VALID_MS + 1000);

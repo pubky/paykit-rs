@@ -701,10 +701,15 @@ fn fence_of(
     if funding && !mine.holds_contract() {
         return Err(WalletError::invalid("contract"));
     }
-    // A recovery may bring a lockup seen on chain, never a payment this app starts.
+    // A recovery may bring a lockup seen on chain, but nobody funds a recovered contract.
     let recovery = mine.uploaded || mine.recovered == Some(true);
     let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
-    if funding && pays && !funds && !(recovery && mine.dir == Dir::Submarine) {
+    let refused = if recovery {
+        mine.dir == Dir::Reverse
+    } else {
+        pays && !funds
+    };
+    if funding && refused {
         return Err(WalletError::invalid("funding evidence"));
     }
     if recovery {

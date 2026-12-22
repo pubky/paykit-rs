@@ -325,8 +325,7 @@ impl NativeWallet {
                     return Err(WalletError::invalid("attempt_id"));
                 }
                 if record.compacted.is_some() {
-                    forget_commit(app, &attempt).await?;
-                    return fail(app, &attempt, COMPACTED).await;
+                    return fail_for_good(app, &attempt, COMPACTED).await;
                 }
                 if record.contract.is_none() {
                     return Err(later("the swap's record holds no contract yet"));
@@ -487,8 +486,7 @@ impl NativeWallet {
                 };
                 let record = &read.record;
                 if record.compacted.is_some() {
-                    forget_commit(app, &attempt).await?;
-                    return fail(app, &attempt, COMPACTED).await;
+                    return fail_for_good(app, &attempt, COMPACTED).await;
                 }
                 let now_ms = service_time(app)?;
                 if read.unfunded() {
@@ -501,8 +499,7 @@ impl NativeWallet {
                     return Err(later("the swap may still be funded"));
                 }
                 if refused(app, record) {
-                    forget_commit(app, &attempt).await?;
-                    return fail(app, &attempt, "the provider refused the commit").await;
+                    return fail_for_good(app, &attempt, "the provider refused the commit").await;
                 }
                 // Missing members prove nothing on a record a provider loss may have overtaken.
                 if record.user_resolved {
@@ -517,8 +514,8 @@ impl NativeWallet {
                     .body
                     .valid_until;
                 if now_ms > valid_until.saturating_mul(1000) {
-                    forget_commit(app, &attempt).await?;
-                    return fail(app, &attempt, "the quote expired with no contract").await;
+                    return fail_for_good(app, &attempt, "the quote expired with no contract")
+                        .await;
                 }
                 Err(later("the provider may still answer the commit"))
             })
@@ -777,6 +774,18 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
         .transpose()
 }
 
+/// Fail an attempt whose commit nothing is awaited of any more, which is forgotten only once
+/// the attempt ended: until then it may be all that matches the swap's record.
+async fn fail_for_good(
+    app: &mut Paykit,
+    attempt: &AttemptId,
+    reason: &str,
+) -> Result<SwapFunding, WalletError> {
+    let failed = fail(app, attempt, reason).await?;
+    forget_commit(app, attempt).await?;
+    Ok(failed)
+}
+
 /// Forget the commit of `attempt`, proven to have made no swap or one long over: nothing of it
 /// is awaited after a provider loss.
 async fn forget_commit(app: &mut Paykit, attempt: &AttemptId) -> Result<(), WalletError> {
@@ -955,7 +964,10 @@ async fn ended(
         return Err(later("the commit's write may still land"));
     }
     let awaited = match read_swap(app, link).await? {
-        Some(read) if read.record.compacted.is_some() => false,
+        Some(read) if read.record.compacted.is_some() => {
+            forget_commit(app, attempt).await?;
+            false
+        }
         Some(read) if pays(app, &read.record, attempt).await? => {
             let record = &read.record;
             if record.contract.is_some() {
