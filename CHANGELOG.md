@@ -105,6 +105,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- An Allowance's reservation is no longer released on the payment method's
+  silence about an attempt this installation didn't make (Paykit spec 8.3, Own
+  lookups outside a restore). When the wallet supplies no complete history, an
+  attempt the Allowance ledger lists that the method's lookup doesn't know, such
+  as another installation's of the same App ID, stays reserved until it is
+  `done`, its request isn't paid automatically, and the user can pay it by hand.
+  Before, its room came back while the payment might still be made, so the
+  Allowance could be overspent. A failed answer still releases it, and so does
+  silence about an attempt this installation made, whose journal entry is now
+  kept for as long as the attempt isn't paid.
 
 ## [0.2.0-rc2] - 2026-12-21
 

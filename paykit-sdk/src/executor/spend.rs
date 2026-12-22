@@ -92,7 +92,7 @@ fn seen_paid_for(
     Ok(!sightings.is_empty())
 }
 
-/// Why a resume after a restore holds an obligation from automatic payment.
+/// Why an obligation is held from automatic payment ([`ReconciledLedger::resume_held`]).
 const RESUME_HELD: &str = "Paykit spec 8.3: an attempt of this obligation was unsettled when \
      the Allowance resumed after a restore, or another installation's is still open: it is \
      paid only by hand";
@@ -579,10 +579,11 @@ impl AllowanceReservation {
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
     ///
-    /// Then refused as not automatic when a confirmed resume after a restore holds
-    /// `obligation`: an attempt of it it counted spent for good, or another installation's
-    /// attempt written since that isn't `done`. The user can still pay it by hand (Paykit
-    /// spec 8.3, Resuming on confirmation; Doubtful obligations).
+    /// Then refused as not automatic when `obligation` is held
+    /// ([`ReconciledLedger::resume_held`]): a confirmed resume after a restore counted an
+    /// attempt of it spent for good, or an attempt of it that isn't `done` may be another
+    /// installation's. The user can still pay it by hand (Paykit spec 8.3, Own lookups outside
+    /// a restore; Resuming on confirmation; Doubtful obligations).
     pub(crate) async fn refuse_seen_paid(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
         self.refuse_seen_paid_only(app, obligation).await?;
         if self.checked.resume_held.contains(obligation) {

@@ -620,9 +620,12 @@ The method adapter supplies `Rail::allowance_history` for the payer's entire
 wallet account, including other installations and previous certificate lifetimes.
 Return `None` when that history is incomplete. While it answers `None`, Paykit
 can still pay automatically from the method's lookup (`Rail::payment_by`) of each
-attempt the Allowance ledger lists that isn't `done`, reading an attempt the
-lookup doesn't know as never handed off (Paykit spec 8.3, Own lookups outside a
-restore), but only when all of these hold:
+attempt the Allowance ledger lists that isn't `done`. An attempt this
+installation made that the lookup doesn't know counts as never handed off, and
+its reservation is released. Any other attempt the lookup doesn't know, such as
+another installation's, stays reserved until it is `done`, and the user can pay
+its request by hand (Paykit spec 8.3, Own lookups outside a restore). The
+lookups are used only when all of these hold:
 
 - the executor's state for the Allowance was never restored from a backup;
 - its app has held every grant of the Allowance and has written no repair;

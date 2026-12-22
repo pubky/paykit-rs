@@ -8895,17 +8895,19 @@ impl Paykit {
     ///
     /// What a later reconcile, a restore's included, needs stays: every entry still open
     /// or owing its acceptance, one whose handoff the payment method reported failed while
-    /// its history may still show it paid, and one paid after `failed` was written, whose
-    /// receipt the user is told about. A bound passes as [`bound_passed`] says. An entry's
-    /// acknowledged notices go with it.
+    /// its history may still show it paid, one paid after `failed` was written, whose
+    /// receipt the user is told about, and one that ended unpaid under an Allowance
+    /// ([`JournalEntry::unpaid_under_allowance`]). A bound passes as [`bound_passed`] says. An
+    /// entry's acknowledged notices go with it.
     ///
-    /// Three of those have no bound of their own: a payment made after `failed` was written
+    /// Four of those have no bound of their own: a payment made after `failed` was written
     /// waits for its receipt for as long as no receipt comes, a handoff the method
     /// reported failed is asked about for as long as the method's history keeps it, without
-    /// end for a method whose history is kept for good, and a restored handoff the user
+    /// end for a method whose history is kept for good, a restored handoff the user
     /// resolved as paid with no claim to settle, whose obligation has no deadline, is the
-    /// only thing that stops it being paid again (Paykit spec 7.2, 8.4). Each is one small
-    /// entry.
+    /// only thing that stops it being paid again, and an attempt that ended unpaid under an
+    /// Allowance stays in its ledger as failed for good (Paykit spec 7.2, 8.3, 8.4). Each is
+    /// one small entry.
     async fn prune_journal(&mut self) -> Result<()> {
         let service = self.service_time();
         let now = self.now();
@@ -8961,7 +8963,7 @@ impl Paykit {
                 entry.failed_by_method
                     || entry.ask_method
                     || entry.failed_on_claim
-                    || (entry.never_dispatched && entry.stage == Stage::Finished),
+                    || entry.unpaid_under_allowance(),
                 entry.deadline,
                 entry.journaled_at_ms,
             ) else {
@@ -10690,8 +10692,8 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
 /// From when a journal entry at `stage` may be pruned ([`Paykit::prune_journal`]): a
 /// `Finished` or `Abandoned` one from its `deadline` plus [`RECONCILIATION_MS`], or, without
 /// one, from [`MAX_CLAIM_AGE_MS`] after it was journaled. `None` for one a later reconcile
-/// needs: every other stage, and one whose payment method may still show it paid or that
-/// waits for a late receipt (`asked_about`).
+/// needs: every other stage, and one whose payment method may still show it paid, that waits
+/// for a late receipt or that ended unpaid under an Allowance (`asked_about`).
 pub(crate) fn prune_bound(
     stage: Stage,
     asked_about: bool,

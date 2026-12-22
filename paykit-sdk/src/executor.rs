@@ -91,10 +91,6 @@ fn declares_complete_history(declaration: &crate::rail::RailDeclaration) -> bool
 /// that failed, `Ok(None)` for an attempt the method doesn't know.
 pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailError>;
 
-/// What an executor's own lookups give ([`crate::Paykit::own_attempts_inventory`]): the
-/// handoffs and the obligations held for another installation, once every lookup answered;
-/// and every paid answer for an attempt this installation never journaled, whatever the rest
-/// answered.
 /// A complete history's inventory with another installation's later attempts held, as
 /// [`Paykit::later_attempts_of_others`] gives them: one the history doesn't show paid counts
 /// pending, a `Failed` answer included, so it stays reserved until it is `done`; one it shows
@@ -112,6 +108,10 @@ fn hold_later_attempts(inventory: &mut Vec<AllowanceHandoff>, later: Vec<Allowan
     }
 }
 
+/// What an executor's own lookups give ([`crate::Paykit::own_attempts_inventory`]): the
+/// handoffs and the obligations held from automatic payment, once every lookup answered;
+/// and every paid answer for an attempt this installation never journaled, whatever the rest
+/// answered.
 type OwnInventory = (
     Option<(Vec<AllowanceHandoff>, Vec<[u8; 32]>)>,
     Vec<(AttemptId, [u8; 32])>,
@@ -216,41 +216,6 @@ impl ResumeLookups {
 }
 
 impl crate::Paykit {
-    /// This executor's own method's answer for each attempt its ledger lists that isn't
-    /// `done`, in place of the account-wide history, for an executor that was never restored
-    /// and has held every grant of the Allowance (Paykit spec 8.3, Own lookups outside a
-    /// restore). Every attempt in such an executor's ledger is one this app made: the initial
-    /// ledger is empty, and only its own executor batches add entries; the host answers the
-    /// lookup for every installation of the App ID (Paykit spec 11). So its method's lookup
-    /// answers for each of them, and `None` from a method that keeps its history for good
-    /// means the attempt was never handed off ("Not listed"), the reading Paykit spec 7.2
-    /// already makes of an own attempt within the retention. A method whose history has a
-    /// retention gives no answer this way, since an attempt's age can't be told from the
-    /// ledger alone: `None`, which holds automatic payment, as an unreadable history does. A
-    /// method without history, or a lookup that fails, answers `None` too.
-    ///
-    /// Each paid answer is kept with its proof as soon as it comes ([`Self::keep_own_paid`]),
-    /// before a later lookup can fail, and an attempt a resume already asked about takes the
-    /// answer it got, a failed lookup included: at most one lookup per attempt per resume
-    /// (Paykit spec 7.2). A paid answer for an attempt this installation's journal doesn't
-    /// hold, such as another installation's of the same App ID, is returned beside the
-    /// answers, also when a lookup fails, for the caller to keep as seen with the claim's
-    /// deadline: a verified payment is never dropped (Paykit spec 7.1, No new attempt once
-    /// paid; 7.2, "Failed means definitively not paid").
-    ///
-    /// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
-    /// history. Outside a restore none exists without a rollback: the executor journals the
-    /// attempt and writes its ledger entry and claim opening in one batch before the handoff
-    /// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
-    /// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
-    ///
-    /// After a confirmed resume (`resumed`, the attempts it counted spent for good) the
-    /// lookups answer only for attempts this installation journaled after it (Paykit spec
-    /// 8.3, Resuming on confirmation): an attempt the resume counted is asked nothing, and
-    /// one this installation's journal doesn't hold as its own, unrestored, was written by
-    /// another installation of the App ID. That one is listed pending, so it stays reserved
-    /// until it is `done` while usage stays known, and its obligation is returned with the
-    /// others the resume holds from automatic payment.
     /// The attempts of `ledger` that aren't `done`, open entries and compacted failures, that
     /// another installation of the App ID wrote after a confirmed resume (`spent`, the
     /// attempts every confirmation counted spent for good): neither counted nor held as its
@@ -287,11 +252,7 @@ impl crate::Paykit {
             if spent.contains(&attempt_id) {
                 continue;
             }
-            let own = self
-                .journal_entry_on(&attempt_id, &obligation)
-                .await?
-                .is_some_and(|entry| !entry.restored);
-            if !own {
+            if !self.made_here(&attempt_id, &obligation).await? {
                 later.push((
                     AllowanceHandoff {
                         attempt_id,
@@ -308,6 +269,53 @@ impl crate::Paykit {
         Ok(later)
     }
 
+    /// Whether this installation's journal holds `attempt`, on the claim `obligation`, as one
+    /// it made itself and no restore left in doubt (Paykit spec 8.3, Own lookups outside a
+    /// restore).
+    async fn made_here(&self, attempt: &AttemptId, obligation: &[u8; 32]) -> crate::Result<bool> {
+        Ok(self
+            .journal_entry_on(attempt, obligation)
+            .await?
+            .is_some_and(|entry| !entry.restored))
+    }
+
+    /// This executor's own method's answer for each attempt its ledger lists that isn't
+    /// `done`, in place of the account-wide history, for an executor that was never restored
+    /// and has held every grant of the Allowance (Paykit spec 8.3, Own lookups outside a
+    /// restore). Every attempt in such an executor's ledger is one this app made: the initial
+    /// ledger is empty, and only its own executor batches add entries; the host answers the
+    /// lookup for every installation of the App ID (Paykit spec 11). `None` from a method that
+    /// keeps its history for good means an attempt was never handed off ("Not listed") only
+    /// where this installation's journal holds it as one it made itself
+    /// ([`Self::made_here`]), the reading Paykit spec 7.2 already makes of an own attempt
+    /// within the retention. An attempt the journal doesn't hold so may be another
+    /// installation's, whose payment this method may not know: `None` releases nothing of it.
+    /// It is listed pending, so it stays reserved until it is `done` while usage stays known,
+    /// and its obligation is returned with the others held from automatic payment. A method
+    /// whose history has a retention gives no answer this way, since an attempt's age can't be
+    /// told from the ledger alone: `None`, which holds automatic payment, as an unreadable
+    /// history does. A method without history, or a lookup that fails, answers `None` too.
+    ///
+    /// Each paid answer is kept with its proof as soon as it comes ([`Self::keep_own_paid`]),
+    /// before a later lookup can fail, and an attempt a resume already asked about takes the
+    /// answer it got, a failed lookup included: at most one lookup per attempt per resume
+    /// (Paykit spec 7.2). A paid answer for an attempt this installation's journal doesn't
+    /// hold, such as another installation's of the same App ID, is returned beside the
+    /// answers, also when a lookup fails, for the caller to keep as seen with the claim's
+    /// deadline: a verified payment is never dropped (Paykit spec 7.1, No new attempt once
+    /// paid; 7.2, "Failed means definitively not paid").
+    ///
+    /// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
+    /// history. Outside a restore none exists without a rollback: the executor journals the
+    /// attempt and writes its ledger entry and claim opening in one batch before the handoff
+    /// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
+    /// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
+    ///
+    /// After a confirmed resume (`resumed`, the attempts it counted spent for good) the
+    /// lookups answer only for attempts this installation journaled after it (Paykit spec
+    /// 8.3, Resuming on confirmation): an attempt the resume counted is asked nothing, and
+    /// neither is one another installation of the App ID wrote since, listed pending as above
+    /// ([`Self::later_attempts_of_others`]).
     pub(super) async fn own_attempts_inventory(
         &mut self,
         asset: &paykit_lib::Asset,
@@ -366,8 +374,9 @@ impl crate::Paykit {
                 answered = false;
                 continue;
             };
-            let answer = match verdict {
-                crate::pay::Verdict::Paid(paid) => {
+            let not_listed = shown.is_none() && self.made_here(&attempt_id, &obligation).await?;
+            let answer = match (verdict, shown) {
+                (crate::pay::Verdict::Paid(paid), _) => {
                     if !self
                         .keep_own_paid(attempt_id, obligation, paid.clone())
                         .await?
@@ -378,16 +387,21 @@ impl crate::Paykit {
                 }
                 // Shown running, or maybe made: the money may have moved, and the attempt
                 // stays counted until a word that decides (Paykit spec 8.3).
-                crate::pay::Verdict::Running | crate::pay::Verdict::Doubt => {
+                (crate::pay::Verdict::Running | crate::pay::Verdict::Doubt, _) => {
                     Some(RailOutcome::Pending)
                 }
-                // Authoritative evidence it wasn't made: failed, or not listed.
-                crate::pay::Verdict::NotMade => {
-                    shown.filter(|shown| matches!(shown, RailOutcome::Failed))
+                // Authoritative evidence it wasn't made: failed, or an attempt made here the
+                // method doesn't know (Paykit spec 8.3, Own lookups outside a restore).
+                (crate::pay::Verdict::NotMade, Some(RailOutcome::Failed)) => {
+                    Some(RailOutcome::Failed)
                 }
-                // No word that decides: an outcome shown stays counted, and nothing shown is
-                // the attempt not listed (Paykit spec 8.3, Own lookups outside a restore).
-                crate::pay::Verdict::NoWord => shown.map(|_| RailOutcome::Pending),
+                _ if not_listed => None,
+                // No word that decides: the attempt stays reserved until it is `done`, and its
+                // obligation isn't paid automatically meanwhile.
+                (crate::pay::Verdict::NotMade | crate::pay::Verdict::NoWord, _) => {
+                    others.push(obligation);
+                    Some(RailOutcome::Pending)
+                }
             };
             if let Some(outcome) = answer {
                 handoffs.push(AllowanceHandoff {
