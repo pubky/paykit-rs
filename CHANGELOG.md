@@ -7,6 +7,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
+  on-chain and over Lightning: the endpoint payload, the payment proofs, their
+  settlement IDs, the payee's checks and what the payee's app ensures, with vectors
+  in `specs/fixtures/bitcoin-payment-proofs.json`. An on-chain proof names the output
+  script of the address paid, so it stays right when another transaction replaces the
+  first. Its type is `bitcoin-onchain-script`, and the identifier table names that in
+  place of `bitcoin-onchain-txout`, which no document had defined.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
