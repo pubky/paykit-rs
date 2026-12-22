@@ -50,7 +50,7 @@ use paykit_lib::kinds::Kind;
 use paykit_lib::records::{
     bounded_msg_ids, AllowanceRecord, PendingAllowanceRecord, StoredMessage,
 };
-use paykit_lib::{AllowanceId, Body};
+use paykit_lib::{AllowanceId, Body, PaymentAmount};
 use pubky_dispatch_client::app::{
     Delivery, LocalWrite, OpBatch, ReceiveContext, RecordContent, RecordTarget, SignedMessage,
 };
@@ -59,6 +59,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
+use crate::executor::HeldWrites;
 use crate::heap::on_heap;
 use crate::hold::RecordSide;
 use crate::paykit::Paykit;
@@ -195,6 +196,13 @@ pub struct AllowanceView {
     /// where this is false: after a resume, another installation of the App ID can move the
     /// ledger past the version it kept.
     pub resume_needed: bool,
+    /// What the Allowance has paid, from its ledger as this app's copy shows it. `None` where
+    /// no amount is known: on the Allowee's side, which holds no ledger, before an acceptance,
+    /// and for a ledger that is missing, can't be read, or can't be believed, such as one
+    /// another app than the executor wrote, one older than the version this app last accepted
+    /// as the executor, or one paused until the user confirms it; and where the sum overflows.
+    /// It is never a smaller amount instead.
+    pub totals: Option<AllowanceTotals>,
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
@@ -213,6 +221,18 @@ pub struct AllowanceView {
     /// or unblock settled since the last read, or a block in a copy due for a read. Sends are
     /// held then too, and the host can't show it as not blocked.
     pub blocked: Option<bool>,
+}
+
+/// What an Allowance's ledger states of the payments made under it (Paykit wire 5.5), in the
+/// asset of its terms and without fees: for display. A limit is checked against the usage
+/// [`Paykit::reconcile_allowance`] reconciles, never against these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AllowanceTotals {
+    /// The amount paid: the payments whose outcome the ledger holds as made.
+    pub paid: PaymentAmount,
+    /// The amount of the payments whose outcome the ledger doesn't hold yet, made or not.
+    pub reserved: PaymentAmount,
 }
 
 /// An Allowance proposal this app sent.
@@ -2540,7 +2560,8 @@ impl Paykit {
     /// that is another own app (Paykit wire 4.17). The records stay as history. Returns the
     /// end's `msg_id`. An app with `paykit_allowance` can end it even after the signer
     /// removes its contacts permission, and while an accepted one waits for its conflict check
-    /// ([`AllowanceStatus::AwaitingConflictCheck`]).
+    /// ([`AllowanceStatus::AwaitingConflictCheck`]). An accepted one ends from its own record
+    /// alone, whether or not the pending proposals this app holds can be read.
     ///
     /// # Errors
     ///
@@ -2577,11 +2598,19 @@ impl Paykit {
         if kind == Kind::AllowanceEnd {
             on_heap(|| self.retire_end_origins()).await?;
         }
-        if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
-            return Ok(msg_id);
-        }
-        if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
-            return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
+        // An Allowance this app holds the permanent record of ends from that record alone: no
+        // pending proposal's record that can't be read, its own included, holds the end, and
+        // no earlier answer of this app to its proposal, sent or not, stands in for it (Paykit
+        // spec 8.3, "Ending").
+        let from_record =
+            kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
+        if !from_record {
+            if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
+                return Ok(msg_id);
+            }
+            if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
+                return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
+            }
         }
         let mut tries = 0;
         loop {
@@ -2841,8 +2870,10 @@ impl Paykit {
     /// failure, also one reading a single record: the list is never partial.
     pub async fn allowances(&self) -> Result<Vec<AllowanceView>> {
         let mut views = Box::pin(self.allowances_inner()).await?;
+        let mut writes = None;
         for view in &mut views {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
+            view.totals = Box::pin(self.allowance_totals(view, &mut writes)).await?;
         }
         Ok(views)
     }
@@ -2876,11 +2907,56 @@ impl Paykit {
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
+        view.totals = Box::pin(self.allowance_totals(&view, &mut None)).await?;
         Ok(view)
     }
 
-    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false:
-    /// for the payment and grant paths, which read the executor's state themselves.
+    /// The amounts of the ledger of `view`'s Allowance ([`AllowanceView::totals`]), where this
+    /// app's copy of it may be believed ([`Paykit::believed_copy`]). `writes` keeps the writes
+    /// this app holds from one view of a list to the next.
+    async fn allowance_totals(
+        &self,
+        view: &AllowanceView,
+        writes: &mut Option<HeldWrites>,
+    ) -> Result<Option<AllowanceTotals>> {
+        let (Some(AllowanceRole::Allower), Some(terms), Some(_)) =
+            (view.role, &view.terms, view.acceptance_created_at_ms)
+        else {
+            return Ok(None);
+        };
+        let writes = match writes {
+            Some(writes) => writes,
+            None => writes.insert(HeldWrites::of(self.app.shared_evidence().await?.ops)),
+        };
+        let ledger = self.believed_copy(&view.counterparty, &view.allowance_id, writes);
+        let amount = |value| PaymentAmount {
+            value,
+            asset: terms.asset.clone(),
+        };
+        Ok(Box::pin(ledger)
+            .await?
+            .and_then(|ledger| ledger.totals(terms).ok())
+            .map(|totals| AllowanceTotals {
+                paid: amount(totals.paid),
+                reserved: amount(totals.reserved),
+            }))
+    }
+
+    /// The key every Allowance call takes ([`AllowanceView::record`]) for the Allowance
+    /// `allowance_id` with `counterparty`.
+    pub(crate) fn allowance_key(
+        &self,
+        counterparty: &[u8; 32],
+        allowance_id: &AllowanceId,
+    ) -> Result<[u8; 32]> {
+        Ok(self
+            .app
+            .record_key(&allowance_target(counterparty, allowance_id))?)
+    }
+
+    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false, and
+    /// [`AllowanceView::totals`]: for the payment and grant paths, which read the executor's
+    /// state themselves.
     pub(crate) async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         Box::pin(self.refuse_while_unlisted()).await?;
         Box::pin(self.refuse_while_awaiting_key(record)).await?;
@@ -2955,6 +3031,7 @@ impl Paykit {
             consented: false,
             confirmation_needed: false,
             resume_needed: false,
+            totals: None,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,
@@ -3065,6 +3142,7 @@ impl Paykit {
             consented: false,
             confirmation_needed: false,
             resume_needed: false,
+            totals: None,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,

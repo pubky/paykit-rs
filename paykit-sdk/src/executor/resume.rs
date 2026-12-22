@@ -11,13 +11,13 @@
 //! throughout.
 
 use paykit_lib::allowances::{check_successor, resume_usage, unsettled_attempts, Usage};
-use paykit_lib::records::bind_ledger;
 use paykit_lib::{AllowanceId, Body};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::shared::ApplicationRef;
 
+use super::believed::believed_ledger;
 use super::checkpoint::{
     ledger_target, needs_resume_confirmation, ExecutorCheckpoint, ExecutorHistory,
 };
@@ -605,17 +605,17 @@ impl Paykit {
             // under the same grant, that passes the ledger's successor checks from it
             // (Paykit spec 8.3, Last ledger version; Building on a version accepts it). One
             // built before it raised the alarm above.
-            let Ok(next) = bind_ledger(
-                &current.value,
-                &self.identity(),
-                self.app.naming_key(),
-                &ledger_key,
+            let Ok(next) = believed_ledger(
+                &self.app,
+                &led,
+                record,
                 &accepted.record,
+                &current,
+                Some(accepted.application.revision),
             ) else {
                 return no(Why::LedgerNotAccepted);
             };
-            if !current.cert.holds_scope("paykit_allowance_execute")
-                || current.op.body().app_id != Some(self.app_id())
+            if current.op.body().app_id != Some(self.app_id())
                 || !current.op.body().conditions.contains(&exact_grant)
                 || current.at_ms < accepted.application.at_ms
                 || check_successor(

@@ -2,7 +2,7 @@
 
 use paykit_lib::allowances::{check_successor, Ledger};
 use paykit_lib::derive::natural_key;
-use paykit_lib::records::{bind_ledger, AllowanceRecord};
+use paykit_lib::records::AllowanceRecord;
 use paykit_lib::{AllowanceId, AttemptId, Body, Collection};
 use pubky_dispatch_client::app::{App, KeptOp, RecordTarget};
 use pubky_dispatch_core::enc::{hash, serde_b64};
@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use super::approval::ApprovedOpening;
+use super::believed::believed_ledger;
 use super::evidence::AppliedRecord;
 use crate::activity::dispatch_collection;
 use crate::allowances::allowance_target;
@@ -530,24 +531,22 @@ impl ExecutorCheckpoint {
         let mut application = initial.clone();
         if let Some(held) = &self.later {
             let newer = AppliedRecord::established(app, &ledger_target, held)?;
-            if !newer.cert.holds_scope("paykit_allowance_execute")
-                || !newer
-                    .op
-                    .body()
-                    .conditions
-                    .contains(&Condition::RecordCurrent {
-                        key: *permanent_key,
-                        revision: grant.revision,
-                        deleted: false,
-                    })
+            if !newer
+                .op
+                .body()
+                .conditions
+                .contains(&Condition::RecordCurrent {
+                    key: *permanent_key,
+                    revision: grant.revision,
+                    deleted: false,
+                })
                 || newer.op.body().app_id != Some(app.app_id())
                 || newer.revision.seq <= grant.revision.seq
-                || record.executor_at(&own, grant.version()).ok()? != Some(app.app_id())
             {
                 return None;
             }
             let next =
-                bind_ledger(&newer.value, &own, app.naming_key(), &ledger_key, &record).ok()?;
+                believed_ledger(app, &ledger_target, permanent_key, &record, &newer, None).ok()?;
             check_successor(
                 &proposed.terms,
                 &ledger,
