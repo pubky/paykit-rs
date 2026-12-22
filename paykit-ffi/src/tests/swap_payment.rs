@@ -691,12 +691,12 @@ fn test_swap_payment_made_as_the_wallet_stops_is_told_funded() {
         // after the call.
         let stop = async {
             buyer.account.entered.notified().await;
-            DeviceStore::hold_installation(buyer.root.path(), true);
+            DeviceStore::withhold(buyer.root.path(), true);
             buyer.account.park.store(false, Ordering::SeqCst);
             buyer.account.finish.notify_one();
         };
         let (funding, ()) = tokio::join!(buyer.fund(world, &attempt), stop);
-        DeviceStore::hold_installation(buyer.root.path(), false);
+        DeviceStore::withhold(buyer.root.path(), false);
         assert_eq!(ended(funding)?, ("funded", "pending"));
         assert!(buyer.fund(world, &attempt).await.is_err());
         buyer.wallet.resume_payments().await?;
