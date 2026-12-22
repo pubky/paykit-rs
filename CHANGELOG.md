@@ -7,28 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- `Paykit::blocked_counterparties` (`blocked_counterparties` in the bindings)
-  lists the identities the user has blocked, sorted, from the app's own copy of
-  the deny list, with no network request. It holds those for which
-  `Paykit::counterparty_blocked` answers `true`: this app's own blocks and
-  unblocks count at once, and another app's once a `receive` reads the list
-  again. For a fresh answer use `allow_list`.
-- New: `Paykit::period_destination_preview(request, period, options)`, and the
-  call of the same name on `NativeWallet`, list the destinations a payment of one
-  Billing Period can be made to, as `request_destination_preview` does for a
-  one-time request: those of the request, or of the period's latest signed
-  details the method can pay, each with its amount and what it needs confirmed
-  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
-  `expected_amount` for a period's signed details, the request's own endpoints
-  and a Private Payment List, no longer only the hash for a public endpoint: it
-  pays only the destination named and only that amount, or is refused with
-  `HeldForUserReason::DestinationChanged` before any write.
-- A Billing Period whose payment deadline has passed by the device's clock is
-  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
-  automatically and under an Allowance, as a one-time request is.
-- A preview for a contact leaves out a destination that turned out unusable
-  while the method chose, as a preview for a request does.
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
@@ -109,7 +87,8 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
   In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
-  holds objects.
+  holds objects. A preview for a contact leaves out a destination that turned
+  out unusable while the method chose, as a preview for a request does.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
@@ -194,6 +173,20 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   kept for as long as the attempt isn't paid. A failure the wallet decided for
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
+
+- New: `Paykit::period_destination_preview(request, period, options)`, and the
+  call of the same name on `NativeWallet`, list the destinations a payment of one
+  Billing Period can be made to, as `request_destination_preview` does for a
+  one-time request: those of the request, or of the period's latest signed
+  details the method can pay, each with its amount and what it needs confirmed
+  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
+  `expected_amount` for a period's signed details, the request's own endpoints
+  and a Private Payment List, no longer only the hash for a public endpoint: it
+  pays only the destination named and only that amount, or is refused with
+  `HeldForUserReason::DestinationChanged` before any write.
+- A Billing Period whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
+  automatically and under an Allowance, as a one-time request is.
 
 ## [0.2.0-rc3] - 2026-12-22
 
