@@ -127,9 +127,10 @@ pub struct SwapRecordRead {
     /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
     /// step 3): its missing members prove nothing.
     pub divergent: bool,
-    /// The Dispatch's service time, in Unix milliseconds, as of [`NativeWallet::swap_read_record`]:
-    /// what the record lacks then, it lacked at that time. `None` from
-    /// [`NativeWallet::swap_records`], which reads nothing.
+    /// The highest service time the wallet verified by the end of
+    /// [`NativeWallet::swap_read_record`], in Unix milliseconds: the time every deadline here is
+    /// checked against (Dispatch spec 10.1). `None` from [`NativeWallet::swap_records`], which
+    /// reads nothing.
     pub service_time_ms: Option<u64>,
 }
 
@@ -140,12 +141,18 @@ pub struct SwapRecords {
     pub records: Vec<SwapRecordRead>,
     /// These are all of them as of the last `receive`: it read the feed to its end since the
     /// wallet was loaded, took every record it told of, and none is left out as one the wallet
-    /// can't open or parse yet. After a provider loss, this app's own upload is over too; what
-    /// another own app hasn't uploaded yet can't be known here. An answer that isn't complete
-    /// may make the next `receive` list the records anew: receive, then ask again. While `false`, a payment attempt that no
-    /// record names may still be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2
-    /// item 5).
+    /// can't open or parse yet. After a provider loss, this app's own upload is over as well;
+    /// what another own app hasn't uploaded yet can't be known here.
+    ///
+    /// An answer that isn't complete may make the next `receive` list the records anew:
+    /// receive, then ask again. While `false`, a payment attempt that no record names may still
+    /// be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
     pub complete: bool,
+    /// The payment attempts this wallet made a commit for that no record here names: its
+    /// write may still land, or its record was lost with its provider. One rebuilt from the
+    /// provider's listing names no attempt. Each may be a funded swap's whatever `complete`
+    /// says, so its payment isn't known now; no other attempt is held up by it.
+    pub unrecorded_attempts: Vec<String>,
 }
 
 /// How a record write ended.
@@ -537,9 +544,16 @@ impl NativeWallet {
                     complete &= read.is_some() || matches!(record.content, RecordContent::Deleted);
                     out.extend(read);
                 }
+                let parsed: Vec<_> = out
+                    .iter()
+                    .filter_map(|read| known_record(read.json.as_bytes()))
+                    .collect();
+                let unrecorded_attempts =
+                    crate::swap_payment::unrecorded_attempts(app, &parsed).await?;
                 Ok(SwapRecords {
                     records: out,
                     complete,
+                    unrecorded_attempts,
                 })
             })
         })
@@ -1064,7 +1078,7 @@ fn is_conflict(error: &AppError) -> bool {
 }
 
 fn parse_record(json: &str) -> Result<SwapRecord, WalletError> {
-    serde_json::from_str(json).map_err(|_| WalletError::invalid("record"))
+    known_record(json.as_bytes()).ok_or_else(|| WalletError::invalid("record"))
 }
 
 /// The record's target for the swap of `quote_id` with `provider`.
@@ -1154,13 +1168,20 @@ fn merged(
     merge_change(stored, mine, brings_status)
 }
 
+/// The record `json` holds, `None` for one of a version whose rules this app doesn't know.
+pub(crate) fn known_record(json: &[u8]) -> Option<SwapRecord> {
+    serde_json::from_slice(json)
+        .ok()
+        .filter(|record: &SwapRecord| record.v == 1)
+}
+
 /// The swap's record as the Dispatch holds it, `None` once deleted. A record this app can't
 /// open or parse is never written over: the write waits.
 fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
     match &record.content {
-        RecordContent::Value(json) => serde_json::from_slice(json)
+        RecordContent::Value(json) => known_record(json)
             .map(Some)
-            .map_err(|_| not_now("the stored record doesn't parse")),
+            .ok_or_else(|| not_now("the stored record doesn't parse")),
         RecordContent::Deleted => Ok(None),
         RecordContent::Unreadable(_) => Err(later("the record doesn't open yet")),
     }
@@ -1203,7 +1224,7 @@ fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
     let RecordContent::Value(json) = &record.content else {
         return None;
     };
-    let parsed: SwapRecord = serde_json::from_slice(json).ok()?;
+    let parsed = known_record(json)?;
     Some(SwapRecordRead {
         provider: parsed.provider,
         quote_id: parsed.quote_id,

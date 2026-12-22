@@ -17,7 +17,7 @@ use paykit_sdk::{
     orphan_floor_s, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaymentView, Rail,
     RailDeclaration, Stage, StagedAttempt, UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
-use pubky_dispatch_client::app::{KeptBatchStatus, LocalWrite, RecordContent};
+use pubky_dispatch_client::app::{KeptBatchDrop, KeptBatchStatus, LocalWrite, RecordContent};
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use serde::{Deserialize, Serialize};
@@ -128,13 +128,16 @@ struct Link {
     quote: String,
 }
 
+const COMMITTING: &[u8] = b"committing/";
+const COMMITTED: &[u8] = b"committed/";
+
 fn attempt_key(attempt: &AttemptId) -> Vec<u8> {
     [b"attempt/", attempt.to_text().as_bytes()].concat()
 }
 
 /// Where the batch that writes an attempt's commit is named while it may still land.
 pub(crate) fn marker_key(attempt: &AttemptId) -> Vec<u8> {
-    [b"committing/", attempt.to_text().as_bytes()].concat()
+    [COMMITTING, attempt.to_text().as_bytes()].concat()
 }
 
 /// Where the hash of the commit written for an attempt is kept, once its batch applied: it
@@ -142,7 +145,7 @@ pub(crate) fn marker_key(attempt: &AttemptId) -> Vec<u8> {
 /// attempt (swap spec Section 9.3). While it is kept, a missing contract proves nothing on a
 /// record a provider loss may have overtaken.
 fn committed_key(attempt: &AttemptId) -> Vec<u8> {
-    [b"committed/", attempt.to_text().as_bytes()].concat()
+    [COMMITTED, attempt.to_text().as_bytes()].concat()
 }
 
 /// What the batch that writes the commit `hash` for `attempt` leaves here once it applied.
@@ -294,10 +297,10 @@ impl NativeWallet {
     ///
     /// Past the deadline, or with too little of a submarine invoice's life left, or when the
     /// payment was cancelled or can't be made any more, the record gets `unfunded` and the
-    /// attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An error never means that money moved: the attempt still
-    /// waits, or it ended and the next call says so. Call again.
-    /// Funding never goes twice: an attempt already handed off is refused, and
-    /// `resume_payments` finishes it. So is one a restore brought back.
+    /// attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An
+    /// error never means that money moved: the attempt still waits, or it ended and the next
+    /// call says so. Call again. Funding never goes twice: an attempt already handed off is
+    /// refused, and `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
     /// handoff, or the attempt ended and its swap's record awaits its recovery; `NeedsUser`
@@ -447,8 +450,8 @@ impl NativeWallet {
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss, also once the attempt
-    /// ended. `NeedsUser` for a swap with no contract that the user resolved. An attempt handed off, or one a restore
-    /// brought back, is refused.
+    /// ended. `NeedsUser` for a swap with no contract that the user resolved, or a record this
+    /// version can't read. An attempt handed off, or one a restore brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
@@ -733,6 +736,10 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
     if matches!(held.content, RecordContent::Deleted) {
         return Ok(None);
     }
+    if matches!(&held.content, RecordContent::Value(json) if crate::swap::known_record(json).is_none())
+    {
+        return Err(not_now("the stored record doesn't parse"));
+    }
     let record =
         trusted_record(&held).ok_or_else(|| later("the swap's record can't be relied on now"))?;
     let upload = held.divergent || crate::swap::upload_current(app, &held).await?;
@@ -767,6 +774,42 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
         .await?
         .map(|hash| hash.try_into().map_err(|_| crate::swap::corrupt()))
         .transpose()
+}
+
+/// The attempts this wallet made a commit for that no record of `records` names: the commit's
+/// write may still land or can't be told, as after a restore, or its record was lost with its
+/// provider. One rebuilt since names no attempt, whatever the user marked it as.
+pub(crate) async fn unrecorded_attempts(
+    app: &Paykit,
+    records: &[SwapRecord],
+) -> Result<Vec<String>, WalletError> {
+    let mut out = Vec::new();
+    for (key, id) in app.app().protocol_scan(PROTOCOL, COMMITTING).await? {
+        let id = <[u8; 16]>::try_from(id).map_err(|_| crate::swap::corrupt())?;
+        let never_applied = matches!(
+            app.app().kept_batch(id).await?,
+            Some(KeptBatchStatus::Dropped {
+                reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
+                ..
+            })
+        );
+        if !never_applied {
+            out.push(attempt_of(&key, COMMITTING)?.to_text());
+        }
+    }
+    for (key, _) in app.app().protocol_scan(PROTOCOL, COMMITTED).await? {
+        out.push(attempt_of(&key, COMMITTED)?.to_text());
+    }
+    out.retain(|attempt| !records.iter().any(|r| named(r) == Some(attempt)));
+    Ok(out)
+}
+
+/// The attempt a key under `prefix` names.
+fn attempt_of(key: &[u8], prefix: &[u8]) -> Result<AttemptId, WalletError> {
+    key.strip_prefix(prefix)
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .and_then(|id| AttemptId::parse(id).ok())
+        .ok_or_else(crate::swap::corrupt)
 }
 
 /// Whether the record's quote has ended, so that a live record takes no first contract any more.

@@ -40,11 +40,11 @@ pub struct SwapFacts {
     /// "Record before revealing").
     #[uniffi(default = false)]
     pub no_claim_broadcast: bool,
-    /// A transaction conflicting with the reverse lockup in the record's
-    /// `observed.funding_txid` has 6 confirmations, so that lockup counts as never seen
-    /// (`specs/swap/spec.md` Section 6, "Final, then compacted").
-    #[uniffi(default = false)]
-    pub lockup_invalidated: bool,
+    /// The txid of a reverse lockup that a conflicting transaction with 6 confirmations
+    /// invalidated: as the record's `observed.funding_txid`, it counts as never seen
+    /// (`specs/swap/spec.md` Section 6, "Final, then compacted"). Another txid there stands.
+    #[uniffi(default = None)]
+    pub invalidated_funding_txid: Option<String>,
     /// The wallet accounted for any earlier funding of a swap the user resolved, by every
     /// check of routing Section 4.2 item 5: the tip is past the latest timeout the quote
     /// allows; for a submarine swap, the invoice expired and the on-chain history since the
@@ -81,12 +81,13 @@ pub enum SwapPaymentOutcome {
 /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2 items 5 and 6). It calls nothing, so
 /// a payment method can use it in [`crate::PaymentMethod::payment`]. Read the record with
 /// [`crate::NativeWallet::swap_read_record`]: only such a read tells the time, without which a
-/// deadline never counts as passed. An older read is safe too: it answers `Unavailable` or
-/// `Pending` for longer, never a wrong end.
+/// deadline never counts as passed. Pass the newest read you have, and read again when a status
+/// arrives and after each write: an older one can miss evidence that undoes a `Failed`.
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a record that doesn't parse: answer as for `Unavailable`.
+/// `InvalidInput` for a record that doesn't parse, or is of another version: answer as for
+/// `Unavailable`.
 #[uniffi::export]
 pub fn swap_payment_outcome(
     attempt_id: String,
@@ -100,16 +101,16 @@ pub fn swap_payment_outcome(
     }
     let now_ms = read.service_time_ms;
     let upload = read.upload_current || read.divergent;
-    let record: SwapRecord =
-        serde_json::from_str(&read.json).map_err(|_| WalletError::invalid("record"))?;
+    let record = crate::swap::known_record(read.json.as_bytes())
+        .ok_or_else(|| WalletError::invalid("record"))?;
     let record = &record;
     match &record.paykit {
         Some(link) if link.attempt_id.as_ref() == Some(&attempt_id) => {}
+        // Another of the conflicting copies may name the attempt.
+        _ if read.divergent => return Ok(Unavailable),
         // Rebuilt after a provider loss, it may be the swap of any attempt until the user marks
-        // it as paying none.
-        None if upload || record.recovered == Some(true) => return Ok(Unavailable),
-        // Marked so on one of conflicting copies, another may name the attempt.
-        Some(link) if link.attempt_id.is_none() && read.divergent => return Ok(Unavailable),
+        // it as paying none. Any other names its attempt from its first write on.
+        None if record.recovered == Some(true) => return Ok(Unavailable),
         _ => return Ok(NotThisPayment),
     }
 
@@ -172,7 +173,10 @@ pub fn swap_payment_outcome(
     // Set with `timed_out`, it no longer says that nothing can pay the payee once the record
     // shows, or may have lost, evidence of a funding: its flags stay when the swap reopens.
     let mut seen = record.clone();
-    if facts.lockup_invalidated && record.dir == Dir::Reverse {
+    if record.dir == Dir::Reverse
+        && facts.invalidated_funding_txid.is_some()
+        && seen.observed.funding_txid == facts.invalidated_funding_txid
+    {
         seen.observed.funding_txid = None;
     }
     let undone = pair_doubted(&seen, upload) || facts.spend.is_some();

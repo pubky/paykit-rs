@@ -32,6 +32,7 @@ use std::sync::Arc;
 use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
 use swap_protocol::record::SwapRecord;
+use swap_protocol::PROTOCOL;
 
 const LIGHTNING: &str = "btc-lightning-bolt11";
 const ONCHAIN: &str = "btc-regtest-p2wpkh";
@@ -1629,8 +1630,29 @@ fn test_swap_outcome_without_a_contract() {
             ),
             (&expired, json!({"paykit": null}), &none, NotThisPayment),
             (
+                &expired,
+                json!({"paykit": null, "recovered": true}),
+                &none,
+                Unavailable,
+            ),
+            // A swap for no payment stays so once uploaded, finished or not.
+            (
                 &upload(&expired),
                 json!({"paykit": null}),
+                &none,
+                NotThisPayment,
+            ),
+            (
+                &upload(&expired),
+                with(json!({"paykit": null}), compacted_with(true, PAYMENT_HASH)),
+                &none,
+                NotThisPayment,
+            ),
+            // Another of the conflicting copies may name the attempt.
+            (&forked, json!({"paykit": null}), &none, Unavailable),
+            (
+                &forked,
+                json!({"paykit": {"attempt_id": "x"}}),
                 &none,
                 Unavailable,
             ),
@@ -1646,6 +1668,7 @@ fn test_swap_outcome_without_a_contract() {
             doubt(&mut read);
             assert_eq!(answers(&attempt, &read, &json!({}), &none)?, Unavailable);
         }
+        assert!(answers(&attempt, &open, &json!({"v": 2}), &none).is_err());
         let mut unread = open.clone();
         unread.json = "{}".into();
         assert!(invalid(swap_payment_outcome(attempt, unread, none)));
@@ -1719,7 +1742,7 @@ fn test_swap_outcome_of_a_reverse_contract() {
         let claimed = json!({"observed": {"claim_txid": TXID}});
         let lockup = json!({"observed": {"funding_txid": TXID}});
         let invalidated = SwapFacts {
-            lockup_invalidated: true,
+            invalidated_funding_txid: Some(TXID.into()),
             ..none.clone()
         };
         for (read, change, facts, answer) in [
@@ -1797,6 +1820,16 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 with(started.clone(), with(pair.clone(), lockup.clone())),
                 &invalidated,
                 Failed,
+            ),
+            // Another lockup than the invalidated one stands.
+            (
+                &open,
+                with(
+                    with(started.clone(), pair.clone()),
+                    json!({"observed": {"funding_txid": "ab".repeat(32)}}),
+                ),
+                &invalidated,
+                Pending,
             ),
             (
                 &open,
@@ -1899,7 +1932,7 @@ fn test_swap_outcome_of_a_submarine_contract() {
             ..none.clone()
         };
         let invalidated = SwapFacts {
-            lockup_invalidated: true,
+            invalidated_funding_txid: Some(TXID.into()),
             ..none.clone()
         };
         let pair = json!({"unfunded": true, "timed_out": true});
@@ -1983,6 +2016,96 @@ fn test_swap_records_are_not_complete_with_one_unread() {
             .await?;
         let listed = buyer.wallet.swap_records().await?;
         assert!(listed.records.is_empty() && !listed.complete);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_record_of_a_later_version_is_not_read() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        receive(&buyer.wallet, 0).await?;
+        buyer.put(|record| record["v"] = json!(2)).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty() && !listed.complete);
+        assert!(buyer.read().await.is_err());
+        // No wait makes it readable, so the payment that rests on it is the user's to see.
+        assert!(needs_user(buyer.fail(&attempt).await));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_name_an_attempt_whose_commit_may_land() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        receive(&buyer.wallet, 0).await?;
+        assert!(buyer.wallet.swap_records().await?.complete);
+        world.unreachable("POST", "/ops");
+        assert!(buyer.commit(&attempt).await.is_err());
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty());
+        assert_eq!(listed.unrecorded_attempts, [attempt]);
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && listed.complete);
+        assert!(listed.unrecorded_attempts.is_empty());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_name_an_attempt_whose_record_is_missing() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.complete && listed.unrecorded_attempts.is_empty());
+        // Rebuilt from the provider's listing it names no attempt, and holds the commit.
+        buyer
+            .put(|record| {
+                record["paykit"] = Value::Null;
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.complete);
+        assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+        // Nor does the user's mark on it tell the attempt was no swap's.
+        buyer
+            .put(|record| record["paykit"] = json!({"attempt_id": null}))
+            .await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+        // A restored backup still names the commit of a record lost with its provider, and one
+        // whose write can't be told any more.
+        let committed = format!("committed/{}", b64(&[7; 16])).into_bytes();
+        let committing = format!("committing/{}", b64(&[8; 16])).into_bytes();
+        buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let lost = [(committed, vec![7; 32]), (committing, vec![8; 16])]
+                        .map(|(key, value)| LocalWrite::Put { key, value });
+                    app.app_mut().protocol_commit(PROTOCOL, &lost).await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        // Each holds up its own attempt only.
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && listed.complete);
+        let mut unrecorded = [attempt, b64(&[7; 16]), b64(&[8; 16])];
+        unrecorded.sort();
+        let mut named = listed.unrecorded_attempts;
+        named.sort();
+        assert_eq!(named, unrecorded);
         Ok(())
     });
 }

@@ -632,7 +632,7 @@ async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wa
             .await?
             .iter()
             .filter_map(|record| match &record.content {
-                RecordContent::Value(json) => serde_json::from_slice::<SwapRecord>(json).ok(),
+                RecordContent::Value(json) => crate::swap::known_record(json),
                 _ => None,
             })
             .filter(|record| {
@@ -763,7 +763,7 @@ pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
     let RecordContent::Value(json) = &held.content else {
         return None;
     };
-    serde_json::from_slice(json).ok()
+    crate::swap::known_record(json)
 }
 
 impl ReadNow {
