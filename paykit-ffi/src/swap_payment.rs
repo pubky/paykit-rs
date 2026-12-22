@@ -300,8 +300,9 @@ impl NativeWallet {
     /// `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
-    /// handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser` for a record that can't be funded on any more, such as one from
-    /// before a provider loss: `swap_fail_payment` ends its attempt past the funding deadline.
+    /// handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser`
+    /// for a record that can't be funded on any more, such as one from before a provider loss:
+    /// `swap_fail_payment` ends its attempt past the funding deadline.
     pub async fn swap_fund_payment(
         &self,
         attempt_id: String,
@@ -508,12 +509,7 @@ impl NativeWallet {
                 if read.upload || record.uploaded {
                     return Err(later(AWAITS_RECOVERY));
                 }
-                let valid_until = record.quote.as_deref().and_then(quote_of);
-                let valid_until = valid_until
-                    .ok_or_else(|| WalletError::invalid("record"))?
-                    .body
-                    .valid_until;
-                if now_ms > valid_until.saturating_mul(1000) {
+                if quote_expired(record, now_ms)? {
                     return fail_for_good(app, &attempt, "the quote expired with no contract")
                         .await;
                 }
@@ -774,6 +770,13 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
         .transpose()
 }
 
+/// Whether the record's quote has ended, so that a live record takes no first contract any more.
+fn quote_expired(record: &SwapRecord, now_ms: u64) -> Result<bool, WalletError> {
+    let quote = record.quote.as_deref().and_then(quote_of);
+    let quote = quote.ok_or_else(|| WalletError::invalid("record"))?;
+    Ok(now_ms > quote.body.valid_until.saturating_mul(1000))
+}
+
 /// Fail an attempt whose commit nothing is awaited of any more, which is forgotten only once
 /// the attempt ended: until then it may be all that matches the swap's record.
 async fn fail_for_good(
@@ -975,8 +978,19 @@ async fn ended(
                     return Ok(SwapFunding::Conflict { member });
                 }
                 false
+            } else if refused(app, record) {
+                forget_commit(app, attempt).await?;
+                false
+            } else if record.user_resolved {
+                false
+            } else if read.upload || record.uploaded {
+                true
             } else {
-                (read.upload || record.uploaded) && !record.user_resolved && !refused(app, record)
+                // No contract is taken into a live record from the quote's end on.
+                if quote_expired(record, service_time(app)?)? {
+                    forget_commit(app, attempt).await?;
+                }
+                false
             }
         }
         // One commit goes to a quote: a record naming another attempt is not this one's.

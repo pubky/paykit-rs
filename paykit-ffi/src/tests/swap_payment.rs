@@ -1063,6 +1063,36 @@ fn test_swap_payment_refused_before_a_provider_loss_is_no_wait() {
 }
 
 #[test]
+fn test_swap_payment_ended_with_no_swap_made_is_no_wait_after_a_provider_loss() {
+    for refusal in [true, false] {
+        run(Backend::Scripted, async move |world: &World| {
+            let mut buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.open().await?;
+            let commit = buyer.commit(&attempt).await?;
+            buyer.cancelled().await?;
+            if refusal {
+                buyer
+                    .refuse(world, &commit, "liquidity_unavailable", false)
+                    .await?;
+            } else {
+                world.advance_ms(VALID_MS + 1000);
+            }
+            let told = ("unfunded", "resolved");
+            assert_eq!(ended(buyer.fail(&attempt).await)?, told);
+            // The provider's loss takes the refusal along.
+            buyer
+                .put(|record| {
+                    record["uploaded"] = json!(true);
+                    record["refusal"] = Value::Null;
+                })
+                .await?;
+            assert_eq!(ended(buyer.fail(&attempt).await)?, told);
+            buyer.assert_never_paid(&attempt).await
+        });
+    }
+}
+
+#[test]
 fn test_swap_payment_ended_and_refused_before_a_provider_loss_is_no_wait() {
     run(Backend::Scripted, async |world: &World| {
         let mut buyer = buyer(world, Dir::Reverse).await?;
@@ -1303,6 +1333,17 @@ fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
         assert!(buyer.write(funding).await.is_err());
         let record = buyer.read().await?;
         assert!(record.recovered == Some(true) && !record.funding_started);
+        // Each mark refuses it on its own.
+        for (uploaded, recovered) in [(false, true), (true, false)] {
+            buyer
+                .put(|record| {
+                    record["uploaded"] = json!(uploaded);
+                    record["recovered"] = json!(recovered);
+                })
+                .await?;
+            assert!(buyer.write(funding).await.is_err());
+            assert!(!buyer.read().await?.funding_started);
+        }
         Ok(())
     });
 }

@@ -554,7 +554,8 @@ impl NativeWallet {
     /// quote's `valid_until`, and the first funding evidence (`funding_started` on a reverse
     /// swap, `observed.funding_txid` on a submarine one) at the contract's funding deadline.
     /// Funding evidence without a contract is invalid input, and so is the first one of a swap
-    /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes.
+    /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
+    /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
     ///
     /// `recovered` is written with the contract and never after it: `true` only for a contract
     /// rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
