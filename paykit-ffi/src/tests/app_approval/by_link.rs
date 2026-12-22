@@ -8,7 +8,7 @@ use crate::{
     ResumedAppApprovals, ReviewedApp,
 };
 use pubky_dispatch_client::app::HomeserverReader;
-use pubky_dispatch_signer::GrantOutcome;
+use pubky_dispatch_signer::{GrantOutcome, Signer};
 use std::{
     sync::{atomic::AtomicUsize, Mutex},
     task::Poll,
@@ -385,6 +385,76 @@ async fn one_yes(world: &World) -> TestResult {
     joins(world, &rig, &films).await
 }
 
+/// The wallet's own app, installed since the review, is never approved through a link.
+async fn own_app(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    let app = rig.reviewed(&rig.relay.link(&books)?).await?;
+    let keyring = world.keyring(&rig.own.id)?;
+    let link = rig.own.own_link.clone();
+    let review = async |signer: &mut Signer, _: &_| {
+        signer
+            .review_link(&link)
+            .map_err(|_| WalletError::ApprovalRefused)
+    };
+    let own = rig.own.host.with_signer(keyring, review).await?;
+    *app.review.lock().unwrap() = Some(own);
+    assert!(matches!(
+        rig.approve(&app).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+    assert_eq!((rig.relay.posts(), rig.grants.count()), (0, 0));
+    Ok(())
+}
+
+/// While the signer holds an alarm no app is reviewed or approved, and the answer is the one of
+/// the periodic work. An app can still be revoked.
+async fn refused_on_alarm(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let app = rig.reviewed(&rig.relay.link(&films)?).await?;
+    assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Completed);
+    joins(world, &rig, &films).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    let link = rig.relay.link(&books)?;
+    let app = rig.reviewed(&link).await?;
+    let before = (rig.relay.posts(), rig.grants.count());
+
+    // The Homeserver shows another document at the signer's version.
+    let (files, identity) = (world.files(), rig.own.id.public());
+    let published = files.identity_doc(&identity).ok_or("no identity")?;
+    let mut body = published.body().clone();
+    body.record_max_age = Some(30 * 24 * 60 * 60);
+    files.publish(&IdentityDoc::sign(rig.own.id.key(), body)?)?;
+    let resumed = rig.resume_on(&rig.own.host).await?;
+    let stopped = |error: &WalletError| match error {
+        WalletError::Recovery { failure } => failure.code == "stopped",
+        _ => false,
+    };
+    assert!(resumed.periodic_work_error.as_ref().is_some_and(stopped));
+    files.publish(&published)?;
+
+    assert!(rig
+        .reviewed(&link)
+        .await
+        .is_err_and(|error| stopped(&error)));
+    for _ in 0..2 {
+        assert!(rig.approve(&app).await.is_err_and(|error| stopped(&error)));
+    }
+    let resumed = rig.resume_on(&rig.own.host).await?;
+    assert!(resumed.approvals.is_empty());
+    assert_eq!((rig.relay.posts(), rig.grants.count()), before);
+    // An app can still be revoked: the Dispatch removes it, and only the publication waits.
+    let films = films.keys.app_id_bytes();
+    let revoked = rig.own.host.revoke_app(rig.own.secret(), films.into());
+    assert!(revoked.await.is_err_and(|error| stopped(&error)));
+    assert_eq!(
+        rig.own.standing(&films).await?,
+        Some(AppStandingView::Revoking { at_dispatch: true })
+    );
+    Ok(())
+}
+
 /// A grant that may have been made is never asked for again.
 async fn unknown_grant(world: &World) -> TestResult {
     let rig = Rig::start(world).await?;
@@ -598,6 +668,16 @@ fn test_app_approval_by_link_is_finished_later_within_the_hour() {
 #[test]
 fn test_app_approval_by_link_takes_one_yes_from_a_review() {
     run(Backend::Scripted, one_yes);
+}
+
+#[test]
+fn test_app_approval_by_link_refuses_the_wallets_own_app() {
+    run(Backend::Scripted, own_app);
+}
+
+#[test]
+fn test_app_approval_by_link_is_refused_while_an_alarm_is_held() {
+    run(Backend::Scripted, refused_on_alarm);
 }
 
 #[test]

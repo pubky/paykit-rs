@@ -5,7 +5,10 @@
 //! grant.
 
 use crate::{
-    app_approval::call_error, relay::RelayClient, runtime::host_call, self_enroll::own_keyring,
+    app_approval::{call_error, refuse_on_alarm, refuse_own_app},
+    relay::RelayClient,
+    runtime::host_call,
+    self_enroll::own_keyring,
     ReviewedApp, WalletError, WalletHost,
 };
 use pubky_dispatch_client::approval::{ApprovalLink, Error as RelayError, InboxHttp};
@@ -76,7 +79,8 @@ pub enum AppApprovalOutcome {
     /// again if it isn't connected.
     Unconfirmed,
     /// Ended without a grant: its hour is over, the app was revoked, what the user was shown
-    /// changed, or the relay can't take the approval. The user signs in from the app again. An
+    /// changed, the relay can't take the approval, or the signer raised an alarm once the
+    /// approval may have been sent. The user signs in from the app again. An
     /// app that is listed by then and never joined is revoked first: `ReviewedApp::approve`
     /// refuses it until it joins.
     Dropped,
@@ -171,15 +175,20 @@ impl ReviewedApp {
     /// The yes is saved first and stands for one hour. Once the signer starts on it the review
     /// is used up, whatever the answer: a second call, also one made meanwhile, is refused with
     /// `InvalidInput` and the field `review`, and changes nothing. A call refused before that
-    /// leaves the review usable: for its identity secret, from inside a host callback, or behind
-    /// another call that held the signer for 5 seconds.
+    /// leaves the review usable: for its identity secret, from inside a host callback, behind
+    /// another call that held the signer for 5 seconds, or for an alarm the signer holds, which
+    /// is `Recovery` with the code `stopped`.
     ///
     /// Whatever is left after the yes is for `WalletHost::resume_app_approvals`, which keeps to
     /// that hour: an approval that answered `Pending` or was interrupted, and one that ended in a
     /// `Storage` error. This call goes on when the host stops waiting for it. Where nothing was
     /// kept, or the approval ended as `Dropped`, the user reviews the link again and approves
-    /// again. A link approved again within the hour is still one approval, with at most one
-    /// grant, and the answer says how it stands.
+    /// again.
+    ///
+    /// Approving the same link again is a new yes, which only the user gives. While the first
+    /// approval is pending it starts a new hour. Within the hour it is still the same approval,
+    /// with at most one grant, and the answer says how it stands. After the hour it starts a new
+    /// approval.
     ///
     /// `ApprovalRefused` has several causes, which these bindings don't tell apart: what the user
     /// was shown changed since the review, the app is listed from an earlier approval and never
@@ -203,9 +212,11 @@ impl ReviewedApp {
         crate::runtime::run(move || async move {
             let relay = RelayClient::new(host.relays)?;
             let link_host = LinkHost { relay, grants };
-            host.with_signer(keyring, async |signer, _| {
+            host.with_signer(keyring, async |signer, store| {
+                refuse_on_alarm(signer)?;
                 let review = held.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let review = review.ok_or_else(|| WalletError::invalid("review"))?;
+                refuse_own_app(store, &review.app_id).await?;
                 let outcome = signer.approve_link(review, &link_host).await;
                 Ok(outcome.map_err(call_error)?.into())
             })
@@ -224,16 +235,18 @@ impl WalletHost {
     /// wire 3.10.1). The wallet's own certificate is among them.
     ///
     /// Call it at the app's start and when it comes to the front, in the background: nothing on
-    /// the screen waits for it. It never asks the user anything, and never restores this
+    /// the screen waits for it. Each call reads the network, so the host guide's "Approve an app"
+    /// recommends how often. It never asks the user anything, and never restores this
     /// device's signer or takes signing over.
     ///
     /// `NotSigner` answers a device that isn't the identity's signer, from its own records:
     /// nothing is sent or changed, and there is nothing to do about it. Other devices that
     /// can't sign now are answered as in `WalletHost::review_app`. A failure of one approval
     /// leaves it `Pending`, and one of the periodic work is
-    /// `ResumedAppApprovals::periodic_work_error`. An error of the call itself, such as `Storage`
-    /// or `NotSigner`, ends all of it: it gives no outcome of the approvals it had already
-    /// finished, and does no periodic work. After `Storage` the next call goes on.
+    /// `ResumedAppApprovals::periodic_work_error`. An error of the call itself ends all of it:
+    /// `Storage`, `NotSigner`, or `SignerRestoreRequired` where the signer's records are behind.
+    /// It gives no outcome of the approvals the call had already finished, and does no periodic
+    /// work. After `Storage` the next call goes on.
     ///
     /// The wallet can stay open. The identity secret is handled as in
     /// `WalletHost::approve_own_enrollment`.
