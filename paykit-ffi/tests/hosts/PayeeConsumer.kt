@@ -8,6 +8,7 @@ import java.util.UUID
 internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) {
     // Payee reads wait for the wallet's first full read (Paykit spec 6).
     wallet.finishReceive()
+    check(wallet.payeeActivityLeftOut() == 0uL)
     val peer = fixture.payee()
     val draft = RequestDraft(
         amount = Amount("btc", "7"),
@@ -44,7 +45,8 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
     val store = EnrollmentStore()
     // The shop pays through this method, which settles at once and verifies its own proofs.
     val method = SettlesEach()
-    enrolledTestCheckout(store, method, testDeclaration, testEndpoints).use { checkout ->
+    val config = WalletConfig(publishesRecord = true)
+    enrolledTestCheckout(store, method, testDeclaration, testEndpoints, config).use { checkout ->
         method.clock = { checkout.nowMs() }
         val reference = ByteArray(16) { 31 }
         val secret = ByteArray(32) { 9 }
@@ -67,6 +69,7 @@ internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) 
                 }
                 seller.finishReceive()
                 checkSentRequest(checkout, seller, draft)
+                checkPayContact(checkout, seller, method)
                 seller.shutdown()
             }
 
@@ -150,12 +153,38 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
     check(credited.credited && credited.receipt?.messageId == periodReceipt && credited.receipt?.period == period)
 }
 
+// A payment to a contact without a request: the review lists the shop's public endpoint, and only
+// the payload and amount shown are paid (Paykit spec 8.1, 8.4).
+private suspend fun checkPayContact(fixture: CheckoutFixture, wallet: NativeWallet, method: SettlesEach) {
+    fixture.publishCheckoutEndpoint()
+    val payee = fixture.payee()
+    val amount = Amount("btc", "0.001")
+    val options = PaymentOptions(null, null, true, false, emptyList())
+    val destination = wallet.contactDestinationPreview(payee, amount, options).single()
+    check(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
+    check(destination.amount == amount && destination.confirmations.isEmpty())
+    val approved = options.copy(endpoint = destination.identifier, listApp = destination.appId,
+        expectedPayloadHash = destination.payloadHash, expectedAmount = destination.amount)
+    val handed = method.handed.size
+    val other = wallet.payWithoutRequest(payee, amount, approved.copy(expectedPayloadHash = ByteArray(32)))
+    ((other.decision as PaymentDecision.Error).error as WalletException.NeedsUser).failure.use {
+        check(it.code() == "public_endpoint_changed")
+    }
+    check(method.handed.size == handed)
+    val paid = wallet.payWithoutRequest(payee, amount, approved)
+    check((paid.decision as PaymentDecision.Outcome).outcome is PaymentOutcome.Paid)
+    check(method.handed.drop(handed) == listOf(destination.payload))
+}
+
 /// A method that settles each payment at once, in memory, and verifies its own proofs.
 private class SettlesEach : ReceiptReader() {
     @Volatile var clock: (() -> ULong)? = null
     private val paid = java.util.concurrent.ConcurrentHashMap<String, ULong>()
+    /// The payload of each payment handed to `pay`.
+    val handed = java.util.concurrent.CopyOnWriteArrayList<String>()
     private fun evidence(attempt: String) = """{"settlement":"$attempt"}""".toByteArray()
     override suspend fun pay(payment: MethodPayment): MethodOutcome {
+        handed.add(payment.payload)
         paid.putIfAbsent(payment.attemptId, checkNotNull(clock)())
         return MethodOutcome.Paid(evidence(payment.attemptId), null)
     }
