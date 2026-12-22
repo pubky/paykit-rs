@@ -5,7 +5,7 @@ use crate::{
     NativeWallet, Receipt, RequestId, WalletError,
 };
 use paykit_lib::{
-    bodies::Conversion,
+    bodies::{Conversion, PaymentDeadline},
     periods::{self, AnchoredRule, Unit},
     Asset, Decimal, PaymentEndpointIdentifier, PaymentReference, Rate,
 };
@@ -104,6 +104,32 @@ pub enum RequestConversion {
     /// A recurring request's rates come with each period's details (Paykit spec 8.2,
     /// Paykit wire 4.4, 4.9).
     PerPeriod,
+}
+
+impl From<Conversion> for RequestConversion {
+    fn from(conversion: Conversion) -> Self {
+        match conversion {
+            Conversion::Fixed(rates) => Self::Fixed {
+                rates: rates.into_iter().map(Into::into).collect(),
+            },
+            Conversion::PerPeriod => Self::PerPeriod,
+        }
+    }
+}
+
+/// A one-time request's payment deadline in Unix milliseconds, and a recurring request's in
+/// seconds after each period's start: a request has at most one (Paykit wire 4.4).
+pub(crate) fn deadlines(deadline: Option<PaymentDeadline>) -> (Option<u64>, Option<u64>) {
+    match deadline {
+        Some(PaymentDeadline::At(ms)) => (Some(ms), None),
+        Some(PaymentDeadline::PeriodStart { seconds }) => (None, Some(seconds)),
+        None => (None, None),
+    }
+}
+
+/// The identifiers a request accepts, as text (Paykit wire 1.4).
+pub(crate) fn identifiers(ids: Vec<PaymentEndpointIdentifier>) -> Vec<String> {
+    ids.into_iter().map(|id| id.as_str().into()).collect()
 }
 
 /// The rule defining a recurring request's Billing Periods (Paykit wire 4.4).
@@ -410,17 +436,14 @@ impl From<sdk::PeriodDetailsView> for PeriodDetailsView {
             app_id: details.app_id.into(),
             created_at_ms: details.created_at_ms,
             expires_at_ms: details.expires_at_ms,
-            endpoint_ids: details
-                .endpoint_ids
-                .into_iter()
-                .map(|id| id.as_str().into())
-                .collect(),
+            endpoint_ids: identifiers(details.endpoint_ids),
             rates: details.rates.into_iter().map(Into::into).collect(),
         }
     }
 }
 
-/// A sent request or a payment received without a request (Paykit spec 6, 8.1, 8.4).
+/// A sent request or a payment received without a request (Paykit spec 6, 8.1, 8.4). The
+/// request's own terms are absent for a payment without a request.
 #[derive(uniffi::Record)]
 pub struct PayeeRequest {
     /// The payee's activity record key (Paykit wire 5.3).
@@ -443,10 +466,45 @@ pub struct PayeeRequest {
     pub attempt_id: Option<String>,
     /// The status of the request or payment (Paykit wire 5.3).
     pub status: PayeeStatus,
+    /// The reason the payer gave when it rejected or cancelled the request, absent when it
+    /// gave none or didn't stop it (Paykit wire 4.7, 4.8). Free text from the payer: show it
+    /// as such, and never take it as proof of a payment.
+    pub stop_reason: Option<String>,
     /// Whether this record or one of its period records was seen divergent (Paykit spec 6).
     pub divergent: bool,
     /// Whether the request is recurring (Paykit spec 8.2).
     pub recurring: bool,
+    /// The recurrence defining a recurring request's periods (Paykit wire 4.4).
+    pub recurrence: Option<Recurrence>,
+    /// Whether a recurring request's endpoints serve only its first period, each later one
+    /// being paid to the endpoints of its period details (Paykit spec 8.2). False when the
+    /// request doesn't say, and without a recurring request.
+    pub per_period_endpoints: bool,
+    /// The request's signed creation time, in Unix milliseconds, by the clock of the app that
+    /// sent it; informational (Dispatch spec 5.3).
+    pub created_at_ms: Option<u64>,
+    /// The signed creation time of the payer's acceptance, in Unix milliseconds, by the payer
+    /// app's clock; informational (Dispatch spec 5.3). Absent while the record holds no
+    /// acceptance.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The proposal expiry in Unix milliseconds, when present. It bounds when the payer may
+    /// start paying a one-time request or accept a recurring one, never the credit of a
+    /// payment (Paykit wire 4.5).
+    pub proposal_expires_at_ms: Option<u64>,
+    /// A one-time request's payment deadline in Unix milliseconds, when present. Enforced: a
+    /// payment dated after it isn't credited (Paykit spec 7.1, Paykit wire 4.4).
+    pub payment_deadline_ms: Option<u64>,
+    /// A recurring request's payment deadline, in seconds after each period's start, when
+    /// present. Enforced for each period, as `payment_deadline_ms` is (Paykit wire 4.4).
+    pub period_deadline_s: Option<u64>,
+    /// The only Payment Endpoint Identifiers the payer may use, when the request limits them
+    /// (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<String>>,
+    /// How the request prices endpoints in other assets, when it does (Paykit wire 4.4).
+    pub conversion: Option<RequestConversion>,
+    /// The request's metadata encoded as a JSON object, when present, as the app of this
+    /// identity that sent it wrote it (Paykit wire 4.5). Treat it as untrusted text.
+    pub metadata_json: Option<Vec<u8>>,
     /// A recurring request's period records, in period order. A period's own record key is
     /// what `verify_payment` and `confirm_payment` take (Paykit spec 8.2, Paykit wire 5.3).
     pub periods: Vec<PeriodView>,
@@ -456,6 +514,7 @@ impl TryFrom<sdk::PayeeActivity> for PayeeRequest {
     type Error = WalletError;
 
     fn try_from(entry: sdk::PayeeActivity) -> Result<Self, Self::Error> {
+        let (payment_deadline_ms, period_deadline_s) = deadlines(entry.payment_deadline);
         Ok(Self {
             record: entry.record.into(),
             payer: entry.payer.into(),
@@ -466,8 +525,19 @@ impl TryFrom<sdk::PayeeActivity> for PayeeRequest {
             label: entry.label,
             attempt_id: entry.attempt_id.map(|id| id.to_text()),
             status: entry.status.into(),
+            stop_reason: entry.stop_reason,
             divergent: entry.divergent,
             recurring: entry.recurring,
+            recurrence: entry.recurrence.map(Into::into),
+            per_period_endpoints: entry.per_period_endpoints,
+            created_at_ms: entry.created_at_ms,
+            acceptance_created_at_ms: entry.acceptance_created_at_ms,
+            proposal_expires_at_ms: entry.proposal_expires_at_ms,
+            payment_deadline_ms,
+            period_deadline_s,
+            accepted_endpoint_identifiers: entry.accepted_endpoint_identifiers.map(identifiers),
+            conversion: entry.conversion.map(Into::into),
+            metadata_json: entry.metadata.map(crate::opaque::text),
             periods: entry
                 .periods
                 .into_iter()
@@ -669,6 +739,8 @@ impl NativeWallet {
     /// before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
     /// `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
     /// order's own Payment Reference in `payee_activity`: send again only if no record has it.
+    /// A replacement for a cancelled request needs a fresh reference, saved before this call;
+    /// keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,

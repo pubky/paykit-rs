@@ -1,6 +1,9 @@
 //! Original one-time payment requests, choices and outcomes for the host.
 use crate::{
-    fixed, Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestId, WalletError,
+    fixed,
+    payee::{deadlines, identifiers},
+    Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestConversion, RequestId,
+    WalletError,
 };
 use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
@@ -18,7 +21,8 @@ pub struct OneTimeRequest {
     pub payment_reference: String,
     /// The label of the selling scope it was sent under.
     pub label: Option<String>,
-    /// The proposal expiry in Unix milliseconds, when present.
+    /// The proposal expiry in Unix milliseconds, when present. The payee signed it, and it is
+    /// enforced: no attempt starts after it (Paykit spec 7.1, Paykit wire 4.5).
     pub proposal_expires_at_ms: Option<u64>,
     /// The request's signed creation time, in Unix milliseconds, by the payee app's clock;
     /// informational (Dispatch spec 5.3). It and `AllowanceView::acceptance_created_at_ms` are
@@ -26,8 +30,25 @@ pub struct OneTimeRequest {
     /// clock tolerance; a payee can always date its own request later, so the comparison keeps
     /// older requests out of automatic payment and is no proof. The SDK compares neither.
     pub created_at_ms: u64,
+    /// The payment deadline in Unix milliseconds, when present. The payee signed it, and it is
+    /// enforced: no attempt starts after it, and the payee credits no payment dated after it
+    /// (Paykit spec 7.1, Paykit wire 4.4).
+    pub payment_deadline_ms: Option<u64>,
+    /// The only Payment Endpoint Identifiers the payer may use, when the request limits them
+    /// (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<String>>,
+    /// The payee's signed terms for endpoints in other assets, when present (Paykit wire 4.4).
+    pub conversion: Option<RequestConversion>,
+    /// The payee's metadata encoded as a JSON object, when present (Paykit wire 4.5). The
+    /// payee wrote it: treat it as untrusted text. A number the wallet can't hold exactly
+    /// reads with other digits than the payee signed.
+    pub metadata_json: Option<Vec<u8>>,
     /// What the user sees.
     pub status: OneTimeRequestStatus,
+    /// The reason the payee gave when it cancelled the request, absent when it gave none or
+    /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
+    /// take it as proof of a payment.
+    pub stop_reason: Option<String>,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action.
@@ -395,6 +416,7 @@ impl NativeWallet {
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(|r| {
+                        let (payment_deadline_ms, _) = deadlines(r.payment_deadline);
                         Ok(OneTimeRequest {
                             id: r.request.into(),
                             record: r.record.into(),
@@ -403,6 +425,12 @@ impl NativeWallet {
                             label: r.label,
                             proposal_expires_at_ms: r.proposal_expires_at_ms,
                             created_at_ms: r.created_at_ms,
+                            payment_deadline_ms,
+                            accepted_endpoint_identifiers: r
+                                .accepted_endpoint_identifiers
+                                .map(identifiers),
+                            conversion: r.conversion.map(Into::into),
+                            metadata_json: r.metadata.map(crate::opaque::text),
                             held: r.held.map(|held| {
                                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                                     held: Box::new(held),
@@ -410,6 +438,7 @@ impl NativeWallet {
                             }),
                             manual_only: r.manual_only,
                             status: r.status.into(),
+                            stop_reason: r.stop_reason,
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                         })

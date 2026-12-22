@@ -156,6 +156,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `destination`, both from the signed request and `None` for a payment without
   one. A selling host that stopped during `send_request` finds the request by
   its reference: the host guide's section on selling with a request says how.
+- The request views carry more of the request's signed terms, for display.
+  `RequestView` and `PayeeActivity` gain `payment_deadline`,
+  `accepted_endpoint_identifiers`, `conversion` and `metadata`, and
+  `PayeeActivity` also `recurrence`, `created_at_ms` and
+  `proposal_expires_at_ms`, so a selling app can rebuild its list of sent
+  requests after a restore. In the bindings, `OneTimeRequest`,
+  `RecurringRequest` and `PayeeRequest` gain `metadata_json`,
+  `accepted_endpoint_identifiers`, `conversion` and the payment deadline
+  (`payment_deadline_ms` for a one-time request, `period_deadline_s` for a
+  recurring one); `RecurringRequest` also gains `created_at_ms`, and
+  `PayeeRequest` the three that `PayeeActivity` gains. Metadata is untrusted
+  text and never shows in `Debug`.
+  `acceptance_created_at_ms` on `RequestView`, `PayeeActivity`,
+  `RecurringRequest` and `PayeeRequest` is the signed `created_at` of the
+  request's acceptance, `None` while the record holds none.
+  `stop_reason` on `RequestView`, `PayeeActivity` and the three binding types
+  is the reason the other side gave when it rejected or cancelled the request:
+  free text, never proof of a payment.
+  `RequestView` and `RecurringRequest` also gain `destination`, and with
+  `PayeeActivity` and `PayeeRequest` `per_period_endpoints`: without that flag
+  the destination serves every Billing Period, which a payer's host checks
+  before the user accepts.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
