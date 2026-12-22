@@ -125,7 +125,8 @@ async fn session_revoked_too(world: &World) -> TestResult {
         "needs_user",
         "app_removed",
     );
-    told(wallet.block(vec![7; 32]).await, "needs_user", "app_removed");
+    let peer = world.identity("blocked-peer")?.public();
+    told(wallet.block(peer.into()).await, "needs_user", "app_removed");
     told(
         wallet
             .sign_statement("example/v1/link".into(), vec![vec![1]])
@@ -150,8 +151,9 @@ async fn block_first(world: &World) -> TestResult {
     let (_, wallet, id, mut signer) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
     Box::pin(wallet.receive()).await?;
     let id = fixed(id, "app id")?;
+    let peer = world.identity("blocked-peer")?.public();
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
-    told(wallet.block(vec![7; 32]).await, "needs_user", "app_removed");
+    told(wallet.block(peer.into()).await, "needs_user", "app_removed");
     wallet.shutdown().await?;
     Ok(())
 }
