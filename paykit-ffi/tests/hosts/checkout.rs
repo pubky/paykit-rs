@@ -204,7 +204,7 @@ fn device_rail(method: &Method) -> HostRail {
 struct Method {
     method: Arc<dyn PaymentMethod>,
     declaration: MethodDeclaration,
-    endpoints: Vec<(PaymentEndpointIdentifier, Option<u32>)>,
+    endpoints: Vec<crate::method::SupportedEndpoint>,
 }
 
 fn invoice() -> paykit_lib::Result<RequestDraft> {
@@ -778,7 +778,7 @@ pub async fn test_callback_answers(
                 Ok(answer) => unknown(answer.map(|_| ())),
             }
         ));
-        let proof = crate::MethodProof {
+        let proof = || crate::MethodProof {
             payer: vec![5; 32],
             payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
@@ -793,7 +793,14 @@ pub async fn test_callback_answers(
         };
         answers.push(format!(
             "method.verify={}",
-            match tokio::time::timeout(limit, method.verify(proof)).await {
+            match tokio::time::timeout(limit, method.verify(proof())).await {
+                Err(_) => "no_answer",
+                Ok(answer) => unknown(answer.map(|_| ())),
+            }
+        ));
+        answers.push(format!(
+            "method.paid_by={}",
+            match tokio::time::timeout(limit, method.paid_by(proof(), vec![5; 32])).await {
                 Err(_) => "no_answer",
                 Ok(answer) => unknown(answer.map(|_| ())),
             }

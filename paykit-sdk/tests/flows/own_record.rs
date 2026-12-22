@@ -1367,6 +1367,10 @@ impl paykit_sdk::Rail for ShiftingRail {
         self.fake.verify(check)
     }
 
+    fn states_payer(&self, endpoint_id: &paykit_lib::PaymentEndpointIdentifier) -> bool {
+        self.fake.states_payer(endpoint_id)
+    }
+
     fn settlement_id(
         &self,
         endpoint_id: &paykit_lib::PaymentEndpointIdentifier,

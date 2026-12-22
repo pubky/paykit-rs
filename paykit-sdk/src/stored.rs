@@ -880,7 +880,7 @@ impl Paykit {
                 // declare that it states who paid leaves the payer unknown, and the entry is
                 // taken with no effect, so it goes with no notice, before the method is asked
                 // anything (Paykit spec 8.4, "Who paid").
-                if !self.states_payer() {
+                if !self.states_payer(&proof.payment_endpoint_identifier) {
                     return Ok(Some(Place::Taken));
                 }
                 // The receive's one answer for this proof, which the judgement of its opening

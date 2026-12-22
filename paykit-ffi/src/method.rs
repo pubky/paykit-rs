@@ -71,8 +71,7 @@ pub struct MethodDeclaration {
     pub payment_time_tolerance_ms: u64,
 }
 
-/// A Payment Endpoint Identifier the method pays, and the fractional digits it supports for
-/// that endpoint's transfer amount.
+/// A Payment Endpoint Identifier the method pays, and what the method can do on it.
 #[derive(Clone, uniffi::Record)]
 pub struct EndpointSupport {
     /// The Payment Endpoint Identifier the method pays.
@@ -81,6 +80,19 @@ pub struct EndpointSupport {
     /// every endpoint the method pays: `None` makes a payment of a request to this endpoint
     /// unusable, and a payee credits nothing paid to it.
     pub fraction_digits: Option<u32>,
+    /// Whether the method can state who paid a payment to this endpoint, which
+    /// `PaymentMethod::paid_by` then answers (Paykit spec 7.2, 8.4, "Who paid"). Where it
+    /// can't, or for an endpoint not listed here, the wallet keeps nothing of a proof of a
+    /// payment without a request, and credits none.
+    pub states_payer: bool,
+}
+
+/// An [`EndpointSupport`] whose values were checked.
+#[derive(Clone)]
+pub(crate) struct SupportedEndpoint {
+    pub(crate) id: PaymentEndpointIdentifier,
+    pub(crate) fraction_digits: Option<u32>,
+    pub(crate) states_payer: bool,
 }
 
 /// A Payment Endpoint a payment may take, handed to `Rail::select_endpoints`: its candidate
@@ -347,6 +359,14 @@ pub trait PaymentMethod: Send + Sync {
     /// the payee credits the request only when it lies within the request's times, so
     /// return the time the payment's evidence dates it, never a placeholder.
     async fn verify(&self, proof: MethodProof) -> Result<Option<u64>, MethodError>;
+    /// Whether `sender`, the identity that sent the proof, is the one that paid (Paykit spec
+    /// 8.4, "Who paid"). Asked for a payment without a request that `verify` confirmed, to an
+    /// endpoint declared with `EndpointSupport::states_payer`. `true` lets the wallet keep and
+    /// credit the payment. `false` says that the sender didn't pay it: the wallet drops the
+    /// proof for good, tells nobody and never asks again. So throw when the method can't say
+    /// now: the proof waits, at most 30 days, and the wallet asks again after a later receive.
+    /// A call that takes too long counts as one that threw.
+    async fn paid_by(&self, proof: MethodProof, sender: Vec<u8>) -> Result<bool, MethodError>;
     /// The settlement ID of a proof this method made, paid to `endpoint`: the bytes the
     /// method defines to name one settlement, the same for every proof of it, read from the
     /// endpoint and the proof alone and deterministic. Paykit defines none and reads no
@@ -357,10 +377,11 @@ pub trait PaymentMethod: Send + Sync {
     /// of it, whatever the endpoint (Paykit wire 1.5): naming it apart would give one
     /// settlement two marks. Null for a proof that names none. Fail when the method can't
     /// say now, as when its own source can't be reached: a requested proof is then credited
-    /// by nothing until the method answers. Failing never fails a receive, even for a proof
-    /// the method fails on every time. A method through the bindings can't state who paid, so
-    /// nothing is kept of a proof of a payment without a request, whatever this returns, and
-    /// no such payment is credited (Paykit spec 8.4, "Who paid").
+    /// by nothing until the method answers, and a proof of a payment without a request waits.
+    /// Failing never fails a receive, even for a proof the method fails on every time. It isn't
+    /// asked about a payment without a request to an endpoint declared without
+    /// `EndpointSupport::states_payer`: nothing is kept of its proof (Paykit spec 8.4, "Who
+    /// paid").
     fn settlement_id(
         &self,
         endpoint: String,
@@ -371,8 +392,7 @@ pub trait PaymentMethod: Send + Sync {
 pub(crate) struct HostRail {
     method: Arc<dyn PaymentMethod>,
     declaration: MethodDeclaration,
-    identifiers: Vec<PaymentEndpointIdentifier>,
-    fraction_digits: Vec<Option<u32>>,
+    endpoints: Vec<SupportedEndpoint>,
     flights: crate::flights::Flights,
     pay_limit: std::time::Duration,
     lookup_limit: std::time::Duration,
@@ -384,14 +404,12 @@ impl HostRail {
     pub(crate) fn new(
         method: Arc<dyn PaymentMethod>,
         declaration: MethodDeclaration,
-        endpoints: Vec<(PaymentEndpointIdentifier, Option<u32>)>,
+        endpoints: Vec<SupportedEndpoint>,
     ) -> Self {
-        let (identifiers, fraction_digits) = endpoints.into_iter().unzip();
         Self {
             method,
             declaration,
-            identifiers,
-            fraction_digits,
+            endpoints,
             flights: crate::flights::Flights::process(),
             pay_limit: crate::runtime::PAY_LIMIT,
             lookup_limit: HOST_CALL_LIMIT,
@@ -421,6 +439,30 @@ impl HostRail {
     /// other wallet call works with any declaration (Paykit spec 7.2).
     pub(crate) fn has_lookup(&self) -> bool {
         self.declaration.history
+    }
+
+    /// What the host declared for the endpoint `id`, if its method pays it.
+    fn endpoint(&self, id: &PaymentEndpointIdentifier) -> Option<&SupportedEndpoint> {
+        self.endpoints.iter().find(|known| known.id == *id)
+    }
+}
+
+impl TryFrom<ProofCheck> for MethodProof {
+    type Error = RailError;
+
+    fn try_from(p: ProofCheck) -> Result<Self, Self::Error> {
+        let proof_json = serde_json::to_vec(&p.proof)
+            .map_err(|_| RailError::Unavailable("invalid proof".into()))?;
+        Ok(Self {
+            payer: p.payer.into(),
+            payee: p.payee.into(),
+            endpoint: p.endpoint_id.as_str().into(),
+            payload: p.payload.map(|p| p.as_str().to_owned()),
+            amount: (&p.amount).into(),
+            paid_for: p.paid_for.into(),
+            attempt_id: p.attempt_id.to_text(),
+            proof_json,
+        })
     }
 }
 
@@ -453,7 +495,7 @@ impl Rail for HostRail {
     }
 
     fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
-        self.identifiers.clone()
+        self.endpoints.iter().map(|e| e.id.clone()).collect()
     }
 
     fn select_endpoints(
@@ -498,8 +540,7 @@ impl Rail for HostRail {
     }
 
     fn fraction_digits(&self, id: &PaymentEndpointIdentifier) -> Option<u32> {
-        let index = self.identifiers.iter().position(|known| known == id)?;
-        self.fraction_digits.get(index).copied().flatten()
+        self.endpoint(id)?.fraction_digits
     }
 
     fn pay(&self, p: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
@@ -625,22 +666,23 @@ impl Rail for HostRail {
 
     fn verify(&self, p: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         Box::pin(async move {
-            let proof_json = serde_json::to_vec(&p.proof)
-                .map_err(|_| RailError::Unavailable("invalid proof".into()))?;
-            bounded(
-                self.lookup_limit,
-                self.method.verify(MethodProof {
-                    payer: p.payer.into(),
-                    payee: p.payee.into(),
-                    endpoint: p.endpoint_id.as_str().into(),
-                    payload: p.payload.map(|p| p.as_str().to_owned()),
-                    amount: (&p.amount).into(),
-                    paid_for: p.paid_for.into(),
-                    attempt_id: p.attempt_id.to_text(),
-                    proof_json,
-                }),
-            )
-            .await
+            let proof = MethodProof::try_from(p)?;
+            let method = self.method.clone();
+            let check = async move { method.verify(proof).await };
+            bounded(self.lookup_limit, check).await
+        })
+    }
+
+    fn states_payer(&self, id: &PaymentEndpointIdentifier) -> bool {
+        self.endpoint(id).is_some_and(|known| known.states_payer)
+    }
+
+    fn paid_by(&self, p: ProofCheck, sender: [u8; 32]) -> BoxFuture<'_, Result<bool, RailError>> {
+        Box::pin(async move {
+            let proof = MethodProof::try_from(p)?;
+            let method = self.method.clone();
+            let answer = async move { method.paid_by(proof, sender.into()).await };
+            bounded(self.lookup_limit, answer).await
         })
     }
 

@@ -185,6 +185,10 @@ impl Rail for LedgerRail {
         Box::pin(async move { self.fake.verify(check).await })
     }
 
+    fn states_payer(&self, endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        self.fake.states_payer(endpoint_id)
+    }
+
     fn paid_by(
         &self,
         check: ProofCheck,

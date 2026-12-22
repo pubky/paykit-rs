@@ -66,6 +66,9 @@ impl PaymentMethod for Stalled {
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
         std::future::pending().await
     }
+    async fn paid_by(&self, _: MethodProof, _: Vec<u8>) -> Result<bool, MethodError> {
+        std::future::pending().await
+    }
     fn settlement_id(&self, _: String, _: Vec<u8>) -> Result<Option<Vec<u8>>, MethodError> {
         Ok(None)
     }
@@ -328,6 +331,9 @@ impl PaymentMethod for Scripted {
     }
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
         Ok(None)
+    }
+    async fn paid_by(&self, _: MethodProof, _: Vec<u8>) -> Result<bool, MethodError> {
+        Ok(false)
     }
     fn settlement_id(&self, _: String, _: Vec<u8>) -> Result<Option<Vec<u8>>, MethodError> {
         Ok(None)

@@ -123,7 +123,7 @@ internal val WalletException.categorized: WalletFailure?
 
 /// What the test method declares to `WalletHost`, once.
 internal val testDeclaration = MethodDeclaration(true, null, true, null, true, 3600000uL, 0uL)
-internal val testEndpoints = listOf(EndpointSupport("btc-lightning-bolt11", 8u))
+internal val testEndpoints = listOf(EndpointSupport("btc-lightning-bolt11", 8u, false))
 
 internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     var transfers = 0
@@ -144,6 +144,7 @@ internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     override suspend fun payment(attemptId: String): MethodOutcome? = null
     override suspend fun allowanceHistory(payer: ByteArray): List<MethodHandoff>? = null
     override suspend fun verify(proof: MethodProof): ULong? = null
+    override suspend fun paidBy(proof: MethodProof, sender: ByteArray): Boolean = false
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? = null
 }
 

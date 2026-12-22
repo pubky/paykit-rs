@@ -1130,7 +1130,7 @@ impl Paykit {
         // states who paid is asked nothing, and nothing is credited, marked, receipted or
         // told (Paykit spec 8.4, "Who paid"; 8.1 step 4).
         let unrequested_credit = binding == RecordBinding::Unrequested && bound.receipt.is_none();
-        if unrequested_credit && !self.states_payer() {
+        if unrequested_credit && !self.states_payer(id) {
             return Ok(None);
         }
         let payment = match request_record.as_ref() {

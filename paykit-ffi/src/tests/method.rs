@@ -1,4 +1,4 @@
-use crate::*;
+use crate::{method::SupportedEndpoint, *};
 use rusqlite::{params, OptionalExtension};
 use std::{
     path::{Path, PathBuf},
@@ -36,6 +36,15 @@ pub(super) struct Account {
     pub lookups: AtomicUsize,
     /// A proof check never answers.
     pub stall_verify: AtomicBool,
+    /// Whether the account states who paid its endpoint ([`Account::stating_payers`]).
+    states_payer: bool,
+    /// What the account answers when asked who paid: that the sender did, that it didn't, or
+    /// `None` for an answer that throws.
+    pub payer_answer: std::sync::Mutex<Option<bool>>,
+    /// Asked who paid, the account never answers.
+    pub stall_payer_answer: AtomicBool,
+    /// Every question the account was asked about who paid.
+    pub payers_asked: std::sync::Mutex<Vec<PayerQuestion>>,
     /// After its charge, `pay` throws instead of answering.
     pub throw_after_charge: AtomicBool,
     /// `transfer` and `settlement_id` throw instead of answering.
@@ -65,6 +74,14 @@ pub(super) struct Account {
     /// what it recorded after the backup ([`Account::rail`]).
     history_survives_restore: bool,
 }
+/// What the account is told when it is asked whether a proof's sender paid.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PayerQuestion {
+    pub sender: Vec<u8>,
+    pub payer: Vec<u8>,
+    pub payee: Vec<u8>,
+    pub paid_for: PaidFor,
+}
 #[derive(Clone, Copy)]
 enum Coverage {
     Complete,
@@ -85,6 +102,10 @@ impl Account {
             checked_for: std::sync::Mutex::new(None),
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
+            states_payer: false,
+            payer_answer: std::sync::Mutex::new(None),
+            stall_payer_answer: AtomicBool::new(false),
+            payers_asked: std::sync::Mutex::new(Vec::new()),
             throw_after_charge: AtomicBool::new(false),
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
@@ -97,6 +118,13 @@ impl Account {
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
             history_survives_restore: true,
+        }
+    }
+    /// The same account, with an endpoint declared as one whose payer the account states.
+    pub fn stating_payers(self) -> Self {
+        Self {
+            states_payer: true,
+            ..self
         }
     }
     /// The same account, declared with a history that lives only on the device.
@@ -144,12 +172,14 @@ impl Account {
             payment_time_tolerance_ms: 7_200_000,
         }
     }
-    /// The endpoint the account pays, with its fractional digits.
-    pub fn endpoints() -> Vec<(paykit_lib::PaymentEndpointIdentifier, Option<u32>)> {
-        vec![(
-            paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
-            Some(8),
-        )]
+    /// The endpoint the account pays, with its fractional digits and whether the account
+    /// states who paid it.
+    pub fn endpoints(states_payer: bool) -> Vec<SupportedEndpoint> {
+        vec![SupportedEndpoint {
+            id: paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            fraction_digits: Some(8),
+            states_payer,
+        }]
     }
     /// A rail over this account, as the host would declare it, waiting the account's limit
     /// for its `pay`.
@@ -158,7 +188,12 @@ impl Account {
             history_survives_restore: self.history_survives_restore,
             ..Self::declaration(true)
         };
-        HostRail::new(self.clone(), declaration, Self::endpoints()).with_pay_limit(self.pay_limit)
+        HostRail::new(
+            self.clone(),
+            declaration,
+            Self::endpoints(self.states_payer),
+        )
+        .with_pay_limit(self.pay_limit)
     }
     /// A rail over this account whose lookups last for good but whose history doesn't
     /// survive a restore: the method an Allowance resume after a restore serves (Paykit spec
@@ -166,12 +201,21 @@ impl Account {
     pub fn rail_without_restored_history(self: &Arc<Self>) -> HostRail {
         let mut declaration = Self::declaration(true);
         declaration.history_survives_restore = false;
-        HostRail::new(self.clone(), declaration, Self::endpoints()).with_pay_limit(self.pay_limit)
+        HostRail::new(
+            self.clone(),
+            declaration,
+            Self::endpoints(self.states_payer),
+        )
+        .with_pay_limit(self.pay_limit)
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
-        HostRail::new(self.clone(), Self::declaration(false), Self::endpoints())
-            .with_pay_limit(self.pay_limit)
+        HostRail::new(
+            self.clone(),
+            Self::declaration(false),
+            Self::endpoints(self.states_payer),
+        )
+        .with_pay_limit(self.pay_limit)
     }
     /// Record a charge for `attempt` in the account, as a payment the host completed outside
     /// the call that answers late: its lookup then shows it paid.
@@ -335,6 +379,21 @@ impl PaymentMethod for Account {
         let found=super::storage::connect(&self.file).query_row("SELECT paid_at FROM payments WHERE attempt=?1 AND asset=?2 AND amount=?3 AND endpoint=?4 AND (?5 IS NULL OR payload=?5)",params![p.attempt_id,p.amount.asset,p.amount.value,p.endpoint,p.payload],|r|r.get::<_,i64>(0)).optional().unwrap();
         Ok(found.map(|at| u64::try_from(at).unwrap()))
     }
+    async fn paid_by(&self, p: MethodProof, sender: Vec<u8>) -> Result<bool, MethodError> {
+        self.payers_asked.lock().unwrap().push(PayerQuestion {
+            sender,
+            payer: p.payer,
+            payee: p.payee,
+            paid_for: p.paid_for,
+        });
+        if self.stall_payer_answer.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        let answer = *self.payer_answer.lock().unwrap();
+        answer.ok_or(MethodError::Unknown {
+            reason: "the payer can't be read now".into(),
+        })
+    }
     /// The account names a settlement by the endpoint paid and the proof's `payment`, so
     /// two endpoints whose proofs carry the same value are two settlements.
     fn settlement_id(
@@ -395,7 +454,7 @@ fn test_method_settlement_answer_tells_none_from_not_now() {
         Arc::new(pubky_dispatch_client::clock::TestClock::new(0)),
     ));
     let rail = account.rail();
-    let (endpoint, _) = Account::endpoints().remove(0);
+    let endpoint = Account::endpoints(false).remove(0).id;
     let proof = serde_json::Map::from_iter([("payment".into(), serde_json::json!("a1"))]);
     let none = serde_json::Map::from_iter([("other".into(), serde_json::json!("a1"))]);
     // An ID the callback returns names that settlement.
@@ -466,7 +525,7 @@ fn test_method_thrown_transfer_and_settlement_id_answer_unknown_and_none() {
         Arc::new(pubky_dispatch_client::clock::TestClock::new(0)),
     ));
     let rail = account.rail();
-    let (endpoint, _) = Account::endpoints().remove(0);
+    let endpoint = Account::endpoints(false).remove(0).id;
     let payload = PaymentEndpointPayload::new("lnbc1").unwrap();
     let amount = PaymentAmount {
         asset: Asset::new("btc").unwrap(),
@@ -501,11 +560,43 @@ fn test_method_fraction_digits_come_from_the_declared_endpoints() {
     let rail = HostRail::new(
         account,
         Account::declaration(true),
-        vec![(other.clone(), None)],
+        vec![SupportedEndpoint {
+            id: other.clone(),
+            fraction_digits: None,
+            states_payer: false,
+        }],
     );
     assert_eq!(rail.fraction_digits(&other), None);
-    let (lightning, _) = Account::endpoints().remove(0);
+    let lightning = Account::endpoints(false).remove(0).id;
     assert_eq!(rail.fraction_digits(&lightning), None);
+}
+
+#[test]
+fn test_method_states_the_payer_only_on_the_endpoints_declared_for_it() {
+    use paykit_sdk::Rail;
+    let directory = tempfile::tempdir().unwrap();
+    let account = Arc::new(Account::open(
+        directory.path(),
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(0)),
+    ));
+    let endpoint = |identifier: &str, states_payer| crate::EndpointSupport {
+        identifier: identifier.into(),
+        fraction_digits: Some(6),
+        states_payer,
+    };
+    let declared = crate::environment::supported_endpoints(vec![
+        endpoint("btc-lightning-bolt11", true),
+        endpoint("btc-bitcoin-p2tr", false),
+    ])
+    .unwrap();
+    let rail = HostRail::new(account, Account::declaration(true), declared);
+    let states = |identifier: &str| {
+        rail.states_payer(&paykit_lib::PaymentEndpointIdentifier::new(identifier).unwrap())
+    };
+    assert!(states("btc-lightning-bolt11"));
+    assert!(!states("btc-bitcoin-p2tr"));
+    // An endpoint the host didn't list says nothing (Paykit spec 8.4, "Who paid").
+    assert!(!states("btc-bitcoin-p2wpkh"));
 }
 
 #[test]

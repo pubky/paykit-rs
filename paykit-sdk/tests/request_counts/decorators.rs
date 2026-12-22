@@ -632,6 +632,10 @@ impl Rail for RecordingRail {
         Box::pin(self.timed("verify", self.inner.verify(check)))
     }
 
+    fn states_payer(&self, endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        self.inner.states_payer(endpoint_id)
+    }
+
     fn settlement_id(
         &self,
         endpoint_id: &PaymentEndpointIdentifier,

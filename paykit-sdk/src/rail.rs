@@ -112,11 +112,6 @@ pub struct RailDeclaration {
     /// A Lightning method reading its own node's settle time needs its precision and that
     /// node's clock skew: a few minutes. A value reaching before 1970 disables the bound.
     pub payment_time_tolerance_ms: u64,
-    /// The method can state, for a payment it confirms, that the identity that sent a proof
-    /// is the one that paid ([`Rail::paid_by`]). One that doesn't declare it never states it,
-    /// and the app keeps nothing of a proof of a payment without a request: its payer is
-    /// unknown (Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
-    pub states_payer: bool,
 }
 
 impl RailDeclaration {
@@ -133,7 +128,6 @@ impl RailDeclaration {
             history_survives_restore: false,
             longest_completion_ms,
             payment_time_tolerance_ms,
-            states_payer: false,
         }
     }
 
@@ -171,13 +165,6 @@ impl RailDeclaration {
     #[must_use]
     pub fn with_history_survives_restore(mut self, survives: bool) -> Self {
         self.history_survives_restore = survives;
-        self
-    }
-
-    /// The method can state who paid a payment it confirms ([`RailDeclaration::states_payer`]).
-    #[must_use]
-    pub fn with_states_payer(mut self, states: bool) -> Self {
-        self.states_payer = states;
         self
     }
 }
@@ -805,11 +792,21 @@ pub trait Rail: Send + Sync {
         }
     }
 
+    /// Whether the method can state, for a payment to `endpoint_id` that it confirms, that the
+    /// identity that sent the proof is the one that paid ([`Rail::paid_by`]; Paykit spec 7.2,
+    /// "What a payment method declares"; 8.4, "Who paid"). Where it can't, the payer is
+    /// unknown: the app keeps nothing of a proof of a payment without a request to that
+    /// endpoint, and asks the method nothing about it. It answers from what the method is, at
+    /// once and always the same for one endpoint. The default is `false`.
+    fn states_payer(&self, _endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        false
+    }
+
     /// Whether the method states, for the payment `check` names, which it confirms, that
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
-    /// "What a payment method declares"; 8.4, "Who paid"). Asked only of a method that
-    /// declares [`RailDeclaration::states_payer`]. `false` states that `sender` didn't pay
-    /// it: the app keeps nothing of the proof. The default states nothing.
+    /// "What a payment method declares"; 8.4, "Who paid"). Asked only for an endpoint for
+    /// which [`Rail::states_payer`] is `true`. `false` states that `sender` didn't pay it: the
+    /// app keeps nothing of the proof. The default states nothing.
     ///
     /// # Errors
     ///

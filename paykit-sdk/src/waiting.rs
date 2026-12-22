@@ -411,9 +411,9 @@ impl Paykit {
     /// Every proof of a payment without a request this app keeps for a record it holds
     /// nothing at, in the order its inbox accepted them (Paykit spec 8.4), with why each
     /// waits. A proof kept for a record that is open, or held but unreadable, is a later
-    /// proof and isn't listed. Only a payment method that declares that it states who paid
-    /// ([`crate::rail::RailDeclaration::states_payer`]) leaves proofs to list: for any other,
-    /// no proof of a payment without a request is kept (Paykit spec 8.4, "Who paid").
+    /// proof and isn't listed. Only an endpoint whose payment method states who paid
+    /// ([`crate::rail::Rail::states_payer`]) leaves proofs to list: for any other, no proof
+    /// of a payment without a request is kept (Paykit spec 8.4, "Who paid").
     ///
     /// The call asks the payment method about each proof, as a receive does. It writes
     /// nothing shared and keeps no proof. Locally it drops the markers of a proof's later
@@ -829,13 +829,13 @@ impl Paykit {
         Ok(confirmed)
     }
 
-    /// Whether this app's own payment method declares that it states who paid
-    /// ([`crate::rail::RailDeclaration::states_payer`]): the first part of
+    /// Whether this app's own payment method states who paid a payment to `endpoint`
+    /// ([`crate::rail::Rail::states_payer`]): the first part of
     /// [`Paykit::who_paid`]'s answer. It is decided first, before a record is looked up, a
     /// block judged or the method asked anything, so the receive step, a stored entry's
     /// placement and a credit read it before the rest (Paykit spec 8.4, "Who paid").
-    pub(crate) fn states_payer(&self) -> bool {
-        self.rail.declaration().states_payer
+    pub(crate) fn states_payer(&self, endpoint: &PaymentEndpointIdentifier) -> bool {
+        self.rail.states_payer(endpoint)
     }
 
     /// What this app's own payment method states of who paid the payment of `stored`'s
@@ -852,7 +852,7 @@ impl Paykit {
         check: ProofCheck,
         sender: [u8; 32],
     ) -> WhoPaid {
-        if !self.states_payer() {
+        if !self.states_payer(&check.endpoint_id) {
             return WhoPaid::NotDeclared;
         }
         let at = (stored.hash(), sender);

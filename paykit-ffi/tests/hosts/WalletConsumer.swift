@@ -162,7 +162,7 @@ final class EnrollmentStore: WalletStore, @unchecked Sendable {
 
 /// What the test method declares to `WalletHost`, once.
 let testDeclaration = MethodDeclaration(idempotent: true, idempotencyRetentionMs: nil, history: true, historyRetentionMs: nil, historySurvivesRestore: true, longestCompletionMs: 3_600_000, paymentTimeToleranceMs: 0)
-let testEndpoints = [EndpointSupport(identifier: "btc-lightning-bolt11", fractionDigits: 8)]
+let testEndpoints = [EndpointSupport(identifier: "btc-lightning-bolt11", fractionDigits: 8, statesPayer: false)]
 
 /// The failure behind a categorized wallet error; nil for the enrollment, restore and store
 /// answers, which keep their own cases.
@@ -205,6 +205,7 @@ class ReceiptReader: WalletHomeserver, PaymentMethod, @unchecked Sendable {
     func payment(attemptId: String) async throws -> MethodOutcome? { nil }
     func allowanceHistory(payer: Data) async throws -> [MethodHandoff]? { nil }
     func verify(proof: MethodProof) async throws -> UInt64? { nil }
+    func paidBy(proof: MethodProof, sender: Data) async throws -> Bool { false }
     func settlementId(endpoint: String, proofJson: Data) throws -> Data? { nil }
 }
 

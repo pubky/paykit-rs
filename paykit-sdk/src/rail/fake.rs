@@ -113,8 +113,10 @@ struct Inner {
     /// The member whose absence from a proof makes the rail unable to say now which
     /// settlement it names ([`FakeRail::settlement_not_now_without`]).
     not_now_without: Option<String>,
-    /// The rail declares it can't state who paid ([`FakeRail::declare_no_payer`]).
+    /// The rail can't state who paid ([`FakeRail::declare_no_payer`]).
     declares_no_payer: bool,
+    /// The endpoints on which the rail can't state who paid.
+    no_payer_on: Vec<String>,
     /// The endpoints on which the rail can't say now which settlement a proof names.
     not_now_on: Vec<String>,
     settlement_lookups: usize,
@@ -182,11 +184,16 @@ impl FakeRail {
             .is_some_and(|member| !proof.contains_key(member))
     }
 
-    /// Whether the rail declares it can't state who paid (`states_payer` false), as every
-    /// method through the bindings does: the app then keeps nothing of a proof of a payment
-    /// without a request.
+    /// Whether the rail can't state who paid on any endpoint ([`Rail::states_payer`]): the app
+    /// then keeps nothing of a proof of a payment without a request.
     pub fn declare_no_payer(&self, no_payer: bool) {
         self.lock().declares_no_payer = no_payer;
+    }
+
+    /// Make the rail unable to state who paid on the endpoint `on` ([`Rail::states_payer`]),
+    /// whatever it can on the others.
+    pub fn declare_no_payer_on(&self, on: &str) {
+        self.lock().no_payer_on.push(on.to_owned());
     }
 
     /// Whether the rail can't say now which settlement any proof names
@@ -828,7 +835,6 @@ impl Rail for FakeRail {
             .with_idempotent(inner.idempotent)
             .with_history(true)
             .with_history_survives_restore(true)
-            .with_states_payer(!inner.declares_no_payer)
     }
 
     fn transfer(
@@ -1124,6 +1130,15 @@ impl Rail for FakeRail {
             Some(id) => crate::rail::SettlementAnswer::Named(id),
             None => crate::rail::SettlementAnswer::NoSettlement,
         }
+    }
+
+    fn states_payer(&self, endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        let inner = self.lock();
+        !inner.declares_no_payer
+            && !inner
+                .no_payer_on
+                .iter()
+                .any(|on| on == endpoint_id.as_str())
     }
 
     fn paid_by(

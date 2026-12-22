@@ -235,6 +235,10 @@ pub(crate) type NotNamedNow<'a> = &'a dyn Fn(
     &serde_json::Map<String, serde_json::Value>,
 ) -> bool;
 
+/// Whether the payment method states who paid a payment to an endpoint
+/// ([`crate::rail::Rail::states_payer`]).
+pub(crate) type StatesPayer<'a> = &'a dyn Fn(&paykit_lib::PaymentEndpointIdentifier) -> bool;
+
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
@@ -242,7 +246,7 @@ pub(crate) fn effect(
     continuity: crate::loss::Continuity,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
-    states_payer: bool,
+    states_payer: StatesPayer<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -1896,7 +1900,7 @@ fn payer_reply(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
-    states_payer: bool,
+    states_payer: StatesPayer<'_>,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -2011,7 +2015,7 @@ fn payer_reply(
             // is asked, and no notice is raised. It shows which list version its sender held
             // only while the lists copy is known and its sender neither blocked nor flagged
             // (Paykit spec 8.4, "Who paid"; 9).
-            if !states_payer {
+            if !states_payer(&proof.payment_endpoint_identifier) {
                 if sender_admitted(cx, &sender, scopes)? == Some(true) {
                     crate::publish::answers::note_proof(cx, stored, proof)?;
                 }

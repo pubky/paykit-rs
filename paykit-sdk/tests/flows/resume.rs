@@ -4863,6 +4863,9 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
         > {
             self.inner.verify(check)
         }
+        fn states_payer(&self, endpoint_id: &paykit_lib::PaymentEndpointIdentifier) -> bool {
+            self.inner.states_payer(endpoint_id)
+        }
         fn settlement_id(
             &self,
             endpoint_id: &paykit_lib::PaymentEndpointIdentifier,

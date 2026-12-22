@@ -44,23 +44,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   reconcile mode before the restore's checks finished and a later feed page
   opened the question. The signer keeps
   removals through a recovery and an overwrite, and gains `holds_claim`.
-- A payment without a request is credited only to a sender its payment
-  method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
-  asked who paid. A method whose declaration doesn't set
-  `RailDeclaration::states_payer` leaves the payer unknown: nothing is kept
-  of the proof, with no record, receipt or notice. A Kotlin, Swift or React
-  Native `PaymentMethod` can't state who paid yet, so on the bindings such a
-  proof is always kept nothing of. With a method that states who paid, the
-  proof opens its payee record only once the method confirms the payment and
-  states its sender paid it; until then it is kept, listed by
+- A payment without a request is credited only to a sender its payment method
+  states paid it (Paykit spec 8.4, "Who paid"), and the user is never asked who
+  paid. On an endpoint where the method can't state who paid, nothing is kept
+  of the proof, with no record, receipt or notice. Where it can, the proof
+  opens its payee record only once the method confirms the payment and states
+  its sender paid it; until then it is kept, listed by
   `Paykit::waiting_proofs`, and given up after 30 days; a proof whose sender
-  the method states didn't pay is kept nothing of at once. The same rule
-  holds for a proof the client stored, and for the credit of a record
-  already open, also one another own app opened: `confirm_payment` and
-  `verify_payment` return `None` unless this app's method states, for the
-  payment it confirms, that the record's payer paid it. `ProofWait` is now
-  `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
-  `OpeningPending`.
+  the method states didn't pay is kept nothing of at once. The same rule holds
+  for a proof the client stored, and for the credit of a record already open,
+  also one another own app opened: `confirm_payment` and `verify_payment`
+  return `None` unless this app's method states, for the payment it confirms,
+  that the record's payer paid it. `ProofWait` is now `NotConfirmed`,
+  `MethodUnavailable`, `SenderHeld`, `Opens` or `OpeningPending`.
 - A payment without a request is never credited by hand and raises no
   `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
   and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
@@ -116,6 +112,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
   and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
   `BillingPeriod` or `Unrequested`, as the proof message says.
+- Breaking: a payment method says for each endpoint whether it can state who
+  paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
+  and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
+  implements `Rail::states_payer(endpoint_id)` instead, `false` by default, and a
+  rail that wraps another passes the question on; `Rail::paid_by` is unchanged.
+  Through the bindings a method can state who paid now: `EndpointSupport` gains
+  the required `states_payer`, and every host implements
+  `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
+  payment without a request to an endpoint declared so. `true` lets the wallet
+  credit it, `false` drops the proof for good, and a failure or an answer after
+  10 seconds means not now, so the proof waits. A host whose method can't state
+  who paid declares `false` everywhere and is never asked.
 
 ## [0.2.0-rc2] - 2026-12-21
 
