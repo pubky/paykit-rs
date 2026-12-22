@@ -51,9 +51,9 @@ impl From<HomeserverError> for TransportError {
 /// every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
 /// `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer` and
 /// `WalletHost::take_over_signing`). A read under `/pub/` never depends on that session
-/// ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication or authorization refusal must
-/// return [`HomeserverError::Refused`], never null. A successful write or deletion is already
-/// durable.
+/// ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
+/// or authorization refusal must return [`HomeserverError::Refused`], never null. A successful
+/// write or deletion is already durable.
 ///
 /// Paykit waits at most 10 seconds for a call and never cancels one: a call goes on after
 /// Paykit stopped waiting for it, and after the wallet closed. A write or deletion of a path
@@ -67,9 +67,9 @@ pub trait WalletHomeserver: Send + Sync {
     /// Read the named path for `identity`. When the session is refused for a path under
     /// `/pub/`, read it publicly, `identity`'s own files included: a signer that removes this
     /// app usually revokes its session too, and only the identity's document then shows the
-    /// removal (`app_removed`, Dispatch spec 12.2). Reads under `/priv/` must use `identity`'s authenticated session. Return null only for a
-    /// confirmed absent file; an authentication or authorization refusal must return
-    /// [`HomeserverError::Refused`], never null.
+    /// removal (`app_removed`, Dispatch spec 12.2). Reads under `/priv/` must use `identity`'s
+    /// authenticated session. Return null only for a confirmed absent file; an authentication
+    /// or authorization refusal must return [`HomeserverError::Refused`], never null.
     async fn get(
         &self,
         identity: Vec<u8>,
