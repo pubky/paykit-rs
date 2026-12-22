@@ -12,6 +12,8 @@ use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::enc::b64;
+use serde_json::{json, Value};
 
 use crate::common::{draft, request_from, store, World, HOUR_MS};
 
@@ -182,6 +184,54 @@ async fn test_cancelled_request_never_goes_once_another_own_apps_cancellation_is
         assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
         assert!(wallet.requests().await.unwrap().is_empty());
     }
+}
+
+/// `stored`, a message of bob's `app` as a record holds it, signed again by that app with
+/// `msg_id`.
+fn signed_again(w: &World, app: &str, stored: &Value, msg_id: &str) -> Value {
+    let read = paykit_lib::records::StoredMessage::read(stored, &w.alice_id()).unwrap();
+    let keys = w.bob.identity().app_keys(app);
+    let mut message = read.message().clone();
+    message.msg_id = msg_id.into();
+    let signed = message.sign(&keys).unwrap();
+    let mut again = stored.clone();
+    again["plaintext"]["signature"] = json!(b64(&signed.signature()));
+    again["plaintext"]["json"] = json!(b64(signed.json()));
+    again
+}
+
+#[tokio::test]
+async fn test_cancelled_request_ends_no_message_another_apps_cancellation_names() {
+    // The till cancels the shop's first request with a message that carries the ID of the
+    // shop's second, which waits too. The shop gives up the first and still sends the second.
+    let w = World::new();
+    let mut wallet = uninviting_wallet(&w).await;
+    let mut shop = w.shop().await;
+    let mut till = seller(&w, "till", store()).await;
+    let now = w.clock.now_ms();
+    let first = waiting(&w, &mut shop, draft("1", now)).await;
+    let second = waiting(&w, &mut shop, draft("2", now)).await;
+    till.receive(None).await.unwrap();
+    let target = crate::periods::payee_request_at(first.request.as_ref().unwrap());
+    let record = <[u8; 32]>::from(till.app().record_key(&target).unwrap());
+    till.cancel_sent_request(&record, None).await.unwrap();
+    let held = till.app_mut().read_record(&target).await.unwrap().unwrap();
+    let mut value: Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    value["cancellation"] = signed_again(&w, "till", &value["cancellation"], &second.msg_id);
+    let value = serde_json::to_vec(&value).unwrap();
+    crate::common::inject_raw_value(&w.bob, "till", &mut till, &target, &value).await;
+
+    let summary = shop.receive(None).await.unwrap();
+    assert!(untold(&summary.report.events), "{:?}", summary.report);
+    assert_eq!(owed(&shop).await, ["paykit.payment_request"]);
+    assert!(matches!(
+        shop.message_delivery(&second.msg_id).await.unwrap(),
+        Some(MessageDelivery::WaitingForAdmission { .. })
+    ));
+    admitted_late(&w, &mut wallet, &mut shop).await;
+    let requests = wallet.requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(Some(&requests[0].request), second.request.as_ref());
 }
 
 #[tokio::test]
