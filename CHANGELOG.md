@@ -16,9 +16,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   "not paid". It now returns `PayOutcome::PaidUnreported` (bindings
   `PaymentOutcome.PaidUnreported`) once the journal holds the method's proof, and
   `Pending` where the method's answer, a refusal or failure included, couldn't be
-  journaled: a resume goes by the journal, so paying anew could pay twice. Show the
-  first as paid, still being recorded. The stop comes with the next call that meets it,
-  such as `receive`, and a resume after it records the payment. This covers every
+  journaled, or the store failed or the payment was seen made or running after a
+  journaled failure: a resume goes by the journal, so paying anew could pay twice.
+  Show the first as paid, still being recorded. A stop that still stands comes with
+  the next call that meets it, such as `receive`, and a resume after it records the
+  payment. An outcome the store couldn't keep is told once too: acknowledging it
+  keeps it. This covers every
   payment call: by hand and automatic, with and without a request, Billing
   Periods, under an Allowance, and staged. `payment_outcomes` now keeps the outcome
   of `fund_staged_attempt` too. `resume_payments` and `reconcile` return a stop as

@@ -51,6 +51,9 @@ struct HookedStore {
     stop_after_proof_learned: std::sync::atomic::AtomicBool,
     stop_at_proof: std::sync::atomic::AtomicBool,
     stop_at_failure: std::sync::atomic::AtomicBool,
+    fail_kept_outcome: std::sync::atomic::AtomicBool,
+    stop_after_finished: std::sync::atomic::AtomicBool,
+    stop_after_failure: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
     acceptances: Mutex<Vec<String>>,
     history_hook: Mutex<Option<Hook>>,
@@ -109,6 +112,25 @@ impl HookedStore {
     /// an attempt's facts: that commit applies, and every later one fails, applying nothing.
     fn stop_after_proof_learned(&self) {
         self.stop_after_proof_learned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail the next commit that keeps an open payment's outcome for the host.
+    fn fail_kept_outcome(&self) {
+        self.fail_kept_outcome
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stop, as a process that died, right after the commit that finishes a payment: that
+    /// commit applies, and every later one fails.
+    fn stop_after_finished(&self) {
+        self.stop_after_finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`HookedStore::stop_after_finished`] for the commit that keeps the method's failure.
+    fn stop_after_failure(&self) {
+        self.stop_after_failure
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -393,11 +415,23 @@ impl HookedStore {
             .writes()
             .iter()
             .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"out/")));
+        let keeps_outcome = batch.writes().iter().all(
+            |write| matches!(write, Write::Put { key, .. } if key.starts_with(b"p/paykit/po/")),
+        );
+        if keeps_outcome
+            && self
+                .fail_kept_outcome
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable);
+        }
+        let finished = journals(b"\"stage\":\"finished\"");
+        let failed = journals(b"\"stage\":\"rail_failed\"");
         let stops = (proof_learned
             && self
                 .stop_at_proof
                 .swap(false, std::sync::atomic::Ordering::SeqCst))
-            || (journals(b"\"stage\":\"rail_failed\"")
+            || (failed
                 && self
                     .stop_at_failure
                     .swap(false, std::sync::atomic::Ordering::SeqCst));
@@ -536,10 +570,18 @@ impl HookedStore {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if proof_learned
+        if (proof_learned
             && self
                 .stop_after_proof_learned
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                .swap(false, std::sync::atomic::Ordering::SeqCst))
+            || (finished
+                && self
+                    .stop_after_finished
+                    .swap(false, std::sync::atomic::Ordering::SeqCst))
+            || (failed
+                && self
+                    .stop_after_failure
+                    .swap(false, std::sync::atomic::Ordering::SeqCst))
         {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3684,6 +3726,38 @@ async fn test_pay_whose_paid_answer_cant_be_journaled_is_pending() {
 }
 
 #[tokio::test]
+async fn test_pay_whose_store_fails_after_the_outcome_is_recorded_is_paid() {
+    // The outcome, the record and the proof are written in one batch, and every commit after
+    // it fails. The payment is recorded paid, so the call says so.
+    let w = World::new();
+    let (store, mut wallet, payable) = ready_to_pay(&w, REQUEST).await;
+    store.stop_after_finished();
+    let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(wallet.payment_outcomes().await.unwrap(), [outcome]);
+    let payments = wallet.payments().await.unwrap();
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Finished);
+}
+
+#[tokio::test]
+async fn test_pay_outcome_the_call_couldnt_keep_is_told_once() {
+    // The payment is running, and the commit that keeps its outcome for the host fails: the
+    // call still tells it. Once the host acknowledges it, nothing tells it again (Paykit spec
+    // 7.2, "Installed wallet bindings").
+    let w = World::new();
+    let (store, mut wallet, payable) = ready_to_pay(&w, REQUEST).await;
+    w.rail.next(Behaviour::Hang);
+    store.fail_kept_outcome();
+    let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+    assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+    wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(!resumed.contains(&outcome), "{resumed:?}");
+    assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_pay_whose_failed_answer_cant_be_journaled_is_pending() {
     // The method refuses the call or reports it failed, and the commit that journals that
     // fails, as every later one does. The journal shows the payment as handed off, and a
@@ -3713,6 +3787,29 @@ async fn test_pay_whose_failed_answer_cant_be_journaled_is_pending() {
             assert!(w.rail.all_executions().len() <= 1, "{payable:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_pay_whose_store_fails_once_the_failure_is_journaled_is_pending() {
+    // The method's failure is journaled, and then the store fails. A step after it may have
+    // asked the method again and seen the payment made or running, with nowhere to note it, so
+    // the call doesn't tell "not paid". The resume settles the failure.
+    let w = World::new();
+    let (store, mut wallet, payable) = ready_to_pay(&w, REQUEST).await;
+    w.rail.next(Behaviour::Fail);
+    store.stop_after_failure();
+    let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+    let payment = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(outcome, PayOutcome::pending(payment.attempt_id));
+    assert_eq!(payment.stage, paykit_sdk::Stage::RailFailed);
+    store.restart();
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id, .. }]
+            if *attempt_id == payment.attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

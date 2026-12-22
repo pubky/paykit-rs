@@ -677,7 +677,7 @@ current store.
 | Case | What to show or do |
 |---|---|
 | `PayOutcome::Paid` | The payment is recorded and its proof is queued. Show it as paid and keep the attempt ID. |
-| `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, a restore question is open, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. The stop itself comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
+| `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, a restore question is open, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. A stop that still stands comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
 | `PayOutcome::Failed` | No payment was made and the failed outcome was recorded: the method definitively did not pay or refused the call, this app ended the attempt before calling the method, or the user confirmed it failed. Show the reason. |
 | `PayOutcome::Pending` | Keep showing the same attempt while the method reports or the SDK resumes it. |
 | `PayOutcome::Uncertain` | Show that it may already be paid. Resolve with a receipt or the user's reconciliation decision. |

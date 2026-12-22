@@ -319,8 +319,8 @@ impl Paykit {
     /// call (`payment_outcomes`, `resume_payments`, or `reconcile`) reports that same outcome
     /// again. If a newer, more conclusive outcome has already superseded `outcome` (for
     /// example, a payment found paid after an earlier open or failed outcome), that newer
-    /// outcome stays unacknowledged. Acknowledging an outcome already acknowledged or absent
-    /// succeeds.
+    /// outcome stays unacknowledged. One the call that returned it couldn't keep is kept now,
+    /// acknowledged. Acknowledging an outcome twice succeeds.
     ///
     /// # Errors
     ///
@@ -328,10 +328,22 @@ impl Paykit {
     pub async fn acknowledge_payment_outcome(&mut self, outcome: &PayOutcome) -> Result<()> {
         let attempt_id = outcome.attempt_id();
         let outcome_key = key::payment_outcome(&attempt_id);
-        let Some(mut kept) = self.local_get::<KeptPaymentOutcome>(&outcome_key).await? else {
+        let held = self.local_get::<KeptPaymentOutcome>(&outcome_key).await?;
+        // A paid outcome is always kept: it is written with the payment's own batch.
+        let told = StoredOutcome::of(outcome);
+        let unkept = !matches!(told, StoredOutcome::Paid { .. })
+            && held
+                .as_ref()
+                .is_none_or(|kept| kept.outcome.rank() < told.rank());
+        let held = if unkept {
+            Some(KeptPaymentOutcome::new(outcome))
+        } else {
+            held
+        };
+        let Some(mut kept) = held else {
             return Ok(());
         };
-        if kept.acknowledged || !kept.outcome.matches(&StoredOutcome::of(outcome)) {
+        if kept.acknowledged || !kept.outcome.matches(&told) {
             return Ok(());
         }
         let mut tx = Tx::default();

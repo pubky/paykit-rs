@@ -683,13 +683,14 @@ pub enum PayOutcome {
     },
     /// Paid by the method, but the wallet as a whole stopped before the outcome was
     /// recorded: the app isn't current any more, its certificate expired, the account awaits
-    /// a recovery, the local store failed, or an alarm. The journal keeps the proof and the
-    /// attempt stays open, so nothing pays again.
+    /// a recovery, the local store failed, a restore question is open, or an alarm. The
+    /// journal keeps the proof and the attempt stays open, so nothing pays again.
     ///
     /// The outcome says that money moved, not what stopped the wallet. The next call that
     /// meets the stop returns it as its own error: a store failure at any call that uses the
     /// store, an alarm, a stopped app or a recovery notice at any call that asks the Dispatch,
-    /// and the Dispatch's own answer at the next request, so [`Paykit::receive`] shows each.
+    /// and the Dispatch's own answer at the next request, so [`Paykit::receive`] shows each
+    /// that still stands: a store that failed once and works again shows nothing.
     /// Once it is lifted, a resume ([`Paykit::resume_payments`]) writes the outcome and sends
     /// the proof. An app that stays not current writes nothing more: its attempt is reconciled
     /// through the receipt or by another app (Paykit spec 7.3).
@@ -1347,13 +1348,14 @@ pub(crate) fn unless_stop(error: impl Into<PaykitError>) -> Result<()> {
 /// never an error that would read as "not paid" for money that moved or may have (Paykit spec
 /// 7.2, "Failed means definitively not paid"). `entry` is the call's own, `held` the same one
 /// as the journal holds it now, `None` where it can't be read. A resume goes by the journal,
-/// so a failure the call couldn't journal counts for nothing.
+/// so a failure the call couldn't journal counts for nothing. `doubted` where the wallet saw,
+/// or may have seen, the payment made or running ([`Paykit::failure_in_doubt`]).
 ///
 /// - Either holds the method's proof: [`PayOutcome::PaidUnreported`]. Only a wallet-wide stop
 ///   leaves an error then, as the report takes any other failure as
 ///   [`PayOutcome::PaidOutcomeUnwritten`] ([`unless_stop`]).
-/// - Either is still `Paying`, or the journal can't be read: [`PayOutcome::Pending`]. The
-///   attempt stays open, and a resume asks the method's history.
+/// - Either is still `Paying`, the journal can't be read, or the failure is `doubted`:
+///   [`PayOutcome::Pending`]. The attempt stays open, and a resume settles it.
 /// - Otherwise the journal holds the method's refusal or failure, and the call learned
 ///   nothing else: nothing was paid, and the error stands.
 ///
@@ -1361,13 +1363,14 @@ pub(crate) fn unless_stop(error: impl Into<PaykitError>) -> Result<()> {
 fn told_of_a_failed_call(
     entry: &JournalEntry,
     held: Option<&JournalEntry>,
+    doubted: bool,
     error: PaykitError,
 ) -> Result<PayOutcome> {
     let attempt_id = entry.attempt()?;
     let either = |of: fn(&JournalEntry) -> bool| of(entry) || held.is_some_and(of);
     if either(|entry| entry.rail_proof.is_some()) {
         Ok(PayOutcome::PaidUnreported { attempt_id })
-    } else if held.is_none() || either(|entry| entry.stage == Stage::Paying) {
+    } else if doubted || held.is_none() || either(|entry| entry.stage == Stage::Paying) {
         Ok(PayOutcome::Pending { attempt_id })
     } else {
         Err(error)
@@ -7558,8 +7561,37 @@ impl Paykit {
             Ok(outcome) => return Ok(outcome),
             Err(error) => error,
         };
-        let held = self.journal_entry(&entry.attempt()?).await.ok().flatten();
-        told_of_a_failed_call(entry, held.as_ref(), error)
+        let attempt_id = entry.attempt()?;
+        // Recorded paid, and a step after that commit failed: paid it is.
+        let recorded = self
+            .local_get::<crate::outcomes::KeptPaymentOutcome>(&key::payment_outcome(&attempt_id))
+            .await;
+        if let Ok(Some(kept)) = recorded {
+            if matches!(kept.outcome, crate::outcomes::StoredOutcome::Paid { .. }) {
+                return Ok(kept.outcome.into_pay_outcome(attempt_id));
+            }
+        }
+        let held = self.journal_entry(&attempt_id).await.ok().flatten();
+        let doubted = self.failure_in_doubt(&attempt_id, &error).await;
+        told_of_a_failed_call(entry, held.as_ref(), doubted, error)
+    }
+
+    /// Whether the method's failure of `attempt` may not be its last word, for a call that
+    /// ended with `error`: this installation saw the payment made or running, such as in the
+    /// history an Allowance's reconciliation reads, or the store failed, which may have kept
+    /// it from noting such a sighting.
+    async fn failure_in_doubt(&self, attempt: &AttemptId, error: &PaykitError) -> bool {
+        let store_failed = matches!(
+            error,
+            PaykitError::Client(client)
+                if matches!(client.unkept(), AppError::Store(_) | AppError::Protocol(_))
+        );
+        store_failed
+            || !matches!(self.paid_seen(attempt).await, Ok(None))
+            || match self.attempt_facts(attempt).await {
+                Ok(facts) => facts.is_some_and(|facts| facts.running_seen.is_some()),
+                Err(_) => true,
+            }
     }
 
     /// What the payment method answered to the call [`Paykit::handoff`] made for `entry`,
@@ -8201,12 +8233,15 @@ impl Paykit {
                 entry.handoff_journaled_at(),
                 Lookup::Fresh,
             )
-            .await?;
-        match verdict {
+            .await;
+        if !matches!(verdict, Ok(Verdict::NotMade)) {
+            // The failure no longer stands by itself, also where the answer or its proof can't
+            // be kept: a call that fails from here on is never told "not paid"
+            // ([`Paykit::told_after_the_call`]).
+            entry.enter_stage(Stage::Paying);
+        }
+        match verdict? {
             Verdict::Paid(paid) => {
-                // The failure no longer stands, also where the proof can't be journaled: the
-                // caller never tells it "not paid" ([`Paykit::told_after_the_call`]).
-                entry.enter_stage(Stage::Paying);
                 self.learn_paid(entry, paid.proof, paid.paid_at_ms).await?;
                 Ok(OverUnknown::Paid)
             }
@@ -12333,7 +12368,7 @@ mod tests {
             ] {
                 let error = stops().remove(which);
                 assert_eq!(
-                    told_of_a_failed_call(call, held, error).unwrap(),
+                    told_of_a_failed_call(call, held, false, error).unwrap(),
                     PayOutcome::Pending { attempt_id }
                 );
             }
@@ -12342,12 +12377,18 @@ mod tests {
             for (call, held) in [(&paid, Some(&paid)), (&failed, Some(&paid)), (&paid, None)] {
                 let error = stops().remove(which);
                 assert_eq!(
-                    told_of_a_failed_call(call, held, error).unwrap(),
+                    told_of_a_failed_call(call, held, false, error).unwrap(),
                     PayOutcome::PaidUnreported { attempt_id }
                 );
             }
-            // The method's failure is journaled: nothing was paid, and the stop is told.
-            assert!(told_of_a_failed_call(&failed, Some(&failed), stop).is_err());
+            // The method's failure is journaled, and nothing puts it in doubt: nothing was
+            // paid, and the stop is told. In doubt, it is pending.
+            let error = stops().remove(which);
+            assert_eq!(
+                told_of_a_failed_call(&failed, Some(&failed), true, error).unwrap(),
+                PayOutcome::Pending { attempt_id }
+            );
+            assert!(told_of_a_failed_call(&failed, Some(&failed), false, stop).is_err());
         }
     }
 
