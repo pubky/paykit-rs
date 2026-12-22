@@ -1776,6 +1776,13 @@ impl JournalEntry {
         self.open() && self.stage != Stage::RailFailed && self.rail_proof.is_none()
     }
 
+    /// Whether a restore left this entry's payment in doubt (Paykit spec 7.2, "What a restore
+    /// loses"): restored while still in progress. One whose failure the method reported before
+    /// the backup only has its outcome to write.
+    pub(crate) fn left_in_doubt_by_restore(&self) -> bool {
+        self.restored && self.payment_in_progress()
+    }
+
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).
     pub(crate) fn may_have_handed_off(&self) -> bool {
         handed_off(self.stage, self.restored)
@@ -1839,7 +1846,7 @@ pub struct PaymentView {
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
     /// At `Finished` it tells a payment made, its outcome written, from one written failed.
-    /// After a call returned a wallet-wide stop, it is how the host learns of a payment made
+    /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that
@@ -2780,6 +2787,28 @@ pub(crate) mod tests {
         for (stage, fresh, restored) in stages {
             assert_eq!(handed_off(stage, false), fresh, "{stage:?}");
             assert_eq!(handed_off(stage, true), restored, "{stage:?} restored");
+        }
+    }
+
+    #[test]
+    fn test_journal_restore_leaves_only_a_payment_in_progress_in_doubt() {
+        // Money may have moved for a restored payment that hadn't ended. One the method
+        // reported failed only has its outcome to write, and one never restored is this
+        // installation's own (Paykit spec 7.2).
+        for (stage, doubt) in [
+            (Stage::Recorded, true),
+            (Stage::Attempted, true),
+            (Stage::Paying, true),
+            (Stage::RailFailed, false),
+            (Stage::AcceptanceOwed, false),
+            (Stage::Finished, false),
+            (Stage::Abandoned, false),
+        ] {
+            let mut entry = an_entry(stage);
+            entry.restored = true;
+            assert_eq!(entry.left_in_doubt_by_restore(), doubt, "{stage:?}");
+            entry.restored = false;
+            assert!(!entry.left_in_doubt_by_restore(), "{stage:?}");
         }
     }
 

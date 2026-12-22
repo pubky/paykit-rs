@@ -716,7 +716,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
        amount has 6 confirmations, the depth at which the swap's own claim writes `done`
        (swap spec Section 6), so a reorg can't undo a settlement Paykit already marked
-       final. The proof is the ordinary `bitcoin-onchain-txout` proof of that output.
+       final. The proof is the ordinary `bitcoin-onchain-script` proof of that address
+       ([Bitcoin payment proofs](../bitcoin-payment-proofs.md)).
      - **Submarine:** `Paid` once the owner holds a preimage matching the payee's BOLT11 payment
        hash, from whichever comes first: `swap.status`, an answer to `swap.status_request`, the
        provider's claim on chain, or the `swap.swaps` record. The proof is the ordinary

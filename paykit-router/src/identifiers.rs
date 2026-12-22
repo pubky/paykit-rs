@@ -24,8 +24,9 @@ pub const PROOF_BITCOIN_BOLT11_PREIMAGE: &str = "bitcoin-bolt11-preimage";
 /// Settling proof profile for BOLT12 Lightning payments.
 pub const PROOF_BITCOIN_BOLT12_PREIMAGE: &str = "bitcoin-bolt12-preimage";
 
-/// Settling proof profile for on-chain Bitcoin transaction outputs.
-pub const PROOF_BITCOIN_ONCHAIN_TXOUT: &str = "bitcoin-onchain-txout";
+/// Settling proof profile for on-chain Bitcoin payments, which names the output script of the
+/// address paid (`specs/bitcoin-payment-proofs.md`).
+pub const PROOF_BITCOIN_ONCHAIN_SCRIPT: &str = "bitcoin-onchain-script";
 
 /// Route proof profile carrying the delivered rail leg's settlement ID; accepted only when the
 /// payee advertises it in `paykit-features/1` (`specs/payment-endpoint-identifier.md` Section 7.4).
@@ -33,7 +34,7 @@ pub const PROOF_ROUTED_FILL_V1: &str = "routed-fill-v1";
 
 const DIRECT_BOLT11: &[&str] = &[PROOF_BITCOIN_BOLT11_PREIMAGE];
 const DIRECT_BOLT12: &[&str] = &[PROOF_BITCOIN_BOLT12_PREIMAGE];
-const DIRECT_ONCHAIN: &[&str] = &[PROOF_BITCOIN_ONCHAIN_TXOUT];
+const DIRECT_ONCHAIN: &[&str] = &[PROOF_BITCOIN_ONCHAIN_SCRIPT];
 const ROUTE_PROOFS_V1: &[&str] = &[PROOF_ROUTED_FILL_V1];
 
 /// Normative facts for one Payment Endpoint Identifier (`specs/payment-endpoint-identifier.md`
@@ -395,7 +396,7 @@ mod tests {
                 assert_eq!(facts.asset, "btc");
                 assert_eq!(facts.unit, 8);
                 assert_eq!(facts.network, Some(net));
-                assert!(facts.direct_proofs.contains(&PROOF_BITCOIN_ONCHAIN_TXOUT));
+                assert_eq!(facts.direct_proofs, ["bitcoin-onchain-script"]);
             }
         }
     }
@@ -470,7 +471,7 @@ mod tests {
 
         // Direct rail proofs are always accepted without advertisement.
         assert!(table.accepts_proof(&bolt11, PROOF_BITCOIN_BOLT11_PREIMAGE, &[]));
-        assert!(table.accepts_proof(&p2tr, PROOF_BITCOIN_ONCHAIN_TXOUT, &[]));
+        assert!(table.accepts_proof(&p2tr, PROOF_BITCOIN_ONCHAIN_SCRIPT, &[]));
         assert!(!table.accepts_proof(&p2tr, PROOF_BITCOIN_BOLT11_PREIMAGE, &[]));
 
         // Route proofs require explicit payee advertisement in paykit-features/1.

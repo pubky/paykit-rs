@@ -402,7 +402,7 @@ impl Paykit {
         .map_err(|_| Refusal::Usage("Paykit wire 4.3: invalid extension body".into()))?;
         let mut message = OutgoingMessage::new(to, &kind, body);
         message.refs = refs;
-        let signed = self.app.sign_message(message)?;
+        let signed = self.sign_message(message)?;
         let msg_id = self.app.queue_signed(signed).await?;
         // Once queued, the host can track this ID and retry a failed flush.
         let _ = self.send_message(&msg_id).await;
