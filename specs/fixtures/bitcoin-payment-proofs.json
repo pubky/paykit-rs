@@ -22,7 +22,8 @@
         "btc-regtest-p2pkh"
       ],
       "fraction_digits": 8,
-      "settlement_id_prefix": "01"
+      "settlement_id_prefix": "01",
+      "payment_time_tolerance_ms": 7200000
     },
     "lightning": {
       "type": "bitcoin-bolt11-preimage",
@@ -30,10 +31,10 @@
         "btc-lightning-bolt11",
         "btc-lightning-lnurl"
       ],
-      "fraction_digits": 11
+      "fraction_digits": 11,
+      "payment_time_tolerance_ms": 300000
     },
-    "default_confirmations": 1,
-    "payment_time_tolerance_ms": 7200000
+    "default_confirmations": 1
   },
   "keys": {
     "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
@@ -490,6 +491,12 @@
       "payment_hash": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
       "to": null,
       "where": "public"
+    },
+    {
+      "invoice": "invoice of details invoice",
+      "payment_hash": "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "details"
     }
   ],
   "chains": {
@@ -949,6 +956,10 @@
       "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803": {
         "received_msat": 125000500,
         "settled_at_ms": 1767225906000
+      },
+      "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225907000
       }
     },
     "nothing": {},
@@ -1711,6 +1722,29 @@
       "check": 3,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "an asset is compared exactly"
+    },
+    {
+      "name": "request_amount_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a request for 0: no payment shows that it was paid"
     },
     {
       "name": "period_another_asset",
@@ -2499,6 +2533,27 @@
       "why": "a period in usd without a rate"
     },
     {
+      "name": "lightning_amount_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "a request for 0: no payment shows that it was paid"
+    },
+    {
       "name": "lightning_first_period_invoice_of_the_request",
       "payment": "billing_period",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
@@ -2517,7 +2572,7 @@
       "result": "confirmed",
       "paid_at_ms": 1767225900123,
       "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
-      "why": "a recurring request must not name an invoice: this one did, and its first period was paid with it"
+      "why": "the invoice the recurring request names, for its first period. Naming one without per_period_endpoints is what's wrong: it then serves the later periods too"
     },
     {
       "name": "lightning_next_period_invoice_of_the_request",
@@ -2538,7 +2593,28 @@
       "result": "confirmed",
       "paid_at_ms": 1767225900123,
       "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
-      "why": "the same invoice and preimage for the next period"
+      "why": "the same invoice and preimage for the next period, as without per_period_endpoints"
+    },
+    {
+      "name": "lightning_next_period_invoice_of_the_details",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of details invoice",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "4fd2154358f01f5bede50d2a79167745e967672e05f0478d72b7caab0e1a18e6"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225907000,
+      "settlement_id": "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1",
+      "why": "with per_period_endpoints, the next period's details name an invoice of their own"
     },
     {
       "name": "lightning_lnurl",
@@ -2844,7 +2920,25 @@
           "credited": false
         }
       ],
-      "why": "one payment hash is one settlement, so an invoice in a recurring request pays only one period"
+      "why": "without per_period_endpoints, an invoice in the request serves every period, and one payment hash is one settlement, so only one is credited"
+    },
+    {
+      "name": "request_invoice_then_details",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_first_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_next_period_invoice_of_the_details",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "with per_period_endpoints, the request's invoice serves only the first period and the details bring the next one's"
     },
     {
       "name": "an_invoice_for_each_period",
@@ -2906,6 +3000,7 @@
       "name": "after_the_request",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -2922,6 +3017,7 @@
       "name": "two_hours_before",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": null,
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -2938,6 +3034,7 @@
       "name": "too_early",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": null,
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -2954,6 +3051,7 @@
       "name": "at_the_deadline",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -2970,6 +3068,7 @@
       "name": "too_late",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -2986,6 +3085,7 @@
       "name": "completed_too_late",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -3006,6 +3106,7 @@
       "name": "more_after_the_deadline",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -3026,6 +3127,7 @@
       "name": "address_used_before",
       "request_created_at": "2026-01-01T00:00:00.000Z",
       "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
       "rates": null,
       "expected_sat": 125000,
       "received": [
@@ -3046,6 +3148,7 @@
       "name": "period_rates_start",
       "request_created_at": "2026-01-31T00:00:00.000Z",
       "payment_deadline": null,
+      "destination_expires_at": null,
       "rates": {
         "from": "2026-02-28T00:00:00.000Z",
         "through": "2026-03-01T00:00:00.000Z"
@@ -3065,6 +3168,7 @@
       "name": "period_before_the_rates",
       "request_created_at": "2026-01-31T00:00:00.000Z",
       "payment_deadline": null,
+      "destination_expires_at": null,
       "rates": {
         "from": "2026-02-28T00:00:00.000Z",
         "through": "2026-03-01T00:00:00.000Z"
@@ -3081,9 +3185,30 @@
       "why": "the tolerance doesn't widen the rates"
     },
     {
+      "name": "period_rates_end",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": {
+        "from": "2026-02-28T00:00:00.000Z",
+        "through": "2026-03-01T00:00:00.000Z"
+      },
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323200,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323200000,
+      "in_time": true,
+      "why": "the last second of the rates"
+    },
+    {
       "name": "period_after_the_rates",
       "request_created_at": "2026-01-31T00:00:00.000Z",
       "payment_deadline": null,
+      "destination_expires_at": null,
       "rates": {
         "from": "2026-02-28T00:00:00.000Z",
         "through": "2026-03-01T00:00:00.000Z"
@@ -3098,6 +3223,40 @@
       "paid_at_ms": 1772323201000,
       "in_time": false,
       "why": "one second after the rates"
+    },
+    {
+      "name": "period_destination_unexpired",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": "2026-03-01T00:00:00.000Z",
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323199,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323199000,
+      "in_time": true,
+      "why": "one second before the destination in the period's details expires"
+    },
+    {
+      "name": "period_destination_expired",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": "2026-03-01T00:00:00.000Z",
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323200,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323200000,
+      "in_time": false,
+      "why": "at its expiry the destination has expired, and the tolerance doesn't widen that"
     }
   ]
 }

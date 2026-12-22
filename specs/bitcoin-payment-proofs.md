@@ -42,8 +42,9 @@ has no identifier, so it is no payload.
 **Everything one address receives is one settlement.** The proof names the address,
 not the transaction, so it stays right when the payer raises the fee and another
 transaction confirms in place of the first. This works because an address goes to one
-payer, for one payment. [What the payee's app ensures](#what-the-payees-app-ensures)
-says what that takes.
+payer, for one payment.
+[What the payee's app ensures on-chain](#what-the-payees-app-ensures-on-chain) says what
+that takes.
 
 ### The proof
 
@@ -83,7 +84,7 @@ A proof whose `type` or `script` isn't as above for its identifier names no
 settlement. The ID is 23, 24, 26 or 35 bytes long, so it never equals a Lightning
 payment's, which has 32.
 
-### The payee's checks
+### The payee's checks on-chain
 
 The payee's method checks in this order and stops at the first that fails. It has
 three answers: the payment is **confirmed**, with its time; the proof is **refused**;
@@ -93,7 +94,7 @@ or the method **can't say yet**, and is asked again later.
 |---|---|---|
 | 1 | The proof message names an on-chain identifier, and `type` and `script` are as above | refused |
 | 2 | The payee gave the address to this payer for this payment, as below | refused |
-| 3 | The expected amount's asset is exactly `btc` | refused |
+| 3 | The expected amount is above zero, and its asset is exactly `btc` | refused |
 | 4 | The chain source answers, and it is on the network the identifier names | can't say yet |
 | 5 | The confirmed payments to the address add up to at least the expected amount | can't say yet |
 
@@ -124,13 +125,16 @@ in chain order, first reaches the expected amount.
   `usd` without a rate for this endpoint comes with its amount in `usd`. The method has
   nothing to compare the two by, so it refuses every asset but `btc`. Assets are compared
   exactly (Paykit wire 1.2).
+- **It can be zero** (check 3), since a request may ask for `0` (Paykit wire 1.2). No
+  payment shows that such a request was paid, so the method refuses it.
 - **More than expected** is confirmed. **Less** remains money the payee received, and
   the app shows it as such. If the rest arrives at the same address, the sum is
   confirmed then.
 - **Too early or too late** is for the SDK to decide from the confirmed time (Paykit
   spec 7.1, 8.2). The method declares a time tolerance of 2 hours, since a block can be
-  dated before the moment it was mined. The tolerance applies only to the start: a
-  deadline and the end of a rate are exact.
+  dated before the moment it was mined. The tolerance lowers only the earliest time, the
+  request's `created_at`. It never widens a deadline, the expiry of a destination in
+  period details, or either end of a rate's window.
 
 ### How many confirmations a payment needs
 
@@ -167,7 +171,7 @@ An address in an app record is the same for every payer, so no proof shows who p
 and it never passes check 2. The money shows as received, and a payer's app
 [doesn't pay a request or a Billing Period there](#what-a-payers-app-doesnt-pay).
 
-### What the payee's app ensures
+### What the payee's app ensures on-chain
 
 1. **One address, one payer, one payment.** An address goes out in one request, in the
    details of one Billing Period, or in one version of one payer's list. It is never
@@ -178,11 +182,17 @@ and it never passes check 2. The money shows as received, and a payer's app
 2. **An address that went out is never given out again**, also not after its request
    expired or was cancelled, its list was replaced, or the app was restored.
 3. **Every list version has a new address**, marked `single_use`.
-4. **A recurring request that names an address uses `per_period_endpoints`.** That address
-   then serves only the first period, and the details of each later one bring a new
-   address (Paykit spec 8.2). Otherwise one address would serve every period, and only the
-   first would be credited. A recurring request can also name none: each period is then
-   paid through the payer's current list.
+4. **A recurring request names an address only with `per_period_endpoints`** (Paykit spec
+   8.2).
+   - With it, the address serves only the first period, and the details of each later one
+     bring a new address, since a list doesn't serve those. If the request names none,
+     the first period is paid through the payer's list.
+   - Without it, the request names none, and every period is paid through the payer's
+     current list. An address in the request would serve every period, and only one
+     would be credited.
+   - An app whose only selling scopes are labelled can't publish lists (Paykit spec 3.4),
+     so its recurring requests can be paid on-chain only with `per_period_endpoints` and
+     an address in the request.
 5. **The wallet records whom it gave each address, and for what**, before the address
    goes out. It keeps the record for good, and its backup holds it. Without the record,
    a payment to a list's address can't be credited.
@@ -240,7 +250,10 @@ the proof above:
 630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd
 ```
 
-### The payee's checks
+A proof under another identifier, or whose `type` or `data` isn't as above, names no
+settlement.
+
+### The payee's checks over Lightning
 
 The answers are the same three as on-chain.
 
@@ -248,7 +261,7 @@ The answers are the same three as on-chain.
 |---|---|---|
 | 1 | The proof message names `btc-lightning-bolt11` or `btc-lightning-lnurl`, and both members are as above | refused |
 | 2 | The payment hash is that of an invoice the payee offered for this payment, as below | refused |
-| 3 | The expected amount's asset is exactly `btc` | refused |
+| 3 | The expected amount is above zero, and its asset is exactly `btc` | refused |
 | 4 | The payee's node answers, and it has settled a payment with that hash | can't say yet |
 | 5 | It received at least the expected amount, in millisatoshis | refused |
 
@@ -261,25 +274,33 @@ The answers are the same three as on-chain.
 - **An LNURL,** wherever the payee offered it: its LNURL service issued the invoice for
   it. A payment to any other invoice of the wallet doesn't count.
 
-If the wallet can't read its record now, it can't say yet. The payment is confirmed at
-the time the payee's node settled it, in milliseconds.
+If the wallet can't read its record now, it can't say yet.
 
-An invoice without an amount is checked like any other: what counts is what the node
-received.
+**Check 5** compares with the request's or the period's amount for this endpoint, rounded
+up once to whole millisatoshis (Paykit spec 7.2 step 1). An invoice without an amount is
+checked like any other: what counts is what the node received.
 
-### What the payee's app ensures
+The payment is confirmed at the time the payee's node settled it, in milliseconds. Only
+that node's clock dates it, so the method declares a time tolerance of 5 minutes, with
+the same effect as on-chain. A method declares one value for all its endpoints: one that
+takes on-chain payments too declares 2 hours.
+
+### What the payee's app ensures over Lightning
 
 An invoice, like an address, is for one payer and one payment, since its payment hash is
 one settlement.
 
-1. **Each request and each version of a payer's list has an invoice of its own**, with its
-   own payment hash. In a list it is `single_use`.
-2. **A recurring request names no invoice**, since it would serve more than one period and
-   only the first would be credited. Each period takes a fresh one, from the payer's
-   current list or, with `per_period_endpoints`, from that period's details. Details serve
-   only the periods after the first (Paykit spec 8.2), so the first is paid through the
-   list.
-3. **A public invoice credits no request.** An invoice in an app record is the same for
+1. **Each request, each period's details and each version of a payer's list has an invoice
+   of its own**, with its own payment hash. In a list it is `single_use`.
+2. **A recurring request names an invoice only with `per_period_endpoints`**, by the same
+   rule as [an address](#what-the-payees-app-ensures-on-chain) (item 4): it serves only the
+   first period, and the details of each later one bring a fresh invoice. Without it, the
+   request can still name an LNURL, whose service issues an invoice for each payment.
+3. **The wallet records whom it gave each list invoice**, and its LNURL service records
+   which invoices it issued for which endpoint, before the invoice goes out. The record is
+   kept for good, and the wallet's backup holds it. An invoice of a replaced list still
+   counts for its payer.
+4. **A public invoice credits no request.** An invoice in an app record is the same for
    every payer and never passes check 2, and a payer's app
    [doesn't pay a request or a Billing Period with it](#what-a-payers-app-doesnt-pay). An
    app that takes such payments publicly over Lightning publishes an LNURL, whose service
@@ -302,6 +323,14 @@ the app doesn't offer the endpoint for them, and no payment starts:
   period's details (Paykit spec 7.2, 8.2). Without one, the payer can still work out an
   amount in `btc` by hand, but the payee's method refuses the proof. Paykit spec 7.2 lets
   an app decline such a payment.
+- **An on-chain address or a BOLT11 invoice this wallet already paid for another request or
+  Billing Period.** The payee can credit it only once. A recurring request that names one
+  without `per_period_endpoints` brings it back for every period (Paykit spec 8.2). The app
+  says before acceptance that it can't pay such a request, unless the request names another
+  endpoint it can use for every period, such as an LNURL. Repeating the same attempt is
+  fine, and so is a new attempt for the same request or period after the first one
+  definitely failed.
+- **A request or a Billing Period of `0`.**
 - **A request or a Billing Period, to `btc-lightning-bolt12`**, until it has a proof.
 
 ## Payments without a request
@@ -336,4 +365,4 @@ made-up transactions, blocks and payments. It isn't evidence of a live payment.
 | `nodes` | the payments the payee's node has settled |
 | `cases` | a proof with the payer, the payload the method is handed or `null`, the expected amount, the confirmations required and the source, and the payee's answer. A case that isn't confirmed names the check above that stops it |
 | `credits` | proofs in the order they arrive, the answer to each, and whether Paykit credits it |
-| `times` | confirmed times against a request's time, deadline and rates |
+| `times` | confirmed on-chain times against a request's time, its deadline, and the expiry of a destination in period details or the window of their rates |

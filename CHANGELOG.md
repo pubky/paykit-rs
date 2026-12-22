@@ -31,13 +31,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   since release candidate 2 that holds a payment in flight over a confirmed
   doubt reads that doubt as unconfirmed, and holds the payment's repeat until
   the method answers. The local state version stays 5.
-- Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
-  on-chain and over Lightning: the endpoint payload, the payment proofs, their
-  settlement IDs, the payee's checks and what the payee's app ensures, with vectors
-  in `specs/fixtures/bitcoin-payment-proofs.json`. An on-chain proof names the output
-  script of the address paid, so it stays right when another transaction replaces the
-  first. Its type is `bitcoin-onchain-script`, and the identifier table names that in
-  place of `bitcoin-onchain-txout`, which no document had defined.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
@@ -111,6 +104,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
   `payer_to_pick`). The local state key family `wp/` is gone; a store or
   backup that release candidate 2 wrote is refused by its schema version.
+- Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
+  on-chain and over Lightning: the endpoint payload, the payment proofs, their
+  settlement IDs, the payee's checks and what the payee's app ensures, with vectors
+  in `specs/fixtures/bitcoin-payment-proofs.json`. An on-chain proof names the output
+  script of the address paid, so it stays right when another transaction replaces the
+  first. Its type is `bitcoin-onchain-script`, and the identifier table names that in
+  place of `bitcoin-onchain-txout`, which no document had defined.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an
