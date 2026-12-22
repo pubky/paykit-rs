@@ -779,13 +779,13 @@ impl NativeWallet {
     /// batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
-    /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`): the
-    /// request may be recorded and may still go out. After it, and after a stop during the
-    /// call, `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
-    /// order's own Payment Reference in `payee_activity`: send again only if no record has it
-    /// and its `left_out` is zero.
-    /// A replacement for a cancelled request needs a fresh reference, saved before this call;
-    /// keep the first request's hash for a late proof.
+    /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
+    /// store that failed and couldn't be read then either: the request may be recorded and may
+    /// still go out. After it, and after a stop during the call, `receive` to the end of the
+    /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
+    /// Reference in `payee_activity`: send again only if no record has it and its `left_out` is
+    /// zero. A replacement for a cancelled request needs a fresh reference, saved before this
+    /// call; keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,

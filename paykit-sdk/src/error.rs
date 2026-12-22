@@ -436,9 +436,9 @@ pub enum PaykitError {
     /// The reported signing refusal must be resolved before the client can publish it.
     #[error("public endpoint change pending: {0}")]
     PublicEndpointChangePending(#[source] AppError),
-    /// The store failed around the write that records and queues a request, and couldn't say
-    /// whether it was recorded: the request may be recorded and may still go out with the next
-    /// write or read. The caller looks before it sends another
+    /// The store failed around the write that records and queues a request, and a read of it
+    /// then couldn't say whether it was recorded: the request may be recorded and may still go
+    /// out with the next write or read. The caller looks before it sends another
     /// ([`crate::Paykit::send_request`]).
     #[error("the request may have been recorded and may still be sent: {0}")]
     MaybeSent(#[source] StoreError),
@@ -465,9 +465,13 @@ pub enum PaykitError {
 impl PaykitError {
     /// Whether this failure is a wait: the same call, made again later, may pass with no one
     /// acting, neither the user, the host nor the counterparty. Any other failure comes again
-    /// until someone acts. It is the table [`crate::Paykit::resume_payments`] applies to each
-    /// entry: a failure that stops the wallet as a whole is never a wait, and the failure in a
-    /// kept batch is judged as the same failure bare (Paykit spec 7.2).
+    /// until someone acts. The Dispatch client's refusal for now counts as a wait, though it
+    /// carries its reason as text only and a few of its causes last: one that keeps coming
+    /// after a [`crate::Paykit::receive`] is shown. It is the table
+    /// [`crate::Paykit::resume_payments`] applies to each entry, which leaves a wait to the
+    /// next resume and returns the client's refusal for now with every other failure: a failure
+    /// that stops the wallet as a whole is never a wait, and the failure in a kept batch is
+    /// judged as the same failure bare (Paykit spec 7.2).
     pub fn is_wait(&self) -> bool {
         crate::pay::entry_waits(self)
     }

@@ -244,8 +244,12 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
-/// `rotate_push_key` without a registration at the current service: `register_push` first.
+/// `rotate_push_key` without a finished registration at the current service: `register_push`
+/// first, which also finishes one that was interrupted.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
+/// A change of the app's own record that the Dispatch client doesn't sign now: a read may
+/// clear it, or the user or the signer first, and the client doesn't say which.
+pub(crate) const OWN_RECORD_HELD: (Category, &str) = (Category::NeedsUser, "own_record_held");
 /// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
 pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
     (Category::NeedsUser, "record_report_outdated");
@@ -268,8 +272,9 @@ pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     PUSH_NOT_REGISTERED,
+    OWN_RECORD_HELD,
     RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
@@ -883,6 +888,11 @@ impl From<PaykitError> for WalletError {
                 let category = match category {
                     Recovery => Recovery,
                     OutcomeUnknown => OutcomeUnknown,
+                    // As `OWN_RECORD_HELD`: the client's refusal for now of its own record may
+                    // last until someone acts.
+                    RetryLater if matches!(error, AppError::Refused(AppRefusal::NotNow(_))) => {
+                        NeedsUser
+                    }
                     RetryLater => RetryLater,
                     NeedsUser | NotSent | Permanent => NeedsUser,
                 };
