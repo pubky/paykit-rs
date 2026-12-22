@@ -1182,7 +1182,11 @@ impl Paykit {
             return Ok(());
         };
         let held = self.held_activity(&record.target()?).await?;
-        let Some(cancellation) = held.and_then(|held| held.cancellation) else {
+        // Another own app's, and a payer's, whose `msg_id` it chose, isn't in this outbox.
+        let own = |stored: &paykit_lib::records::StoredMessage| {
+            crate::hold::own_signed(stored, &self.identity(), &self.app_id())
+        };
+        let Some(cancellation) = held.and_then(|held| held.cancellation).filter(own) else {
             return Ok(());
         };
         let msg_id = &cancellation.message().msg_id;
