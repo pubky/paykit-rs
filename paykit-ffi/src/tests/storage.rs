@@ -70,6 +70,17 @@ impl DeviceStore {
         };
         db.execute_batch(statement).unwrap();
     }
+    /// Take the native app's data out of its reach, reads included, or give it back.
+    pub(super) fn withhold(root: &Path, withheld: bool) {
+        let (from, to) = if withheld {
+            ("wallet", "withheld")
+        } else {
+            ("withheld", "wallet")
+        };
+        connect(&root.join("wallet.sqlite"))
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    }
 
     fn db(&self) -> Connection {
         connect(&self.root.join("wallet.sqlite"))
