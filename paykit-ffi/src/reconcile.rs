@@ -88,8 +88,13 @@ impl NativeWallet {
     /// Reconcile the journal and claims against method history and shared records.
     /// Return the outcomes and payments still in doubt (Paykit spec 7.3).
     pub async fn reconcile(&self) -> Result<WalletReconciliation, WalletError> {
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.reconcile().await?.into()) }))
-            .await
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                crate::swap_requests::recover_queued(app).await;
+                Ok(app.reconcile().await?.into())
+            })
+        })
+        .await
     }
 
     /// The user states that this one-time obligation was not paid before the loss they saw.
@@ -259,6 +264,7 @@ impl NativeWallet {
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                crate::swap_requests::recover_queued(app).await;
                 let end = app.finish_reconcile().await?;
                 crate::swap_requests::end_restored(app).await?;
                 Ok(end.into())

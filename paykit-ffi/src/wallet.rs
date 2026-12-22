@@ -128,6 +128,7 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// and is retried, with or without kept answers. Returns whether the settle is done.
 async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     let kept = flights.late_of(id);
+    crate::swap_requests::recover_queued(app).await;
     if app.resume_payments().await.is_err() {
         return false;
     }

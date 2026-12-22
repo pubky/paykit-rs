@@ -91,17 +91,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   rejection or cancellation that the status shows. It could give the reason of a
   cancellation while the request showed as paid.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
-  `swap_request_status` or `swap_request_list` is queued offline and waits until
-  the next `NativeWallet::flush` has written the grant, also when the wallet's
-  copy of the lists shows one; one not delivered is checked and granted for
-  again at each flush. No grant goes to a provider the user blocked, and no new
-  commit or request; `swap_release` withdraws a request still queued. After a
-  restore the swap's end withdraws the held requests the swap no longer keeps
-  open and writes the grant again only where a record read then shows a swap
-  that still needs the provider. `swap_request_list` takes `user_chose`, the
-  choice that grants a listing while the wallet reconciles after a restore;
-  `swap_take` refuses `Refusal`, as it does `Status`;
-  `Paykit::counterparty_blocked`, `Paykit::counterparty_blocked_now` and
+  `swap_request_status` or `swap_request_list` is queued offline and waits
+  until the next `NativeWallet::flush` has written the grant, also when the
+  wallet's copy of the lists shows one; one not delivered is checked and
+  granted for again at each flush. No grant goes to a provider the user
+  blocked, and no new commit or request; `swap_release` withdraws a request
+  still queued. After a restore the swap's end withdraws the held requests the
+  swap no longer keeps open and leaves the others to the next flush, which
+  writes the grant only where a record read then shows a swap that still needs
+  the provider. `swap_request_list` takes `user_chose`, the choice that grants
+  a listing while the wallet reconciles after a restore; `swap_take` refuses
+  `Refusal`, as it does `Status`; `Paykit::counterparty_blocked`,
+  `Paykit::counterparty_blocked_now` and
   `Paykit::counterparty_blocked_as_read` are new. `swap-protocol` moves to
   `cb40261`.
 - An Allowance's reservation is no longer released on the payment method's

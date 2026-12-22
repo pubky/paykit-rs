@@ -111,25 +111,27 @@ pub(crate) async fn after_final(
     };
     let upload = held.divergent || upload_current(app, &held).await?;
     let read = ReadNow { record, upload };
-    Ok(read.is_final().then(|| LocalWrite::Put {
+    Ok(end_seen(&read).map(|end| LocalWrite::Put {
         key: after_final_key(hash),
-        value: end_seen(&read.record).to_vec(),
+        value: end.to_vec(),
     }))
 }
 
-/// Which end of the swap `record` shows: its `final_at`, which every merge keeps until the
-/// swap reopens and then drops, so a second end closes the requests made after the first.
-fn end_seen(record: &SwapRecord) -> &[u8] {
-    record.final_at.as_deref().unwrap_or_default().as_bytes()
+/// Which end of the swap `read` shows: its `final_at`, which every merge keeps until the swap
+/// reopens and then drops, so a second end closes the requests made after the first. A record
+/// that isn't final shows none, also where an upload undid the end its `final_at` still dates.
+fn end_seen(read: &ReadNow) -> Option<&[u8]> {
+    let end = read.record.final_at.as_deref()?;
+    read.is_final().then_some(end.as_bytes())
 }
 
-/// Whether the wallet made the status request `hash` after it saw the end `record` shows.
-async fn made_after(app: &Paykit, record: &SwapRecord, hash: &[u8; 32]) -> Result<bool, AppError> {
-    Ok(app
+/// Whether the wallet made the status request `hash` after it saw the end `read` shows.
+async fn made_after(app: &Paykit, read: &ReadNow, hash: &[u8; 32]) -> Result<bool, AppError> {
+    let seen = app
         .app()
         .protocol_get(PROTOCOL, &after_final_key(hash))
-        .await?
-        .is_some_and(|seen| seen == end_seen(record)))
+        .await?;
+    Ok(seen.is_some() && seen.as_deref() == end_seen(read))
 }
 
 fn after_final_key(hash: &[u8; 32]) -> Vec<u8> {
@@ -259,8 +261,12 @@ async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
 }
 
 /// After a store failure that may have left a message queued without what [`finish_queued`]
-/// adds: read the store again and add it. A failure here leaves it to the next flush or load.
+/// adds: read the store again and add it. A failure here leaves it to the next flush or load, or
+/// to the next call that works the outbox, which runs this first.
 pub(crate) async fn recover_queued(app: &mut Paykit) {
+    if !app.app().protocols().contains(PROTOCOL) {
+        return;
+    }
     if app.app_mut().pending_duty_events().await.is_ok() {
         let _ = finish_queued(app).await;
     }
@@ -376,7 +382,7 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
                 recover_queued(app).await;
-                return Err(error.into());
+                return Err(failed.unwrap_or_else(|| error.into()));
             }
         }
     }
@@ -553,7 +559,7 @@ async fn still_open(
     let Some(read) = read_now(app, provider, &request.quote_id).await? else {
         return Ok(true);
     };
-    let after_final = made_after(app, &read.record, hash).await?;
+    let after_final = made_after(app, &read, hash).await?;
     let mut newest = true;
     for (key, kept) in app.app().protocol_scan(PROTOCOL, SENT_PREFIX).await? {
         let Some(other) = status_request(&kept).filter(|o| o.quote_id == request.quote_id) else {
@@ -568,7 +574,7 @@ async fn still_open(
         };
         // One made after the end is newer than one from before it, whatever the clock said, and
         // two made in the same millisecond go by their hashes, so one of them is the newest.
-        let other_after = made_after(app, &read.record, &of).await?;
+        let other_after = made_after(app, &read, &of).await?;
         if (other_after, other.created_at_ms, &of) > (after_final, request.created_at_ms, hash) {
             newest &= !unanswered(app, provider, &of).await?;
         }
@@ -952,6 +958,24 @@ mod tests {
             let mut read = read(change.clone());
             read.upload = upload;
             assert_eq!(needs_provider(&read, claim, NOW_MS), needs, "{change}");
+        }
+    }
+
+    #[test]
+    fn test_end_seen_is_none_unless_the_swap_is_final() {
+        let end = "2026-12-18T12:00:00.000Z";
+        let pair = json!({"unfunded": true, "timed_out": true, "final_at": end});
+        for (change, upload, seen) in [
+            (json!({}), false, None),
+            (json!({"final_at": end}), false, Some(end)),
+            (json!({"final_at": end}), true, Some(end)),
+            (pair.clone(), false, Some(end)),
+            // The upload undoes the pair, and with it the end its `final_at` dates.
+            (pair, true, None),
+        ] {
+            let mut read = read(change.clone());
+            read.upload = upload;
+            assert_eq!(end_seen(&read), seen.map(str::as_bytes), "{change}");
         }
     }
 

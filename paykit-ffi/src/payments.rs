@@ -349,6 +349,7 @@ impl NativeWallet {
     pub async fn resume_payments(&self) -> Result<Vec<PaymentOutcome>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                crate::swap_requests::recover_queued(app).await;
                 Ok(app
                     .resume_payments()
                     .await?
