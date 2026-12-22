@@ -128,6 +128,19 @@ struct Inner {
     states_no_payer: bool,
     /// Run when the next history lookup is made, before it answers.
     during_next_lookup: Option<Box<dyn FnOnce() + Send>>,
+    /// The call that ends right after the next read of its handoff, and its own answer
+    /// ([`FakeRail::end_call_after_next_read`]).
+    call_ending: Option<(AttemptId, RailOutcome)>,
+}
+
+impl Inner {
+    /// End the call of `key`'s handoff, if it was to end after this read of it.
+    fn end_call_read(&mut self, key: &AttemptId) {
+        if let Some((_, outcome)) = self.call_ending.take_if(|(ending, _)| ending == key) {
+            self.running_handoffs.retain(|k| k != key);
+            self.handoff_answers.insert(*key, outcome);
+        }
+    }
 }
 
 /// An in-memory payment rail shared by payers and payees. Tests only.
@@ -343,6 +356,14 @@ impl FakeRail {
         if running {
             inner.running_handoffs.push(*key);
         }
+    }
+
+    /// End the running call of `key`'s handoff, with `outcome` as its own answer, right after
+    /// the SDK's next read of that handoff ([`Rail::handoff_running`] or
+    /// [`Rail::handoff_answer`], whichever comes first): that read still finds the call
+    /// running, and the read after it finds it over.
+    pub fn end_call_after_next_read(&self, key: &AttemptId, outcome: RailOutcome) {
+        self.lock().call_ending = Some((*key, outcome));
     }
 
     /// Supply the payer's complete history ([`Rail::allowance_history`]) even while the
@@ -1003,12 +1024,17 @@ impl Rail for FakeRail {
     }
 
     fn handoff_running(&self, idempotency_key: AttemptId) -> bool {
-        self.lock().running_handoffs.contains(&idempotency_key)
+        let mut inner = self.lock();
+        let running = inner.running_handoffs.contains(&idempotency_key);
+        inner.end_call_read(&idempotency_key);
+        running
     }
 
     fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
         let mut inner = self.lock();
-        let own = inner.handoff_answers.get(&idempotency_key).cloned()?;
+        let own = inner.handoff_answers.get(&idempotency_key).cloned();
+        inner.end_call_read(&idempotency_key);
+        let own = own?;
         inner.lookups.push(idempotency_key);
         inner.makers.push((idempotency_key, maker));
         Some(own)
