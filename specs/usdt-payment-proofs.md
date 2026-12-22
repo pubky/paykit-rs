@@ -145,13 +145,18 @@ or the method **can't say yet**, and is asked again later.
 | 4 | The receipt's block is on the current chain, and as final as the payee requires | can't say yet |
 | 5 | The transaction succeeded | refused |
 | 6 | The receipt has a log at `receipt_log_index`, the token contract emitted it, and it is a `Transfer(address,address,uint256)` event | refused |
-| 7 | The event's recipient is the address the payee offered | refused |
+| 7 | The event's recipient is the address the payee offered | refused; can't say yet while the method can't read which addresses it offered |
 | 8 | The event's sender is the signer. The transaction's own sender doesn't matter: it can be a bundler | refused |
 | 9 | The expected amount's asset is exactly `usdt`, and the event's amount is above zero and at least the expected amount | refused |
 
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
 
+- **The recipient (check 7)** is the payload the SDK hands over. It hands over none for
+  a payment without a request, and for a request that names no endpoints. The
+  recipient must then be an address that this payee offered for USDT, by the method's
+  own record. The check is never skipped: the payer could otherwise prove a transfer to
+  an address of its own. If the method can't read its record now, it can't say yet.
 - **The expected amount** is the one the SDK hands over: the request's or the period's
   amount for this endpoint, or the `amount` the proof message states for a payment
   without a request.
@@ -245,7 +250,7 @@ test keys, and made-up receipts and blocks. It isn't evidence of a live transfer
 | `payloads` | endpoint payloads, with the address of each accepted one and `null` for a refused one |
 | `signed` | for each kind of payment, the proof message's members, the typed data, the domain separator, the struct hash, the digest, the signer and the settlement ID |
 | `chains` | what the chain source answers |
-| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none |
+| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is `null` where the SDK hands over no payload; `offered_addresses` then holds the method's own record, or `null` while it can't be read |
 | `one_credit` | one transfer proved twice, to one payee and to two payees of one service |
 | `times` | confirmed times against a request's time, its deadline, the expiry of its destination and its rates |
 
