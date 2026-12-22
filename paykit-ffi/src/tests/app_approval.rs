@@ -18,9 +18,8 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{
-    enc::{b64, zbase32_encode},
+    enc::b64,
     keys::{AppKeys, IdentityKey},
-    labels,
     records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
@@ -881,25 +880,21 @@ fn test_app_request_reads_the_app_from_its_link() -> TestResult {
 }
 
 #[test]
-fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult {
+fn test_app_request_refuses_another_sign_in_and_another_apps_key() -> TestResult {
+    // The link names its app by the signing key alone, which the App ID derives from. With
+    // another app's key, or another sign-in's secret, the signature no longer fits it.
     let keys = AppKeys::from_secrets([3; 32], [4; 32]);
     let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
     let whole = asking_link(&asking)?;
-    let request = b64(&serde_json::to_vec(asking.request.signed())?);
-    // The app's own key signs its request again, with the App ID given.
-    let signed_as = |app_id: [u8; 16]| -> TestResult<String> {
-        let mut body: serde_json::Value =
-            serde_json::from_slice(&asking.request.signed().body_bytes()?)?;
-        body["app_id"] = zbase32_encode(&app_id).into();
-        let body = serde_json::to_vec(&body)?;
-        let signed = asking.keys.sign_doc(labels::sig::APP_REQUEST, &[], body);
-        Ok(whole.replace(&request, &b64(&serde_json::to_vec(&signed)?)))
-    };
-    read_app_request(signed_as(asking.keys.app_id_bytes())?)?;
+    read_app_request(whole.clone())?;
 
-    let foreign = AppKeys::from_secrets([6; 32], [7; 32]).app_id_bytes();
+    let foreign = AppKeys::from_secrets([6; 32], [7; 32]);
+    let other_app = whole.replace(
+        &b64(&asking.keys.signing_public()),
+        &b64(&foreign.signing_public()),
+    );
     let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
-    for link in [signed_as(foreign)?, other_sign_in] {
+    for link in [other_app, other_sign_in] {
         assert_ne!(link, whole);
         assert!(matches!(
             read_app_request(link),

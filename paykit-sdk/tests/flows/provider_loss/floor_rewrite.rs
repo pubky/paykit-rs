@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, Rail};
-use pubky_dispatch_client::app::{RecordTarget, UserConfirmed};
+use pubky_dispatch_client::app::{RecordTarget, UserConfirmed, LOSS_WINDOW_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
@@ -324,12 +324,11 @@ async fn test_floor_rewrite_corrects_a_low_floor_written_after_the_loss() {
 
 #[tokio::test]
 async fn test_floor_rewrite_bound_over_a_floor_raised_at_the_lost_service() {
-    // Paykit wire 5.6, Rewriting the floor, with the numbers of the conformance case, in
-    // seconds after a tolerance of 300: a loss declared at 9710, a window ending at 10070 with
-    // no clock offset measured, so a loss bound of 11330, and a floor of 10580 another app
-    // raised at the lost service, written again at the new one. The wallet rewrites it to at
-    // least 11330, though its window plus the tolerance is below 10580, and a request created
-    // at 10700 opens `manual_only`.
+    // Paykit wire 5.6, Rewriting the floor, in seconds with a tolerance of 300: a loss
+    // declared at 9710, its window ending 35 minutes later at 11810 (Dispatch spec 12.6,
+    // Residual risk), so a loss bound of 12110, and a floor of 10580 another app raised at
+    // the lost service, written again at the new one. The wallet rewrites it to at least
+    // 12110, and a request created at 10700 opens `manual_only`.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
@@ -344,7 +343,7 @@ async fn test_floor_rewrite_bound_over_a_floor_raised_at_the_lost_service() {
     let declared = kept_loss(&phone).await.declared_at_ms();
     let at = |seconds: u64| declared + (seconds - 9_710) * 1_000;
     assert_eq!(CLOCK_TOLERANCE_MS, 300_000);
-    assert_eq!(kept_loss(&phone).await.uncertain_until_ms(), at(10_070));
+    assert_eq!(kept_loss(&phone).await.uncertain_until_ms(), at(11_810));
     phone
         .app_mut()
         .put_record(
@@ -358,11 +357,10 @@ async fn test_floor_rewrite_bound_over_a_floor_raised_at_the_lost_service() {
         .unwrap();
     let raised = floor_revision(&w, &phone, &next);
     follow_loss(&mut wallet).await;
-    assert_eq!(kept_loss(&wallet).await.uncertain_until_ms(), at(10_070));
-    assert!(at(10_070) + CLOCK_TOLERANCE_MS < at(10_580));
+    assert_eq!(kept_loss(&wallet).await.uncertain_until_ms(), at(11_810));
     assert_ne!(floor_revision(&w, &wallet, &next), raised);
     let floor = shared_floor(&wallet).await.expect("the floor, rewritten");
-    assert!(floor >= at(11_330), "{floor}");
+    assert!(floor >= at(12_110), "{floor}");
     w.clock.advance_ms(at(10_700) - w.clock.now_ms());
     let request = request_from(&mut shop, w.alice_id(), draft("0", at(10_700))).await;
     wallet.receive(None).await.unwrap();
@@ -376,10 +374,11 @@ async fn test_floor_rewrite_bound_over_a_floor_raised_at_the_lost_service() {
 
 #[tokio::test]
 async fn test_floor_rewrite_request_past_the_bound_pays_automatically() {
-    // Paykit wire 5.6, Rewriting the floor, the conformance numbers in seconds after a
-    // tolerance of 300: a loss declared at 10000 with no clock offset measured, rewritten to
-    // 11620. A request created at 11900, below 11920, opens `manual_only`; one created and
-    // accepted at 12000 isn't held by the floor and is paid automatically.
+    // Paykit wire 5.6, Rewriting the floor, in seconds with a tolerance of 300: a loss
+    // declared at 10000, its window ending 35 minutes later at 12100 (Dispatch spec 12.6,
+    // Residual risk), rewritten to 12400. A request created at 12680, below 12700, opens
+    // `manual_only`; one created and accepted at 12780 isn't held by the floor and is paid
+    // automatically.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -392,17 +391,17 @@ async fn test_floor_rewrite_request_past_the_bound_pays_automatically() {
     let declared = kept_loss(&wallet).await.declared_at_ms();
     let at = |seconds: u64| declared + (seconds - 10_000) * 1_000;
     assert_eq!(CLOCK_TOLERANCE_MS, 300_000);
-    assert_eq!(shared_floor(&wallet).await, Some(at(11_620)));
-    w.clock.advance_ms(at(11_900) - w.clock.now_ms());
-    let below = request_from(&mut shop, w.alice_id(), draft("0", at(11_900))).await;
+    assert_eq!(shared_floor(&wallet).await, Some(at(12_400)));
+    w.clock.advance_ms(at(12_680) - w.clock.now_ms());
+    let below = request_from(&mut shop, w.alice_id(), draft("0", at(12_680))).await;
     wallet.receive(None).await.unwrap();
     let outcome = wallet
         .pay_request_automatically(&below, PayOptions::default())
         .await
         .outcome;
     assert!(held(&outcome), "{outcome:?}");
-    w.clock.advance_ms(at(12_000) - w.clock.now_ms());
-    let after = request_from(&mut shop, w.alice_id(), draft("1", at(12_000))).await;
+    w.clock.advance_ms(at(12_780) - w.clock.now_ms());
+    let after = request_from(&mut shop, w.alice_id(), draft("1", at(12_780))).await;
     wallet.receive(None).await.unwrap();
     let paid = wallet
         .pay_request_automatically(&after, PayOptions::default())
@@ -417,8 +416,8 @@ async fn test_floor_rewrite_request_past_the_bound_pays_automatically() {
 async fn test_floor_rewrite_waits_for_the_declaration_time_then_writes() {
     // Paykit wire 5.6, Rewriting the floor: while the follow of a loss stops before its
     // declaration time is known, the loss bound is unknown and nothing is written; the next
-    // receive ends the step, and the rewrite then goes, at no less than the declaration plus
-    // 120 s and five tolerances.
+    // receive ends the step, and the rewrite then goes, at no less than the end of the loss's
+    // window plus the tolerance.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     wallet.receive(None).await.unwrap();
@@ -440,7 +439,7 @@ async fn test_floor_rewrite_waits_for_the_declaration_time_then_writes() {
     assert!(floor_revision(&w, &wallet, &next).is_some());
     let floor = shared_floor(&wallet).await.expect("the floor, rewritten");
     assert!(
-        floor >= declared + 120_000 + 5 * CLOCK_TOLERANCE_MS,
+        floor >= declared + LOSS_WINDOW_MS + CLOCK_TOLERANCE_MS,
         "{floor} {declared}"
     );
 }
@@ -548,7 +547,7 @@ async fn added_until(app: &Paykit) -> u64 {
 async fn test_floor_rewrite_app_added_after_the_loss_keeps_its_own_window() {
     // Paykit spec 7.3, an app added after a loss: the laptop joins after the wallet rewrote
     // the floor. It keeps the end of the loss's window from the first service time it
-    // verified, plus the residual window with no offset measured and the tolerance, whatever
+    // verified, plus the residual window (Dispatch spec 12.6, Residual risk), whatever
     // floor it reads. A request dated before it is in doubt there; one after it plus the
     // tolerance goes automatically. The time is kept across a restart and a restore.
     let w = World::new();
@@ -568,7 +567,7 @@ async fn test_floor_rewrite_app_added_after_the_loss_keeps_its_own_window() {
         .identity_of(&w.alice_id(), true)
         .await
         .unwrap();
-    let window = 120_000 + 5 * CLOCK_TOLERANCE_MS;
+    let window = LOSS_WINDOW_MS;
     let until = added_until(&laptop).await;
     assert!(
         (joined_from + window..=joined_to + window).contains(&until),
@@ -647,15 +646,15 @@ async fn test_floor_rewrite_app_added_before_any_rewrite_writes_nothing() {
     let mut laptop = joined_after_loss(&w, &next, "laptop").await;
     laptop.receive(None).await.unwrap();
     assert_eq!(floor_revision(&w, &laptop, &next), None);
-    assert!(added_until(&laptop).await >= joined_from + 120_000 + 5 * CLOCK_TOLERANCE_MS);
+    assert!(added_until(&laptop).await >= joined_from + LOSS_WINDOW_MS);
 }
 
 #[tokio::test]
-async fn test_floor_rewrite_app_added_after_a_loss_keeps_its_window_through_a_second() {
+async fn test_floor_rewrite_app_added_after_a_loss_takes_the_later_window_of_a_second() {
     // Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor: the laptop joins after a loss
-    // and keeps its join-time window. It then follows a second loss whose window ends
-    // earlier: it keeps the later, join-time one, and, having followed a loss, rewrites the
-    // floor to that window plus the tolerance.
+    // and keeps its join-time window. It then follows a second loss, whose window ends as
+    // long after its later declaration (Dispatch spec 12.6, Residual risk): it keeps that
+    // one, and, having followed a loss, rewrites the floor to its end plus the tolerance.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     wallet.receive(None).await.unwrap();
@@ -668,11 +667,11 @@ async fn test_floor_rewrite_app_added_after_a_loss_keeps_its_window_through_a_se
     w.clock.advance_ms(60_000);
     let later = declare_second_loss(&w);
     let second = super::follow_generation(&mut laptop).await;
-    assert!(second < joined, "{second} {joined}");
-    assert_eq!(follow_loss(&mut laptop).await, joined);
-    assert_eq!(added_until(&laptop).await, joined);
+    assert!(second > joined, "{second} {joined}");
+    assert_eq!(follow_loss(&mut laptop).await, second);
+    assert_eq!(added_until(&laptop).await, second);
     let floor = shared_floor(&laptop).await.expect("the floor, rewritten");
-    assert!(floor >= joined + CLOCK_TOLERANCE_MS, "{floor} {joined}");
+    assert!(floor >= second + CLOCK_TOLERANCE_MS, "{floor} {second}");
     assert!(floor_revision(&w, &laptop, &later).is_some());
 }
 
@@ -963,9 +962,8 @@ async fn bound_covers_the_window(app: &Paykit, first: u64) -> Result<(), String>
 
 #[tokio::test]
 async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
-    // Paykit wire 5.6, Rewriting the floor: the loss bound is the later of every end of a
-    // window kept plus the tolerance and the declaration plus the widest window, whatever
-    // raised the window. The wallet followed a first loss and keeps a bound. Restored after
+    // Paykit wire 5.6, Rewriting the floor: the loss bound is the highest end of a window
+    // kept plus the tolerance, whatever raised the window. The wallet followed a first loss and keeps a bound. Restored after
     // a second loss, on a fresh device or in place over the installation, from a backup
     // taken before that loss or after the wallet moved to its generation but before its
     // registration measured the loss, every window it keeps then raises the bound with it.
