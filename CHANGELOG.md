@@ -105,6 +105,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- Specs: `specs/usdt-payment-proofs.md` defines USDT payments on Arbitrum One for
+  v0.2: the endpoint payload, the payment proof, its settlement ID and the payee's
+  checks, with vectors in `specs/fixtures/usdt-payment-proofs.json`. A proof names
+  the payer's and the payee's identity, and section 7.2 says that the payment method
+  is handed both. The SDK doesn't hand them over yet.
 
 ## [0.2.0-rc2] - 2026-12-21
 

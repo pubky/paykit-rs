@@ -1,0 +1,1829 @@
+{
+  "description": "USDT payment proofs for Paykit v0.2 (specs/usdt-payment-proofs.md). Public test keys only. The receipts and blocks are made up; no case is a live transfer.",
+  "profile": {
+    "type": "erc20-transfer-eip712",
+    "payment_endpoint_identifier": "usdt-arbitrum-address",
+    "chain_id": "42161",
+    "token": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+    "fraction_digits": 6,
+    "fixed_value": "paykit-v0.2",
+    "payment_time_tolerance_ms": 7200000
+  },
+  "keys": {
+    "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+    "payer_account": {"secret": "secp256k1 scalar 1", "address": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"},
+    "other_payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+    "other_payer_account": {"secret": "secp256k1 scalar 2", "address": "0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF"},
+    "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+    "other_payee": "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
+    "payee_address": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+    "note": "payer and payee are alice and bob of specs/v0.2/vectors/keys.json; the other two are the public keys of tests 1 and 2 of RFC 8032 section 7.1"
+  },
+  "note": "of a payment_proof the profile reads only from, to, payment_endpoint_identifier, amount and proof; the other members are placeholders",
+  "payloads": [
+    {
+      "name": "checksum",
+      "payload": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+      "address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "lower_case",
+      "payload": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "why": "no checksum to check"
+    },
+    {
+      "name": "upper_case",
+      "payload": "0x6813EB9362372EEF6200F3B1DBC3F819671CBA69",
+      "address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "why": "no checksum to check"
+    },
+    {
+      "name": "wrong_checksum",
+      "payload": "0x6813eb9362372EEF6200f3b1dbC3f819671cBA69",
+      "address": null,
+      "why": "mixed case that isn't the EIP-55 form"
+    },
+    {"name": "zero", "payload": "0x0000000000000000000000000000000000000000", "address": null, "why": "the zero address"},
+    {"name": "no_prefix", "payload": "6813Eb9362372EEF6200f3b1dbC3f819671cBA69", "address": null, "why": "no 0x"},
+    {"name": "upper_case_prefix", "payload": "0X6813eb9362372eef6200f3b1dbc3f819671cba69", "address": null, "why": "0X"},
+    {"name": "too_short", "payload": "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA6", "address": null, "why": "39 digits"},
+    {"name": "not_hex", "payload": "0x6813eb9362372eef6200f3b1dbc3f819671cba6g", "address": null, "why": "not a hex digit"},
+    {"name": "spaces", "payload": " 0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69 ", "address": null, "why": "spaces around the address"},
+    {
+      "name": "v01_object",
+      "payload": "{\"chain_id\":\"42161\",\"token\":\"0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9\",\"value\":\"0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69\"}",
+      "address": null,
+      "why": "v0.1's JSON object"
+    },
+    {
+      "name": "payment_uri",
+      "payload": "ethereum:0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9@42161/transfer?address=0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69",
+      "address": null,
+      "why": "a payment URI"
+    }
+  ],
+  "types": {
+    "EIP712Domain": [{"name": "name", "type": "string"}, {"name": "version", "type": "string"}, {"name": "chainId", "type": "uint256"}],
+    "Erc20Payment": [{"name": "transactionHash", "type": "bytes32"}, {"name": "receiptLogIndex", "type": "uint256"}, {"name": "request", "type": "RequestBinding"}],
+    "RequestBinding": [
+      {"name": "payer", "type": "string"},
+      {"name": "payee", "type": "string"},
+      {"name": "paymentAppId", "type": "string"},
+      {"name": "paymentRequestId", "type": "string"},
+      {"name": "paymentReference", "type": "string"},
+      {"name": "paymentEndpointIdentifier", "type": "string"},
+      {"name": "periodStartsAt", "type": "string"},
+      {"name": "periodEndsAt", "type": "string"},
+      {"name": "conversionQuoteId", "type": "string"}
+    ]
+  },
+  "signed": [
+    {
+      "payment": "one_time_request",
+      "payment_proof": {
+        "from": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+        "to": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+        "refs": ["pukrdI5C7SfN7mlLheLGWRk2qzt8RTKXlXv4E1rRGKg"],
+        "body": {
+          "attempt_id": "DgCVYQKL1eyDacZvG6YhZg",
+          "payment_app_id": "brrz3m6g5rci6iqnzke44q4djc",
+          "payment_endpoint_identifier": "usdt-arbitrum-address",
+          "proof": {
+            "type": "erc20-transfer-eip712",
+            "chain_id": "42161",
+            "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "receipt_log_index": "2",
+            "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+          }
+        }
+      },
+      "typed_data": {
+        "domain": {"name": "Paykit ERC20 Payment", "version": "1", "chainId": 42161},
+        "message": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receiptLogIndex": "2",
+          "request": {
+            "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+            "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+            "paymentAppId": "paykit-v0.2",
+            "paymentRequestId": "paykit-v0.2",
+            "paymentReference": "paykit-v0.2",
+            "paymentEndpointIdentifier": "usdt-arbitrum-address",
+            "periodStartsAt": "",
+            "periodEndsAt": "",
+            "conversionQuoteId": ""
+          }
+        }
+      },
+      "domain_separator": "0xc8cfc7bdc9a0662133f571459c83f060b7e7cdbfcdb4acdee999358269fd3668",
+      "struct_hash": "0xd1ec910834abf09dc5c76203e555ead6751bc5b264fbef0d635f28759d0e6358",
+      "digest": "0x3affcbcc0a694a0c6c4d772e0cfd51a24b1c4abff20a02fceb786fdfb673ecca",
+      "signer": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "settlement_id_hex": "34323136313a3078313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313a32"
+    },
+    {
+      "payment": "billing_period",
+      "payment_proof": {
+        "from": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+        "to": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+        "refs": ["c_ys4n4gUNKJa3D13sszDTpkj8rqdB206n-gIMVuzXY", "kM3kzLA74HW6gW84eMivgv3gCSowYHwWWlBefx5WXnU"],
+        "body": {
+          "attempt_id": "4TyjQUac-NiiIf-haaHWbA",
+          "billing_period": {"starts_at": "2026-02-28T00:00:00.000Z", "ends_at": "2026-03-31T00:00:00.000Z"},
+          "payment_app_id": "brrz3m6g5rci6iqnzke44q4djc",
+          "payment_endpoint_identifier": "usdt-arbitrum-address",
+          "proof": {
+            "type": "erc20-transfer-eip712",
+            "chain_id": "42161",
+            "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "receipt_log_index": "0",
+            "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+          }
+        }
+      },
+      "typed_data": {
+        "domain": {"name": "Paykit ERC20 Payment", "version": "1", "chainId": 42161},
+        "message": {
+          "transactionHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "receiptLogIndex": "0",
+          "request": {
+            "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+            "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+            "paymentAppId": "paykit-v0.2",
+            "paymentRequestId": "paykit-v0.2",
+            "paymentReference": "paykit-v0.2",
+            "paymentEndpointIdentifier": "usdt-arbitrum-address",
+            "periodStartsAt": "",
+            "periodEndsAt": "",
+            "conversionQuoteId": ""
+          }
+        }
+      },
+      "domain_separator": "0xc8cfc7bdc9a0662133f571459c83f060b7e7cdbfcdb4acdee999358269fd3668",
+      "struct_hash": "0xeec66c3703ba76e36b0d4952516a69abac9aa42a8e9ca4a0396c15e3f3ca41ac",
+      "digest": "0x98fbe296d474f686f493c377580573c7fea8d0594cf00c9fa24e8d969bac8b15",
+      "signer": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "settlement_id_hex": "34323136313a3078343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343a30"
+    },
+    {
+      "payment": "without_request",
+      "payment_proof": {
+        "from": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+        "to": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+        "refs": [],
+        "body": {
+          "amount": {"asset": "usdt", "value": "5"},
+          "attempt_id": "mAFdg5_0tVNjmrgiTUZW4g",
+          "payment_app_id": "brrz3m6g5rci6iqnzke44q4djc",
+          "payment_endpoint_identifier": "usdt-arbitrum-address",
+          "proof": {
+            "type": "erc20-transfer-eip712",
+            "chain_id": "42161",
+            "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+            "receipt_log_index": "0",
+            "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+          }
+        }
+      },
+      "typed_data": {
+        "domain": {"name": "Paykit ERC20 Payment", "version": "1", "chainId": 42161},
+        "message": {
+          "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "receiptLogIndex": "0",
+          "request": {
+            "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+            "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+            "paymentAppId": "paykit-v0.2",
+            "paymentRequestId": "paykit-v0.2",
+            "paymentReference": "paykit-v0.2",
+            "paymentEndpointIdentifier": "usdt-arbitrum-address",
+            "periodStartsAt": "",
+            "periodEndsAt": "",
+            "conversionQuoteId": ""
+          }
+        }
+      },
+      "domain_separator": "0xc8cfc7bdc9a0662133f571459c83f060b7e7cdbfcdb4acdee999358269fd3668",
+      "struct_hash": "0x2d01899297872c6b96881a3b4c9146651f9bba08ae91f2a94d347dd477caa20a",
+      "digest": "0x4a9ec77bd4f0449c2d81ba2f6b0b82581ea808d05ae290f1e703cc508528023e",
+      "signer": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf",
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "settlement_id_hex": "34323136313a3078353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353535353a30"
+    }
+  ],
+  "chains": {
+    "current": {
+      "chain_id": "0xa4b1",
+      "finalized_block": "0x17e90064",
+      "blocks": {
+        "0x17d78400": {"hash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "timestamp": "0x6955ba2c"},
+        "0x17e00000": {"hash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2", "timestamp": "0x69a23258"},
+        "0x17e90000": {"hash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3", "timestamp": "0x69a97040"}
+      },
+      "receipts": {
+        "0x1111111111111111111111111111111111111111111111111111111111111111": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "0x1",
+          "blockNumber": "0x17d78400",
+          "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x1f",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000e1ab8145f7e55dc933d51a18c793f901a3a0b276"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000009c40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x20",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x21",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000002b5ad5c4795c026514f8317c7a215e218dccd6cf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x22",
+              "removed": false
+            },
+            {
+              "address": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x23",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000001eff47bc3a10a45d4b230b5d10e37751fe6aa718"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x24",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000000000",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x25",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc1f",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x26",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000c65d40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x27",
+              "removed": false
+            }
+          ]
+        },
+        "0x2222222222222222222222222222222222222222222222222222222222222222": {
+          "transactionHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "status": "0x0",
+          "blockNumber": "0x17d78400",
+          "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "logs": []
+        },
+        "0x4444444444444444444444444444444444444444444444444444444444444444": {
+          "transactionHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+          "status": "0x1",
+          "blockNumber": "0x17e00000",
+          "blockHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000986f70",
+              "transactionHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+              "blockNumber": "0x17e00000",
+              "blockHash": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+              "logIndex": "0x7",
+              "removed": false
+            }
+          ]
+        },
+        "0x5555555555555555555555555555555555555555555555555555555555555555": {
+          "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "status": "0x1",
+          "blockNumber": "0x17e90000",
+          "blockHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x00000000000000000000000000000000000000000000000000000000004c4b40",
+              "transactionHash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+              "blockNumber": "0x17e90000",
+              "blockHash": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+              "logIndex": "0x0",
+              "removed": false
+            }
+          ]
+        }
+      }
+    },
+    "same_transaction_in_another_block": {
+      "chain_id": "0xa4b1",
+      "finalized_block": "0x17e90064",
+      "blocks": {"0x17d78403": {"hash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "timestamp": "0x6955ba30"}},
+      "receipts": {
+        "0x1111111111111111111111111111111111111111111111111111111111111111": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "0x1",
+          "blockNumber": "0x17d78403",
+          "blockHash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78403",
+              "blockHash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              "logIndex": "0xc",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000e1ab8145f7e55dc933d51a18c793f901a3a0b276"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000009c40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78403",
+              "blockHash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              "logIndex": "0xd",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78403",
+              "blockHash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              "logIndex": "0xe",
+              "removed": false
+            }
+          ]
+        }
+      }
+    },
+    "block_replaced": {
+      "chain_id": "0xa4b1",
+      "finalized_block": "0x17e90064",
+      "blocks": {"0x17d78400": {"hash": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1", "timestamp": "0x6955ba2c"}},
+      "receipts": {
+        "0x1111111111111111111111111111111111111111111111111111111111111111": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "0x1",
+          "blockNumber": "0x17d78400",
+          "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x1f",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000e1ab8145f7e55dc933d51a18c793f901a3a0b276"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000009c40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x20",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x21",
+              "removed": false
+            }
+          ]
+        }
+      }
+    },
+    "not_finalized": {
+      "chain_id": "0xa4b1",
+      "finalized_block": "0x17d783ff",
+      "blocks": {"0x17d78400": {"hash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "timestamp": "0x6955ba2c"}},
+      "receipts": {
+        "0x1111111111111111111111111111111111111111111111111111111111111111": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "0x1",
+          "blockNumber": "0x17d78400",
+          "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x1f",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000e1ab8145f7e55dc933d51a18c793f901a3a0b276"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000009c40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x20",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x21",
+              "removed": false
+            }
+          ]
+        }
+      }
+    },
+    "another_chain": {
+      "chain_id": "0x1",
+      "finalized_block": "0x17d78400",
+      "blocks": {"0x17d78400": {"hash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "timestamp": "0x6955ba2c"}},
+      "receipts": {
+        "0x1111111111111111111111111111111111111111111111111111111111111111": {
+          "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "status": "0x1",
+          "blockNumber": "0x17d78400",
+          "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "logs": [
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x1f",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x000000000000000000000000e1ab8145f7e55dc933d51a18c793f901a3a0b276"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000009c40",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x20",
+              "removed": false
+            },
+            {
+              "address": "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9",
+              "topics": [
+                "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                "0x0000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf",
+                "0x0000000000000000000000006813eb9362372eef6200f3b1dbc3f819671cba69"
+              ],
+              "data": "0x0000000000000000000000000000000000000000000000000000000000bebc20",
+              "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+              "blockNumber": "0x17d78400",
+              "blockHash": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+              "logIndex": "0x21",
+              "removed": false
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "one_time_request",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the transfer of the buyer's account to the payee"
+    },
+    {
+      "name": "one_time_request_second_buyer",
+      "payment": "one_time_request",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "3",
+        "signature": "0xdb3a657019b7710459e5fa8e9e10251ed0f1ca40879cb008cf124e02fd52f9ef4796c2b2eaae15902a822288cee963942f4973471f14c802fa73ee1e81e206c71b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:3",
+      "why": "another buyer, same address, amount and transaction: its own transfer"
+    },
+    {
+      "name": "one_time_request_finalized",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "finalized",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the payee waits for finalized blocks, and this one is"
+    },
+    {
+      "name": "one_time_request_overpaid",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "8",
+        "signature": "0xafa573514a98a0aa6a4d74a77ba46ca184e6b3be574cfc1741d2d6416af3e0887b6939a69ccb557bef695c6e335ae880f02f2c2bb792589b874ef8a20e9bf1d51b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:8",
+      "why": "more than expected pays the request"
+    },
+    {
+      "name": "one_time_request_reorganized",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "same_transaction_in_another_block",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225904000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the same transaction in another block: another time and RPC logIndex, the same settlement ID"
+    },
+    {
+      "name": "billing_period",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "0",
+        "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1772237400000,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "why": "a Billing Period's payment"
+    },
+    {
+      "name": "without_request",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1772712000000,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the amount is the one the proof message states"
+    },
+    {
+      "name": "one_time_request_others_transfer",
+      "payment": "one_time_request",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0x627cd4467d05919adc0e3bf65b4a49c52cc2dbc38a8362b3c6513f5b7934dc846f66870155a144c60507cf33221c7509460787cbbca097f2de31cb47ff7f92fc1b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "another buyer signs for a transfer its account didn't send"
+    },
+    {
+      "name": "one_time_request_copied_proof",
+      "payment": "one_time_request",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the payer's genuine proof, sent by another identity"
+    },
+    {
+      "name": "billing_period_copied_proof",
+      "payment": "billing_period",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "0",
+        "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "why": "the payer's genuine proof, sent by another identity"
+    },
+    {
+      "name": "without_request_copied_proof",
+      "payment": "without_request",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the payer's genuine proof, sent by another identity"
+    },
+    {
+      "name": "one_time_request_another_payee",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the payer's genuine proof, sent to another payee identity with the same address"
+    },
+    {
+      "name": "billing_period_another_payee",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "0",
+        "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "why": "the payer's genuine proof, sent to another payee identity with the same address"
+    },
+    {
+      "name": "without_request_another_payee",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the payer's genuine proof, sent to another payee identity with the same address"
+    },
+    {
+      "name": "one_time_request_signed_for_another_transfer",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "8",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:8",
+      "why": "the signature names log 2, the proof log 8"
+    },
+    {
+      "name": "one_time_request_v01_signature",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0x25cd5fce3ed1d5653e3c59225aa79bdc9a183cc4c7f6178da24a3d951a440bd97ffaf7184030e3b9e7f448a8f88d303349538d1d554bbfecd31ac76a436a34531b"
+      },
+      "result": "refused",
+      "check": 8,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "signed over v0.1's request fields"
+    },
+    {
+      "name": "one_time_request_not_a_transfer",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "0",
+        "signature": "0x8d193a7c8ee0e8afbc6823fd18e2d442d31b76ecc77d733549ae9a6faafd50d71ac580350fdc07bf677fc00701f1cb762b9bc72399e893a96c352822c2c6991d1b"
+      },
+      "result": "refused",
+      "check": 6,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:0",
+      "why": "the log is an Approval"
+    },
+    {
+      "name": "one_time_request_no_such_log",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "9",
+        "signature": "0x8fb152561be59e6c4cb2e48ac43deefc741c6f249b8b56fc9f2bd27cfbc9351344bc757cede5dbee08886b071314151f8d977eb03c87d70fa72da4fef203d8ec1c"
+      },
+      "result": "refused",
+      "check": 6,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:9",
+      "why": "the receipt has nine logs, 0 to 8"
+    },
+    {
+      "name": "one_time_request_wrong_token",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "4",
+        "signature": "0xc6a7ce230d6ee5eb537864d65052c50eb60742c2e7e799099a4d78fbffeccdb3040b4e513c2afd07605646c1d1ee4403a2d90d37a73e6fa3d1cf317f0124b9b21b"
+      },
+      "result": "refused",
+      "check": 6,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:4",
+      "why": "a Transfer of another token contract"
+    },
+    {
+      "name": "one_time_request_wrong_recipient",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "5",
+        "signature": "0x532c3aab3405876c56564ee94f4992a868ddf923060c9211d7d42057b80d3e447b4d324b9e52e2bc48413244f53d22f9f083450bdd4640e8c86baab915c0d0e31b"
+      },
+      "result": "refused",
+      "check": 7,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:5",
+      "why": "paid to another address"
+    },
+    {
+      "name": "one_time_request_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "6",
+        "signature": "0x24cba6ef1de3048d7da104a830b224d263d985259b516daa3f9608786d1c6c60008280d17ddccec987e30c7db52813880a630e2ed61f1edd471c2b4d653f62101b"
+      },
+      "result": "refused",
+      "check": 9,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:6",
+      "why": "a transfer of zero"
+    },
+    {
+      "name": "one_time_request_too_little",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "7",
+        "signature": "0xa3ca0ea0df3354e57a73d83f12bd83cbd71898663e998e17889e16a9ed8170bf45b68788f25f92d81b0fd7d7b268e129ef55cdf9c72f84aab5b02974d9899fe11b"
+      },
+      "result": "refused",
+      "check": 9,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:7",
+      "why": "one unit less than expected"
+    },
+    {
+      "name": "billing_period_too_little",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "10"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+        "receipt_log_index": "0",
+        "signature": "0x58cfa9c3a2e9bde0e78b8fcd39bfa5731cd16ea465dda277aa293a8781663b39112cc67deba6eb38c355fbe2a48e76ae1457c97ee8d8dd0004ebad595e9824481b"
+      },
+      "result": "refused",
+      "check": 9,
+      "settlement_id": "42161:0x4444444444444444444444444444444444444444444444444444444444444444:0",
+      "why": "less than the period's amount"
+    },
+    {
+      "name": "without_request_amount_overstated",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5.000001"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
+        "receipt_log_index": "0",
+        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
+      },
+      "result": "refused",
+      "check": 9,
+      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
+      "why": "the proof message states more than was transferred"
+    },
+    {
+      "name": "one_time_request_failed_transaction",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "receipt_log_index": "0",
+        "signature": "0x6d4f0dd35ab5efebf5723aaab364f0d38da5a122a3ce1408faaf2cc221ba32803620f43aac76cef1c6b8f249734e5619fbd9c9ff269fde48c26863a6a9755c581c"
+      },
+      "result": "refused",
+      "check": 5,
+      "settlement_id": "42161:0x2222222222222222222222222222222222222222222222222222222222222222:0",
+      "why": "the transaction failed"
+    },
+    {
+      "name": "one_time_request_not_found",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+        "receipt_log_index": "0",
+        "signature": "0x5c6c9e47f2392fa08653b99788bb5b84616bb256f482821ff1d24e15410255316d2c1d48e46b729e4b244ed63ffedb734f0f03f97ccff87ec2c44301d7af95641c"
+      },
+      "result": "not_now",
+      "check": 3,
+      "settlement_id": "42161:0x3333333333333333333333333333333333333333333333333333333333333333:0",
+      "why": "no receipt yet"
+    },
+    {
+      "name": "billing_period_not_found",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "9.99"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+        "receipt_log_index": "0",
+        "signature": "0x5c6c9e47f2392fa08653b99788bb5b84616bb256f482821ff1d24e15410255316d2c1d48e46b729e4b244ed63ffedb734f0f03f97ccff87ec2c44301d7af95641c"
+      },
+      "result": "not_now",
+      "check": 3,
+      "settlement_id": "42161:0x3333333333333333333333333333333333333333333333333333333333333333:0",
+      "why": "no receipt yet"
+    },
+    {
+      "name": "without_request_not_found",
+      "payment": "without_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+        "receipt_log_index": "0",
+        "signature": "0x5c6c9e47f2392fa08653b99788bb5b84616bb256f482821ff1d24e15410255316d2c1d48e46b729e4b244ed63ffedb734f0f03f97ccff87ec2c44301d7af95641c"
+      },
+      "result": "not_now",
+      "check": 3,
+      "settlement_id": "42161:0x3333333333333333333333333333333333333333333333333333333333333333:0",
+      "why": "no receipt yet"
+    },
+    {
+      "name": "one_time_request_wrong_chain_source",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "another_chain",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "not_now",
+      "check": 3,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the source answers for another chain"
+    },
+    {
+      "name": "one_time_request_block_replaced",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "block_replaced",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the receipt's block isn't on the current chain"
+    },
+    {
+      "name": "one_time_request_not_final",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "not_finalized",
+      "finality": "finalized",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the payee waits for finalized blocks, and this one isn't yet"
+    },
+    {
+      "name": "spelling_type",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "bitcoin-onchain-txid",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "another type"
+    },
+    {
+      "name": "spelling_missing_member",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no signature"
+    },
+    {
+      "name": "spelling_chain",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "1",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "not Arbitrum One"
+    },
+    {
+      "name": "spelling_chain_number",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": 42161,
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a JSON number"
+    },
+    {
+      "name": "spelling_hash_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0xABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "upper-case hex"
+    },
+    {
+      "name": "spelling_hash_no_prefix",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no 0x"
+    },
+    {
+      "name": "spelling_index_number",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": 2,
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a JSON number"
+    },
+    {
+      "name": "spelling_index_leading_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "02",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a leading zero"
+    },
+    {
+      "name": "spelling_index_empty",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no digit"
+    },
+    {
+      "name": "spelling_index_sign",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "+2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a sign"
+    },
+    {
+      "name": "spelling_index_too_large",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "4294967296",
+        "signature": "0xaeaafe6318f98c6eca8c5940f1f7e067587d9accddef7d74a5a55239a1429a84375bcec43e75f5c2df798d8969514ccb3dbd97c6869f6aec94fc5d714de1a9491b"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "above 4294967295"
+    },
+    {
+      "name": "spelling_signature_short",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a6235"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "64 bytes"
+    },
+    {
+      "name": "spelling_signature_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xE759813358B385229447268E7AD1B7B1C3A6D3FBC5E8974A24BE9B15118792762D684D2682099C3F1AE8FC2AD34117C66FD917CAAB86F8D060CFEDB0712A62351C"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "upper-case hex"
+    },
+    {
+      "name": "another_endpoint",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-ethereum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the proof message names an endpoint this profile doesn't cover"
+    },
+    {
+      "name": "signature_v_zero_or_one",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a623501"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "v is 0 or 1"
+    },
+    {
+      "name": "signature_high_s",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b1511879276d297b2d97df663c0e51703d52cbee8384ad5c51c03c1a76b5f0270dc5f0bdf0c1b"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "s above half the curve order"
+    }
+  ],
+  "one_credit": [
+    {
+      "name": "two_requests_of_one_payee",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payees": ["7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo", "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo"],
+      "proofs": [
+        {
+          "type": "erc20-transfer-eip712",
+          "chain_id": "42161",
+          "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receipt_log_index": "2",
+          "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+        },
+        {
+          "type": "erc20-transfer-eip712",
+          "chain_id": "42161",
+          "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receipt_log_index": "2",
+          "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+        }
+      ],
+      "results": ["confirmed", "confirmed"],
+      "why": "both checks confirm it with one settlement ID, and Paykit credits the settlement once",
+      "settlement_ids": [
+        "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+        "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2"
+      ]
+    },
+    {
+      "name": "one_service_two_payees",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payees": [
+        "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+        "8iybxo9eeqriirizbkuw4g56z1qjomgxf5njpdgy3ik9nkzwcagy",
+        "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo"
+      ],
+      "proofs": [
+        {
+          "type": "erc20-transfer-eip712",
+          "chain_id": "42161",
+          "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receipt_log_index": "2",
+          "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+        },
+        {
+          "type": "erc20-transfer-eip712",
+          "chain_id": "42161",
+          "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receipt_log_index": "2",
+          "signature": "0x45c9fd96a0334041a3e2e1e2db3931f25ec851be71dc8b8749a4448313db314801ee536a6be7b1be93c2744824dda32488873d79ff6cb9b15748c358b3addfa71b"
+        },
+        {
+          "type": "erc20-transfer-eip712",
+          "chain_id": "42161",
+          "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          "receipt_log_index": "2",
+          "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+        }
+      ],
+      "results": ["confirmed", "refused", "confirmed"],
+      "why": "the payer signed for both payees; the service keeps the first payee the settlement ID was confirmed for",
+      "settlement_ids": [
+        "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+        "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+        "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2"
+      ]
+    }
+  ],
+  "times": [
+    {
+      "name": "after_the_request",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "rates": null,
+      "block_timestamp": 1767225900,
+      "paid_at_ms": 1767225900000,
+      "in_time": true,
+      "why": "between the request and its deadline"
+    },
+    {
+      "name": "two_hours_before",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": null,
+      "rates": null,
+      "block_timestamp": 1767218400,
+      "paid_at_ms": 1767218400000,
+      "in_time": true,
+      "why": "exactly the tolerance before the request"
+    },
+    {
+      "name": "too_early",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": null,
+      "rates": null,
+      "block_timestamp": 1767218399,
+      "paid_at_ms": 1767218399000,
+      "in_time": false,
+      "why": "one second more"
+    },
+    {
+      "name": "at_the_deadline",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "rates": null,
+      "block_timestamp": 1767398400,
+      "paid_at_ms": 1767398400000,
+      "in_time": true,
+      "why": "the deadline is inclusive"
+    },
+    {
+      "name": "too_late",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "rates": null,
+      "block_timestamp": 1767398401,
+      "paid_at_ms": 1767398401000,
+      "in_time": false,
+      "why": "one second after the deadline"
+    },
+    {
+      "name": "period_rates_start",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "rates": {"from": "2026-02-28T00:00:00.000Z", "through": "2026-03-01T00:00:00.000Z"},
+      "block_timestamp": 1772236800,
+      "paid_at_ms": 1772236800000,
+      "in_time": true,
+      "why": "the first second of the rates"
+    },
+    {
+      "name": "period_before_the_rates",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "rates": {"from": "2026-02-28T00:00:00.000Z", "through": "2026-03-01T00:00:00.000Z"},
+      "block_timestamp": 1772236799,
+      "paid_at_ms": 1772236799000,
+      "in_time": false,
+      "why": "the tolerance doesn't widen the rates"
+    },
+    {
+      "name": "period_after_the_rates",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "rates": {"from": "2026-02-28T00:00:00.000Z", "through": "2026-03-01T00:00:00.000Z"},
+      "block_timestamp": 1772323201,
+      "paid_at_ms": 1772323201000,
+      "in_time": false,
+      "why": "one second after the rates"
+    }
+  ]
+}
