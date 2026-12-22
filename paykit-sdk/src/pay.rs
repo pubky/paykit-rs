@@ -41,13 +41,14 @@ use paykit_lib::bodies::{
     RequestDestination,
 };
 use paykit_lib::derive::natural_key;
+use paykit_lib::identifiers::MAX_ENDPOINT_IDENTIFIER_LEN;
 use paykit_lib::kinds::Kind;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::{
     ActivityRecord, ActivitySide, DestinationSource, PaymentListRecord, StoredMessage, UsedEndpoint,
 };
 use paykit_lib::{
-    AllowanceId, AttemptId, Body, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
+    AllowanceId, AttemptId, Body, Decimal, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
@@ -1502,6 +1503,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
         | Refusal::Usage(_)
+        | Refusal::MessageTooLarge { .. }
         | Refusal::RecordHeld(_)
         | Refusal::CertificateRefused(_)
         | Refusal::Blocked { .. }
@@ -3745,6 +3747,20 @@ impl Paykit {
         reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Found> {
+        // The payment's proof carries its amount and is recorded once the money has moved,
+        // when a proof over the size limit can't be written (Paykit wire 4.1, 4.10). So an
+        // asset longer than any Payment Endpoint Identifier, of which an asset is a segment,
+        // is refused first (Paykit wire 1.2, 1.4).
+        if amount.asset.as_str().len() > MAX_ENDPOINT_IDENTIFIER_LEN {
+            return Err(Refusal::MessageTooLarge {
+                kind: Kind::PaymentProof.as_str().to_owned(),
+                rule: format!(
+                    "Paykit wire 4.1: a payment without a request names an asset of at most \
+                     {MAX_ENDPOINT_IDENTIFIER_LEN} bytes, so that its proof can be written"
+                ),
+            }
+            .into());
+        }
         options.previewing = reads == Reads::Only;
         self.payment_gates(reads, Initiator::User).await?;
         let shown_amount = Named::take(options, false)?;
@@ -3794,10 +3810,13 @@ impl Paykit {
 
     async fn pay_without_request_inner(
         &mut self,
-        payment: UnrequestedPayment,
+        mut payment: UnrequestedPayment,
         commit: Option<StagedCommit<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
+        // The proof carries the amount: any number of leading zeros goes here, for the reason
+        // [`Paykit::unrequested_destination`] bounds the asset.
+        payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
         let mut options = payment.options;
         let Chosen {
             destination,
