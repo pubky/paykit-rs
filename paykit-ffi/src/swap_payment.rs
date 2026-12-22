@@ -498,7 +498,7 @@ impl NativeWallet {
                     }
                     return Err(later("the swap may still be funded"));
                 }
-                if refused(app, record) {
+                if refused(record) {
                     return fail_for_good(app, &attempt, "the provider refused the commit").await;
                 }
                 // Missing members prove nothing on a record a provider loss may have overtaken.
@@ -704,17 +704,17 @@ async fn already_ended(
 }
 
 /// A swap's record, read from the Dispatch now.
-struct ReadSwap {
-    record: SwapRecord,
+pub(crate) struct ReadSwap {
+    pub(crate) record: SwapRecord,
     /// Its missing members prove nothing, as [`crate::SwapRecordRead::upload_current`].
-    upload: bool,
+    pub(crate) upload: bool,
 }
 
 impl ReadSwap {
     /// Whether the record says that nothing was funded. A timeout pair doubted since says it no
     /// longer (swap spec Section 6), unless the swap is final: only the funding deadline then
     /// ends the attempt.
-    fn unfunded(&self) -> bool {
+    pub(crate) fn unfunded(&self) -> bool {
         let is_final = self.record.final_at.is_some() && (!self.upload || self.record.uploaded);
         self.record.unfunded && (is_final || !pair_doubted(&self.record, self.upload))
     }
@@ -770,7 +770,7 @@ async fn committed(app: &Paykit, attempt: &AttemptId) -> Result<Option<[u8; 32]>
 }
 
 /// Whether the record's quote has ended, so that a live record takes no first contract any more.
-fn quote_expired(record: &SwapRecord, now_ms: u64) -> Result<bool, WalletError> {
+pub(crate) fn quote_expired(record: &SwapRecord, now_ms: u64) -> Result<bool, WalletError> {
     let quote = record.quote.as_deref().and_then(quote_of);
     let quote = quote.ok_or_else(|| WalletError::invalid("record"))?;
     Ok(now_ms > quote.body.valid_until.saturating_mul(1000))
@@ -824,9 +824,14 @@ fn is_txid(text: &str) -> bool {
     crate::swap::unhex(text).is_some()
 }
 
+/// The commit the record keeps, the owner's own.
+pub(crate) fn commit_of(record: &SwapRecord) -> Option<Chained<Commit>> {
+    Chained::parse(&unb64(&record.commit.as_ref()?.msg).ok()?).ok()
+}
+
 /// Whether the record's refusal shows its commit made no swap (routing Section 4.2 item 2): a
 /// refusal of the commit with a code that says so, or `not_found` to a status request.
-fn refused(app: &Paykit, record: &SwapRecord) -> bool {
+pub(crate) fn refused(record: &SwapRecord) -> bool {
     let shown = || {
         let refusal = record.refusal.as_ref()?;
         let answer = unb64(&refusal.message.msg).ok()?;
@@ -842,7 +847,7 @@ fn refused(app: &Paykit, record: &SwapRecord) -> bool {
                 let json = unb64(&request.msg).ok()?;
                 let request = Message::parse(&json, &[]).ok()?;
                 let same = request.kind == Kind::StatusRequest.as_str()
-                    && request.from.identity == app.app().identity()
+                    && request.from.identity == commit_of(record)?.from
                     && request.body.get("quote_id").and_then(Value::as_str)
                         == Some(record.quote_id.as_str());
                 (json, same && code == RefusalCode::NotFound)
@@ -978,7 +983,7 @@ async fn ended(
                     return Ok(SwapFunding::Conflict { member });
                 }
                 false
-            } else if refused(app, record) {
+            } else if refused(record) {
                 forget_commit(app, attempt).await?;
                 false
             } else if record.user_resolved {

@@ -9,9 +9,10 @@ use super::{
     TestResult,
 };
 use crate::{
-    NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions, PaymentOutcome, PaymentStage,
-    SwapFunding, SwapHeldKind, SwapLockup, SwapPayment, SwapSent, SwapWrite, WalletError,
-    WalletHost, WalletScopes,
+    swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
+    PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
+    SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost,
+    WalletScopes,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -622,7 +623,7 @@ fn test_swap_payment_with_no_commit_fails_on_its_own() {
         buyer.assert_never_paid(&attempt).await?;
         // Its commit can't be made any more.
         assert!(invalid(buyer.commit(&attempt).await));
-        assert!(buyer.wallet.swap_records().await?.is_empty());
+        assert!(buyer.wallet.swap_records().await?.records.is_empty());
         Ok(())
     });
 }
@@ -1479,6 +1480,356 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
             .await?
             .iter()
             .any(|payment| payment.commit_pending));
+        Ok(())
+    });
+}
+
+/// What `read` answers for `attempt` with `change` over its record.
+fn answers(
+    attempt: &str,
+    read: &SwapRecordRead,
+    change: &Value,
+    facts: &SwapFacts,
+) -> Res<SwapPaymentOutcome> {
+    let mut record: Value = serde_json::from_str(&read.json)?;
+    for (member, value) in change.as_object().ok_or("change")? {
+        record[member] = value.clone();
+    }
+    let mut read = read.clone();
+    read.json = record.to_string();
+    Ok(swap_payment_outcome(attempt.into(), read, facts.clone())?)
+}
+
+fn compacted_with(contract: bool, payment_hash: &str) -> Value {
+    json!({"quote": null, "commit": null, "contract": null, "refusal": null,
+        "compacted": {"quote": "x", "commit": "x", "contract": contract.then_some("x"),
+            "refusal": null, "valid_until": 1, "amount_sat": "20000",
+            "payment_hash": payment_hash, "provider_pubkey": null, "lock": null}})
+}
+
+fn with(mut base: Value, more: Value) -> Value {
+    for (member, value) in more.as_object().into_iter().flatten() {
+        base[member] = value.clone();
+    }
+    base
+}
+
+/// The attempt, and its swap's record read before and after its contract.
+async fn outcome_reads(
+    world: &World,
+    dir: Dir,
+) -> Res<(Buyer, String, SwapRecordRead, SwapRecordRead)> {
+    let buyer = buyer(world, dir).await?;
+    let attempt = buyer.open().await?;
+    let commit = buyer.commit(&attempt).await?;
+    let provider = pubky_id(&buyer.provider);
+    let read = || buyer.wallet.swap_read_record(provider.clone(), QID.into());
+    let committed = read().await?.ok_or("no record")?;
+    let contract = buyer.contract(world, &commit).await?;
+    buyer
+        .write(|record| {
+            record["contract"] = contract;
+            record["recovered"] = json!(false);
+        })
+        .await?;
+    let contracted = read().await?.ok_or("no record")?;
+    let listed = buyer.wallet.swap_records().await?.records;
+    assert_eq!(listed.first().ok_or("no record")?.service_time_ms, None);
+    Ok((buyer, attempt, committed, contracted))
+}
+
+/// `read` as of `ms` after it was made.
+fn after(read: &SwapRecordRead, ms: u64) -> Res<SwapRecordRead> {
+    let mut read = read.clone();
+    read.service_time_ms = Some(read.service_time_ms.ok_or("no time")? + ms);
+    Ok(read)
+}
+
+fn upload(read: &SwapRecordRead) -> SwapRecordRead {
+    let mut read = read.clone();
+    read.upload_current = true;
+    read
+}
+
+#[test]
+fn test_swap_outcome_without_a_contract() {
+    use SwapPaymentOutcome::{Failed, NotThisPayment, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, open, _) = outcome_reads(world, Dir::Reverse).await?;
+        let expired = after(&open, VALID_MS + 1_000)?;
+        let mut untimed = expired.clone();
+        untimed.service_time_ms = None;
+        let mut divergent = expired.clone();
+        divergent.divergent = true;
+        let none = SwapFacts::default();
+        let ruled_out = SwapFacts {
+            earlier_funding_ruled_out: true,
+            ..none.clone()
+        };
+        let resolved = json!({"user_resolved": true, "uploaded": true});
+        for (read, change, facts, answer) in [
+            // The provider may still answer, and no time read proves no expiry.
+            (&open, json!({}), &none, Unavailable),
+            (&untimed, json!({}), &none, Unavailable),
+            (&expired, json!({}), &none, Failed),
+            // A provider loss may have cut the contract.
+            (&upload(&expired), json!({}), &none, Unavailable),
+            (&divergent, json!({}), &none, Unavailable),
+            (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // The user's word alone is no evidence, nor is the history without it.
+            (&expired, resolved.clone(), &none, Unavailable),
+            (&upload(&expired), resolved.clone(), &ruled_out, Failed),
+            (&expired, json!({"uploaded": true}), &ruled_out, Unavailable),
+            // Only a final record is compacted, so an upload of it counts too.
+            (
+                &upload(&open),
+                compacted_with(false, PAYMENT_HASH),
+                &none,
+                Failed,
+            ),
+            // A swap of another payment, of none, and one rebuilt without its payment.
+            (
+                &expired,
+                json!({"paykit": {"attempt_id": "x"}}),
+                &none,
+                NotThisPayment,
+            ),
+            (
+                &expired,
+                json!({"paykit": {"attempt_id": null}}),
+                &none,
+                NotThisPayment,
+            ),
+            (&expired, json!({"paykit": null}), &none, NotThisPayment),
+            (
+                &upload(&expired),
+                json!({"paykit": null}),
+                &none,
+                Unavailable,
+            ),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        for doubt in [
+            |read: &mut SwapRecordRead| read.doubtful = true,
+            |read: &mut SwapRecordRead| read.not_taken = true,
+            |read: &mut SwapRecordRead| read.flagged = true,
+        ] {
+            let mut read = expired.clone();
+            doubt(&mut read);
+            assert_eq!(answers(&attempt, &read, &json!({}), &none)?, Unavailable);
+        }
+        let mut unread = open.clone();
+        unread.json = "{}".into();
+        assert!(invalid(swap_payment_outcome(attempt, unread, none)));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_refused_commit() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let read = buyer
+            .wallet
+            .swap_read_record(pubky_id(&buyer.provider), QID.into())
+            .await?
+            .ok_or("no record")?;
+        for (code, answer) in [
+            ("busy", SwapPaymentOutcome::Failed),
+            ("internal_error", SwapPaymentOutcome::Unavailable),
+        ] {
+            let body = json!({"code": code, "reason": "no"});
+            let message = buyer
+                .kept(world, "swap.refusal", &commit.hash, body)
+                .await?;
+            let refused = json!({"refusal": {"message": message, "request": null}});
+            let none = SwapFacts::default();
+            assert_eq!(answers(&attempt, &read, &refused, &none)?, answer, "{code}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_reverse_contract() {
+    use SwapPaymentOutcome::{Failed, NotThisPayment, Paid, Pending, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, _, open) = outcome_reads(world, Dir::Reverse).await?;
+        let late = after(&open, FUND_MS + 1_000)?;
+        let none = SwapFacts::default();
+        let spent = |spend| SwapFacts {
+            spend: Some(spend),
+            ..none.clone()
+        };
+        let (paid, other, refunded) = (
+            spent(SwapSpend::PaidPayee),
+            spent(SwapSpend::PaidOther),
+            spent(SwapSpend::Refunded),
+        );
+        let quiet = SwapFacts {
+            no_claim_broadcast: true,
+            ..none.clone()
+        };
+        let answered = SwapFacts {
+            answered_failed: true,
+            ..none.clone()
+        };
+        let answered_paid = SwapFacts {
+            answered_failed: true,
+            ..paid.clone()
+        };
+        let started = json!({"funding_started": true});
+        let back = json!({"funding_started": true, "failed_back": true});
+        let recovered = json!({"recovered": true, "uploaded": true});
+        let resolved = with(recovered.clone(), json!({"user_resolved": true}));
+        let pair = json!({"unfunded": true, "timed_out": true});
+        let claimed = json!({"observed": {"claim_txid": TXID}});
+        for (read, change, facts, answer) in [
+            // Nothing started: only the deadline ends it, on a record that would show a start.
+            (&open, json!({}), &none, Unavailable),
+            (&late, json!({}), &none, Failed),
+            (&upload(&late), json!({}), &none, Pending),
+            (&late, recovered.clone(), &none, Pending),
+            (
+                &late,
+                json!({"recovered": true, "paykit": null}),
+                &none,
+                Unavailable,
+            ),
+            (&late, json!({"paykit": null}), &none, NotThisPayment),
+            // Started, it is pending until an end shows.
+            (&late, started.clone(), &none, Pending),
+            (&late, claimed.clone(), &none, Pending),
+            (&late, started.clone(), &paid, Paid),
+            (&late, started.clone(), &refunded, Failed),
+            (&late, started.clone(), &other, Pending),
+            // A payment failed back ends it only with no claim broadcast.
+            (&late, back.clone(), &none, Pending),
+            (&late, back.clone(), &quiet, Failed),
+            (&late, with(back.clone(), claimed), &quiet, Pending),
+            (&upload(&late), back.clone(), &quiet, Pending),
+            (
+                &late,
+                with(back.clone(), recovered.clone()),
+                &quiet,
+                Pending,
+            ),
+            (&late, started.clone(), &quiet, Pending),
+            // Recorded unfunded by its funder, or past the timeout on a live record only.
+            (&open, json!({"unfunded": true}), &none, Failed),
+            (&open, with(started.clone(), pair.clone()), &none, Failed),
+            (
+                &upload(&open),
+                with(started.clone(), pair.clone()),
+                &none,
+                Pending,
+            ),
+            // The user's answer stands against a contract recovered later, not against payment.
+            (&late, resolved.clone(), &none, Pending),
+            (&late, resolved.clone(), &answered, Failed),
+            (&late, resolved.clone(), &answered_paid, Paid),
+            (&late, resolved, &other, Failed),
+            (&late, started.clone(), &answered, Pending),
+            // Compacted, it answers as the full record did, an upload too.
+            (&open, compacted_with(true, PAYMENT_HASH), &none, Pending),
+            (&open, compacted_with(true, PAYMENT_HASH), &paid, Paid),
+            (
+                &upload(&open),
+                with(compacted_with(true, PAYMENT_HASH), pair),
+                &none,
+                Failed,
+            ),
+            (
+                &upload(&open),
+                with(compacted_with(true, PAYMENT_HASH), back),
+                &none,
+                Failed,
+            ),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_submarine_contract() {
+    use SwapPaymentOutcome::{Failed, Paid, Pending, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, _, open) = outcome_reads(world, Dir::Submarine).await?;
+        let late = after(&open, FUND_MS + 1_000)?;
+        let preimage = "11".repeat(32);
+        // The SHA-256 of 32 bytes of 0x11.
+        let hash = "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc";
+        let mut commit: Value = serde_json::from_str::<Value>(&open.json)?["commit"].clone();
+        let msg = commit["msg"].as_str().ok_or("msg")?;
+        let msg = String::from_utf8(pubky_dispatch_core::enc::unb64(msg)?)?;
+        commit["msg"] = json!(b64(msg.replace(PAYMENT_HASH, hash).as_bytes()));
+        let hashed = json!({"commit": commit});
+        let started = with(hashed.clone(), json!({"observed": {"funding_txid": TXID}}));
+        let none = SwapFacts::default();
+        let known = SwapFacts {
+            preimage: Some(preimage.clone()),
+            ..none.clone()
+        };
+        let refunded = SwapFacts {
+            spend: Some(SwapSpend::Refunded),
+            ..none.clone()
+        };
+        let claimed = SwapFacts {
+            spend: Some(SwapSpend::PaidPayee),
+            ..none.clone()
+        };
+        for (read, change, facts, answer) in [
+            (&open, hashed.clone(), &none, Unavailable),
+            (&late, hashed.clone(), &none, Failed),
+            (&late, started.clone(), &none, Pending),
+            // The preimage pays, from the record or the host, if it is this invoice's.
+            (&late, started.clone(), &known, Paid),
+            (
+                &late,
+                with(started.clone(), json!({"preimage": preimage})),
+                &none,
+                Paid,
+            ),
+            (
+                &late,
+                json!({"observed": {"funding_txid": TXID}}),
+                &known,
+                Pending,
+            ),
+            (
+                &late,
+                with(started.clone(), json!({"preimage": "x"})),
+                &none,
+                Pending,
+            ),
+            (&upload(&open), compacted_with(true, hash), &known, Paid),
+            // The provider may have paid before the owner's refund, and a spend is no preimage.
+            (&late, started.clone(), &refunded, Pending),
+            (&late, started, &claimed, Pending),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_are_not_complete_with_one_unread() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        assert!(buyer.wallet.swap_records().await?.complete);
+        // Another version's record, which this one can't parse.
+        buyer
+            .put(|record| record["dir"] = json!("sideways"))
+            .await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty() && !listed.complete);
         Ok(())
     });
 }

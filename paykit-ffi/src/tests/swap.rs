@@ -240,7 +240,7 @@ async fn commit_and_record(world: &World) -> TestResult {
             .await,
         Err(WalletError::InvalidInput { .. })
     ));
-    assert!(wallet.swap_records().await?.is_empty());
+    assert!(wallet.swap_records().await?.records.is_empty());
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),
@@ -292,7 +292,9 @@ async fn commit_and_record(world: &World) -> TestResult {
     let sent = wallet
         .swap_commit(pubky_id(&provider), commit_body(), record.clone(), None)
         .await?;
-    let records = wallet.swap_records().await?;
+    let listed = wallet.swap_records().await?;
+    assert!(listed.complete);
+    let records = listed.records;
     assert_eq!(records.len(), 1);
     let stored: SwapRecord = serde_json::from_str(&records[0].json)?;
     let kept = stored.commit.clone().ok_or("no commit kept")?;

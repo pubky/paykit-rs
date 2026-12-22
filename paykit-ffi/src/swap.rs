@@ -127,6 +127,22 @@ pub struct SwapRecordRead {
     /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
     /// step 3): its missing members prove nothing.
     pub divergent: bool,
+    /// The Dispatch's service time, in Unix milliseconds, as of [`NativeWallet::swap_read_record`]:
+    /// what the record lacks then, it lacked at that time. `None` from
+    /// [`NativeWallet::swap_records`], which reads nothing.
+    pub service_time_ms: Option<u64>,
+}
+
+/// The `swap.swaps` records the wallet holds.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapRecords {
+    /// Each record it can read.
+    pub records: Vec<SwapRecordRead>,
+    /// These are all of them: no listing of the Dispatch's records is owed, and none is left
+    /// out as one the wallet can't open or parse yet. While `false`, a payment attempt that no
+    /// record names may still be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2
+    /// item 5).
+    pub complete: bool,
 }
 
 /// How a record write ended.
@@ -493,19 +509,26 @@ impl NativeWallet {
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
-    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it,
-    /// with `RetryLater` while it can't be opened yet.
-    pub async fn swap_records(&self) -> Result<Vec<SwapRecordRead>, WalletError> {
+    /// A record it can't open or parse yet is left out, and the answer isn't
+    /// [`SwapRecords::complete`]; [`Self::swap_read_record`] refuses such a record, with
+    /// `RetryLater` while it can't be opened yet.
+    pub async fn swap_records(&self) -> Result<SwapRecords, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let records = app.app().records_of(collection::SWAPS).await?;
+                let mut complete = !app.app().listing_owed().await?;
                 let mut out = Vec::new();
                 for record in &records {
-                    out.extend(record_read_of(app, record).await?);
+                    let read = record_read_of(app, record).await?;
+                    complete &= read.is_some() || matches!(record.content, RecordContent::Deleted);
+                    out.extend(read);
                 }
-                Ok(out)
+                Ok(SwapRecords {
+                    records: out,
+                    complete,
+                })
             })
         })
         .await
@@ -528,7 +551,11 @@ impl NativeWallet {
                 match fresh(app, &target).await? {
                     Some(held) => {
                         stored_record(&held)?;
-                        record_read_of(app, &held).await
+                        let read = record_read_of(app, &held).await?;
+                        Ok(read.map(|mut read| {
+                            read.service_time_ms = app.app().highest_service_time();
+                            read
+                        }))
                     }
                     None => Ok(None),
                 }
@@ -1174,6 +1201,7 @@ fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
         flagged: record.flagged,
         divergent: record.divergent,
         upload_current: false,
+        service_time_ms: None,
     })
 }
 
