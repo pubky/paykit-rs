@@ -2,7 +2,10 @@
 //! receipted; rejected and cancelled from each side.
 
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Refusal, RequestStatus};
+use paykit_sdk::{
+    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, Refusal, RequestRef,
+    RequestStatus,
+};
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{draft, request_from, FailingRecordReads, World, HOUR_MS};
@@ -410,6 +413,113 @@ async fn test_one_time_payee_cancels_and_the_payer_makes_no_attempt() {
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::Cancelled));
     assert!(w.rail.all_executions().is_empty());
+}
+
+/// Bob cancels after Alice's wallet commits `Paying` and before it calls the payment
+/// method (Paykit spec 8.1, "Messages that cross").
+async fn pay_across_cancellation(
+    w: &World,
+    behaviour: Behaviour,
+) -> (Paykit, Paykit, RequestRef, PayOutcome) {
+    let store = std::sync::Arc::new(crate::period_payments::StageStore::default());
+    let mut wallet = w.wallet_on("wallet", store.clone()).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let rail = std::sync::Arc::clone(&w.rail);
+    let (finished, seller) = std::sync::mpsc::channel();
+    store.on_stage("paying", move || {
+        assert!(rail.all_pay_calls().is_empty());
+        let cancelled = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let id = shop.cancel_sent_request(&record, None).await.unwrap();
+                    (shop, id)
+                })
+        })
+        .join()
+        .unwrap();
+        assert!(finished.send(cancelled).is_ok());
+    });
+    w.rail.next(behaviour);
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert_eq!(w.rail.all_pay_calls(), [(outcome.attempt_id(), 1)].into());
+    let (shop, cancellation) = seller.try_recv().unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Cancelled
+    );
+    let got = wallet.receive(None).await.unwrap();
+    assert!(got.applied.contains(&cancellation), "{got:?}");
+    (wallet, shop, request, outcome)
+}
+
+#[tokio::test]
+async fn test_one_time_payees_cancellation_crossing_a_payment_is_paid_and_credited() {
+    let w = World::new();
+    let (mut wallet, mut shop, request, outcome) =
+        Box::pin(pay_across_cancellation(&w, Behaviour::Succeed)).await;
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Paid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::AlreadyPaid));
+    assert_eq!(w.rail.all_pay_calls(), [(attempt_id, 1)].into());
+
+    shop.receive(None).await.unwrap();
+    let sale = &shop.payee_activity().await.unwrap()[0];
+    assert_eq!(sale.status, PayeeStatus::ProofReceived);
+    assert_eq!(sale.attempt_id, Some(attempt_id));
+    let receipt = shop.confirm_payment(&sale.record).await.unwrap().unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Receipted
+    );
+    wallet.receive(None).await.unwrap();
+    let held = wallet.request(&request).await.unwrap();
+    assert_eq!(held.receipt.unwrap().msg_id, receipt);
+}
+
+#[tokio::test]
+async fn test_one_time_payees_cancellation_crossing_a_failed_payment_shows_cancelled() {
+    let w = World::new();
+    let (mut wallet, mut shop, request, outcome) =
+        Box::pin(pay_across_cancellation(&w, Behaviour::Fail)).await;
+    assert!(matches!(outcome, PayOutcome::Failed { .. }), "{outcome:?}");
+    assert!(w.rail.all_executions().is_empty());
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Cancelled
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::Cancelled));
+    assert_eq!(w.rail.all_pay_calls(), [(outcome.attempt_id(), 1)].into());
+
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Cancelled
+    );
 }
 
 #[tokio::test]
