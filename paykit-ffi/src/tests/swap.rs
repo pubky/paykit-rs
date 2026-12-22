@@ -1202,6 +1202,24 @@ async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
         .await?)
 }
 
+/// The message IDs of `wallet`'s held swap requests, in queue order.
+async fn held_requests(wallet: &NativeWallet) -> Res<Vec<String>> {
+    Ok(wallet
+        .with_wallet(|app| {
+            Box::pin(async move {
+                Ok(app
+                    .app()
+                    .queued_messages(PROTOCOL)
+                    .await?
+                    .into_iter()
+                    .filter(|queued| queued.kind != "swap.commit" && queued.held)
+                    .map(|queued| queued.msg_id)
+                    .collect())
+            })
+        })
+        .await?)
+}
+
 /// A wallet that runs Paykit and `swap`, whose backup holds a swap commit and two swap
 /// requests and a position behind a checkpoint, is restored: its continuity is
 /// unverified, and neither protocol's own end can end reconcile mode. The first confirmed
@@ -1433,20 +1451,7 @@ async fn failing_store(
     fault: impl FnOnce(&FaultStore, &[String]),
 ) -> Res<Arc<NativeWallet>> {
     let app_id = restored.app_id().await?;
-    let held: Vec<String> = restored
-        .with_wallet(|app| {
-            Box::pin(async move {
-                Ok(app
-                    .app()
-                    .queued_messages(PROTOCOL)
-                    .await?
-                    .into_iter()
-                    .filter(|queued| queued.kind != "swap.commit" && queued.held)
-                    .map(|queued| queued.msg_id)
-                    .collect())
-            })
-        })
-        .await?;
+    let held = held_requests(&restored).await?;
     restored.shutdown().await?;
     let id = crate::fixed(app_id, "app_id")?;
     let slot = std::sync::Mutex::new(None);
@@ -2477,6 +2482,38 @@ fn test_swap_flush_delivers_a_status_request_past_a_refused_listing() {
     });
 }
 
+/// The service's time can't be read for one retry, which makes no try: the provider's other
+/// request of the kind still goes in the same flush.
+#[test]
+fn test_swap_flush_goes_on_past_a_request_that_made_no_try() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let _desk = provider_desk(world, owner, Arc::new(SwapProtocol::new())).await?;
+        let provider = pubky_id(&world.identity("provider")?.public());
+        for quote in [QID, QID2] {
+            wallet
+                .swap_request_status(provider.clone(), quote.into())
+                .await?;
+        }
+        // Each was sent once and its answer lost, so a retry needs the service's time.
+        for _ in 0..2 {
+            world.lose_answer("POST", "/inbox");
+            wallet.flush().await?;
+        }
+        let queued = swap_queue(&wallet).await?.1;
+        assert_eq!(queued.len(), 2);
+        for msg_id in &queued {
+            assert_eq!(tries(&wallet, msg_id).await?, 1);
+        }
+        world.unreachable("GET", "/feed");
+        wallet.flush().await?;
+        let left = swap_queue(&wallet).await?.1;
+        assert_eq!(left.len(), 1);
+        assert_eq!(tries(&wallet, &left[0]).await?, 1);
+        Ok(())
+    });
+}
+
 /// The wallet `buyer`, with a status request to each of `providers` queued on a store that
 /// `fault` makes fail, and the requests' message IDs.
 async fn asking_on_a_failing_store(
@@ -2524,6 +2561,7 @@ async fn left_unheld(
     assert!(call(&wallet).await.is_err());
     assert_eq!(tries(&wallet, &sent[0]).await?, 1);
     call(&wallet).await?;
+    assert_eq!(held_requests(&wallet).await?, sent);
     assert_eq!(tries(&wallet, &sent[0]).await?, 1);
     wallet.shutdown().await?;
     Ok(())
