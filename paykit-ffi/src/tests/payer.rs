@@ -70,9 +70,7 @@ fn test_shown_destination_debug_shows_only_payload_length() {
 
 #[test]
 fn test_payment_options_name_the_shown_destination_in_either_mode() {
-    // A payment of a request or without one names what its user was shown without public
-    // endpoints; a Billing Period's hash still binds only a public endpoint (Paykit spec 8.1,
-    // 8.4).
+    // Every payment by hand names what its user was shown, public or not (Paykit spec 8.1, 8.4).
     for public in [false, true] {
         let named = PaymentOptions {
             list_app: Some(vec![3; 16]),
@@ -82,28 +80,18 @@ fn test_payment_options_name_the_shown_destination_in_either_mode() {
             expected_amount: Some(btc("1")),
             ..PaymentOptions::default()
         };
-        let options = named.naming_shown().unwrap();
+        let options = paykit_sdk::PayOptions::try_from(named).unwrap();
         assert_eq!(options.expected_amount, Some(btc("1").try_into().unwrap()));
         assert_eq!(options.expected_payload_hash, Some([5; 32]));
         assert_eq!(options.list_app, Some([3; 16]));
         assert_eq!(options.endpoint.unwrap().as_str(), IDENTIFIER);
     }
-    let private = PaymentOptions {
-        list_app: Some(vec![3; 16]),
-        endpoint: Some(IDENTIFIER.into()),
-        expected_payload_hash: Some(vec![5; 32]),
-        ..PaymentOptions::default()
-    };
-    invalid(
-        paykit_sdk::PayOptions::try_from(private),
-        "expected payload hash",
-    );
 }
 
 #[test]
 fn test_payment_options_expected_amount_only_with_what_was_shown() {
-    // The amount shown is named with the hash it was shown with, never for a Billing Period,
-    // and only a public endpoint may be named without one (Paykit spec 8.1, 8.4).
+    // The amount shown is named with the hash it was shown with, and only a public endpoint
+    // may be named without one (Paykit spec 8.1, 8.4).
     let options = |hash: bool, amount: Option<&str>, public: bool| PaymentOptions {
         list_app: Some(vec![3; 16]),
         endpoint: Some(IDENTIFIER.into()),
@@ -114,16 +102,12 @@ fn test_payment_options_expected_amount_only_with_what_was_shown() {
     };
     for (hash, amount) in [(true, None), (false, Some("1")), (true, Some("one"))] {
         invalid(
-            options(hash, amount, false).naming_shown(),
+            paykit_sdk::PayOptions::try_from(options(hash, amount, false)),
             "expected amount",
         );
     }
-    let public = options(true, None, true).naming_shown().unwrap();
+    let public = paykit_sdk::PayOptions::try_from(options(true, None, true)).unwrap();
     assert_eq!(public.expected_amount, None);
-    invalid(
-        paykit_sdk::PayOptions::try_from(options(true, Some("1"), true)),
-        "expected amount",
-    );
 }
 
 #[test]
@@ -139,7 +123,10 @@ fn test_payment_options_hash_without_app_or_endpoint_invalid() {
             expected_payload_hash: Some(vec![5; 32]),
             ..PaymentOptions::default()
         };
-        invalid(unpinned.naming_shown(), "expected payload hash");
+        invalid(
+            paykit_sdk::PayOptions::try_from(unpinned),
+            "expected payload hash",
+        );
     }
 }
 

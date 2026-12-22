@@ -2101,7 +2101,14 @@ async fn test_request_destination_preview_refuses_a_decided_choice() {
 
 /// Bob's app `app` sends alice's `wallet` a list offering `payload` under `id` until
 /// `expires_at`.
-fn list_until(w: &World, app: &str, wallet: [u8; 16], id: &str, payload: &str, expires_at: u64) {
+pub(crate) fn list_until(
+    w: &World,
+    app: &str,
+    wallet: [u8; 16],
+    id: &str,
+    payload: &str,
+    expires_at: u64,
+) {
     let offered = ListEndpoint {
         payload: PaymentEndpointPayload::new(payload).unwrap(),
         single_use: false,
@@ -2125,7 +2132,7 @@ fn list_until(w: &World, app: &str, wallet: [u8; 16], id: &str, payload: &str, e
 }
 
 /// Bob's shop and his other app, `seller-wallet`.
-async fn two_apps(w: &World) -> (Paykit, Paykit) {
+pub(crate) async fn two_apps(w: &World) -> (Paykit, Paykit) {
     let shop = w.shop().await;
     let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
     (shop, w.join(&w.bob, "seller-wallet", scopes).await)
