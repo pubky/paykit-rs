@@ -167,8 +167,9 @@ impl NativeWallet {
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
     /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
-    /// record for the quote exists already, since only one commit goes to a quote; and with
-    /// `counterparty_blocked` for a provider the user blocked.
+    /// record for the quote exists already, since only one commit goes to a quote; with
+    /// `counterparty_blocked` for a provider the user blocked; and with `NotNow`
+    /// (`read_again`) while the wallet can't read whether they did.
     pub async fn swap_commit(
         &self,
         provider: String,
@@ -323,9 +324,10 @@ impl NativeWallet {
     ///
     /// The request is queued, also offline: the next [`Self::flush`] writes the reply grant
     /// that lets the provider answer, then sends it (Section 4.4). While the wallet
-    /// reconciles, the grant is written only when the swap's record, read then, shows it still
-    /// needs the provider (Section 9.3). Refused with `counterparty_blocked` for a provider the
-    /// user blocked; one blocked before the request was let go keeps it waiting.
+    /// reconciles after a restore, the grant is written only when the swap's record, read
+    /// then, shows it still needs the provider (Section 9.3). Refused with
+    /// `counterparty_blocked` for a provider the user blocked; one blocked before the request
+    /// was delivered keeps it waiting.
     pub async fn swap_request_status(
         &self,
         provider: String,
@@ -348,10 +350,10 @@ impl NativeWallet {
     /// them, holding the request so its answer is kept. Queued as [`Self::swap_request_status`]
     /// queues.
     ///
-    /// `user_chose` says the user chose to ask this provider, as for swaps whose records a
-    /// provider loss took. While the wallet reconciles, only that choice, or a record that
-    /// still needs the provider, has the reply grant written, since the user may have removed
-    /// the provider after the backup.
+    /// `user_chose` says the user chose to ask this provider. It decides only for a request made
+    /// while the wallet reconciles after a restore, also once reconcile mode is over: only that
+    /// choice, or a record that still needs the provider, has the reply grant written, since the
+    /// user may have removed the provider after the backup.
     pub async fn swap_request_list(
         &self,
         provider: String,
