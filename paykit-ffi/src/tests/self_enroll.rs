@@ -376,7 +376,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     assert_eq!(held, requests);
     restored.end_swap_reconciliation().await?;
     assert!(!restored.restore_state().await?.reconciling);
-    // Section 9.3: the requests are released; the commit queued since stays.
+    // Section 9.3: the restore holds the requests no more; the commit queued since stays.
     let (held, queued) = swap_messages(&restored).await?;
     assert!(held.is_empty(), "{held:?}");
     let mut owed = vec![status.clone(), list.clone(), left.clone()];
@@ -1572,11 +1572,12 @@ async fn swap_messages(
         .with_wallet(|app| {
             Box::pin(async move {
                 let queued = app.app().queued_messages("swap").await?;
-                let mut held: Vec<String> = queued
-                    .iter()
-                    .filter(|q| q.held || q.restore_held)
-                    .map(|q| q.msg_id.clone())
-                    .collect();
+                let mut held = Vec::new();
+                for queued in &queued {
+                    if crate::swap_requests::from_restore(app, queued).await? {
+                        held.push(queued.msg_id.clone());
+                    }
+                }
                 held.sort();
                 Ok((held, queued.into_iter().map(|q| q.msg_id).collect()))
             })
