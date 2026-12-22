@@ -6667,11 +6667,16 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     shop.publish_list_to(recipient, offered("lno1chosen"))
         .await
         .unwrap();
-    // A minute inside its window, the lists read again and the client's hold released.
+    let held = shop.app().queued_messages("paykit").await.unwrap();
+    let [held] = held.as_slice() else {
+        panic!("one list is queued: {held:?}")
+    };
+    // A minute inside its window, the lists read again and the client's hold released. A
+    // flush, not a receive, which would renew the list first (Paykit wire 4.13, Renewal).
     let cutoff = signed_at - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
         + pubky_dispatch_client::app::SENT_RETENTION_MS;
     w.clock.advance_ms(cutoff - 60_000 - w.clock.now_ms());
-    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
     shop.app_mut().release_queued(&recipient).await.unwrap();
     // The receive observes the time, then a block the feed brings reads the lists again,
     // and the call runs past the list's window meanwhile: the window is judged on the time
@@ -6682,11 +6687,10 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     reads.after_read("/allow", move || clock.advance_ms(2 * 60_000));
     shop.receive(None).await.unwrap();
     assert!(reads.fired());
-    assert!(
-        sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList])
-            .await
-            .is_empty()
-    );
+    // Only the version that renews the list, signed after that, went.
+    let sent = sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList]).await;
+    assert_eq!(sent.len(), 1);
+    assert!(!sent.contains(&held.msg_id));
     drop(wallet);
 }
 
