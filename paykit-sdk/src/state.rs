@@ -144,13 +144,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 5. A record of another version, such as
+/// The schema version of Paykit's local records: 6. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 5;
+pub(crate) const LOCAL_VERSION: u32 = 6;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -4256,7 +4256,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 5, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 6, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4301,7 +4301,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":5,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":6,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4802,8 +4802,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":6,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":5,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -4814,8 +4814,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":4,"d":7}"#,
-            br#"{"v":6,"d":7}"#,
+            br#"{"v":5,"d":7}"#,
+            br#"{"v":7,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -4868,12 +4868,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":5,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":6,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":4,"d":{"applied":1}}"#,
-                br#"{"v":6,"d":{"applied":1}}"#,
+                br#"{"v":5,"d":{"applied":1}}"#,
+                br#"{"v":7,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -4930,7 +4930,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":5,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":6,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4938,7 +4938,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":5}"#,
+            br#"{"v":6}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {

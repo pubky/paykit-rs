@@ -1630,7 +1630,7 @@ async fn consent(app: &mut Paykit, record: &[u8; 32]) {
     let value = AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
     let key = format!("ac/{}", pubky_dispatch_core::enc::b64(record));
     let entry = json!({
-        "v": 5,
+        "v": 6,
         "d": {
             "counterparty": pubky_dispatch_core::enc::b64(&value.counterparty),
             "allowance_id": value.allowance_id.as_str(),
@@ -2395,7 +2395,7 @@ async fn test_allowances_missed_item_keeps_removals_and_consents_nothing_before_
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":5,"d":true}"#.to_vec(),
+                value: br#"{"v":6,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -3570,7 +3570,7 @@ async fn test_allowances_missed_mark_other_than_true_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":5,"d":false}"#.to_vec(),
+                value: br#"{"v":6,"d":false}"#.to_vec(),
             }],
         )
         .await
@@ -3588,7 +3588,7 @@ async fn test_allowances_consent_under_a_key_not_its_spelling_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"ac/not-a-record-key".to_vec(),
-                value: br#"{"v":5,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
+                value: br#"{"v":6,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
             }],
         )
         .await
