@@ -1213,12 +1213,14 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether the store shows that `issue` isn't this app's to renew: its counter is used up,
-    /// or the counter held is no longer `issue`'s, since another copy of the app published,
-    /// or can't be read or trusted (Paykit spec 8.4.1). A receive reads the write that
-    /// changes this, so no request is made to look for it.
+    /// Whether the store shows that `issue` isn't this app's to renew: its counter is used up
+    /// for this generation, or the counter held is no longer `issue`'s, since another copy of
+    /// the app published, or can't be read or trusted (Paykit spec 8.4.1). A receive reads the
+    /// write that changes this, so no request is made to look for it.
     async fn renewal_ruled_out(&self, issue: &ListReservation) -> Result<bool> {
-        if issue.counter >= pubky_dispatch_core::json::MAX_INT {
+        if issue.counter >= pubky_dispatch_core::json::MAX_INT
+            && issue.generation == self.app.own_identity().generation()
+        {
             return Ok(true);
         }
         let target = target(&self.app_id(), &issue.recipient, issue.generation);

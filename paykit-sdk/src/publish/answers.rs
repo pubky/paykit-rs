@@ -855,6 +855,9 @@ impl Paykit {
         if self.app.own_identity().generation() != generation || !self.holds(SCOPE) {
             return Err(counter_unavailable().into());
         }
+        // The reads above can have shown a later service time, which judges the list's expiry
+        // ([`super::may_send`]).
+        self.note_service_time().await?;
         match self.send_again(&issue.id).await {
             Ok(_) => {}
             Err(AppError::Refused(Refusal::WontDeliver(WontDeliver::GivenUp))) => {
