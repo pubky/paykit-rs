@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc3] - 2026-12-22
+
+Third published build of Paykit v0.2, for integration work. It is not the launch build.
+
 - Wallet bindings: Paykit never cancels an async call into the host. Past its
   limit, or when nobody waits for it any more, Paykit stops waiting and the
   host's call runs to its end; a late answer other than `pay`'s is thrown away.
