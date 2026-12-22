@@ -22,6 +22,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   one is taken as an answer the method can't give now. Payee records holding a
   receipt, or of a payment without a request, that earlier builds wrote have no
   `settlement_id` and are refused.
+- Paykit's local state is at schema version 7: a receipt the app retains is
+  kept with the settlement its record named. A store or backup holding Paykit
+  state of another version, such as one release candidate 4 wrote, is refused
+  at every way in, as before. Discard such a store and start from an empty one,
+  or restore a backup this version made into an empty store; the host guide's
+  section on stores and backups of another version has the details.
 - A Private Payment List can hold single-use endpoints, such as an address
   reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
   `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
