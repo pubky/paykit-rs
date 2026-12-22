@@ -71,12 +71,12 @@ enum Ended {
     WithdrawnBetweenMoves,
 }
 
-/// A shop shares a list, and another copy of the app ends it. The shop learns nothing of
-/// that before its own version would go again under a newer generation. With `deleted`, the
-/// other copy also deletes the counter of the first generation, as it may after the move, so
-/// nothing shows the shop that its list is the newest one there.
-async fn ended_by_another_copy(ended: Ended, asked: Asked, deleted: bool) {
-    let case = format!("{ended:?}, {asked:?}, deleted {deleted}");
+/// A shop shares a list, and another copy of the app ends it, before the shop's own version
+/// would go again under a newer generation. With `read`, the shop receives in between. With
+/// `deleted`, the other copy also deletes the counter of the first generation, as it may
+/// after the move, so nothing shows the shop that its list is the newest one there.
+async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: bool) {
+    let case = format!("{ended:?}, {asked:?}, read {read}, deleted {deleted}");
     let w = World::new();
     let mut buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
@@ -117,6 +117,9 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, deleted: bool) {
         left = Some("lno1new".to_owned());
     }
     assert!(lists_signed_to(&other, &payer).await.last().unwrap().2);
+    if read {
+        shop.receive(None).await.unwrap();
+    }
     if !matches!(ended, Ended::WithdrawnAfterAMove) {
         moved(&w, &service, generation + 1);
         follow(&mut shop).await;
@@ -148,8 +151,8 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, deleted: bool) {
 }
 
 async fn stays_ended(ended: Ended, asked: Asked) {
-    for deleted in [false, true] {
-        ended_by_another_copy(ended, asked, deleted).await;
+    for (read, deleted) in [(true, false), (false, false), (true, true), (false, true)] {
+        ended_by_another_copy(ended, asked, read, deleted).await;
     }
 }
 
@@ -577,53 +580,70 @@ async fn test_list_renewal_goes_before_an_unchanged_repeat() {
     assert!(pays(&w, &mut wallet).await);
 }
 
-/// A list queued before the device clock jumped past its expiry still goes: the service's time
-/// judges it.
+#[tokio::test]
+async fn test_list_is_renewed_after_a_repeat_whose_sent_copy_is_gone() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let payer = wallet.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    for offer in ["lno1first", "lno1second"] {
+        shop.publish_list_to(payer, offered(offer)).await.unwrap();
+    }
+    // The payer names the first version, and gets the second one again.
+    w.clock.advance_ms(2 * HOUR_MS);
+    request_list(&mut wallet, &mut shop, publisher, Some(version(1))).await;
+    let newest = published(&shop, &wallet).await.pop().unwrap();
+    assert_eq!((newest.version, newest.repeats), (version(2), 1));
+    // The shop is away until the list expired and the client dropped its sent copy.
+    w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + 24 * HOUR_MS);
+    shop.flush().await.unwrap();
+    assert!(published(&shop, &wallet).await.is_empty());
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+        let renewed = published(&shop, &wallet).await;
+        assert_eq!(renewed.len(), 1);
+        assert_eq!((renewed[0].version, renewed[0].repeats), (version(3), 0));
+    }
+    wallet.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut wallet).await.as_deref(), Some("lno1second"));
+}
+
+/// A list and its withdrawal go although the device clock is past the list's expiry: the
+/// service's time judges it.
 #[tokio::test]
 async fn test_list_delivery_judges_the_expiry_by_the_service_time() {
-    for withdraw in [false, true] {
-        let w = World::new();
-        let mut buyer = w.wallet("wallet").await;
-        let payer = buyer.identity();
-        let storage = store();
-        let scopes = AppScopes::new().request().build().unwrap();
-        let mut shop = w
-            .join_with(
-                &w.bob,
-                "shop",
-                scopes,
-                PaykitConfig::default(),
-                storage.clone(),
-            )
-            .await;
-        shop.app_mut().invite(&payer).await.unwrap();
-        let app_id = shop.app_id();
-        drop(shop);
-        let device = w.device_clock(w.clock.now_ms());
-        let mut shop = w
-            .load_on_clock(&w.bob, storage, app_id, Arc::clone(&device))
-            .await;
-        if withdraw {
-            shop.publish_list_to(payer, offered("lno1offer"))
-                .await
-                .unwrap();
-            buyer.receive(None).await.unwrap();
-            assert!(pays(&w, &mut buyer).await);
-        }
-        shop.app_mut().hold_queued(&payer).await.unwrap();
-        if withdraw {
-            shop.withdraw_list_from(payer).await.unwrap();
-        } else {
-            shop.publish_list_to(payer, offered("lno1offer"))
-                .await
-                .unwrap();
-        }
-        device.advance_ms(PRIVATE_LIST_MAX_AGE_MS + HOUR_MS);
-        shop.app_mut().release_queued(&payer).await.unwrap();
-        shop.flush().await.unwrap();
-        buyer.receive(None).await.unwrap();
-        assert_eq!(pays(&w, &mut buyer).await, !withdraw);
-    }
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let storage = store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            scopes,
+            PaykitConfig::default(),
+            storage.clone(),
+        )
+        .await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    let app_id = shop.app_id();
+    drop(shop);
+    let ahead = w.clock.now_ms() + PRIVATE_LIST_MAX_AGE_MS + 24 * HOUR_MS;
+    let device = w.device_clock(ahead);
+    let mut shop = w.load_on_clock(&w.bob, storage, app_id, device).await;
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    shop.flush().await.unwrap();
+    buyer.receive(None).await.unwrap();
+    assert!(pays(&w, &mut buyer).await);
+    shop.withdraw_list_from(payer).await.unwrap();
+    shop.flush().await.unwrap();
+    buyer.receive(None).await.unwrap();
+    assert!(!pays(&w, &mut buyer).await);
 }
 
 #[tokio::test]

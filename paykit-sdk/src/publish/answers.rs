@@ -804,11 +804,19 @@ impl Paykit {
         report: Option<&ReceiveReport>,
     ) -> Result<()> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
-        if !matches!(
-            self.app.delivery(&issue.id).await?,
-            Some(Delivery::Accepted { .. })
-        ) {
-            return Ok(());
+        match self.app.delivery(&issue.id).await? {
+            Some(Delivery::Accepted { .. }) => {}
+            Some(_) => return Ok(()),
+            // The client dropped its copy of the accepted list, so nothing sends it again: no
+            // repeat is owed any more, neither one begun nor one a request held asks for.
+            None => {
+                let version = ListVersion::new(issue.generation, issue.counter)?;
+                recipient.answers.repeat = None;
+                recipient.answers.take_repeat_hints(version);
+                return self
+                    .local_put(&key::list_recipient(&recipient.recipient), recipient)
+                    .await;
+            }
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();

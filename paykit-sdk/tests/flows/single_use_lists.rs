@@ -496,6 +496,72 @@ async fn test_single_use_list_is_withdrawn_not_signed_again_after_a_restore_from
 }
 
 #[tokio::test]
+async fn test_single_use_list_the_client_dropped_is_owed_no_repeat() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let payer = wallet.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    for offer in ["lno1first", "lno1second"] {
+        shop.publish_list_to(payer, reserved(offer)).await.unwrap();
+    }
+    w.clock.advance_ms(2 * HOUR_MS);
+    let publisher = shop.app_id();
+    request_list(&mut wallet, &mut shop, publisher, Some(version(1))).await;
+    assert_eq!(published(&shop, &wallet).await[1].repeats, 1);
+    // Past 30 days the client has no copy left to send again.
+    w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + 24 * HOUR_MS);
+    shop.flush().await.unwrap();
+    assert!(published(&shop, &wallet).await.is_empty());
+    shop.receive(None).await.unwrap();
+    // From then on a receive doesn't read the counter for that repeat.
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    let key = pubky_dispatch_core::enc::b64(&key);
+    let before = w.router.log().len();
+    shop.receive(None).await.unwrap();
+    let read = w.router.log()[before..]
+        .iter()
+        .any(|sent| sent.contains(&key));
+    assert!(!read);
+}
+
+#[tokio::test]
+async fn test_single_use_list_of_unknown_delivery_asks_nothing_while_its_replacement_waits() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    unknown_list(&w, &mut shop, payer, async |shop| {
+        shop.publish_list_to(payer, reserved("lno1first"))
+            .await
+            .unwrap();
+    })
+    .await;
+    // The replacement is chosen, and the write that reserves it isn't answered.
+    let interrupt = || {
+        w.bob.dispatch().fail_next(Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+    };
+    interrupt();
+    shop.publish_list_to(payer, reserved("lno1second"))
+        .await
+        .unwrap_err();
+    assert!(list_notices(&shop).await.is_empty());
+    interrupt();
+    shop.receive(None).await.unwrap();
+    assert!(list_notices(&shop).await.is_empty());
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    assert!(list_notices(&shop).await.is_empty());
+    buyer.receive(None).await.unwrap();
+    assert!(pays(&w, &mut buyer).await);
+}
+
+#[tokio::test]
 async fn test_single_use_list_carried_by_a_restore_asks_for_no_confirmation() {
     for (set, notices) in [(offered("lno1offer"), 1), (reserved("lno1offer"), 0)] {
         let w = World::new();
