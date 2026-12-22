@@ -21,6 +21,7 @@ use pubky_dispatch_client::{
 use pubky_dispatch_core::{
     enc::b64,
     keys::{AppKeys, IdentityKey},
+    labels,
     records::{
         app_record_path, AppRequest, AppRequestBody, ApprovalClaim, AuthRequest, IdentityDoc,
         IDENTITY_PATH,
@@ -328,6 +329,16 @@ async fn review_refuses(world: &World) -> TestResult {
         let asking = asking(world, &own.id, "books", &scopes, sign_in)?;
         assert!(refused(&asking_link(&asking)?).await);
     }
+    // A grant for another app's record, which the app signed in its request.
+    let foreign = world.app_keys(&own.id, "foreign")?.app_id_bytes();
+    let mut auth = books.auth.clone();
+    auth.caps = format!("{}:rw", app_record_path(&foreign));
+    let scopes = books.request.body().scopes.clone();
+    let request = AppRequestBody::new(&books.keys, scopes, &auth);
+    let request = AppRequest::sign(&books.keys, request)?;
+    let foreign_record = link(&auth, &serde_json::to_vec(request.signed())?, None, None)?;
+    read_app_request(foreign_record.clone())?;
+    assert!(refused(&foreign_record).await);
     // A link with no app request, and one whose capabilities aren't the signed ones.
     let whole = asking_link(&books)?;
     let without = whole.split("&x-pubky-dispatch").next().unwrap_or_default();
@@ -917,10 +928,21 @@ fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult
     let keys = AppKeys::from_secrets([3; 32], [4; 32]);
     let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
     let whole = asking_link(&asking)?;
+    // The app's own key signs its request again, with the App ID given. The link carries the
+    // signature, and its reader builds the signed body again.
+    let signed_as = |app_id: [u8; 16]| -> TestResult<String> {
+        let mut body = asking.request.body().clone();
+        body.app_id = app_id;
+        let signed = asking
+            .keys
+            .sign_doc(labels::sig::APP_REQUEST, &[], body.to_json()?);
+        Ok(whole.replace(&asking.request.signed().sig, &signed.sig))
+    };
+    assert_eq!(signed_as(asking.keys.app_id_bytes())?, whole);
     read_app_request(whole.clone())?;
+
     let foreign = AppKeys::from_secrets([6; 32], [7; 32]).app_id_bytes();
-    let own_record = app_record_path(&asking.keys.app_id_bytes());
-    let foreign_app = whole.replace(&own_record, &app_record_path(&foreign));
+    let foreign_app = signed_as(foreign)?;
     let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
     for link in [foreign_app, other_sign_in] {
         assert_ne!(link, whole);
