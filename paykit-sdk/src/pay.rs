@@ -152,7 +152,8 @@ pub struct PayOptions {
     /// [`crate::HeldForUserReason::DestinationChanged`] before any write, whatever was
     /// confirmed; read again before the money moves, an amount that changed since refuses the
     /// first handoff, the attempt written `failed` (Paykit spec 7.2 step 1, 8.1). An endpoint
-    /// a rate prices asks for its rate first ([`Refusal::PricedByRate`]).
+    /// a rate prices asks for its rate first ([`Refusal::PricedByRate`]); with a rate
+    /// authorized that no longer gives this amount, the payment is refused as changed.
     ///
     /// Required with a hash naming a Private Payment List's endpoint or the request's own;
     /// optional for a public endpoint, which the user may choose without a preview.
@@ -249,6 +250,23 @@ impl PayOptions {
     pub fn with_expected_amount(mut self, amount: PaymentAmount) -> Self {
         self.expected_amount = Some(amount);
         self
+    }
+
+    /// Confirm the rate or transfer `refusal` asks for, as a preview does to judge a
+    /// destination as the payment would once its user confirmed it; `false` when nothing more
+    /// can be confirmed, so the payment would be refused again.
+    fn confirm(&mut self, refusal: &Refusal) -> bool {
+        match refusal {
+            Refusal::PricedByRate { payment } if self.rate_authorized.is_none() => {
+                self.rate_authorized = Some((**payment).clone());
+                true
+            }
+            Refusal::Transfer { quote, .. } if self.transfer_confirmed.is_none() => {
+                self.transfer_confirmed = Some((**quote).clone());
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Private or public, for a destination that isn't the request's own.
@@ -905,6 +923,68 @@ pub(crate) struct Chosen {
     pub(crate) payment_amount: PaymentAmount,
     pub(crate) paid: Option<PaymentAmount>,
     pub(crate) price: Option<KeptPrice>,
+    /// In a preview, what the payment still needs confirmed to be made to it, as the refusals
+    /// it would give (Paykit spec 8.1); empty for a payment, which is made without a question.
+    pub(crate) confirmations: Vec<Refusal>,
+}
+
+/// The destinations [`Paykit::choose`] took: the one a payment is made to, or for a preview
+/// every one it can be made to, in the payment method's order.
+pub(crate) struct Found {
+    pub(crate) first: Chosen,
+    /// The rest, in order; none for a payment.
+    others: Vec<Chosen>,
+}
+
+impl Found {
+    fn one(first: Chosen) -> Self {
+        Self {
+            first,
+            others: Vec::new(),
+        }
+    }
+
+    /// All of them, in order.
+    pub(crate) fn every(self) -> impl Iterator<Item = Chosen> {
+        std::iter::once(self.first).chain(self.others)
+    }
+
+    /// The deny list holds the payee: a payment is refused unless its user `confirmed` it with
+    /// the amount moved, and a preview lists that confirmation with each destination, naming
+    /// its own amount, for the host to show before the user pays (Paykit spec 8.1).
+    fn hold_blocked(
+        &mut self,
+        reads: Reads,
+        confirmed: Option<&BlockedPayment>,
+        payment: impl Fn(PaymentAmount) -> BlockedPayment,
+    ) -> Result<()> {
+        if reads == Reads::Writing {
+            return refuse_blocked(true, payment(self.first.moved_amount()?), confirmed);
+        }
+        for chosen in std::iter::once(&mut self.first).chain(&mut self.others) {
+            let payment = Box::new(payment(chosen.moved_amount()?));
+            chosen.confirmations.push(Refusal::Blocked { payment });
+        }
+        Ok(())
+    }
+}
+
+/// What a payment's own check makes of one candidate ([`Paykit::judge_choice`]).
+enum ChoiceCheck {
+    /// The payment is made to it.
+    Pay(Pays),
+    /// The payment is made to it only once its user confirms this rate or transfer.
+    Asks(Refusal),
+    /// The conversion terms leave it unusable, and why.
+    Unusable(&'static str),
+}
+
+/// What a payment pays to a candidate: the amount handed to the method, the rate it is priced
+/// by, and the bound of its transfer.
+struct Pays {
+    amount: PaymentAmount,
+    price: Option<KeptPrice>,
+    bound: TransferBound,
 }
 
 /// Whether checking a payment's doubt asks the payment method about earlier attempts
@@ -2555,6 +2635,8 @@ impl Paykit {
     /// A payment approved on a [`Paykit::request_destination_preview`] names what was shown
     /// ([`PayOptions::expected_payload_hash`]) and is made only to it, or refused with
     /// [`crate::HeldForUserReason::DestinationChanged`] before any write (Paykit spec 8.4).
+    /// One that names nothing is made to the first destination that needs no confirmation, in
+    /// the payment method's order (Paykit spec 8.1).
     ///
     /// # Errors
     ///
@@ -3099,8 +3181,8 @@ impl Paykit {
         })
         .await;
         // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
-        let chosen = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
-            Ok(chosen) => chosen,
+        let mut found = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
+            Ok(found) => found,
             Err(gone) => {
                 let current = Box::pin(self.request_destination(
                     &request.payee,
@@ -3116,103 +3198,108 @@ impl Paykit {
                 return Err(gone.refusal(current));
             }
         };
-        // A blocked payee's request is paid, and shown in a preview, only once the user
-        // confirms it (Paykit spec 8.1).
+        // A blocked payee's request is paid only once the user confirms it (Paykit spec 8.1).
         if blocked {
-            let amount = chosen.moved_amount()?;
-            let shown = BlockedPayment {
-                payee: request.payee,
-                request: Some(*request),
-                period: None,
-                amount,
-            };
-            refuse_blocked(true, shown, options.blocked_confirmed.as_ref())?;
+            found.hold_blocked(reads, options.blocked_confirmed.as_ref(), |amount| {
+                BlockedPayment {
+                    payee: request.payee,
+                    request: Some(*request),
+                    period: None,
+                    amount,
+                }
+            })?;
         }
-        let shown = match reads {
-            Reads::Only => Some(ShownDestination::of(&chosen)?),
-            Reads::Writing => None,
-        };
-        let Chosen {
-            destination,
-            carrier,
-            reserve,
-            bound,
-            payment_amount,
-            paid: _,
-            price,
-        } = chosen;
-        let entry = JournalEntry {
-            user_started: by == Initiator::User,
-            attempt_id: AttemptId::generate()?.to_text(),
-            allowance: None,
-            obligation,
-            payee: request.payee,
-            request_hash: Some(pubky_dispatch_core::enc::b64(&request.request_hash)),
-            natural_key: target.natural_key.clone(),
-            amount: KeptAmount::of(&body.amount),
-            payment_amount: KeptAmount::of(&payment_amount),
-            destination,
-            deadline,
-            stage: Stage::Recorded,
-            step: None,
-            label: body.label.as_ref().map(|l| l.as_str().to_owned()),
-            payment_reference: Some(body.payment_reference.as_str().to_owned()),
-            acceptance_owed: record.response.is_none(),
-            acceptance_msg_id: None,
-            acceptance_plaintext: None,
-            acceptance_cert: None,
-            acceptance_released: false,
-            acceptance_withdrawn: false,
-            rail_proof: None,
-            paid_at_ms: None,
-            proof_msg_id: None,
-            offline: None,
-            commit_pending: false,
-            staged_blocked_confirmed: false,
-            staged_unconfirmed_identity: None,
-            staged_doubt_confirmed: Vec::new(),
-            ended_unfunded: false,
-            history_vouched: false,
-            restored: false,
-            journaled_at_ms: self.now(),
-            allowance_expires_at_ms: None,
-            carrier: None,
-            carrier_record: None,
-            read_limits: None,
-            attempt_proof: None,
-            failed_by_method: false,
-            ask_method: false,
-            never_dispatched: false,
-            user_paid: false,
-            request: Some(KeptMessage::of(&stored)),
-            record_held: false,
-            transfer_bound: Some(bound),
-            price,
-            failed_on_claim: false,
-            failed_before_call: false,
-            user_resolved: None,
-            billing_period: None,
+        let journaled_at_ms = self.now();
+        // The attempt of a payment to a destination, with what carries and reserves it.
+        let attempt = |chosen: Chosen| -> Result<(JournalEntry, Carrier, Option<ListRead>)> {
+            let Chosen {
+                destination,
+                carrier,
+                reserve,
+                bound,
+                payment_amount,
+                price,
+                ..
+            } = chosen;
+            let entry = JournalEntry {
+                user_started: by == Initiator::User,
+                attempt_id: AttemptId::generate()?.to_text(),
+                allowance: None,
+                obligation,
+                payee: request.payee,
+                request_hash: Some(pubky_dispatch_core::enc::b64(&request.request_hash)),
+                natural_key: target.natural_key.clone(),
+                amount: KeptAmount::of(&body.amount),
+                payment_amount: KeptAmount::of(&payment_amount),
+                destination,
+                deadline,
+                stage: Stage::Recorded,
+                step: None,
+                label: body.label.as_ref().map(|l| l.as_str().to_owned()),
+                payment_reference: Some(body.payment_reference.as_str().to_owned()),
+                acceptance_owed: record.response.is_none(),
+                acceptance_msg_id: None,
+                acceptance_plaintext: None,
+                acceptance_cert: None,
+                acceptance_released: false,
+                acceptance_withdrawn: false,
+                rail_proof: None,
+                paid_at_ms: None,
+                proof_msg_id: None,
+                offline: None,
+                commit_pending: false,
+                staged_blocked_confirmed: false,
+                staged_unconfirmed_identity: None,
+                staged_doubt_confirmed: Vec::new(),
+                ended_unfunded: false,
+                history_vouched: false,
+                restored: false,
+                journaled_at_ms,
+                allowance_expires_at_ms: None,
+                carrier: None,
+                carrier_record: None,
+                read_limits: None,
+                attempt_proof: None,
+                failed_by_method: false,
+                ask_method: false,
+                never_dispatched: false,
+                user_paid: false,
+                request: Some(KeptMessage::of(&stored)),
+                record_held: false,
+                transfer_bound: Some(bound),
+                price,
+                failed_on_claim: false,
+                failed_before_call: false,
+                user_resolved: None,
+                billing_period: None,
+            };
+            Ok((entry, carrier, reserve))
         };
         // A preview runs the checks the payment makes of the attempt before its first write
         // that read no claim and write nothing, and refuses as they refuse (Paykit spec 8.1,
         // "Showing the destination").
-        if let Some(shown) = shown {
-            let mut entry = entry;
+        if reads == Reads::Only {
             crate::paykit::check_orphan_window_override(
                 options.orphan_after_s,
                 &self.config,
                 self.rail.as_ref(),
             )?;
-            entry.keep_carrier(&carrier);
-            self.payee_checks_before_write(
-                &mut entry,
-                &carrier,
-                by,
-                options.unconfirmed_identity_confirmed,
-            )
-            .await?;
+            let mut shown = Vec::new();
+            for chosen in found.every() {
+                shown.push(ShownDestination::of(&chosen)?);
+                let (mut entry, carrier, _) = attempt(chosen)?;
+                entry.keep_carrier(&carrier);
+                self.payee_checks_before_write(
+                    &mut entry,
+                    &carrier,
+                    by,
+                    options.unconfirmed_identity_confirmed,
+                )
+                .await?;
+            }
             return Ok(Planned::Shown(shown));
         }
+        let (entry, carrier, reserve) = attempt(found.first)?;
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -3252,7 +3339,7 @@ impl Paykit {
         pricing: &Pricing<'_>,
         identity: &mut Option<PeerIdentity>,
         public_failures: &mut Vec<PublicAppFailure>,
-    ) -> Result<Chosen> {
+    ) -> Result<Found> {
         // Judged first, so a Billing Period paid to its own details refuses a list_app the
         // request's required app rules out, as every other destination does (Paykit spec 8.1).
         let app = selected_app(&body.destination, options)?;
@@ -3638,7 +3725,7 @@ impl Paykit {
         options: &mut PayOptions,
         reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
-    ) -> Result<Chosen> {
+    ) -> Result<Found> {
         options.previewing = reads == Reads::Only;
         self.payment_gates(reads, Initiator::User).await?;
         let shown_amount = Named::take(options, false)?;
@@ -3656,8 +3743,8 @@ impl Paykit {
         ))
         .await;
         // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
-        let chosen = match Named::judge(options, shown_amount.as_ref(), chosen)? {
-            Ok(chosen) => chosen,
+        let mut found = match Named::judge(options, shown_amount.as_ref(), chosen)? {
+            Ok(found) => found,
             Err(gone) => {
                 let current = Box::pin(self.list_destination(
                     payee,
@@ -3672,15 +3759,16 @@ impl Paykit {
             }
         };
         if blocked {
-            let shown = BlockedPayment {
-                payee: *payee,
-                request: None,
-                period: None,
-                amount: chosen.moved_amount()?,
-            };
-            refuse_blocked(true, shown, options.blocked_confirmed.as_ref())?;
+            found.hold_blocked(reads, options.blocked_confirmed.as_ref(), |amount| {
+                BlockedPayment {
+                    payee: *payee,
+                    request: None,
+                    period: None,
+                    amount,
+                }
+            })?;
         }
-        Ok(chosen)
+        Ok(found)
     }
 
     async fn pay_without_request_inner(
@@ -3706,7 +3794,8 @@ impl Paykit {
                 public_failures,
             )
         })
-        .await?;
+        .await?
+        .first;
         let attempt_id = AttemptId::generate()?;
         let obligation = self.payment_obligation(&attempt_id);
         let deadline = match self.app.read_claim(&obligation).await {
@@ -5094,7 +5183,7 @@ impl Paykit {
         pricing: &Pricing<'_>,
         options: &PayOptions,
         public_failures: &mut Vec<PublicAppFailure>,
-    ) -> Result<Chosen> {
+    ) -> Result<Found> {
         if options.expected_amount.is_some() {
             return Err(Refusal::Usage(
                 "Paykit spec 8.1: an expected amount is one a preview shows, never a Billing \
@@ -5606,7 +5695,7 @@ impl Paykit {
         options: &PayOptions,
         lists: GatheredLists,
         unusable_by_terms: Option<PaykitError>,
-    ) -> Result<Chosen> {
+    ) -> Result<Found> {
         let GatheredLists {
             held,
             installed,
@@ -5762,13 +5851,17 @@ impl Paykit {
         Ok(Ordered { payable, error })
     }
 
-    /// The endpoint a payment takes of `gathered` (Paykit spec 7.2): the first in the
-    /// payment method's order ([`Paykit::rail_order`]) whose transfer check passes
-    /// ([`Paykit::check_transfer`]), so a malformed or amount-incompatible payload falls to
-    /// the next. With none taken: the error of a candidate the method couldn't judge, which
-    /// may be payable once it can, so nothing is concluded from the others; else the first
-    /// transfer refusal; else `None`, as when there are none or the method pays none of
-    /// them. The choice is journaled with the attempt, and a resume pays it.
+    /// What a payment takes of `gathered` (Paykit spec 7.2): the first in the payment method's
+    /// order ([`Paykit::rail_order`]) that its own check passes ([`Paykit::judge_choice`]), so
+    /// a malformed or amount-incompatible payload falls to the next. A preview goes on to the
+    /// end of that order: it takes every one, also those the payment makes only once its user
+    /// confirms something, each judged again by the same check with exactly what it asked for
+    /// confirmed, and leaves out one whose transfer has no amount to show (Paykit spec 8.1,
+    /// "Showing the destination"). With none taken: the error of a candidate the method
+    /// couldn't judge, which may be payable once it can, so nothing is concluded from the
+    /// others; else the first rate or transfer refusal; else `None`, as when there are none or
+    /// the method pays none of them. The choice is journaled with the attempt, and a resume
+    /// pays it.
     pub(crate) fn choose(
         &self,
         payee: &[u8; 32],
@@ -5776,71 +5869,130 @@ impl Paykit {
         pricing: &Pricing<'_>,
         options: &PayOptions,
         identity: Option<&PeerIdentity>,
-    ) -> Result<Option<Chosen>> {
+    ) -> Result<Option<Found>> {
         if gathered.is_empty() {
             return Ok(None);
         }
         let ordered = self.rail_order(&gathered, Some(pricing.requested))?;
         let mut gathered: Vec<Option<Choice>> = gathered.into_iter().map(Some).collect();
+        let mut found: Option<Found> = None;
         let mut refused = None;
         let mut unusable = None;
         for at in ordered.payable {
             let Some(choice) = gathered.get_mut(at).and_then(Option::take) else {
                 continue;
             };
-            let (amount, price, by_hand) =
-                match self.price_choice(&choice, pricing, options, identity) {
-                    Ok(Taken::Pay(amount, price)) => (amount, price, false),
-                    Ok(Taken::ByHand(amount)) => (amount, None, true),
-                    Ok(Taken::Unusable(why)) => {
+            let mut options = std::borrow::Cow::Borrowed(options);
+            let mut confirmations = Vec::new();
+            let taken = loop {
+                match self.judge_choice(payee, &choice, pricing, &options, identity)? {
+                    ChoiceCheck::Pay(pays) => break Some(pays),
+                    ChoiceCheck::Unusable(why) => {
                         unusable.get_or_insert(why);
-                        continue;
+                        break None;
                     }
-                    Err(error) if matches!(error.refusal(), Some(Refusal::PricedByRate { .. })) => {
-                        refused.get_or_insert(error);
-                        continue;
+                    ChoiceCheck::Asks(refusal) => {
+                        let again = options.previewing && options.to_mut().confirm(&refusal);
+                        refused.get_or_insert_with(|| refusal.clone());
+                        if !again {
+                            break None;
+                        }
+                        confirmations.push(refusal);
                     }
-                    Err(error) => return Err(error),
-                };
-            let transfer_confirmed = (pricing.by == Initiator::User)
-                .then_some(options.transfer_confirmed.as_ref())
-                .flatten();
-            match self.check_transfer(
-                payee,
-                &choice.destination,
-                &amount,
-                price.as_ref(),
-                by_hand,
-                transfer_confirmed,
-            ) {
-                Ok(bound) => {
-                    return Ok(Some(Chosen {
-                        destination: choice.destination,
-                        carrier: choice.carrier,
-                        reserve: choice.reserve,
-                        paid: bound.paid_amount(&amount)?,
-                        bound,
-                        payment_amount: amount,
-                        price,
-                    }))
                 }
-                Err(error) if matches!(error.refusal(), Some(Refusal::Transfer { .. })) => {
-                    refused.get_or_insert(error);
-                }
-                Err(error) => return Err(error),
+            };
+            let Some(Pays {
+                amount,
+                price,
+                bound,
+            }) = taken
+            else {
+                continue;
+            };
+            let paid = bound.paid_amount(&amount)?;
+            if options.previewing && paid.is_none() {
+                continue;
             }
+            let previewing = options.previewing;
+            let chosen = Chosen {
+                destination: choice.destination,
+                carrier: choice.carrier,
+                reserve: choice.reserve,
+                paid,
+                bound,
+                payment_amount: amount,
+                price,
+                confirmations,
+            };
+            match &mut found {
+                Some(found) => found.others.push(chosen),
+                None => found = Some(Found::one(chosen)),
+            }
+            if !previewing {
+                break;
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
         }
         if let Some(error) = ordered.error {
             return Err(error.into());
         }
-        if let Some(error) = refused {
-            return Err(error);
+        if let Some(refusal) = refused {
+            return Err(refusal.into());
         }
         // Only endpoints the conversion terms leave unusable: refused for that, not for a
         // method that pays none.
         unusable.map_or(Ok(None), |why| {
             Err(Refusal::UnsupportedEndpoint(why.into()).into())
         })
+    }
+
+    /// A payment's own check of one candidate the method pays, whether the payment names it,
+    /// takes it in the method's order or only shows it (Paykit spec 7.2 step 1, 8.1): its
+    /// price ([`Paykit::price_choice`]), then its transfer ([`Paykit::check_transfer`]).
+    ///
+    /// # Errors
+    ///
+    /// A failure that is neither a rate nor a transfer to confirm.
+    fn judge_choice(
+        &self,
+        payee: &[u8; 32],
+        choice: &Choice,
+        pricing: &Pricing<'_>,
+        options: &PayOptions,
+        identity: Option<&PeerIdentity>,
+    ) -> Result<ChoiceCheck> {
+        let asks = |error: PaykitError| match error {
+            PaykitError::Refused(
+                refusal @ (Refusal::PricedByRate { .. } | Refusal::Transfer { .. }),
+            ) => Ok(ChoiceCheck::Asks(refusal)),
+            error => Err(error),
+        };
+        let (amount, price, by_hand) = match self.price_choice(choice, pricing, options, identity) {
+            Ok(Taken::Pay(amount, price)) => (amount, price, false),
+            Ok(Taken::ByHand(amount)) => (amount, None, true),
+            Ok(Taken::Unusable(why)) => return Ok(ChoiceCheck::Unusable(why)),
+            Err(error) => return asks(error),
+        };
+        let transfer_confirmed = (pricing.by == Initiator::User)
+            .then_some(options.transfer_confirmed.as_ref())
+            .flatten();
+        match self.check_transfer(
+            payee,
+            &choice.destination,
+            &amount,
+            price.as_ref(),
+            by_hand,
+            transfer_confirmed,
+        ) {
+            Ok(bound) => Ok(ChoiceCheck::Pay(Pays {
+                amount,
+                price,
+                bound,
+            })),
+            Err(error) => asks(error),
+        }
     }
 
     /// What a payment pays to `destination` (Paykit spec 7.2 step 1, 8.2), by `pricing`

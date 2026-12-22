@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Amount, NativeWallet, PayeePublicEndpoint, PaymentDecision, PaymentOptions, PaymentOutcome,
-    PaymentResult, PublicFailureKind, RuntimeTimer, WalletError, WalletHost,
+    PaymentResult, PublicFailureKind, RefusalKind, RuntimeTimer, WalletError, WalletHost,
 };
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
@@ -60,10 +60,11 @@ fn test_shown_destination_debug_shows_only_payload_length() {
         payload: "destin\u{e9}".into(),
         payload_hash: vec![9; 32],
         amount: btc("1"),
+        confirmations: Vec::new(),
     };
     assert_eq!(
         format!("{shown:?}"),
-        r#"ShownDestination { app_id: [1, 2], identifier: "btc-lightning-bolt11", payload_bytes: 8 }"#
+        r#"ShownDestination { app_id: [1, 2], identifier: "btc-lightning-bolt11", payload_bytes: 8, confirmations: 0 }"#
     );
 }
 
@@ -159,6 +160,16 @@ fn paid(result: PaymentResult) -> Result<String, Box<dyn std::error::Error>> {
         } => Ok(attempt_id),
         PaymentDecision::Outcome { .. } => Err("the payment was not paid".into()),
         PaymentDecision::Error { error } => Err(format!("the payment failed: {error:?}").into()),
+    }
+}
+
+/// The one destination a preview listed.
+fn only(
+    mut shown: Vec<crate::ShownDestination>,
+) -> Result<crate::ShownDestination, Box<dyn std::error::Error>> {
+    match (shown.pop(), shown.is_empty()) {
+        (Some(only), true) => Ok(only),
+        _ => Err("the preview listed another number of destinations".into()),
     }
 }
 
@@ -308,8 +319,8 @@ async fn pay_without_request(world: &World) -> TestResult {
             "expected payload hash",
         );
     }
-    // A preview shows the payment's own choice: naming a destination there is refused
-    // before the request or the payee is looked up (Paykit spec 8.1).
+    // A preview lists every destination: naming one there is refused before the request or the
+    // payee is looked up (Paykit spec 8.1).
     let unknown = || crate::RequestId {
         payee: shop_id.clone(),
         request_hash: vec![0; 32],
@@ -412,8 +423,9 @@ async fn pay_without_request(world: &World) -> TestResult {
     assert_eq!(reviewed.payload, "lnbc1reviewed");
     assert_eq!(reviewed.payload_hash.len(), 32);
 
-    // The public preview shows that endpoint with the three members the payment names.
-    let shown = Box::pin(preview(in_public())).await?;
+    // The public preview shows that endpoint with the members the payment names.
+    let shown = only(Box::pin(preview(in_public())).await?)?;
+    assert!(shown.confirmations.is_empty());
     assert_eq!(shown.app_id, reviewed.app_id);
     assert_eq!(shown.identifier, IDENTIFIER);
     assert_eq!(shown.payload_hash, reviewed.payload_hash);
@@ -473,8 +485,10 @@ async fn pay_without_request(world: &World) -> TestResult {
     );
 
     // The payee shares its Private Payment List, and the private preview shows it. The payee
-    // replaces it before the user pays: the payment naming what was shown is refused, and the
-    // next preview's three members pay the current one (Paykit spec 8.1, 8.4).
+    // replaces it before the user pays: the payment naming what was shown is refused. The next
+    // preview shows the current one, which the method would transfer another amount to: its
+    // payment is refused with that transfer until the preview's confirmation is passed back
+    // (Paykit spec 8.1, 8.4).
     Box::pin(receive(&mut seller)).await?;
     let share = async |seller: &mut Paykit, payload: &str| -> TestResult {
         let offer = PaymentEndpointPayload::new(payload)?;
@@ -491,7 +505,7 @@ async fn pay_without_request(world: &World) -> TestResult {
     };
     let named = |shown| payer.pay_without_request(shop_id.clone(), btc("0.001"), naming(shown));
     Box::pin(share(&mut seller, "lnbc1earlier")).await?;
-    let earlier = Box::pin(preview(default())).await?;
+    let earlier = only(Box::pin(preview(default())).await?)?;
     assert_eq!(earlier.payload, "lnbc1earlier");
     Box::pin(share(&mut seller, "lnbc1list")).await?;
     refused(
@@ -500,16 +514,37 @@ async fn pay_without_request(world: &World) -> TestResult {
         "destination_changed",
     )?;
     assert_eq!(calls(), 1);
-    let shown = Box::pin(preview(default())).await?;
+    *account.other_transfer.lock().unwrap() = Some(btc("0.003"));
+    let shown = only(Box::pin(preview(default())).await?)?;
     assert_eq!(shown.app_id, seller.app_id());
     assert_eq!(shown.identifier, IDENTIFIER);
     assert_eq!(shown.payload, "lnbc1list");
     assert_eq!(shown.payload_hash.len(), 32);
     assert_eq!(
         (shown.amount.asset.as_str(), shown.amount.value.as_str()),
-        ("btc", "0.001")
+        ("btc", "0.003")
     );
-    let list_attempt = paid(Box::pin(named(&shown)).await?)?;
+    let [needed] = shown.confirmations.as_slice() else {
+        return Err("the transfer is the one confirmation".into());
+    };
+    assert!(matches!(needed.kind(), RefusalKind::Transfer { .. }));
+    let confirming = |options| PaymentOptions {
+        confirmed_refusals: shown.confirmations.clone(),
+        ..options
+    };
+    invalid(
+        Box::pin(preview(confirming(default()))).await,
+        "preview options",
+    );
+    refused(
+        refusal(Box::pin(named(&shown)).await),
+        "needs_user",
+        "transfer",
+    )?;
+    assert_eq!(calls(), 1);
+    let confirmed = confirming(naming(&shown));
+    let list_attempt =
+        paid(Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), confirmed)).await?)?;
     assert_eq!(calls(), 2);
     assert_eq!(
         account.handed(&list_attempt),

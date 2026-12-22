@@ -82,9 +82,10 @@ impl NativeWallet {
     /// open instead. On each of these, the host reads
     /// `payee_public_endpoints` again and asks the user again.
     ///
-    /// To pay only the destination `contact_destination_preview` showed, set the same three and
-    /// `expected_amount` from its `ShownDestination`, and `public_endpoints_confirmed` as the
-    /// preview had it. A private one no longer offered, or either when the method would now
+    /// To pay only a destination `contact_destination_preview` listed, set the same three and
+    /// `expected_amount` from its `ShownDestination`, add its `confirmations` to
+    /// `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it. A
+    /// payment naming none is made to the first that needs no confirmation. A private one no longer offered, or either when the method would now
     /// transfer another amount, is refused as `NeedsUser` with `destination_changed` before any
     /// write, and a public one replaced as above; neither is ever paid in the other's place.
     /// The result carries the outcome or refusal as `pay_request`'s does.
@@ -118,34 +119,32 @@ impl NativeWallet {
         .await
     }
 
-    /// The destination a payment of `amount` to `payee` without a request would use now, for the
-    /// one review the user approves (Paykit spec 8.1, "Showing the destination"; 8.4). Show it,
-    /// then pay with `pay_without_request` and the same `options`, with `list_app`, `endpoint`,
-    /// `expected_payload_hash` and `expected_amount` set from what was shown: only that
-    /// destination is paid, and only that amount.
-    /// When that payment is refused with `destination_changed`, `public_endpoint_changed` or
-    /// `no_destination`, nothing was paid: preview again, without the transfer confirmed for
-    /// the old one, and show the review again.
+    /// The destinations a payment of `amount` to `payee` without a request can be made to now, in
+    /// the payment method's order, for the one review the user approves (Paykit spec 8.1,
+    /// "Showing the destination"; 8.4). Show them, then pay with `pay_without_request` and the
+    /// same `options`, with `list_app`, `endpoint`, `expected_payload_hash` and
+    /// `expected_amount` set from the one the user chose and its `confirmations` added to
+    /// `confirmed_refusals`: only that destination is paid, and only that amount. When that
+    /// payment is refused with `destination_changed`, `public_endpoint_changed` or
+    /// `no_destination`, nothing was paid: preview again and show the review again.
     ///
     /// The preview answers in the mode asked for. Without `public_endpoints_confirmed` it shows
-    /// the payee's Private Payment List, never a public endpoint. With it, it shows a public
-    /// endpoint; here the flag only selects what to show, the review labels it public, and the
-    /// user's tap on Pay is the confirmation. A host previews in private mode first, and in
+    /// the payee's Private Payment Lists, never a public endpoint. With it, it shows the public
+    /// endpoints; here the flag only selects what to show, the review labels them public, and
+    /// the user's tap on Pay is the confirmation. A host previews in private mode first, and in
     /// public mode when that finds nothing it can pay.
     ///
     /// It never calls the payment method to pay, and writes no payment state. With a
     /// destination to show, it sends nothing. With no usable list it sends a list request only
     /// when one is due, at most one a day for each app and version held, and answers
-    /// `waiting_for_list`; preview again after a `receive`. A payee the deny list held names as
-    /// blocked answers `blocked`, and a payment method without a history lookup is refused, as
-    /// `pay_without_request` refuses them. Invalid input with `list_app`, `endpoint`,
-    /// `expected_payload_hash` or `expected_amount` set.
+    /// `waiting_for_list`; preview again after a `receive`. Blocked payees, a payment method
+    /// without a history lookup and invalid input are as for `request_destination_preview`.
     pub async fn contact_destination_preview(
         &self,
         payee: Vec<u8>,
         amount: Amount,
         options: PaymentOptions,
-    ) -> Result<ShownDestination, WalletError> {
+    ) -> Result<Vec<ShownDestination>, WalletError> {
         let payee = fixed(payee, "payee identity")?;
         let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
         let options = options.for_preview()?;
@@ -157,7 +156,8 @@ impl NativeWallet {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
                 }
-                Ok(app.contact_destination_preview(&payment).await?.into())
+                let shown = app.contact_destination_preview(&payment).await?;
+                Ok(shown.into_iter().map(Into::into).collect())
             })
         })
         .await

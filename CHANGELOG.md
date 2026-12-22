@@ -7,13 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A payer app can show a one-time request's destination before the user
-  approves the payment, and pay only that one (Paykit spec 8.1, 8.4).
-  `Paykit::request_destination_preview(request, options)` and
-  `NativeWallet::request_destination_preview(id, options)` return a
-  `ShownDestination` (app, identifier, payload, payload hash, and the amount the
-  payment moves) chosen as the payment would choose it, and refused as the
-  payment would refuse it before its first write. The preview writes no payment state and calls
+- A payer app can show where a one-time request can be paid before the user
+  approves the payment, and pay only the destination chosen (Paykit spec 8.1,
+  8.4). `Paykit::request_destination_preview(request, options)` and
+  `NativeWallet::request_destination_preview(id, options)` return every
+  `ShownDestination` the payment can be made to, in the payment method's order:
+  its app, identifier, payload, payload hash, the amount the payment moves, and
+  `confirmations`, what the user must have confirmed before it is paid. Each is
+  the refusal the payment gives without it: a rate (`Refusal::PricedByRate`), a
+  transfer of another amount (`Refusal::Transfer`), or a blocked payee
+  (`Refusal::Blocked`). A destination whose amount the method can't say isn't
+  listed. With none to list, the preview is refused as the payment would be
+  before its first write. A payment naming no destination is made to the first
+  that needs no confirmation. The preview writes no payment state and calls
   the payment method only to select. A request payment to a Private Payment
   List or to the request's own endpoints may now set `expected_payload_hash`
   with `list_app` and `endpoint`, which select as before, and needs the new
@@ -22,8 +28,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   refused with the new `HeldForUserReason::DestinationChanged` (bindings:
   `destination_changed`) before any write when that destination is no longer
   offered or the method would transfer another amount, also when the one
-  offered instead needs a rate or a transfer confirmed: a confirmation counts
-  only for the destination shown. A request payment to public endpoints keeps
+  offered instead needs a rate or a transfer confirmed, or the rate authorized
+  gives another amount: a confirmation counts only for the destination shown. A request payment to public endpoints keeps
   its own rule for a replaced payload, and may set `expected_amount` too. In the bindings, `expected_payload_hash` on `pay_request` no
   longer needs `public_endpoints_confirmed`.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
@@ -124,12 +130,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
-- A payer app can show where a payment to a contact goes before the user
-  approves it, and pay only that (Paykit spec 8.1, 8.4).
+- A payer app can show where a payment to a contact can go before the user
+  approves it, and pay only the one chosen (Paykit spec 8.1, 8.4).
   `Paykit::contact_destination_preview(payment)` and
   `NativeWallet::contact_destination_preview(payee, amount, options)` return
-  the `ShownDestination` a payment without a request would use, in private or
-  in public mode, and write no payment state. A private preview never shows a
+  every `ShownDestination` a payment without a request can be made to, in
+  private or in public mode, as for a request, and write no payment state. A private preview never shows a
   public endpoint. `pay_without_request` to a Private Payment List may now
   set `expected_payload_hash` with `list_app`, `endpoint` and
   `expected_amount`, as a request payment may: it is made only to that payload
