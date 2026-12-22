@@ -134,7 +134,9 @@ the canonical block timestamp of successful execution, not bundler acceptance.
 Bitcoin applications must document their zero-confirmation observation policy;
 a claimed broadcast timestamp is not independently verifiable. This extension
 does not impose a new mining-confirmation requirement on Bitcoin. Lightning
-applications use their verified settlement evidence.
+applications use their verified settlement evidence. In Paykit v0.2,
+[Bitcoin payment proofs](bitcoin-payment-proofs.md) sets both: an on-chain payment
+needs a confirmation, and its time is that of its block.
 
 The same time evidence sets the lower bound in
 [Payment time and attribution](payment-requests.md#payment-time-and-attribution).

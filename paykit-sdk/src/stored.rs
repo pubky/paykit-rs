@@ -495,6 +495,16 @@ impl Paykit {
                 created_at_ms: stored.message().created_at_ms,
                 recurring: request.is_recurring(),
                 recurrence: request.recurrence,
+                destination: request.destination.clone(),
+                per_period_endpoints: request.per_period_endpoints,
+                acceptance_created_at_ms: None,
+                stop_reason: None,
+                payment_deadline: request.payment_deadline,
+                accepted_endpoint_identifiers: request
+                    .accepted_payment_endpoint_identifiers
+                    .clone(),
+                conversion: request.conversion.clone(),
+                metadata: request.metadata.clone(),
                 status: RequestStatus::Unrecorded,
                 held: None,
                 divergent: false,

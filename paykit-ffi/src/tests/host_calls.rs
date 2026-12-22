@@ -3,12 +3,22 @@ use super::storage::DeviceStore;
 use crate::*;
 use paykit_lib::AttemptId;
 use paykit_sdk::{Rail, RailError};
-use pubky_dispatch_client::transport::TransportError;
+use pubky_dispatch_client::{
+    app::{HomeserverReader, HomeserverWriter},
+    testing::TestHomeserver,
+    transport::TransportError,
+};
+use pubky_dispatch_core::{records::app_record_path, sig::SignedDoc};
+use pubky_dispatch_harness::{Backend, World};
 use std::{
     future::Future,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll, Waker},
 };
+use tokio::{sync::Semaphore, time::Instant};
 
 /// A host whose asynchronous calls never answer.
 struct Stalled;
@@ -185,6 +195,340 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     ));
 }
 
+/// Holds a host's asynchronous calls until the test lets them go, in the order they came, and
+/// counts those that started and those that ran to their end.
+struct Gate {
+    go: Semaphore,
+    started: AtomicUsize,
+    ended: AtomicUsize,
+}
+
+impl Gate {
+    fn closed() -> Self {
+        Self {
+            go: Semaphore::new(0),
+            started: AtomicUsize::new(0),
+            ended: AtomicUsize::new(0),
+        }
+    }
+
+    async fn pass(&self) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.go.acquire().await.unwrap().forget();
+        self.ended.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Let `calls` held calls go and wait until `ended` have ended in all.
+    async fn let_go(&self, calls: usize, ended: usize) {
+        self.go.add_permits(calls);
+        within(async {
+            while self.ended() < ended {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// A Homeserver that keeps files, whose calls wait at a gate before they do anything.
+struct Slow {
+    files: Arc<TestHomeserver>,
+    gate: Arc<Gate>,
+    /// Reads wait at the gate too.
+    hold_reads: bool,
+}
+
+fn answered<T>(answer: Result<T, TransportError>) -> Result<T, HomeserverError> {
+    answer.map_err(|_| HomeserverError::Unavailable)
+}
+
+#[async_trait::async_trait]
+impl WalletHomeserver for Slow {
+    async fn get(&self, id: Vec<u8>, path: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+        if self.hold_reads {
+            self.gate.pass().await;
+        }
+        answered(HomeserverReader::get(self.files.as_ref(), id.try_into().unwrap(), path).await)
+    }
+    async fn put(&self, id: Vec<u8>, path: String, bytes: Vec<u8>) -> Result<(), HomeserverError> {
+        self.gate.pass().await;
+        let id = id.try_into().unwrap();
+        answered(HomeserverWriter::put(self.files.as_ref(), id, path, bytes).await)
+    }
+    async fn delete(&self, id: Vec<u8>, path: String) -> Result<(), HomeserverError> {
+        self.gate.pass().await;
+        answered(HomeserverWriter::delete(self.files.as_ref(), id.try_into().unwrap(), path).await)
+    }
+}
+
+/// A host over `files`, whose Homeserver calls wait at the gate returned.
+fn slow_host(
+    root: &std::path::Path,
+    files: Arc<TestHomeserver>,
+    hold_reads: bool,
+) -> (Arc<WalletHost>, Arc<Gate>) {
+    let gate = Arc::new(Gate::closed());
+    let home = Slow {
+        files,
+        gate: gate.clone(),
+        hold_reads,
+    };
+    let store = Arc::new(DeviceStore::open(root));
+    let method = Arc::new(Stalled);
+    let host = WalletHost::new(
+        store,
+        Arc::new(home),
+        method,
+        declared(true),
+        Vec::new(),
+        None,
+    );
+    (host.unwrap(), gate)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_call_past_its_limit_runs_to_its_end() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), true);
+    let id = [21; 32];
+    files.put(id, "/pub/deleted", vec![1]);
+    let asked = Instant::now();
+    let (read, put, deleted) = within(async {
+        tokio::join!(
+            host.home.get(id, "/pub/read".into()),
+            host.writer.put(id, "/pub/put".into(), vec![2]),
+            host.writer.delete(id, "/pub/deleted".into()),
+        )
+    })
+    .await;
+    // Paykit answers at the limit, and each call is still at the host.
+    assert_eq!(asked.elapsed(), runtime::HOST_CALL_LIMIT);
+    assert!(matches!(read, Err(TransportError::Timeout)));
+    assert!(matches!(put, Err(TransportError::Timeout)));
+    assert!(matches!(deleted, Err(TransportError::Timeout)));
+    assert_eq!((gate.started(), gate.ended()), (3, 0));
+    // None was dropped: let go, each runs to its end, and the writes land.
+    gate.let_go(3, 3).await;
+    assert_eq!(files.file(id, "/pub/put"), Some(vec![2]));
+    assert_eq!(files.file(id, "/pub/deleted"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_dropped_wait_leaves_the_call_running() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), false);
+    let id = [22; 32];
+    let early = std::time::Duration::from_secs(1);
+    let put = host.writer.put(id, "/pub/put".into(), vec![1]);
+    assert!(tokio::time::timeout(early, put).await.is_err());
+    assert_eq!((gate.started(), gate.ended()), (1, 0));
+    gate.let_go(1, 1).await;
+    assert_eq!(files.file(id, "/pub/put"), Some(vec![1]));
+}
+
+/// A write the wallet stopped waiting for never lands over a later one of the same file, also
+/// one made through another host of the process: the later one starts once it has ended.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_write_waits_for_the_earlier_one_of_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), false);
+    let (other, other_gate) = slow_host(root.path(), files.clone(), false);
+    let (id, path) = ([23; 32], "/pub/record");
+    for last in [Some(vec![2]), None] {
+        let before = gate.ended();
+        let first = within(host.writer.put(id, path.into(), vec![1])).await;
+        assert!(matches!(first, Err(TransportError::Timeout)));
+        let started = other_gate.started();
+        let mut later = match last.clone() {
+            Some(bytes) => other.writer.put(id, path.into(), bytes),
+            None => other.writer.delete(id, path.into()),
+        };
+        // Its own gate is open, and still it isn't made while the earlier write runs.
+        other_gate.go.add_permits(1);
+        let early = std::time::Duration::from_secs(1);
+        assert!(tokio::time::timeout(early, &mut later).await.is_err());
+        assert_eq!(other_gate.started(), started);
+        // Another file, and the same path of another identity, wait for nothing.
+        other_gate.go.add_permits(2);
+        within(other.writer.put(id, "/pub/other".into(), vec![3]))
+            .await
+            .unwrap();
+        within(other.writer.put([24; 32], path.into(), vec![3]))
+            .await
+            .unwrap();
+        gate.let_go(1, before + 1).await;
+        within(later).await.unwrap();
+        assert_eq!(files.file(id, path), last);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_write_without_its_turn_is_never_made() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), false);
+    let (id, path) = ([25; 32], "/pub/record");
+    let asked = Instant::now();
+    for bytes in [vec![1], vec![2]] {
+        assert!(matches!(
+            within(host.writer.put(id, path.into(), bytes)).await,
+            Err(TransportError::Timeout)
+        ));
+    }
+    assert_eq!(asked.elapsed(), runtime::HOST_CALL_LIMIT * 2);
+    assert_eq!(gate.started(), 1);
+    // The first one ends; the second was given up before its turn and never runs.
+    gate.let_go(2, 1).await;
+    tokio::time::sleep(runtime::HOST_CALL_LIMIT).await;
+    assert_eq!((gate.started(), gate.ended()), (1, 1));
+    assert_eq!(files.file(id, path), Some(vec![1]));
+    // The file can be written again.
+    within(host.writer.put(id, path.into(), vec![3]))
+        .await
+        .unwrap();
+    assert_eq!(files.file(id, path), Some(vec![3]));
+}
+
+/// A write whose turn comes exactly at its deadline is answered as timed out, so it isn't made.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_write_with_its_turn_at_the_deadline_is_never_made() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), false);
+    let (id, path) = ([26; 32], "/pub/record");
+    let first = within(host.writer.put(id, path.into(), vec![1])).await;
+    assert!(matches!(first, Err(TransportError::Timeout)));
+    let asked = Instant::now();
+    let mut second = host.writer.put(id, path.into(), vec![2]);
+    let early = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(early, &mut second).await.is_err());
+    // The first one ends at the second's deadline, before the second looks at the clock.
+    tokio::time::sleep_until(asked + runtime::HOST_CALL_LIMIT).await;
+    gate.go.add_permits(1);
+    while gate.ended() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(second.await, Err(TransportError::Timeout)));
+    assert_eq!(asked.elapsed(), runtime::HOST_CALL_LIMIT);
+    // It gave its turn back: the third is made, and the second never was.
+    gate.go.add_permits(2);
+    within(host.writer.put(id, path.into(), vec![3]))
+        .await
+        .unwrap();
+    assert_eq!((gate.started(), gate.ended()), (2, 2));
+    assert_eq!(files.file(id, path), Some(vec![3]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_lookup_past_its_limit_runs_on_and_its_answer_is_thrown_away() {
+    let attempt = AttemptId::from_bytes([26; 16]);
+    let host = Arc::new(Scripted {
+        gate: Some(Gate::closed()),
+        ..Default::default()
+    });
+    *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
+    let gate = host.gate.as_ref().unwrap();
+    let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+    let asked = Instant::now();
+    assert!(matches!(
+        within(rail.payment(attempt)).await,
+        Err(RailError::Unavailable(_))
+    ));
+    assert_eq!(asked.elapsed(), runtime::HOST_CALL_LIMIT);
+    assert!(matches!(
+        within(rail.allowance_history([4; 32])).await,
+        Err(RailError::Unavailable(_))
+    ));
+    assert_eq!((gate.started(), gate.ended()), (2, 0));
+    gate.let_go(2, 2).await;
+    // The late "paid" is kept nowhere: the next lookup asks the host, and its answer counts.
+    assert!(rail.handoff_answer(attempt, WALLET).is_none());
+    assert!(rail.flights().late(&attempt.to_text()).is_none());
+    *host.lookup.lock().unwrap() = Some(MethodOutcome::Pending);
+    gate.go.add_permits(1);
+    assert!(matches!(
+        within(rail.payment(attempt)).await,
+        Ok(Some(paykit_sdk::RailOutcome::Pending))
+    ));
+}
+
+/// A wallet closes, releases its store and opens again while a write it stopped waiting for
+/// still runs at the host. The write lands before the reopened wallet's next one, never over
+/// it (Dispatch spec 4.2).
+async fn reopened_beside_a_running_write(world: &World) -> super::TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(super::method::Account::open(
+        root.path(),
+        world.clock().clone(),
+    ));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let config = WalletConfig {
+        publishes_record: Some(true),
+        ..Default::default()
+    };
+    let (host, wallet, app, _) = Box::pin(super::wallet::enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        scopes,
+        Some(config),
+    ))
+    .await?;
+    let identity: [u8; 32] = wallet.identity().await?.try_into().unwrap();
+    wallet.shutdown().await?;
+    let elsewhere = tempfile::tempdir()?;
+    let (slow, gate) = slow_host(elsewhere.path(), world.files().clone(), false);
+    let mut held = (*host).clone();
+    held.home = slow.home.clone();
+    held.writer = slow.writer.clone();
+    let offer = |wallet: Arc<NativeWallet>, payload: &'static str| async move {
+        wallet
+            .set_public_endpoint("btc-lightning-bolt11".into(), payload.into())
+            .await
+    };
+    let wallet = held.load(app.clone()).await?;
+    let first = offer(wallet.clone(), "lnbc1first").await?;
+    assert!(matches!(first, PublicationState::Owed { .. }));
+    wallet.shutdown().await?;
+    assert_eq!((gate.started(), gate.ended()), (1, 0));
+
+    let wallet = host.load(app.clone()).await?;
+    let (second, ()) = tokio::join!(offer(wallet.clone(), "lnbc1second"), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        gate.go.add_permits(1);
+    });
+    assert_eq!(second?, PublicationState::Published);
+    assert_eq!(gate.ended(), 1);
+    let app: [u8; 16] = app.try_into().unwrap();
+    let record = world
+        .files()
+        .file(identity, &app_record_path(&app))
+        .ok_or("no record was published")?;
+    let record: SignedDoc = serde_json::from_slice(&record)?;
+    assert!(String::from_utf8(record.body_bytes()?)?.contains("lnbc1second"));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_host_calls_wallet_reopens_beside_a_write_still_running() {
+    super::wallet::run(Backend::Scripted, reopened_beside_a_running_write);
+}
+
 /// What a `pay` answering after its limit leaves kept for the wallet to record.
 async fn kept_after_limit(app: Option<[u8; 16]>, answer: MethodOutcome) -> Option<MethodOutcome> {
     use crate::flights::{Flights, Waited};
@@ -288,6 +632,8 @@ struct Scripted {
     lookups: std::sync::atomic::AtomicUsize,
     /// The lookup fails, as a host whose history can't be read now.
     failing: std::sync::atomic::AtomicBool,
+    /// Holds each lookup, which reads its answer first.
+    gate: Option<Gate>,
 }
 
 #[async_trait::async_trait]
@@ -321,12 +667,19 @@ impl PaymentMethod for Scripted {
                 reason: "history unreadable".into(),
             });
         }
-        Ok(self.lookup.lock().unwrap().clone())
+        let answer = self.lookup.lock().unwrap().clone();
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
+        Ok(answer)
     }
     async fn allowance_history(
         &self,
         _: Vec<u8>,
     ) -> Result<Option<Vec<MethodHandoff>>, MethodError> {
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
         Ok(None)
     }
     async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {

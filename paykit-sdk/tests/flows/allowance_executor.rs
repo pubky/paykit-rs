@@ -1,6 +1,7 @@
 //! The approving app's first grant from its retained original acceptance.
 
 mod enrolled;
+mod own_lookups;
 mod pending;
 mod refusals;
 mod regrant;
@@ -1129,6 +1130,253 @@ async fn test_allowance_complete_history_listing_an_attempt_stops_its_repeat() {
     );
     assert_eq!(world.rail.pay_calls(&attempt_id), 1);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_running_payment_counted() {
+    use paykit_sdk::Resolution;
+    const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+
+    // The payer's complete history lists an Allowance payment running. The user later marks
+    // it failed, its lookup's history window passes and the method's own answer says failed:
+    // the payment was shown running, so that failure releases nothing and the attempt stays
+    // counted (Paykit spec 7.2; 8.3, Pending holds a failure).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        crate::common::store(),
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default().with_orphan_after_s(10 * DAY_MS / 1000),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    world.rail.keep_complete_history_beside_retention();
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true)
+        .with_history_retention_ms(RETENTION_MS),
+    );
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    let facts =
+        crate::local_state::held_json(&payer, &format!("jf/{}", attempt_id.to_text())).await;
+    assert_eq!(
+        facts["d"]["history_listed"],
+        serde_json::json!(true),
+        "{facts}"
+    );
+    assert!(facts["d"]["running_seen"].is_object(), "{facts}");
+
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap()
+        .obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        pubky_dispatch_client::app::UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    world.clock.advance_ms(RETENTION_MS + 1);
+    world
+        .rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let _ = Box::pin(payer.resume_payments()).await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+/// What the journal of a wallet restored from a backup holds of an attempt the installation
+/// the backup is of handed off after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BackedUp {
+    /// The attempt, still waiting before its handoff.
+    Waiting,
+    /// Nothing: the attempt was made after the backup.
+    Nothing,
+}
+
+/// An Allowance attempt handed off after the backup its payer is then restored from, and
+/// still running: the restored wallet, the Allowance and the attempt.
+async fn restored_before_the_handoff(
+    held: BackedUp,
+) -> (World, paykit_sdk::Paykit, [u8; 32], paykit_lib::AttemptId) {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let (attempt, backup) = match held {
+        BackedUp::Waiting => {
+            let request = Box::pin(request_from(
+                &mut shop,
+                payer.identity(),
+                draft("7", world.clock.now_ms()),
+            ))
+            .await;
+            Box::pin(payer.receive(None)).await.unwrap();
+            let staged = Box::pin(payer.pay_under_allowance_staged(
+                &request,
+                &key,
+                |_ctx| async {
+                    paykit_sdk::ExecutorDecision::Allow(
+                        paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                    )
+                },
+                |_staged| async { paykit_sdk::CommitOutcome::Pending },
+            ))
+            .await
+            .outcome
+            .unwrap();
+            let attempt = staged.attempt_id();
+            let backup = Box::pin(payer.backup()).await.unwrap();
+            world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+            let funded = Box::pin(payer.fund_staged_attempt(attempt)).await.unwrap();
+            assert!(
+                matches!(funded, paykit_sdk::PayOutcome::Pending { .. }),
+                "{funded:?}"
+            );
+            // Kept for the host as every payment call's outcome is.
+            assert_eq!(payer.payment_outcomes().await.unwrap(), [funded]);
+            (attempt, backup)
+        }
+        BackedUp::Nothing => {
+            let backup = Box::pin(payer.backup()).await.unwrap();
+            let attempt = Box::pin(open_funded_request(
+                &world, &mut payer, &mut shop, &key, "7",
+            ))
+            .await;
+            (attempt, backup)
+        }
+    };
+    assert_eq!(world.rail.pay_calls(&attempt), 1);
+    drop(payer);
+    let restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    let entry = crate::local_state::held(&restored, &crate::local_state::journal(&attempt)).await;
+    assert_eq!(entry.is_some(), held == BackedUp::Waiting);
+    (world, restored, key, attempt)
+}
+
+/// The restored wallet of [`restored_before_the_handoff`] reads the complete history, which
+/// lists the attempt running: the doubt is kept, so no later silence or failure of the method
+/// alone releases the reservation. The listing itself is kept only beside an entry, whose
+/// repeat it guards (Paykit spec 7.2, "What a restore loses"; 8.3, Pending holds a failure).
+async fn listed_running_keeps_the_doubt(held: BackedUp) {
+    let (_world, mut restored, key, attempt) = Box::pin(restored_before_the_handoff(held)).await;
+    let read = Box::pin(restored.reconcile_allowance(&key)).await;
+    let facts = crate::local_state::held(&restored, &format!("jf/{}", attempt.to_text()))
+        .await
+        .map(|facts| serde_json::from_slice::<serde_json::Value>(&facts).unwrap())
+        .unwrap_or_default();
+    assert!(facts["d"]["running_seen"].is_object(), "{facts}, {read:?}");
+    assert_eq!(
+        facts["d"]["history_listed"] == serde_json::json!(true),
+        held == BackedUp::Waiting,
+        "{facts}"
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_doubt_of_an_attempt_backed_up_waiting() {
+    Box::pin(listed_running_keeps_the_doubt(BackedUp::Waiting)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_pending_keeps_the_doubt_of_an_attempt_past_the_backup() {
+    Box::pin(listed_running_keeps_the_doubt(BackedUp::Nothing)).await;
+}
+
+/// An Allowance payment the payer's complete history lists made, for an entry still being
+/// paid or, with `resolved`, one the user marked failed first: the batches the store
+/// committed, and the attempt.
+async fn listed_paid_in_the_complete_history(
+    resolved: bool,
+) -> (
+    std::sync::Arc<crate::paid_after_failure::RecordingStore>,
+    paykit_lib::AttemptId,
+) {
+    let storage = std::sync::Arc::new(crate::paid_after_failure::RecordingStore::default());
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        std::sync::Arc::clone(&storage)
+            as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default(),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    if resolved {
+        let obligation = payer.payments().await.unwrap()[0].obligation;
+        Box::pin(payer.resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        ))
+        .await
+        .unwrap();
+    }
+    world.rail.settle(&attempt, true);
+    let _ = Box::pin(payer.reconcile_allowance(&key)).await;
+    (storage, attempt)
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_paid_commits_nothing_before_its_sighting() {
+    // The complete history lists made an attempt the user marked failed: no commit keeps
+    // that listing before the payment's sighting, so no crash leaves the payment shown made
+    // and kept nowhere (Paykit spec 7.2, Kept proofs).
+    let (storage, attempt) = Box::pin(listed_paid_in_the_complete_history(true)).await;
+    let facts = format!("jf/{}", attempt.to_text());
+    assert!(storage
+        .first_putting(&facts, |f| f["d"]["paid_seen"].is_object())
+        .is_some());
+    assert_eq!(
+        storage.first_putting(&facts, |f| {
+            f["d"]["history_listed"] == serde_json::json!(true)
+                && f["d"]["paid_seen"].is_null()
+                && f["d"]["proof"].is_null()
+        }),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_paid_keeps_the_listing_of_a_payment_in_flight() {
+    // The complete history lists made an attempt still being paid: its listing is kept, as
+    // it guards that attempt's own repeat (Paykit spec 7.2, No second execution).
+    let (storage, attempt) = Box::pin(listed_paid_in_the_complete_history(false)).await;
+    assert!(storage
+        .first_putting(&format!("jf/{}", attempt.to_text()), |f| {
+            f["d"]["history_listed"] == serde_json::json!(true)
+        })
+        .is_some());
 }
 
 #[tokio::test]
@@ -2434,7 +2682,7 @@ async fn funded_period_with_older_payable_destination(priced: bool) {
             payer.identity(),
             std::collections::BTreeMap::from([(
                 endpoint.clone(),
-                paykit_lib::PaymentEndpointPayload::new("lnbc1first").unwrap(),
+                crate::publishing::reusable("lnbc1first"),
             )]),
         ))
         .await

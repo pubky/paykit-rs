@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -144,13 +144,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 5. A record of another version, such as
+/// The schema version of Paykit's local records: 6. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 5;
+pub(crate) const LOCAL_VERSION: u32 = 6;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -1108,7 +1108,8 @@ impl Stored for crate::restore_held::HeldPass {
 }
 impl sealed::Sealed for bool {}
 
-/// A mark, which every writer sets `true`.
+/// A mark, which every writer sets `true`; the payer pass's is `false` once the host was
+/// handed its report (`Paykit::payer_pass_told`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1117,7 +1118,6 @@ impl Stored for bool {
             | StateKey::MissedUnlisted
             | StateKey::MissedEndUnknown
             | StateKey::MissedConsents
-            | StateKey::PayerPassOwed
             | StateKey::HoldConfirmed { .. }
             | StateKey::HoldConfirmedBefore { .. }
             | StateKey::RestoreConsent(_)
@@ -1134,6 +1134,7 @@ impl Stored for bool {
             {
                 Ok(())
             }
+            StateKey::PayerPassOwed => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1207,6 +1208,23 @@ impl SettledObligation {
             }),
         };
         Some(Self { deletable_from_ms })
+    }
+
+    /// Record the SETTLED claim the owner's `done` leaves, before the Dispatch's answer to
+    /// it: a claim pinned to `deadline` is deletable from that deadline plus the
+    /// reconciliation window, as its proof will say; one pinned to "none", from the verified
+    /// service time `service_now` plus the longest a claim lives, which is never later than
+    /// the proof's own time gives, so the mark never raises a rollback alarm the proof
+    /// wouldn't. Without a verified service time it gives no bound, and raises none.
+    pub(crate) fn at_done(deadline: Option<u64>, service_now: Option<u64>) -> Self {
+        let deletable_from_ms = match deadline {
+            Some(pinned) => {
+                Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
+            }
+            None => service_now
+                .map(|now| now.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS)),
+        };
+        Self { deletable_from_ms }
     }
 
     /// Merge two records of the same settled obligation, keeping the stricter bound.
@@ -1851,6 +1869,20 @@ impl StoredEntry {
     /// Whether the entry came back from a backup.
     pub(crate) fn restored(&self) -> bool {
         self.0.restored
+    }
+
+    /// Whether a resume may repeat the entry's handoff: it is `Paying`, not an offline
+    /// payment, and no restore brought it back.
+    pub(crate) fn repeatable(&self) -> bool {
+        self.0.stage == crate::journal::Stage::Paying
+            && self.0.offline.is_none()
+            && !self.0.restored
+    }
+
+    /// Whether the entry's attempt is past its wait before the handoff
+    /// ([`JournalEntry::past_staging`]).
+    pub(crate) fn past_staging(&self) -> bool {
+        self.0.past_staging()
     }
 
     /// Whether the installation's offline payment still has an uninterrupted local
@@ -4224,7 +4256,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 5, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 6, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4269,7 +4301,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":5,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":6,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4623,7 +4655,7 @@ mod tests {
         assert!(reads::<u64>(&key::missed(5), serde_json::json!(5)));
         assert!(!reads::<u64>(&key::missed(5), serde_json::json!(7)));
         assert!(!reads::<u64>(key::RECORDS_UNLISTED, serde_json::json!(1)));
-        // Marks, set only `true`, at their families only.
+        // Marks, set only `true` but the payer pass's, at their families only.
         assert!(reads::<crate::restore_held::HeldPass>(
             key::HELD_MESSAGES_OWED,
             serde_json::json!("held_only")
@@ -4632,11 +4664,17 @@ mod tests {
             key::HELD_MESSAGES_OWED,
             serde_json::json!(false)
         ));
-        assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(true)));
+        assert!(reads::<bool>(
+            key::RECORDS_UNLISTED,
+            serde_json::json!(true)
+        ));
         assert!(!reads::<bool>(
-            key::PAYER_PASS_OWED,
+            key::RECORDS_UNLISTED,
             serde_json::json!(false)
         ));
+        for owed in [true, false] {
+            assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(owed)));
+        }
         assert!(!reads::<bool>(&key::peer(&pubky), serde_json::json!(true)));
         // The restored-record scan binds to its own key and keeps counterparties in order.
         let owed = |waiting: serde_json::Value| serde_json::json!({ "waiting": waiting, "restored_at_ms": null });
@@ -4764,8 +4802,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":6,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":5,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -4776,8 +4814,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":4,"d":7}"#,
-            br#"{"v":6,"d":7}"#,
+            br#"{"v":5,"d":7}"#,
+            br#"{"v":7,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -4830,12 +4868,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":5,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":6,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":4,"d":{"applied":1}}"#,
-                br#"{"v":6,"d":{"applied":1}}"#,
+                br#"{"v":5,"d":{"applied":1}}"#,
+                br#"{"v":7,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -4892,7 +4930,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":5,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":6,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4900,7 +4938,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":5}"#,
+            br#"{"v":6}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {
@@ -5529,5 +5567,24 @@ mod tests {
             };
             assert!(record.attempt_ids().is_err(), "{record:?}");
         }
+    }
+
+    #[test]
+    fn test_settled_obligation_at_done_never_later_than_its_proof() {
+        use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+        let pinned = SettledObligation::at_done(Some(1_000), Some(5));
+        assert_eq!(pinned.deletable_from_ms, Some(1_000 + RECONCILIATION_MS));
+        let unpinned = SettledObligation::at_done(None, Some(5));
+        assert_eq!(unpinned.deletable_from_ms, Some(5 + MAX_CLAIM_AGE_MS));
+        assert_eq!(
+            SettledObligation::at_done(None, None).deletable_from_ms,
+            None
+        );
+        // The answer's proof, dated after the `done` was built, only raises the bound.
+        let proved = SettledObligation {
+            deletable_from_ms: Some(7 + MAX_CLAIM_AGE_MS),
+        };
+        assert_eq!(unpinned.merge(proved), proved);
+        assert_eq!(SettledObligation::at_done(None, None).merge(proved), proved);
     }
 }

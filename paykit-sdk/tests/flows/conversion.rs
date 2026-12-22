@@ -14,7 +14,7 @@ use crate::common::{btc, endpoint, list_version, request_from, World, HOUR_MS};
 
 const BOLT11: &str = "btc-lightning-bolt11";
 
-fn usd(value: &str) -> PaymentAmount {
+pub(crate) fn usd(value: &str) -> PaymentAmount {
     PaymentAmount {
         value: Decimal::new(value).unwrap(),
         asset: Asset::new("usd").unwrap(),

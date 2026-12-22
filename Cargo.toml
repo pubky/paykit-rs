@@ -8,7 +8,7 @@ resolver = "2"
 members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-router", "paykit-browser", "paykit-browser/rig/harness"]
 
 [workspace.package]
-version = "0.2.0-rc2"
+version = "0.2.0-rc3"
 edition = "2021"
 rust-version = "1.91.1"
 license = "MIT"
@@ -16,7 +16,7 @@ repository = "https://github.com/pubky/paykit-rs"
 homepage = "https://github.com/pubky/paykit-rs#readme"
 
 [workspace.dependencies]
-paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc2" }
+paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
@@ -32,7 +32,7 @@ pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
 # commit on the main branch of coreyphillips/pubky-swap that pins the same Dispatch revision as
 # above.
-swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "848b4ac31b296ffaf323d764b24e2d132b6c2439" }
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "cb402615439bee4431ba04a0382f9e0328328a6f" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }

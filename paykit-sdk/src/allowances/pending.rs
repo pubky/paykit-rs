@@ -405,16 +405,14 @@ impl Paykit {
             {
                 continue;
             }
-            let status = if !conflicted
-                && (self.unresolved_allowance(&pending_key).await?
-                    || self.unresolved_allowance(&permanent).await?)
-            {
-                AllowanceStatus::AwaitingConflictCheck
-            } else if conflicted
+            let unresolved = self.unresolved_allowance(&pending_key).await?
+                || self.unresolved_allowance(&permanent).await?;
+            let status = if conflicted
                 || self.conflict_kept(&permanent).await?
-                || self
-                    .competing_proposal_owed(&pending, &pending_key, &permanent)
-                    .await?
+                || (!unresolved
+                    && self
+                        .competing_proposal_owed(&pending, &pending_key, &permanent)
+                        .await?)
             {
                 AllowanceStatus::Conflicted
             } else if self.allowance_stopped(&permanent).await? {
@@ -422,6 +420,7 @@ impl Paykit {
             } else {
                 AllowanceStatus::Proposed
             };
+            let status = super::shown_status(status, unresolved);
             out.push(Box::pin(self.proposal_view(permanent, pending.proposal(), status)).await?);
         }
         if !allow_partial && unresolved && (wanted.is_none() || out.is_empty()) {

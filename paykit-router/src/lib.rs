@@ -39,7 +39,7 @@ pub mod token;
 
 pub use identifiers::{
     IdentifierFacts, IdentifierTable, IDENTIFIER_TABLE_VERSION, PROOF_BITCOIN_BOLT11_PREIMAGE,
-    PROOF_BITCOIN_BOLT12_PREIMAGE, PROOF_BITCOIN_ONCHAIN_TXOUT, PROOF_ROUTED_FILL_V1,
+    PROOF_BITCOIN_BOLT12_PREIMAGE, PROOF_BITCOIN_ONCHAIN_SCRIPT, PROOF_ROUTED_FILL_V1,
 };
 pub use plan::{
     execute, plan, ExecuteOutcome, FundingOutcome, IndicativeRoute, PlanDeadlines, PlanPolicy,

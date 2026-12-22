@@ -696,6 +696,14 @@ async fn later_checkout(
         refused,
         Err(WalletError::PaymentMethodWithoutLookup)
     ));
+    // Its preview answers as the payment does (Paykit spec 8.1, "Showing the destination").
+    let previewed =
+        Box::pin(wallet.request_destination_preview(later.clone(), PaymentOptions::default()))
+            .await;
+    assert!(matches!(
+        previewed,
+        Err(WalletError::PaymentMethodWithoutLookup)
+    ));
     let request: paykit_sdk::RequestRef = later.clone().try_into()?;
     let options: paykit_sdk::PayOptions = PaymentOptions::default().try_into()?;
     // A handoff that doesn't pass through that check is refused by the method's rail.

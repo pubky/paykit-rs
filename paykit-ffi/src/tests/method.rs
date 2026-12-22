@@ -49,6 +49,8 @@ pub(super) struct Account {
     pub throw_after_charge: AtomicBool,
     /// `transfer` and `settlement_id` throw instead of answering.
     pub throw_callbacks: AtomicBool,
+    /// The amount `transfer` answers instead of the one it is asked about, if any.
+    pub other_transfer: std::sync::Mutex<Option<Amount>>,
     /// A payment lookup answers that the payment hasn't settled yet.
     pub lookup_pending: AtomicBool,
     /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
@@ -107,6 +109,7 @@ impl Account {
             stall_payer_answer: AtomicBool::new(false),
             payers_asked: std::sync::Mutex::new(Vec::new()),
             throw_after_charge: AtomicBool::new(false),
+            other_transfer: std::sync::Mutex::new(None),
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
@@ -269,7 +272,8 @@ impl PaymentMethod for Account {
                 reason: "transfer threw".into(),
             });
         }
-        Ok(MethodTransfer::new(Some(amount)).unwrap())
+        let other = self.other_transfer.lock().unwrap().clone();
+        Ok(MethodTransfer::new(Some(other.unwrap_or(amount))).unwrap())
     }
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

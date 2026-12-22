@@ -319,8 +319,8 @@ impl Paykit {
     /// call (`payment_outcomes`, `resume_payments`, or `reconcile`) reports that same outcome
     /// again. If a newer, more conclusive outcome has already superseded `outcome` (for
     /// example, a payment found paid after an earlier open or failed outcome), that newer
-    /// outcome stays unacknowledged. Acknowledging an outcome already acknowledged or absent
-    /// succeeds.
+    /// outcome stays unacknowledged. One the call that returned it couldn't keep is kept now,
+    /// acknowledged. Acknowledging an outcome twice succeeds.
     ///
     /// # Errors
     ///
@@ -328,10 +328,22 @@ impl Paykit {
     pub async fn acknowledge_payment_outcome(&mut self, outcome: &PayOutcome) -> Result<()> {
         let attempt_id = outcome.attempt_id();
         let outcome_key = key::payment_outcome(&attempt_id);
-        let Some(mut kept) = self.local_get::<KeptPaymentOutcome>(&outcome_key).await? else {
+        let held = self.local_get::<KeptPaymentOutcome>(&outcome_key).await?;
+        // A paid outcome is always kept: it is written with the payment's own batch.
+        let told = StoredOutcome::of(outcome);
+        let unkept = !matches!(told, StoredOutcome::Paid { .. })
+            && held
+                .as_ref()
+                .is_none_or(|kept| kept.outcome.rank() < told.rank());
+        let held = if unkept {
+            Some(KeptPaymentOutcome::new(outcome))
+        } else {
+            held
+        };
+        let Some(mut kept) = held else {
             return Ok(());
         };
-        if kept.acknowledged || !kept.outcome.matches(&StoredOutcome::of(outcome)) {
+        if kept.acknowledged || !kept.outcome.matches(&told) {
             return Ok(());
         }
         let mut tx = Tx::default();
@@ -453,15 +465,12 @@ impl Paykit {
     ) -> PayResult {
         let outcome = match outcome {
             Ok(outcome) => {
-                // `write_outcome` commits `Paid` outcomes atomically inside the outcome batch.
-                // A store stop falling after that commit must not replace `Ok(Paid)` with an
-                // error (Paykit spec 7.2).
-                let already_written = matches!(outcome, PayOutcome::Paid { .. });
-                match self.record_payment_outcome(&outcome).await {
-                    Ok(()) => Ok(outcome),
-                    Err(_) if already_written => Ok(outcome),
-                    Err(error) => Err(error),
-                }
+                // A store failure here never replaces the outcome with an error, which would
+                // read as "not paid" for money that moved or may have (Paykit spec 7.2). None
+                // is lost: `write_outcome` commits a finished one in the outcome's own batch,
+                // and a resume tells an open one again from the journal.
+                let _ = self.record_payment_outcome(&outcome).await;
+                Ok(outcome)
             }
             // A payment that found no destination names every app the call couldn't use, as
             // its public endpoints read does, also when a later check found the selected

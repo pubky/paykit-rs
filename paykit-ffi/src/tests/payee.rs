@@ -9,9 +9,9 @@ use super::{
 };
 use crate::{
     Amount, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet, PaidFor, PayeeRequest,
-    PayeeStatus, ReceiptDetails, Recurrence as RecurrenceRule, RecurrenceUnit, RequestConversion,
-    RequestDestination, RequestDraft, ResendSelection, RuntimeTimer, StorageError, WalletConfig,
-    WalletError, WalletScopes,
+    PayeeStatus, PrivateListEndpoint, ReceiptDetails, Recurrence as RecurrenceRule, RecurrenceUnit,
+    RequestConversion, RequestDestination, RequestDraft, ResendSelection, RuntimeTimer,
+    StorageError, WalletConfig, WalletError, WalletScopes,
 };
 use paykit_lib::{
     bodies::Conversion,
@@ -370,7 +370,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let label = "orders";
-    let (_, wallet, _, _) = Box::pin(enrolled_wallet(
+    let (host, wallet, app_id, _) = Box::pin(enrolled_wallet(
         world,
         root.path(),
         account.clone(),
@@ -430,11 +430,18 @@ async fn requests_and_receipts(world: &World) -> TestResult {
     let row = activity(&wallet, &request).await?;
     assert_eq!(row.status, PayeeStatus::Requested);
     assert_eq!(row.label.as_deref(), Some(label));
+    assert_eq!(row.payment_reference.as_deref(), Some("checkout-7"));
+    assert!(
+        matches!(&row.destination, Some(RequestDestination::Endpoints { endpoints })
+            if matches!(endpoints.as_slice(), [only]
+                if only.identifier == ENDPOINT && only.payload == "lnbc1checkout"))
+    );
     assert_eq!(row.payer, peer);
     assert!(!row.divergent && !row.recurring && row.periods.is_empty() && row.attempt_id.is_none());
     let amount = row.amount.ok_or("missing requested amount")?;
     assert_eq!((amount.asset.as_str(), amount.value.as_str()), ("btc", "7"));
     let record = row.record;
+    let backup = wallet.backup().await?;
     refused(
         wallet.verify_payment(record.clone()).await,
         "permanent",
@@ -536,6 +543,19 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         matches!(original.body(), Body::PaymentReceipt(receipt) if receipt.attempt_id == outcome.attempt_id())
     );
     wallet.shutdown().await?;
+    let restored = Box::pin(host.restore(app_id, backup)).await?;
+    let receipts = restored.retained_payee_receipts().await?;
+    let [after] = receipts.as_slice() else {
+        return Err("expected one retained receipt after restore".into());
+    };
+    assert_eq!(after.record, record);
+    assert_eq!(after.receipt.certificate_body, signed.certificate_body);
+    assert_eq!(
+        after.receipt.certificate_signature,
+        signed.certificate_signature
+    );
+    assert_eq!(after.receipt.plaintext, signed.plaintext);
+    restored.shutdown().await?;
     Ok(())
 }
 
@@ -598,6 +618,18 @@ async fn cancellations(world: &World) -> TestResult {
         .await?
         .iter()
         .any(|r| r.request == request && r.status == sdk::RequestStatus::Cancelled));
+
+    // Input too long for the payer to take the request is told as such, and records nothing.
+    let long = RequestDraft {
+        metadata_json: Some(format!(r#"{{"note":"{}"}}"#, "x".repeat(16_384)).into_bytes()),
+        ..draft()
+    };
+    refused(
+        wallet.send_request(peer.into(), long).await,
+        "not_sent",
+        "message_too_large",
+    )?;
+    assert_eq!(wallet.payee_activity().await?.len(), 1);
 
     let start = world.now_ms();
     let rule = AnchoredRule::new(start, 1, Unit::Day)?;
@@ -703,9 +735,10 @@ async fn unrequested_sale(
     while wallet.receive().await?.more {}
     let peer = payer.identity();
     wallet.allow_connect(peer.into()).await?;
-    let list = vec![ListEndpoint {
+    let list = vec![PrivateListEndpoint {
         identifier: ENDPOINT.into(),
         payload: "lnbc1unrequested".into(),
+        single_use: false,
     }];
     wallet.publish_list_to(peer.into(), list).await?;
     Box::pin(receive(&mut payer)).await?;

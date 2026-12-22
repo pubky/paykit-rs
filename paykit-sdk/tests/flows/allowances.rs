@@ -1630,7 +1630,7 @@ async fn consent(app: &mut Paykit, record: &[u8; 32]) {
     let value = AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
     let key = format!("ac/{}", pubky_dispatch_core::enc::b64(record));
     let entry = json!({
-        "v": 5,
+        "v": 6,
         "d": {
             "counterparty": pubky_dispatch_core::enc::b64(&value.counterparty),
             "allowance_id": value.allowance_id.as_str(),
@@ -2395,7 +2395,7 @@ async fn test_allowances_missed_item_keeps_removals_and_consents_nothing_before_
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":5,"d":true}"#.to_vec(),
+                value: br#"{"v":6,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -3570,7 +3570,7 @@ async fn test_allowances_missed_mark_other_than_true_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":5,"d":false}"#.to_vec(),
+                value: br#"{"v":6,"d":false}"#.to_vec(),
             }],
         )
         .await
@@ -3588,7 +3588,7 @@ async fn test_allowances_consent_under_a_key_not_its_spelling_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"ac/not-a-record-key".to_vec(),
-                value: br#"{"v":5,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
+                value: br#"{"v":6,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
             }],
         )
         .await
@@ -7257,6 +7257,109 @@ async fn test_allowances_unreadable_record_parks_the_original_proposal_on_first_
     assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 0);
 }
 
+/// Alice's phone keeps conflict evidence over an Allowance her wallet proposed and bob's shop
+/// accepted ([`expired_answer`]).
+struct ExpiredAnswer {
+    shop: Paykit,
+    phone: Paykit,
+    /// The record's key on bob's side and on alice's.
+    theirs: [u8; 32],
+    mine: [u8; 32],
+    /// The evidence as the phone keeps it.
+    evidence: Vec<pubky_dispatch_client::store::KeyValue>,
+}
+
+/// Alice's phone can't read the record of an accepted Allowance for as long as a message
+/// waits to be placed, while bob's acceptance comes again, for `repeat_first`, and then his
+/// answer of `kind`, as `SENT_FIRST`. What came is kept as conflict evidence, and the record
+/// is readable again, not yet read by the phone.
+async fn expired_answer(w: &World, kind: Option<&str>, repeat_first: bool) -> ExpiredAnswer {
+    let mut shop = Box::pin(shop(w)).await;
+    let mut payer = Box::pin(paying_wallet(w)).await;
+    let both = || AppScopes::new().pay().allowance().build().unwrap();
+    let mut writer = Box::pin(alice_app(w, "tool", both())).await;
+    let mut phone = Box::pin(alice_app(w, "phone", both())).await;
+    let sent = payer
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    let original = Box::pin(pending_at(&payer, &sent.record))
+        .await
+        .proposal()
+        .clone();
+    shop.receive(None).await.unwrap();
+    let theirs = shop.allowances().await.unwrap()[0].record;
+    let accepted = Box::pin(own_acceptance_recorded(&mut shop, &theirs)).await;
+    Box::pin(place_elsewhere(w, &mut payer, &sent.record, &accepted)).await;
+    let target = allowances_target(&w.bob_id(), &sent.allowance_id);
+    let good = Box::pin(raw(&payer, &sent.record)).await;
+    assert_eq!(
+        writer
+            .app_mut()
+            .read_record(&target)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value(),
+        Some(good.as_slice())
+    );
+    Box::pin(crate::periods::writes_value(
+        &mut writer,
+        &target,
+        br#"{"v":99}"#,
+    ))
+    .await;
+    phone.receive(None).await.unwrap();
+    assert!(
+        Box::pin(raw(&phone, &sent.record)).await == br#"{"v":99}"#,
+        "the phone needs an unreadable record"
+    );
+    if repeat_first {
+        w.alice
+            .dispatch()
+            .send_plaintext(
+                w.bob_id(),
+                accepted.cert(),
+                accepted.plaintext(),
+                &[phone.app_id()],
+            )
+            .unwrap();
+        phone.receive(None).await.unwrap();
+    }
+    if let Some(kind) = kind {
+        answers_with_id(w, &phone, kind, &original, &sent.allowance_id, SENT_FIRST);
+    }
+    let received = phone.receive(None).await.unwrap();
+    let parked = phone.app_mut().parked_entries().await.unwrap();
+    assert!(
+        parked
+            .iter()
+            .any(|e| e.reason == pubky_dispatch_client::app::ParkReason::ProtocolDeferred),
+        "{kind:?}, repeat {repeat_first}, {received:?}, {parked:?}"
+    );
+    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+    phone.app_mut().rotate().await.unwrap();
+    phone.app_mut().flush_cursor().await.unwrap();
+    let expired = phone.receive(None).await.unwrap();
+    let evidence = phone.app().protocol_scan("paykit", b"ax/").await.unwrap();
+    assert_eq!(
+        evidence.len(),
+        1,
+        "{kind:?}, repeat {repeat_first}, {expired:?}"
+    );
+    let saved: Value = serde_json::from_slice(&evidence[0].1).unwrap();
+    assert_eq!(saved["d"]["additional"], repeat_first && kind.is_some());
+    Box::pin(crate::periods::writes_value(&mut writer, &target, &good)).await;
+    ExpiredAnswer {
+        shop,
+        phone,
+        theirs,
+        mine: sent.record,
+        evidence,
+    }
+}
+
 #[tokio::test]
 async fn test_allowances_expired_response_is_resolved_against_its_original_proposal() {
     for (kind, repeat_first) in [
@@ -7266,110 +7369,30 @@ async fn test_allowances_expired_response_is_resolved_against_its_original_propo
         (None, true),
     ] {
         let w = World::new();
-        let mut shop = Box::pin(shop(&w)).await;
-        let mut payer = Box::pin(paying_wallet(&w)).await;
-        let mut writer = Box::pin(alice_app(
-            &w,
-            "tool",
-            AppScopes::new().pay().allowance().build().unwrap(),
-        ))
-        .await;
-        let mut reader = Box::pin(alice_app(
-            &w,
-            "phone",
-            AppScopes::new().pay().allowance().build().unwrap(),
-        ))
-        .await;
-        let sent = payer
-            .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
-            .await
-            .unwrap();
-        let original = Box::pin(pending_at(&payer, &sent.record))
-            .await
-            .proposal()
-            .clone();
-        shop.receive(None).await.unwrap();
-        let theirs = shop.allowances().await.unwrap()[0].record;
-        let accepted = Box::pin(own_acceptance_recorded(&mut shop, &theirs)).await;
-        Box::pin(place_elsewhere(&w, &mut payer, &sent.record, &accepted)).await;
-        let target = allowances_target(&w.bob_id(), &sent.allowance_id);
-        let good = Box::pin(raw(&payer, &sent.record)).await;
-        assert_eq!(
-            writer
-                .app_mut()
-                .read_record(&target)
-                .await
-                .unwrap()
-                .unwrap()
-                .content
-                .value(),
-            Some(good.as_slice())
-        );
-        Box::pin(crate::periods::writes_value(
-            &mut writer,
-            &target,
-            br#"{"v":99}"#,
-        ))
-        .await;
-        reader.receive(None).await.unwrap();
-        assert!(
-            Box::pin(raw(&reader, &sent.record)).await == br#"{"v":99}"#,
-            "reader needs an unreadable record"
-        );
-        if repeat_first {
-            w.alice
-                .dispatch()
-                .send_plaintext(
-                    w.bob_id(),
-                    accepted.cert(),
-                    accepted.plaintext(),
-                    &[reader.app_id()],
-                )
-                .unwrap();
-            reader.receive(None).await.unwrap();
-        }
-        if let Some(kind) = kind {
-            answers_with_id(&w, &reader, kind, &original, &sent.allowance_id, SENT_FIRST);
-        }
-        let received = reader.receive(None).await.unwrap();
-        let parked = reader.app_mut().parked_entries().await.unwrap();
-        assert!(
-            parked
-                .iter()
-                .any(|e| e.reason == pubky_dispatch_client::app::ParkReason::ProtocolDeferred),
-            "{kind:?}, repeat {repeat_first}, {received:?}, {parked:?}"
-        );
-        w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-        reader.app_mut().rotate().await.unwrap();
-        reader.app_mut().flush_cursor().await.unwrap();
-        let expired = reader.receive(None).await.unwrap();
-        let holds = reader.app().protocol_scan("paykit", b"ax/").await.unwrap();
-        assert_eq!(
-            holds.len(),
-            1,
-            "{kind:?}, repeat {repeat_first}, {expired:?}"
-        );
-        let saved: Value = serde_json::from_slice(&holds[0].1).unwrap();
-        assert_eq!(saved["d"]["additional"], repeat_first && kind.is_some());
-        Box::pin(crate::periods::writes_value(&mut writer, &target, &good)).await;
+        let ExpiredAnswer {
+            mut phone,
+            mine,
+            evidence,
+            ..
+        } = Box::pin(expired_answer(&w, kind, repeat_first)).await;
         for _ in 0..2 {
-            reader.receive(None).await.unwrap();
+            phone.receive(None).await.unwrap();
         }
-        let view = reader.allowance(&sent.record).await.unwrap();
+        let view = phone.allowance(&mine).await.unwrap();
         assert!(!view.consented);
         if kind.is_none() {
             assert_eq!(view.status, AllowanceStatus::Accepted);
-            assert_eq!(Box::pin(kept_under(&reader, b"ax/")).await, 0);
+            assert_eq!(Box::pin(kept_under(&phone, b"ax/")).await, 0);
         } else if repeat_first {
             assert_eq!(view.status, AllowanceStatus::AwaitingConflictCheck);
             assert_eq!(
-                reader.app().protocol_scan("paykit", b"ax/").await.unwrap(),
-                holds
+                phone.app().protocol_scan("paykit", b"ax/").await.unwrap(),
+                evidence
             );
         } else {
             assert_eq!(view.status, AllowanceStatus::Conflicted);
             assert_eq!(
-                Box::pin(response_and_conflicted(&w, &reader, &sent.record))
+                Box::pin(response_and_conflicted(&w, &phone, &mine))
                     .await
                     .1
                     .as_deref(),
@@ -7377,6 +7400,511 @@ async fn test_allowances_expired_response_is_resolved_against_its_original_propo
             );
         }
     }
+}
+
+/// The evidence never settles, as an answer not kept beside it can't be compared: the user
+/// ends the Allowance all the same, recorded and sent, while an answer stays refused (Paykit
+/// spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_end_goes_while_its_conflict_check_never_settles() {
+    let w = World::new();
+    let ExpiredAnswer {
+        mut shop,
+        mut phone,
+        theirs,
+        mine,
+        evidence,
+    } = Box::pin(expired_answer(&w, Some("paykit.allowance_rejection"), true)).await;
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        phone.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::AwaitingConflictCheck
+    );
+    for answered in [
+        phone.accept_allowance(&mine).await,
+        phone.reject_allowance(&mine).await,
+    ] {
+        let error = answered.unwrap_err();
+        assert!(
+            matches!(
+                refusal(&error),
+                Some(Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::Unresolved(_)
+                ))
+            ),
+            "{error:?}"
+        );
+    }
+    assert_eq!(Box::pin(recorded_end(&w, &phone, &mine)).await, None);
+
+    let end = phone.end_allowance(&mine).await.unwrap();
+    assert_eq!(
+        Box::pin(recorded_end(&w, &phone, &mine)).await.as_deref(),
+        Some(end.as_str())
+    );
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
+    assert_eq!(
+        shop.allowance(&theirs).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+    phone.receive(None).await.unwrap();
+    assert_eq!(
+        phone.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+    // The end stands first, for an answer too.
+    for answered in [
+        phone.accept_allowance(&mine).await,
+        phone.reject_allowance(&mine).await,
+        phone.end_allowance(&mine).await,
+    ] {
+        assert_eq!(
+            refusal(&answered.unwrap_err()),
+            Some(&Refusal::AllowanceEnded)
+        );
+    }
+    assert_eq!(
+        phone.app().protocol_scan("paykit", b"ax/").await.unwrap(),
+        evidence
+    );
+}
+
+/// The counterparty's end is recorded while the conflict check doesn't settle, so every own
+/// app finds the Allowance ended (Paykit spec 8.3, "Conflicted", "Ending").
+#[tokio::test]
+async fn test_allowances_counterparty_end_recorded_while_its_conflict_check_never_settles() {
+    let w = World::new();
+    let ExpiredAnswer {
+        mut shop,
+        mut phone,
+        theirs,
+        mine,
+        ..
+    } = Box::pin(expired_answer(&w, Some("paykit.allowance_rejection"), true)).await;
+    phone.receive(None).await.unwrap();
+    let end = shop.end_allowance(&theirs).await.unwrap();
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        Box::pin(recorded_end(&w, &phone, &mine)).await.as_deref(),
+        Some(end.as_str())
+    );
+    assert_eq!(Box::pin(kept_under(&phone, b"ae/")).await, 0);
+    assert_eq!(
+        phone.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+}
+
+/// The user ends the Allowance before the check runs, and the check then establishes the
+/// conflict: the record holds both, the Allowance shows as conflicted and nothing more is
+/// sent (Paykit spec 8.3, "Conflicted"; Paykit wire 5.4, Seen roles).
+#[tokio::test]
+async fn test_allowances_conflict_established_after_an_end_is_recorded_beside_it() {
+    let w = World::new();
+    let ExpiredAnswer {
+        mut shop,
+        mut phone,
+        mine,
+        ..
+    } = Box::pin(expired_answer(
+        &w,
+        Some("paykit.allowance_rejection"),
+        false,
+    ))
+    .await;
+    // The record is read again with no receive, which would run the check first.
+    let id = shop.allowances().await.unwrap()[0].allowance_id.clone();
+    let target = allowances_target(&w.bob_id(), &id);
+    phone.app_mut().read_record(&target).await.unwrap();
+    assert_eq!(
+        phone.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::AwaitingConflictCheck
+    );
+    let end = phone.end_allowance(&mine).await.unwrap();
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
+
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        phone.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Conflicted
+    );
+    assert_eq!(
+        Box::pin(recorded_end(&w, &phone, &mine)).await.as_deref(),
+        Some(end.as_str())
+    );
+    assert_eq!(
+        Box::pin(response_and_conflicted(&w, &phone, &mine))
+            .await
+            .1
+            .as_deref(),
+        Some(SENT_FIRST)
+    );
+    let error = phone.end_allowance(&mine).await.unwrap_err();
+    assert_eq!(refusal(&error), Some(&Refusal::AllowanceConflicted));
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
+
+    // Bob asks for what he was sent: the end isn't sent again.
+    let before = w.bob.dispatch().entries_from(&w.alice_id());
+    shop.request_resend(
+        w.alice_id(),
+        paykit_sdk::ResendSelection::default().with_accepted_from_ms(0),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+        phone.flush().await.unwrap();
+    }
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), before);
+}
+
+/// An end still queued when the check establishes the conflict is withdrawn, whether the
+/// record shows the conflict yet or its write was refused (Paykit spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_queued_end_withdrawn_once_the_conflict_is_established() {
+    for refused in [false, true] {
+        let w = World::new();
+        let ExpiredAnswer {
+            mut shop,
+            mut phone,
+            mine,
+            ..
+        } = Box::pin(expired_answer(
+            &w,
+            Some("paykit.allowance_rejection"),
+            false,
+        ))
+        .await;
+        let id = shop.allowances().await.unwrap()[0].allowance_id.clone();
+        let target = allowances_target(&w.bob_id(), &id);
+        phone.app_mut().read_record(&target).await.unwrap();
+        phone.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+        let end = phone.end_allowance(&mine).await.unwrap();
+        if refused {
+            refuse_writes(&w, 1);
+        }
+        phone.receive(None).await.unwrap();
+        assert_eq!(
+            Box::pin(kept_under(&phone, b"cf/")).await,
+            usize::from(refused)
+        );
+        assert_eq!(
+            phone.allowance(&mine).await.unwrap().status,
+            AllowanceStatus::Conflicted
+        );
+        phone.app_mut().release_queued(&w.bob_id()).await.unwrap();
+        phone.flush().await.unwrap();
+        assert_eq!(
+            Box::pin(taken(&mut shop, "paykit.allowance_end")).await,
+            0,
+            "refused {refused}"
+        );
+        assert!(!phone
+            .app()
+            .queued_messages("paykit")
+            .await
+            .unwrap()
+            .iter()
+            .any(|queued| queued.msg_id == end));
+    }
+}
+
+/// An end a restored backup carried undelivered is withdrawn when the evidence kept proves
+/// the conflict against the record its user confirmed while it is divergent, which the check
+/// itself doesn't decide on (Paykit spec 7.2, "What a restore loses"; 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_end_carried_by_a_restore_withdrawn_when_evidence_proves_a_conflict() {
+    let w = World::new();
+    let ExpiredAnswer {
+        mut shop,
+        mut phone,
+        mine,
+        ..
+    } = Box::pin(expired_answer(
+        &w,
+        Some("paykit.allowance_rejection"),
+        false,
+    ))
+    .await;
+    let id = shop.allowances().await.unwrap()[0].allowance_id.clone();
+    let target = allowances_target(&w.bob_id(), &id);
+    phone.app_mut().read_record(&target).await.unwrap();
+    phone.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+    let end = phone.end_allowance(&mine).await.unwrap();
+    phone.app_mut().release_queued(&w.bob_id()).await.unwrap();
+    let backup = phone.backup().await.unwrap();
+    drop(phone);
+    w.alice
+        .dispatch()
+        .make_divergent([0x5a; 16], mine, [1; 32])
+        .unwrap();
+
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    crate::divergent::confirm(&mut restored, &mine)
+        .await
+        .unwrap();
+    restored.receive(None).await.unwrap();
+    restored.flush().await.unwrap();
+    assert_eq!(Box::pin(kept_under(&restored, b"ax/")).await, 1);
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
+    assert!(!restored
+        .app()
+        .queued_messages("paykit")
+        .await
+        .unwrap()
+        .iter()
+        .any(|queued| queued.msg_id == end));
+}
+
+/// A conflict kept as the stop of a proposal shows over the evidence kept beside it, as it
+/// does for an accepted Allowance (Paykit spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_kept_conflict_of_a_proposal_shows_over_its_conflict_check() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let proposal = Box::pin(pending_at(&wallet, &mine))
+        .await
+        .proposal()
+        .clone();
+    Box::pin(keep_evidence(&mut wallet, &mine, &proposal, None)).await;
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::AwaitingConflictCheck
+    );
+    let conflict = crate::restore::kept(kept_message(&proposal));
+    crate::local_state::put(&mut wallet, &format!("cf/{}", b64_of(&mine)), &conflict).await;
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Conflicted
+    );
+}
+
+/// A restore from a backup made before the end tells the user that the recorded end may not
+/// have reached the counterparty, whatever conflict evidence is kept (Paykit spec 7.2, 8.3).
+#[tokio::test]
+async fn test_allowances_restore_reports_an_end_beside_a_conflict_check() {
+    let w = World::new();
+    let ExpiredAnswer {
+        shop: _shop,
+        mut phone,
+        mine,
+        evidence,
+        ..
+    } = Box::pin(expired_answer(&w, Some("paykit.allowance_rejection"), true)).await;
+    phone.receive(None).await.unwrap();
+    let backup = phone.backup().await.unwrap();
+    let end = phone.end_allowance(&mine).await.unwrap();
+    drop(phone);
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    assert_eq!(
+        restored
+            .app()
+            .protocol_scan("paykit", b"ax/")
+            .await
+            .unwrap(),
+        evidence
+    );
+    assert!(restored.notices().await.unwrap().iter().any(|notice| {
+        notice.kind == paykit_sdk::NoticeKind::PossiblyDelivered
+            && notice.msg_id.as_ref() == Some(&end)
+    }));
+}
+
+/// `message` as a wallet's state keeps a received one.
+fn kept_message(message: &StoredMessage) -> Value {
+    json!({
+        "sender": b64_of(&message.sender()),
+        "cert": serde_json::to_value(message.cert().signed()).unwrap(),
+        "plaintext": pubky_dispatch_core::enc::b64(&message.plaintext().encode()),
+        "accepted_at": message.accepted_at().unwrap(),
+        "seq": 1,
+        "generation": 1,
+    })
+}
+
+/// Keep, in `app`'s state, `proposal` as conflict evidence that stands for another input too,
+/// over the record at `key`: an Allowance record, or a version of a pending one, `pending`.
+async fn keep_evidence(
+    app: &mut Paykit,
+    key: &[u8; 32],
+    proposal: &StoredMessage,
+    pending: Option<Value>,
+) {
+    let evidence = crate::restore::kept(json!({
+        "message": kept_message(proposal),
+        "pending": pending,
+        "additional": true,
+        "pending_pair": false,
+    }));
+    crate::local_state::put(app, &format!("ax/{}", b64_of(key)), &evidence).await;
+}
+
+/// The Allowance record at `record`, as `app` holds it.
+async fn record_at(app: &Paykit, record: &[u8; 32]) -> AllowanceRecord {
+    AllowanceRecord::read(&Box::pin(raw(app, record)).await, &app.identity()).unwrap()
+}
+
+/// The user's end, recorded and not delivered when the backup was taken, is released after
+/// the restore and reaches the counterparty: conflict evidence that never settles doesn't
+/// hold it until it is given up unsent (Paykit spec 7.2, "What a restore loses"; 8.3,
+/// "Conflicted").
+#[tokio::test]
+async fn test_allowances_end_carried_by_a_restore_goes_beside_a_conflict_check() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+    wallet.receive(None).await.unwrap();
+    let proposal = Box::pin(record_at(&wallet, &mine)).await.proposal;
+    Box::pin(keep_evidence(&mut wallet, &mine, &proposal, None)).await;
+    wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+    let end = wallet.end_allowance(&mine).await.unwrap();
+    wallet.app_mut().release_queued(&w.bob_id()).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
+
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    restored.flush().await.unwrap();
+    assert_eq!(Box::pin(kept_under(&restored, b"ax/")).await, 1);
+    let delivery = restored.message_delivery(&end).await.unwrap();
+    assert_eq!(
+        Box::pin(taken(&mut shop, "paykit.allowance_end")).await,
+        1,
+        "{delivery:?}"
+    );
+    assert_eq!(
+        shop.allowance(&theirs).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+}
+
+/// A restore that isn't clean asks the counterparty of an Allowance that waits for its
+/// conflict check to send again, accepted or not: it is open, and its end may have been
+/// missed (Paykit spec 7.2, "What a restore loses").
+#[tokio::test]
+async fn test_allowances_restore_asks_again_beside_a_conflict_check() {
+    for accepts in [true, false] {
+        let w = World::new();
+        let mut shop = Box::pin(shop(&w)).await;
+        let scopes = AppScopes::new().pay().allowance().contacts();
+        let mut wallet = Box::pin(alice_app(&w, "wallet", scopes.build().unwrap())).await;
+        let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+        if accepts {
+            Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+            wallet.receive(None).await.unwrap();
+            let proposal = Box::pin(record_at(&wallet, &mine)).await.proposal;
+            Box::pin(keep_evidence(&mut wallet, &mine, &proposal, None)).await;
+        } else {
+            let pending = Box::pin(pending_at(&wallet, &mine)).await;
+            let key = pending_key(&wallet, pending.counterparty(), pending.allowance_id());
+            let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
+            let version = json!({
+                "generation": held.version.generation, "version": held.version.version,
+            });
+            Box::pin(keep_evidence(
+                &mut wallet,
+                &key,
+                pending.proposal(),
+                Some(version),
+            ))
+            .await;
+        }
+        let backup = wallet.backup().await.unwrap();
+        // What it writes after the backup leaves the restore not clean.
+        let request = Box::pin(crate::common::request_from(
+            &mut shop,
+            w.alice_id(),
+            crate::common::draft("1", w.clock.now_ms()),
+        ))
+        .await;
+        wallet.receive(None).await.unwrap();
+        wallet.reject_request(&request, None).await.unwrap();
+        drop(wallet);
+        let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+        Box::pin(read_restored_records(&mut restored)).await;
+        restored.flush().await.unwrap();
+        assert_eq!(
+            restored.allowance(&mine).await.unwrap().status,
+            AllowanceStatus::AwaitingConflictCheck
+        );
+        assert_eq!(
+            crate::common::asked(&restored, &w.bob_id()).await.len(),
+            1,
+            "accepted {accepts}"
+        );
+    }
+}
+
+/// Evidence over the pending record, kept after that record's deletion was read, is never
+/// compared again: the accepted Allowance can still be ended (Paykit spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_end_goes_beside_evidence_of_a_deleted_pending_record() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
+    wallet.receive(None).await.unwrap();
+    let held = Box::pin(record_at(&wallet, &mine)).await;
+    let pending = pending_key(&wallet, &held.counterparty, &held.allowance_id);
+    Box::pin(keep_evidence(
+        &mut wallet,
+        &pending,
+        &held.proposal,
+        Some(json!({ "generation": 1, "version": 1 })),
+    ))
+    .await;
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::AwaitingConflictCheck
+    );
+    let end = wallet.end_allowance(&mine).await.unwrap();
+    assert_eq!(
+        Box::pin(recorded_end(&w, &wallet, &mine)).await.as_deref(),
+        Some(end.as_str())
+    );
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
+}
+
+/// An own end recorded over a crossing withdrawal, its message owed while bob is blocked, is
+/// sent once he is unblocked, beside conflict evidence that doesn't settle (Paykit spec 8.3,
+/// "Conflicted", "Ending").
+#[tokio::test]
+async fn test_allowances_owed_crossing_end_sent_beside_a_conflict_check() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(keeper(&w)).await;
+    let (_, mine) = Box::pin(crossing_while_held(
+        &w,
+        &mut shop,
+        &mut wallet,
+        SendsHeld::Blocked,
+    ))
+    .await;
+    assert_eq!(Box::pin(kept_under(&wallet, b"eo/")).await, 1);
+    let proposal = Box::pin(record_at(&wallet, &mine)).await.proposal;
+    Box::pin(keep_evidence(&mut wallet, &mine, &proposal, None)).await;
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(Box::pin(kept_under(&wallet, b"ax/")).await, 1);
+    assert_eq!(Box::pin(kept_under(&wallet, b"eo/")).await, 0);
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
 }
 
 #[tokio::test]
