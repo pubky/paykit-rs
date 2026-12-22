@@ -26,6 +26,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
   behave as before. Existing callers pass `null`.
+- `paykit-router`, breaking: `PROOF_BITCOIN_ONCHAIN_TXOUT` is now
+  `PROOF_BITCOIN_ONCHAIN_SCRIPT`, with the value `bitcoin-onchain-script`, as
+  `specs/bitcoin-payment-proofs.md` names the proof. `IdentifierTable` accepts
+  that name for the on-chain identifiers and no longer the old one.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a
