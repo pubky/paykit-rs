@@ -588,6 +588,53 @@ async fn test_finish_reconcile_restored_attempt_no_claim_lists_ends_and_stays_he
 }
 
 #[tokio::test]
+async fn test_finish_reconcile_restored_attempt_shows_before_the_other_wallets_payment() {
+    // The wallet's restored attempt reached no claim, and the phone's payment of the same
+    // request is open on it: the wallet's row reads "may be paid" until the user resolves
+    // the restored attempt, and only then that the other wallet handles it (Paykit spec 7.2).
+    let w = LeftOpen::of(true, false).world();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.alice.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let _ = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt = wallet.payments().await.unwrap()[0].attempt_id;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    w.rail.next(Behaviour::Hang);
+    pending(
+        phone
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+
+    let mut app = restore_on(&w, &backup, store()).await;
+    app.receive(None).await.unwrap();
+    let report = done(finish_after_receives(&mut app).await).expect("the report");
+    assert!(reported(&report, attempt), "{report:?}");
+    let status = app.request(&request).await.unwrap().status;
+    assert_eq!(status, RequestStatus::MayBePaid);
+    let key = paykit_lib::derive::request_obligation(
+        app.app().naming_key(),
+        &request.payee,
+        &request.request_hash,
+        0,
+    );
+    app.resolve_attempt(&key, attempt, Resolution::Failed, UserConfirmed::new())
+        .await
+        .unwrap();
+    let status = app.request(&request).await.unwrap().status;
+    assert_eq!(status, RequestStatus::BeingHandledByOtherWallet);
+}
+
+#[tokio::test]
 async fn test_finish_reconcile_clock_behind_the_restore_ends_not_clean() {
     // The device clock steps back between the restore and its first read: no read brings
     // the held cursor's verdict, so the finish ends as the confirmed end does, counting the
@@ -851,6 +898,67 @@ async fn test_finish_reconcile_confirmed_end_after_a_restart_answers_the_pass_to
 }
 
 #[tokio::test]
+async fn test_finish_reconcile_confirmed_end_stopped_at_any_write_never_asks_past_the_end() {
+    // The user confirmed the end, and the store fails before one of its writes, or the app
+    // stops after one. Either reconcile mode goes on, nothing is paid and the end is
+    // confirmed again, or the mode is over and nothing is left to ask: payments go (Paykit
+    // spec 7.3; Dispatch spec 8.3).
+    let (loaded, ended) = confirmed_end_with(StoreFault::None).await;
+    assert!(ended > loaded, "the confirmed end wrote nothing");
+    for n in loaded + 1..=ended {
+        confirmed_end_with(StoreFault::FailBefore(n)).await;
+        confirmed_end_with(StoreFault::StopAfter(n)).await;
+    }
+}
+
+/// The confirmed end of a restore whose finish asked, over a store with `fault`, then the
+/// wallet reopened and its next payment. How many commits the store had seen once the wallet
+/// was loaded, and once the end returned.
+async fn confirmed_end_with(fault: StoreFault) -> (u64, u64) {
+    let w = World::new();
+    let storage = store();
+    let (mut app, other) =
+        restored_beside_a_record_awaiting_its_key(&w, Arc::clone(&storage), Sealed::Request, false)
+            .await;
+    needs(finish_after_receives(&mut app).await);
+    let app_id = app.app_id();
+    drop(app);
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&storage), fault));
+    let on = Arc::clone(&faulty) as Arc<dyn StateStore>;
+    let mut app = w
+        .load_on_clock(&w.alice, on, app_id, Arc::clone(&w.clock))
+        .await;
+    let loaded = faulty.commits();
+    let _ = app.end_reconcile(UserConfirmed::new()).await;
+    let ended = faulty.commits();
+    drop(app);
+
+    let mut app = w
+        .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+        .await;
+    if app.app().reconcile_mode() {
+        let options = crate::common::over_hold(&app, &other).await;
+        let refused = app.pay_request(&other, options).await.outcome;
+        assert!(refused.is_err(), "{fault:?}: {refused:?}");
+        needs(finish_after_receives(&mut app).await);
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    let finish = finish_after_receives(&mut app).await;
+    assert!(
+        matches!(finish, ReconcileFinish::Done(_)),
+        "{fault:?}: {finish:?}"
+    );
+    let options = crate::common::over_hold(&app, &other).await;
+    let paid = app.pay_request(&other, options).await.outcome.unwrap();
+    assert!(
+        matches!(paid, PayOutcome::Paid { .. }),
+        "{fault:?}: {paid:?}"
+    );
+    assert_eq!(w.rail.all_executions().len(), 1, "{fault:?}");
+    (loaded, ended)
+}
+
+#[tokio::test]
 async fn test_finish_reconcile_before_the_first_read_waits_and_does_nothing() {
     // Before the restore's first read, neither Paykit's finish nor the judge of another
     // protocol's end reads the feed or lists a record: each waits, with no request sent and
@@ -961,6 +1069,33 @@ async fn test_finish_reconcile_stopped_wallet_returns_the_clients_refusal() {
         }
         assert!(app.app().reconcile_mode());
     }
+}
+
+#[tokio::test]
+async fn test_finish_reconcile_stopped_wallet_with_nothing_to_finish_is_refused() {
+    // The finish at every start and the judge of another protocol's end tell the host that
+    // the wallet is stopped, also with nothing of a restore left to finish (Dispatch spec
+    // 3.6).
+    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
+    let w = World::new();
+    let mut app = w.wallet("wallet").await;
+    app.receive(None).await.unwrap();
+    assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+    let held = app.protocol_reconcile_held("other", "other.records").await;
+    assert_eq!(held.unwrap(), None);
+    app.app_mut()
+        .raise_rollback("paykit", "test rollback")
+        .await
+        .unwrap();
+    let stopped = |error: paykit_sdk::PaykitError| {
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(ClientRefusal::Stopped))
+        )
+    };
+    assert!(stopped(app.finish_reconcile().await.unwrap_err()));
+    let held = app.protocol_reconcile_held("other", "other.records").await;
+    assert!(stopped(held.unwrap_err()));
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! The payment method belongs to the host. The SDK journals and reuses its attempt ID.
 use crate::flights::Waited;
-use crate::runtime::{in_callback, HOST_CALL_LIMIT};
+use crate::runtime::{host_call, in_callback, HOST_CALL_LIMIT};
 use paykit_lib::{
     Asset, AttemptId, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
 };
@@ -263,7 +263,10 @@ pub struct MethodProof {
 /// The host's payment method. Paykit calls it from its own threads, never the main thread,
 /// and a callback never calls the wallet it serves. `pay` runs as a task of its own: Paykit
 /// waits for it at most 30 seconds, then records the payment as possibly sent, and records
-/// `pay`'s answer by itself when it comes. A lookup is waited for at most 10 seconds. A
+/// `pay`'s answer by itself when it comes. A lookup is waited for at most 10 seconds, and an
+/// answer that comes later is thrown away. Paykit never cancels a call: it goes on after Paykit
+/// stopped waiting, and after the wallet closed. Answer only when its request is really over,
+/// and give every request some limit of its own. A
 /// timeout or unknown submission returns `Unknown`. `NotSubmitted` means no submission took
 /// place or can follow. The synchronous calls answer at local speed, with no network. The
 /// method's declaration and the endpoints it pays are given to `WalletHost`, not asked here.
@@ -392,15 +395,15 @@ impl HostRail {
     }
 }
 
-/// Wait for a host lookup at most `limit` ([`HOST_CALL_LIMIT`]); past it the answer is
-/// "not now".
-async fn bounded<T>(
+/// Make a host lookup ([`host_call`]) and wait for it at most `limit` ([`HOST_CALL_LIMIT`]);
+/// past it the answer is "not now".
+async fn bounded<T: Send + 'static>(
     limit: std::time::Duration,
-    call: impl std::future::Future<Output = Result<T, MethodError>>,
+    call: impl std::future::Future<Output = Result<T, MethodError>> + Send + 'static,
 ) -> Result<T, RailError> {
-    tokio::time::timeout(limit, call)
+    host_call(tokio::time::Instant::now() + limit, call)
         .await
-        .map_err(|_| RailError::Unavailable("payment method did not answer in time".into()))?
+        .ok_or_else(|| RailError::Unavailable("payment method did not answer in time".into()))?
         .map_err(Into::into)
 }
 
@@ -525,7 +528,9 @@ impl Rail for HostRail {
             // The host's lookup answers, never the late answer of its own `pay`: that one is
             // the method's answer to the handoff, given only by `handoff_answer`, and is no
             // word of its history (Paykit spec 7.2).
-            bounded(self.lookup_limit, self.method.payment(attempt))
+            let method = self.method.clone();
+            let lookup = async move { method.payment(attempt).await };
+            bounded(self.lookup_limit, lookup)
                 .await?
                 .map(MethodOutcome::into_rail)
                 .transpose()
@@ -567,12 +572,9 @@ impl Rail for HostRail {
         payer: [u8; 32],
     ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
         Box::pin(async move {
-            let Some(history) = bounded(
-                self.lookup_limit,
-                self.method.allowance_history(payer.to_vec()),
-            )
-            .await?
-            else {
+            let method = self.method.clone();
+            let lookup = async move { method.allowance_history(payer.to_vec()).await };
+            let Some(history) = bounded(self.lookup_limit, lookup).await? else {
                 return Ok(None);
             };
             let all = history
@@ -593,17 +595,16 @@ impl Rail for HostRail {
         Box::pin(async move {
             let proof_json = serde_json::to_vec(&p.proof)
                 .map_err(|_| RailError::Unavailable("invalid proof".into()))?;
-            bounded(
-                self.lookup_limit,
-                self.method.verify(MethodProof {
-                    endpoint: p.endpoint_id.as_str().into(),
-                    payload: p.payload.map(|p| p.as_str().to_owned()),
-                    amount: (&p.amount).into(),
-                    attempt_id: p.attempt_id.to_text(),
-                    proof_json,
-                }),
-            )
-            .await
+            let proof = MethodProof {
+                endpoint: p.endpoint_id.as_str().into(),
+                payload: p.payload.map(|p| p.as_str().to_owned()),
+                amount: (&p.amount).into(),
+                attempt_id: p.attempt_id.to_text(),
+                proof_json,
+            };
+            let method = self.method.clone();
+            let check = async move { method.verify(proof).await };
+            bounded(self.lookup_limit, check).await
         })
     }
 

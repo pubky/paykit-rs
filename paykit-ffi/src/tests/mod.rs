@@ -24,6 +24,7 @@ mod reconcile;
 mod refusal;
 mod self_enroll;
 use crate::fixture_signer as signer;
+mod statement;
 mod storage;
 mod swap;
 mod wallet;
