@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc4] - 2026-12-22
+
+Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 - The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
   can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
   shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
