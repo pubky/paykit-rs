@@ -58,11 +58,12 @@ Every member is a required string with one spelling:
 | `chain_id` | `42161` |
 | `transaction_hash` | `0x` and 64 lower-case hexadecimal digits |
 | `receipt_log_index` | the position of the transfer in the receipt's whole `logs` array, counted from 0. It is not the RPC's `logIndex`, which counts within the block. Decimal digits without a leading zero, at most `4294967295` |
-| `signature` | `0x` and 130 lower-case hexadecimal digits: `r`, `s` and `v`. `v` is 27 or 28, and `s` is at most half the order of the curve |
+| `signature` | `0x` and 130 lower-case hexadecimal digits: 32 bytes of `r`, 32 of `s` and one of `v` |
 
 A missing member, a JSON number or any other spelling makes the proof refused.
-Unknown members are ignored. The token, the recipient and the amount are not
-repeated here: the payee reads them from the chain.
+Unknown members are ignored. Which values of `r`, `s` and `v` are valid isn't a
+question of spelling; [The signature](#the-signature) says which are. The token, the
+recipient and the amount are not repeated here: the payee reads them from the chain.
 
 ## The signature
 
@@ -93,6 +94,10 @@ A Pubky ID here is the 52 characters of the z-base-32 public key, without a pref
 Both come from the SDK, which hands the method the two identities (Paykit spec 7.2).
 The payee never takes them from the proof.
 
+**Valid values:** `r` is from 1 to `n - 1`, `s` is from 1 to `n / 2` rounded down, and
+`v` is 27 or 28, where `n` is the order of the secp256k1 curve. A signature with any
+other value isn't valid, and neither is one from which no account can be recovered.
+
 **The same fields serve all three kinds of payment:** a one-time request, a Billing
 Period of a recurring request, and a payment without a request. The signature
 doesn't name the attempt, the request or the period. The payer could sign again for
@@ -116,8 +121,12 @@ The settlement ID (Paykit wire 1.5) is the ASCII bytes of
 42161:<transaction_hash>:<receipt_log_index>
 ```
 
-with the two members exactly as in the proof. A proof whose members are not spelled
-as above names no settlement.
+with the two members exactly as in the proof. A proof names a settlement only when its
+proof message names `usdt-arbitrum-address` and every member is spelled as above. Any
+other proof names none under this profile.
+
+Nothing else decides it: a proof with an invalid signature, or one refused by a later
+check, still names its settlement. Naming one credits and marks nothing.
 
 One log is one settlement, so one transaction can pay several requests. The ID names
 no block: the same transaction in another block after a reorganization keeps its ID.
@@ -131,26 +140,43 @@ or the method **can't say yet**, and is asked again later.
 | # | Check | Otherwise |
 |---|---|---|
 | 1 | The proof message names `usdt-arbitrum-address`, and every member of the proof is spelled as above | refused |
-| 2 | The signature is well formed. The signer is the account recovered from it over the typed data, rebuilt with the payer and the payee the SDK handed over | refused |
+| 2 | The signature is valid. The signer is the account recovered from it over the typed data, rebuilt with the payer and the payee the SDK handed over | refused |
 | 3 | The chain source answers, is on chain `42161` and has the transaction's receipt | can't say yet |
 | 4 | The receipt's block is on the current chain, and as final as the payee requires | can't say yet |
 | 5 | The transaction succeeded | refused |
 | 6 | The receipt has a log at `receipt_log_index`, the token contract emitted it, and it is a `Transfer(address,address,uint256)` event | refused |
 | 7 | The event's recipient is the address the payee offered | refused |
 | 8 | The event's sender is the signer. The transaction's own sender doesn't matter: it can be a bundler | refused |
-| 9 | The event's amount is above zero and at least the expected amount | refused |
+| 9 | The expected amount's asset is exactly `usdt`, and the event's amount is above zero and at least the expected amount | refused |
 
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
 
-- **The expected amount** is the request's or the period's amount in `usdt`, or the
-  `amount` the proof message states for a payment without a request.
-- **More than expected** is confirmed. A transfer of less remains money the payee
-  received, and the app shows it as such.
+- **The expected amount** is the one the SDK hands over: the request's or the period's
+  amount for this endpoint, or the `amount` the proof message states for a payment
+  without a request.
+- **The expected amount can be in another asset,** and the SDK doesn't refuse that. The
+  payer writes the `amount` of a payment without a request, and a request in another
+  asset without conversion terms comes with its amount in that asset (Paykit spec 7.2
+  step 1). The method has no rate to compare the two by, so it refuses every asset but
+  `usdt`: 0.001 `usdt` never pays 0.001 `btc`. Assets are compared exactly and
+  case-sensitively (Paykit wire 1.2).
+- **Amounts are compared exactly** (Paykit wire 1.2). The event counts millionths of a
+  `usdt`, while a stated `amount` can have up to 18 fraction digits. No digit is cut
+  off or rounded: a transfer of 5 doesn't pay 5.0000001.
+- **More than expected** is confirmed. A transfer of less, or one refused for its
+  asset, remains money the payee received, and the app shows it as such.
+- **Who paid:** the method declares that it states who paid (Paykit spec 7.2, 8.4).
+  Checks 2 and 8 show it: the account that sent the transfer signed the Pubky ID of
+  the identity that sent the proof message. So for every payment it confirms, the
+  method states that this identity paid it. Without the declaration, the payee's app
+  keeps nothing of a proof of a payment without a request.
 - **Too early or too late** is for the SDK to decide from the confirmed time (Paykit
   spec 7.1, 8.2). The method declares a time tolerance of 2 hours, since an Arbitrum
   block can be dated before the moment it was made. The tolerance applies only to the
-  start: a deadline and the end of a rate are exact.
+  time of the request: a payment can be dated up to 2 hours before it. A deadline, the
+  expiry of a destination, and the start and the end of a rate interval are exact
+  (Paykit wire 4.9).
 - **A refused proof** credits nothing and marks no settlement. A buyer who names
   another buyer's transfer doesn't keep that buyer's own proof from being credited.
 - **Several buyers** can pay one address the same amount at the same time. Each proof
@@ -200,8 +226,9 @@ again: neither pays again, and neither is credited twice.
 
 ## Size
 
-The object is at most 319 bytes as compact JSON. A Payment Proof message may have 16
-KiB (Paykit spec 5), so no size check is needed before paying.
+With the five members above and no others, the object is at most 319 bytes as compact
+JSON. A Payment Proof message may have 16 KiB (Paykit spec 5), so no size check is
+needed before paying.
 
 ## Trust
 
@@ -220,7 +247,7 @@ test keys, and made-up receipts and blocks. It isn't evidence of a live transfer
 | `chains` | what the chain source answers |
 | `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none |
 | `one_credit` | one transfer proved twice, to one payee and to two payees of one service |
-| `times` | confirmed times against a request's time, deadline and rates |
+| `times` | confirmed times against a request's time, its deadline, the expiry of its destination and its rates |
 
 Signatures are deterministic (RFC 6979), so an implementation that signs that way
 gets the same bytes. A verifier must accept any other valid signature that keeps the
