@@ -1381,7 +1381,8 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
     // The hold of an earlier item bounded at the start of time, and the end of a later one
     // not known, as a crash right after the commit that passed it leaves them: bob's open
     // request, created and accepted after that bound, is held until a read completes, and
-    // stays held after it, accepted before the service time that read verified.
+    // stays held after it, accepted before the service time that read verified. The answer
+    // the user gives to what they saw before that read counts: it is still the same hold.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let _shop = w.shop().await;
@@ -1417,10 +1418,20 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
         .await
         .unwrap();
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Held);
+    let named = RequestRef {
+        payee: w.bob_id(),
+        request_hash: request.hash(),
+    };
+    let shown = crate::common::held(&wallet, &named).await;
     wallet.receive(None).await.unwrap();
     let verified = wallet.app().highest_service_time().unwrap();
     assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Held);
+    wallet
+        .confirm_possibly_cancelled(&named, &shown, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Open);
 }
 
 use pubky_dispatch_client::app::HeldCursor;

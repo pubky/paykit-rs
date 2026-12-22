@@ -123,6 +123,11 @@ impl HoldEnd {
 }
 
 impl HeldRequest {
+    /// Whether both views are of the same request under the same hold.
+    fn names(&self, other: &Self) -> bool {
+        self.record == other.record && self.epoch == other.epoch
+    }
+
     /// The request's activity record key.
     pub fn record(&self) -> [u8; 32] {
         self.record
@@ -951,7 +956,9 @@ impl Paykit {
             return Ok(None);
         }
         let held = self.held_request(record_key).await?;
-        if confirmed != Some(&held) {
+        // The identifier tells which hold the user saw, since every new one changes it. What
+        // else the view shows may change under the same hold, as when its bound is set.
+        if !confirmed.is_some_and(|seen| seen.names(&held)) {
             return Err(Refusal::HeldAfterRestore {
                 held: Box::new(held),
             }
