@@ -36,6 +36,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   empty one, or restore a backup this version made into an empty store; the
   host guide's section on stores and backups of another version has the
   details.
+
+## [0.2.0-rc3] - 2026-12-22
+
+Third published build of Paykit v0.2, for integration work. It is not the launch build.
+
 - Wallet bindings: Paykit never cancels an async call into the host. Past its
   limit, or when nobody waits for it any more, Paykit stops waiting and the
   host's call runs to its end; a late answer other than `pay`'s is thrown away.
@@ -147,6 +152,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   entry, so a resumed or repeated call carries the same values. They let a
   host apply its own rules to an automatic payment, such as a fee limit, and
   grant no authority. A Rust `Rail` built by hand sets both members.
+- A wallet that is its identity's signer can review another app's request to
+  join the identity, list the identity's apps and revoke one:
+  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
+  review shows the scopes and permissions as typed values, and an app's
+  client ID as the unverified text it is. Nothing approves another app yet.
+  A revocation names the path whose Homeserver grants the host revokes, and
+  is done once `identity.json` is published without the app. `apps` names
+  that path too (`AppSummaryView::app_record_path`), for a revocation that is
+  kept but ended with an error, unless `apps` itself returns `NotSigner` or
+  `SignerRestoreRequired`.
+  `WalletError::NotSigner` answers a device that isn't the identity's
+  signer.
+- `read_app_request` in the bindings tells which app asks to join from its
+  sign-in link alone, for a wallet that isn't its identity's signer. It also
+  gives the request's hash (`AppRequestView::request_hash`), so that a
+  statement signed for exactly that request can be checked against it.
 - The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
