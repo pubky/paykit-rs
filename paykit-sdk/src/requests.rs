@@ -460,7 +460,8 @@ pub enum RequestStatus {
     Ended,
 }
 
-/// A request the payer holds. Its `Debug` shows the payment reference's length only.
+/// A request the payer holds. Its `Debug` shows only the length of the payment reference,
+/// the stop reason and the metadata.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RequestView {
@@ -487,6 +488,35 @@ pub struct RequestView {
     pub recurring: bool,
     /// A recurring request's Billing Periods (Paykit spec 8.2).
     pub recurrence: Option<Recurrence>,
+    /// Where the request is paid (Paykit wire 4.5). Unless
+    /// [`RequestView::per_period_endpoints`] is set, it serves every Billing Period of a
+    /// recurring request (Paykit spec 8.2): before the user accepts, the host checks that its
+    /// payment method can pay one of these endpoints more than once, since otherwise only one
+    /// period could be credited.
+    pub destination: RequestDestination,
+    /// Whether a recurring request's endpoints serve only its first Billing Period, each later
+    /// one being paid to the endpoints of its period details (Paykit spec 8.2). `false` when
+    /// the request doesn't say, and for a one-time request.
+    pub per_period_endpoints: bool,
+    /// The signed `created_at` of this identity's acceptance, in Unix milliseconds: the time
+    /// the accepting app put on it, by its own clock, informational (Dispatch spec 5.3). Read
+    /// from the request record, so it is the same at every own app and after a restore.
+    /// `None` while the record holds no acceptance.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The reason the payee gave when it cancelled the request (Paykit wire 4.8), `None` when
+    /// it gave none or didn't stop it. Free text from the payee: show it as such, and never
+    /// take it as proof of a payment.
+    pub stop_reason: Option<String>,
+    /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
+    /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
+    pub payment_deadline: Option<PaymentDeadline>,
+    /// The only identifiers the payer may use, `None` for no limit (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<PaymentEndpointIdentifier>>,
+    /// The signed conversion terms (Paykit wire 4.4), `None` for none. With
+    /// [`Conversion::PerPeriod`], each period's rates are in [`PeriodView::details`].
+    pub conversion: Option<Conversion>,
+    /// The payee's opaque metadata: untrusted, whatever the payee's app wrote.
+    pub metadata: Option<Map<String, Value>>,
     /// What the user sees.
     pub status: RequestStatus,
     /// The current restore or missed-item hold to show before confirmation. A later restore
@@ -529,6 +559,17 @@ impl std::fmt::Debug for RequestView {
             .field("created_at_ms", &self.created_at_ms)
             .field("recurring", &self.recurring)
             .field("recurrence", &self.recurrence)
+            .field("destination", &self.destination)
+            .field("per_period_endpoints", &self.per_period_endpoints)
+            .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
+            .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("payment_deadline", &self.payment_deadline)
+            .field(
+                "accepted_endpoint_identifiers",
+                &self.accepted_endpoint_identifiers,
+            )
+            .field("conversion", &self.conversion)
+            .field("metadata", &self.metadata.as_ref().map(Map::len))
             .field("status", &self.status)
             .field("held", &self.held)
             .field("divergent", &self.divergent)
@@ -560,8 +601,9 @@ pub enum PayeeStatus {
 }
 
 /// A request this identity sent, or a payment without a request it received, as the payee
-/// sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// sees it. The request's own terms are `None` for a payment without a request. Its `Debug`
+/// shows only the length of the stop reason and the metadata.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PayeeActivity {
     /// The record key of the payee's record.
@@ -590,9 +632,70 @@ pub struct PayeeActivity {
     pub divergent: bool,
     /// Whether the request is recurring.
     pub recurring: bool,
+    /// A recurring request's Billing Periods (Paykit spec 8.2).
+    pub recurrence: Option<Recurrence>,
+    /// Whether a recurring request's endpoints serve only its first Billing Period, each later
+    /// one being paid to the endpoints of its period details (Paykit spec 8.2). `false` when
+    /// the request doesn't say, and without a recurring request.
+    pub per_period_endpoints: bool,
+    /// The request's signed `created_at`, in Unix milliseconds: the time the app that sent it
+    /// put on it, by its own clock, informational (Dispatch spec 5.3).
+    pub created_at_ms: Option<u64>,
+    /// The signed `created_at` of the payer's acceptance, in Unix milliseconds: the time the
+    /// payer's app put on it, by its own clock, informational (Dispatch spec 5.3). `None`
+    /// while the record holds no acceptance.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The reason the payer gave when it rejected or cancelled the request (Paykit wire 4.7,
+    /// 4.8), `None` when it gave none or didn't stop it. Free text from the payer: show it as
+    /// such, and never take it as proof of a payment.
+    pub stop_reason: Option<String>,
+    /// The proposal expiry. It bounds when the payer may start paying a one-time request or
+    /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
+    pub proposal_expires_at_ms: Option<u64>,
+    /// The payment deadline (Paykit wire 4.4). Enforced: a payment dated after it isn't
+    /// credited (Paykit spec 7.1).
+    pub payment_deadline: Option<PaymentDeadline>,
+    /// The only identifiers the payer may use, `None` for no limit (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<PaymentEndpointIdentifier>>,
+    /// The signed conversion terms (Paykit wire 4.4).
+    pub conversion: Option<Conversion>,
+    /// The request's opaque metadata, as the app of this identity that sent it wrote it.
+    pub metadata: Option<Map<String, Value>>,
     /// A recurring request's period records this app holds, in period order, each with
     /// its details, proof and receipt.
     pub periods: Vec<PeriodView>,
+}
+
+impl std::fmt::Debug for PayeeActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayeeActivity")
+            .field("record", &self.record)
+            .field("payer", &self.payer)
+            .field("request_hash", &self.request_hash)
+            .field("payment_reference", &self.payment_reference)
+            .field("destination", &self.destination)
+            .field("amount", &self.amount)
+            .field("label", &self.label)
+            .field("attempt_id", &self.attempt_id)
+            .field("status", &self.status)
+            .field("divergent", &self.divergent)
+            .field("recurring", &self.recurring)
+            .field("recurrence", &self.recurrence)
+            .field("per_period_endpoints", &self.per_period_endpoints)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
+            .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("proposal_expires_at_ms", &self.proposal_expires_at_ms)
+            .field("payment_deadline", &self.payment_deadline)
+            .field(
+                "accepted_endpoint_identifiers",
+                &self.accepted_endpoint_identifiers,
+            )
+            .field("conversion", &self.conversion)
+            .field("metadata", &self.metadata.as_ref().map(Map::len))
+            .field("periods", &self.periods)
+            .finish()
+    }
 }
 
 /// Whether `stop`, a payee's cancellation kept as the stop for the payer's request record that
@@ -644,12 +747,36 @@ pub(crate) fn request_of(record: &ActivityRecord) -> Option<(&StoredMessage, &Pa
     }
 }
 
+/// The payer's acceptance the record holds (Paykit spec 8.1).
+fn acceptance(record: &ActivityRecord) -> Option<&StoredMessage> {
+    record
+        .response
+        .as_ref()
+        .filter(|response| matches!(response.body(), Body::PaymentRequestAcceptance(_)))
+}
+
 /// The record holds this identity's acceptance (Paykit spec 8.1).
 pub(crate) fn accepted(record: &ActivityRecord) -> bool {
-    matches!(
-        record.response.as_ref().map(StoredMessage::body),
-        Some(Body::PaymentRequestAcceptance(_))
-    )
+    acceptance(record).is_some()
+}
+
+/// The reason in the message that stopped the request of `record`, when the counterparty sent
+/// it: the cancellation, held or kept to place (`kept_stop`), before the rejection, as the
+/// statuses take them.
+fn stop_reason(record: &ActivityRecord, kept_stop: Option<&StoredMessage>) -> Option<String> {
+    let stop = record
+        .cancellation
+        .as_ref()
+        .or(kept_stop)
+        .or(record.response.as_ref())?;
+    match stop.body() {
+        Body::PaymentRequestCancellation(reply) | Body::PaymentRequestRejection(reply)
+            if stop.sender() == record.counterparty =>
+        {
+            reply.reason.clone()
+        }
+        _ => None,
+    }
 }
 
 /// The record holds this identity's rejection (Paykit spec 8.1). Status comes from the
@@ -2413,8 +2540,12 @@ impl Paykit {
         let target = ActivityTarget::payer(natural_key::request_record(&payee, &hash));
         // Once the bound record contains the cancellation, its view no longer needs to
         // order any remaining local copies from before the record was readable.
-        let stopped = !cancelled(record) && self.kept_stop(&target).await?;
-        if live(&status) && stopped {
+        let kept_stop = if cancelled(record) {
+            None
+        } else {
+            self.kept_stop_message(&target).await?
+        };
+        if live(&status) && kept_stop.is_some() {
             status = RequestStatus::Cancelled;
         }
         // Whether the request is still open, taken before the status is overlaid for display
@@ -2461,6 +2592,14 @@ impl Paykit {
             created_at_ms: stored.message().created_at_ms,
             recurring: request.is_recurring(),
             recurrence: request.recurrence,
+            destination: request.destination.clone(),
+            per_period_endpoints: request.per_period_endpoints,
+            acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
+            stop_reason: stop_reason(record, kept_stop.as_ref()),
+            payment_deadline: request.payment_deadline,
+            accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
+            conversion: request.conversion.clone(),
+            metadata: request.metadata.clone(),
             status,
             held,
             divergent,
@@ -3404,6 +3543,17 @@ fn payee_view(
         status,
         divergent: false,
         recurring: request.is_some_and(|(_, r)| r.is_recurring()),
+        recurrence: request.and_then(|(_, r)| r.recurrence),
+        per_period_endpoints: request.is_some_and(|(_, r)| r.per_period_endpoints),
+        created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
+        acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
+        stop_reason: stop_reason(record, None),
+        proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
+        payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
+        accepted_endpoint_identifiers: request
+            .and_then(|(_, r)| r.accepted_payment_endpoint_identifiers.clone()),
+        conversion: request.and_then(|(_, r)| r.conversion.clone()),
+        metadata: request.and_then(|(_, r)| r.metadata.clone()),
         periods: Vec::new(),
     }
 }
