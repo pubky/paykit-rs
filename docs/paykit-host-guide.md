@@ -338,8 +338,12 @@ events arrive with the next `receive`. Treat the read's error as a receive error
 take the duties from `wallet.unacknowledged_events()` and acknowledge
 them as "Notices and errors" says after a receive error. Until a read reaches
 the end of the feed, the call is refused with `NotNowReason::RecordReadOwed`.
-The call makes these reads itself, so call `receive` and make the edit again
-later. The refusal lasts while the feed has entries not read yet, a read stops,
+The call makes these reads itself, up to four of them, so it needs no `receive`
+before it and no loop around it. After this refusal, keep the edit and make it
+again after a later `receive`. Only the calls that edit the app record answer
+it: `set_public_endpoint`, `remove_public_endpoint`, `set_public_endpoints` and
+`update_own_record`. A request, a payment, a contact or a block never waits for
+this read. The refusal lasts while the feed has entries not read yet, a read stops,
 or a listing of the app's shared records is still owed or waits for a scope key.
 A read that stops under a certificate Paykit refuses returns
 `Refusal::CertificateRefused` instead, and one stopped for good, such as by the
@@ -1641,7 +1645,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. A call tries the telling before it reads and can end on it when it is a `receive`, when it makes a restore's first read (every write that waits for that read does, a `block` included), when it lists the app's shared records, such as `reconcile`, and when it proposes an Allowance. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
-| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). The edit makes the reads itself: call `receive` and edit again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
 | `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed: `receive`, then call again. |
