@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Specs: a USDT proof for an amount of 0 is refused, and a payer's app never pays 0
+  (`specs/usdt-payment-proofs.md`). Without a payload, the payee's method accepts only
+  an address its own app offered. The document says what a payer can still prove at an
+  address that was in use before, and that an app takes a request as paid once Paykit
+  has credited it.
+- Specs: an LNURL pays a request or a Billing Period only if the request, its period
+  details or the payer's list gave it, and the invoice was issued for that LNURL
+  (`specs/bitcoin-payment-proofs.md`). A public LNURL credits no request, since a node
+  that forwards the payment learns its preimage first. The document also defines the
+  payloads of BOLT11 invoices and LNURLs.
+
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
