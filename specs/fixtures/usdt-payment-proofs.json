@@ -1721,6 +1721,75 @@
       "why": "the proof message states a tenth of a unit more than was transferred: no digit is cut off"
     },
     {
+      "name": "one_time_request_counted_outside",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "counted_outside": ["42161:0x1111111111111111111111111111111111111111111111111111111111111111:7", "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2"],
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "refused",
+      "check": 10,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "this app already counted the transfer outside Paykit v0.2"
+    },
+    {
+      "name": "one_time_request_another_counted_outside",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "counted_outside": ["42161:0x1111111111111111111111111111111111111111111111111111111111111111:7"],
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "this app counted another transfer of the same transaction outside Paykit v0.2"
+    },
+    {
+      "name": "one_time_request_counted_outside_unreadable",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payee_address": "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+      "counted_outside": null,
+      "payment_endpoint_identifier": "usdt-arbitrum-address",
+      "expected_amount": {"asset": "usdt", "value": "12.5"},
+      "chain": "current",
+      "finality": "current",
+      "proof": {
+        "type": "erc20-transfer-eip712",
+        "chain_id": "42161",
+        "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "receipt_log_index": "2",
+        "signature": "0xe759813358b385229447268e7ad1b7b1c3a6d3fbc5e8974a24be9b15118792762d684d2682099c3f1ae8fc2ad34117c66fd917caab86f8d060cfedb0712a62351c"
+      },
+      "result": "not_now",
+      "check": 10,
+      "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
+      "why": "the method can't read now what this app counted outside Paykit v0.2"
+    },
+    {
       "name": "one_time_request_failed_transaction",
       "payment": "one_time_request",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
