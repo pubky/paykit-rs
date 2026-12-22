@@ -66,6 +66,16 @@ impl SecretVault for EphemeralVault {
     }
 }
 
+/// The keyring of a 32-byte identity secret given for one call, whose bytes are zeroized.
+pub(crate) fn own_keyring(identity_secret: Vec<u8>) -> Result<IdentityKeyring, WalletError> {
+    let identity_secret = Zeroizing::new(identity_secret);
+    let secret = IdentitySecret::from_slice(&identity_secret)
+        .map_err(|_| WalletError::invalid("identity secret"))?;
+    IdentityKeyring::open(Arc::new(EphemeralVault(secret)))
+        .map_err(SignerError::from)
+        .map_err(map_signer_error)
+}
+
 /// Adapts [`WalletHost`]'s Homeserver reader and writer for [`SignerEnv`].
 struct SignerHomeserver {
     identity: [u8; 32],
@@ -95,7 +105,7 @@ fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
 }
 
-fn map_signer_error(error: SignerError) -> WalletError {
+pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
     match error {
         SignerError::Store(store) => store.into(),
         SignerError::Homeserver(transport) => PaykitError::Homeserver(transport).into(),
@@ -153,7 +163,7 @@ fn map_signer_error(error: SignerError) -> WalletError {
 /// approve and renew a certificate holding `swap` (`specs/swap/spec.md` Section 2, "One
 /// certificate"). Knowing a protocol grants nothing: each scope still needs the request and
 /// the user's approval.
-fn paykit_protocols() -> Result<Protocols, WalletError> {
+pub(crate) fn paykit_protocols() -> Result<Protocols, WalletError> {
     Protocols::new(vec![
         Arc::new(paykit_lib::signer::PaykitProtocol),
         Arc::new(swap_protocol::SwapSignerProtocol),
@@ -162,7 +172,7 @@ fn paykit_protocols() -> Result<Protocols, WalletError> {
     .map_err(map_signer_error)
 }
 
-fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerError> {
+pub(crate) fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerError> {
     if let Some(doc) = signer.identity_doc()? {
         return Ok(Some(doc.inbox().url.clone()));
     }
@@ -170,7 +180,7 @@ fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerError> {
 }
 
 impl WalletHost {
-    fn signer_env(
+    pub(crate) fn signer_env(
         &self,
         identity: [u8; 32],
         signer_store: &Arc<SignerStore>,

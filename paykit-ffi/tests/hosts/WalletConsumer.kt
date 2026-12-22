@@ -225,6 +225,8 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 selection to "SelectedEndpoints", failure to "EndpointFailure", unavailable to "MethodException",
                 testDeclaration to "MethodDeclaration", testEndpoints.single() to "EndpointSupport",
                 walletError to "WalletException",
+                AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
+                RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
             )
             for ((value, name) in descriptions) check(value.toString() == "$name(<redacted>)")
             check(entry.amount.value == "7" && entry.attemptId == values[4])
@@ -233,6 +235,15 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
             check(receipt.paymentReference == "checkout-7" && method.transfers == 0)
             wallet.shutdown()
         }
+        // This device holds no signer records, so it isn't the identity's signer.
+        try {
+            device.apps(ByteArray(32) { 1 })
+            error("listed apps without a signer")
+        } catch (_: WalletException.NotSigner) { }
+        try {
+            readAppRequest("pubkyauth://signin_grant")
+            error("read an app request from a link without one")
+        } catch (error: WalletException.InvalidInput) { check(error.field == "sign-in link") }
         coroutineScope {
             original.failReadAndHoldRelease(values[6])
             val failed = async {
