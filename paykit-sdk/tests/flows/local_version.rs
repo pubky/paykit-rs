@@ -26,8 +26,8 @@ use crate::common::{draft, endpoint, request_from, store, World};
 use crate::restore::{layer_of, with_layer};
 
 /// The version this build writes, and the one the earlier release candidate wrote.
-const CURRENT: u64 = 6;
-const EARLIER: u64 = 5;
+const CURRENT: u64 = 7;
+const EARLIER: u64 = 6;
 
 /// Every pair of app `app_id`'s namespace on `store`, the client's and Paykit's.
 fn snapshot(store: &Arc<dyn StateStore>, app_id: [u8; 16]) -> Vec<KeyValue> {
@@ -401,7 +401,7 @@ async fn test_local_version_restore_answers_a_store_failure_as_the_stores() {
     // The installation's first read, the whole of Paykit's state, a later one, its journal,
     // and its held shared records, read through the client's record iterator: a store
     // failure in any answers as the store's, writing nothing.
-    // `None` fails one row of the held records, as the iterator pages them.
+    // `None` fails the listing of the held records, which the iterator reads them by.
     for prefix in [Some(b"p/paykit/".as_slice()), Some(b"p/paykit/j/"), None] {
         let w = World::new();
         let failing = Arc::new(crate::common::FailingRecordReads::default());
@@ -410,7 +410,7 @@ async fn test_local_version_restore_answers_a_store_failure_as_the_stores() {
         let before = snapshot(&storage, app_id);
         match prefix {
             Some(prefix) => failing.fail_next_scan(prefix),
-            None => failing.fail_next_record_row(),
+            None => failing.fail_next_record_listing(),
         }
         let restored = restore(&w, Arc::clone(&storage), &backup).await;
         assert!(

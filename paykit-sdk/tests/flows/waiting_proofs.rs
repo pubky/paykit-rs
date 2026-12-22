@@ -1680,7 +1680,7 @@ async fn proof_over_a_copy_behind(w: &World) -> Paykit {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lf".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 6, "d": true })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 7, "d": true })).unwrap(),
             }],
         )
         .await
@@ -1980,7 +1980,7 @@ async fn test_waiting_proofs_lists_told_holds_an_opening() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"lt".to_vec(),
-                value: serde_json::to_vec(&serde_json::json!({ "v": 6, "d": 1u64 })).unwrap(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 7, "d": 1u64 })).unwrap(),
             }],
         )
         .await
