@@ -7668,6 +7668,8 @@ impl Paykit {
             None => None,
         };
         let payment = RailPayment {
+            payer: self.identity(),
+            payee: entry.payee,
             endpoint_id: entry.destination.endpoint_id()?,
             payload: entry.destination.payload()?,
             amount: entry.call_amount()?,

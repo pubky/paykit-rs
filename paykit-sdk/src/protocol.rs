@@ -3049,9 +3049,11 @@ impl Protocol for PaykitProtocol {
                     message.position(),
                     self.continuity(),
                     &|proof| self.step_settled(&stored, proof),
-                    self.rail
-                        .as_deref()
-                        .is_some_and(|rail| rail.declaration().states_payer),
+                    &|endpoint| {
+                        self.rail
+                            .as_deref()
+                            .is_some_and(|rail| rail.states_payer(endpoint))
+                    },
                 )
                 .map(|()| Outcome::Apply(Effect::default()))
             });

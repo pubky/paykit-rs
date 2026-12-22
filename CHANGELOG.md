@@ -191,6 +191,31 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   kept for as long as the attempt isn't paid. A failure the wallet decided for
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
+- Payment methods are handed the payer's and the payee's identity (Paykit spec
+  7.2). `RailPayment` and `ProofCheck` gain `payer` and `payee`, and so do the
+  bindings' `MethodPayment` and `MethodProof`, as 32 bytes each. For a payment,
+  the payer is the app's own identity and the payee comes from the attempt's
+  journal entry, so a resumed or repeated call names the same one. For a proof,
+  the payer is the verified sender of the proof message, never an identity the
+  proof states. A method can use both to bind a signed proof to one payer and one
+  payee.
+- The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
+  and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
+  `BillingPeriod` or `Unrequested`, as the proof message says.
+- Breaking: a payment method says for each endpoint whether it can state who
+  paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
+  and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
+  implements `Rail::states_payer(endpoint_id)` instead, `false` by default.
+  `Rail::paid_by` answers "not now" by default instead of `false`, so a rail that
+  states the payer of an endpoint without implementing it drops no proof. A rail
+  that wraps another passes both on.
+  Through the bindings a method can state who paid now: `EndpointSupport` gains
+  the required `states_payer`, and every host implements
+  `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
+  payment without a request to an endpoint declared so. `true` lets the wallet
+  credit it, `false` drops the proof for good, and a failure or an answer after
+  10 seconds means not now, so the proof waits. A host whose method can't state
+  who paid declares `false` everywhere and is never asked.
 
 - New: `Paykit::period_destination_preview(request, period, options)`, and the
   call of the same name on `NativeWallet`, list the destinations a payment of one

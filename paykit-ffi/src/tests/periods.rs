@@ -417,6 +417,12 @@ async fn manual_period(world: &World) -> TestResult {
         .lend(async |app| Box::pin(app.confirm_payment(&occurrence.record)).await)
         .await??
         .ok_or("missing period receipt")?;
+    // Both methods get the payer's and the payee's identity (Paykit spec 7.2).
+    let parties = Some((payer.identity().await?, w.seller.identity().await?));
+    assert_eq!(*w.account.paid_parties.lock().unwrap(), parties);
+    assert_eq!(*w.account.checked_parties.lock().unwrap(), parties);
+    let checked_for = *w.account.checked_for.lock().unwrap();
+    assert_eq!(checked_for, Some(crate::PaidFor::BillingPeriod));
     receive(payer).await?;
     let confirmed = w.request(&id).await?;
     let [view] = confirmed.periods.as_slice() else {
