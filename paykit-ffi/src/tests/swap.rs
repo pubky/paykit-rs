@@ -14,7 +14,9 @@ use crate::{
     NativeWallet, ReconciliationCause, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
     WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
-use pubky_dispatch_client::app::{LocalWrite, OpBatch, RecordTarget, ReplyGrantOnRelease};
+use pubky_dispatch_client::app::{
+    AppError, LocalWrite, OpBatch, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
+};
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
@@ -755,10 +757,21 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
 
 /// A wallet whose provider was lost after its commit, reloaded at the successor with its
 /// records not uploaded yet; `before` changes the record before the loss.
-async fn lost_wallet(
+async fn lost_wallet(world: &World, before: Option<fn(&mut Value)>) -> Res<Lost> {
+    let (lost, _) = lost_after_asking(world, before, false).await?;
+    Ok(lost)
+}
+
+/// The wallet, its provider, its host and its App ID.
+type Lost = (Arc<NativeWallet>, [u8; 32], Arc<WalletHost>, Vec<u8>);
+
+/// As [`lost_wallet`], with a status request waiting for its reply grant at the loss when
+/// `asked`, whose message ID it returns.
+async fn lost_after_asking(
     world: &World,
     before: Option<fn(&mut Value)>,
-) -> Result<(Arc<NativeWallet>, [u8; 32], Arc<WalletHost>, Vec<u8>), Box<dyn std::error::Error>> {
+    asked: bool,
+) -> Res<(Lost, Option<String>)> {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -789,6 +802,13 @@ async fn lost_wallet(
             return Err("the write before the loss wasn't written".into());
         };
     }
+    let mut request = None;
+    if asked {
+        let sent = wallet
+            .swap_request_status(pubky_id(&provider), QID.into())
+            .await?;
+        request = Some(sent.msg_id);
+    }
     wallet.shutdown().await?;
     Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
     let successor = "https://swap-successor.payments.test";
@@ -800,7 +820,7 @@ async fn lost_wallet(
     .await?;
     std::mem::forget(root);
     let wallet = wallet_host.load(app_id.clone()).await?;
-    Ok((wallet, provider, wallet_host, app_id))
+    Ok(((wallet, provider, wallet_host, app_id), request))
 }
 
 /// Runs the wallet's receive loop until its records are uploaded.
@@ -2016,6 +2036,95 @@ fn test_swap_finish_releases_a_blocked_providers_request_without_a_grant() {
             settled_after(world, funded, false, true).await?,
             (true, false)
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_wallet_stopped_with_a_queued_commit_still_loads() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, _, wallet_host, app_id) = lost_wallet(world, None).await?;
+        assert_eq!(swap_queue(&wallet).await?.1.len(), 1);
+        wallet
+            .with_wallet(|app| {
+                Box::pin(async move {
+                    app.app_mut().raise_rollback("paykit", "test").await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        wallet.shutdown().await?;
+        let stopped = wallet_host.load(app_id).await?;
+        assert!(stopped.restore_state().await?.alarm.is_some());
+        assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
+        for refused in [stopped.flush().await, stopped.receive().await.map(drop)] {
+            assert!(matches!(
+                refused,
+                Err(WalletError::Recovery { failure }) if failure.code == "stopped"
+            ));
+        }
+        stopped.shutdown().await?;
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_request_waits_while_the_client_owes_an_upload() {
+    run(Backend::Scripted, async |world: &World| {
+        let ((wallet, provider, ..), request) =
+            lost_after_asking(world, Some(contract), true).await?;
+        let request = request.ok_or("no request")?;
+        world.unreachable("POST", "/recovery/upload");
+        let _ = Box::pin(wallet.receive()).await;
+        let (refused, released) = wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let batch = OpBatch::new().op(OpKind::AllowPut {
+                        pubky: provider,
+                        reason: PeerReason::Reply,
+                    });
+                    let refused = app.app_mut().submit_batch(batch).await;
+                    let released = crate::swap_requests::release_requests(app).await?;
+                    Ok((refused, released))
+                })
+            })
+            .await?;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::NotNow(_)))),
+            "{refused:?}"
+        );
+        assert!(!released);
+        assert!(waits(&wallet, &request).await?);
+        upload(&wallet).await;
+        wallet.flush().await?;
+        assert!(!waits(&wallet, &request).await?);
+        assert!(reply_granted(&wallet, provider).await?);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_evidence_leaves_out_a_record_no_step_may_rely_on() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, ..) = lost_wallet(world, None).await?;
+        wallet
+            .with_wallet(|app| {
+                Box::pin(async move {
+                    let held = app.app().records_of(collection::SWAPS).await?.remove(0);
+                    assert!(crate::swap_requests::trusted_record(&held).is_some());
+                    for change in [
+                        |held: &mut SharedRecord| held.doubtful = true,
+                        |held: &mut SharedRecord| held.flagged = true,
+                        |held: &mut SharedRecord| held.not_taken = true,
+                    ] {
+                        let mut held = held.clone();
+                        change(&mut held);
+                        assert!(crate::swap_requests::trusted_record(&held).is_none());
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
         Ok(())
     });
 }

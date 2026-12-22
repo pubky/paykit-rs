@@ -339,11 +339,8 @@ impl WalletHost {
                 .await
                 // Neither set loads: the first refusal says why.
                 .map_err(|error| if is_usage(&error) { refused } else { error })?;
-                if app.app().reconcile_mode() {
-                    // In case the restore stopped before it withdrew them.
-                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
-                }
-                crate::swap_requests::finish_queued(&mut app).await?;
+                // In case the restore, or the call that queued a message, stopped before it did.
+                crate::swap_requests::ready_queue(&mut app).await?;
                 Ok(app)
             }
             other => other,

@@ -7,10 +7,10 @@
 
 use crate::swap::{quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX};
 use crate::WalletError;
-use paykit_sdk::Paykit;
+use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
     AppError, ClaimLookup, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, QueuedMessage,
-    RecordContent, RecordRead, ReplyGrantOnRelease,
+    RecordContent, RecordRead, Refusal, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -122,10 +122,31 @@ async fn from_restore(app: &Paykit, queued: &QueuedMessage) -> Result<bool, AppE
             .is_some())
 }
 
+/// Make the swap's queue ready before anything sends it: withdraw the commits a restore carried
+/// ([`crate::reconcile::withdraw_swap_commits`]) and finish what a stop left out
+/// ([`finish_queued`]). Run at the restore, at the load and before a flush.
+/// Returns `false`, with nothing done, while the client is stopped by an alarm, left, or is
+/// no longer current: it sends nothing then, and the wallet must still open for the host to recover it.
+pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
+    let ready = async {
+        crate::reconcile::withdraw_swap_commits(app).await?;
+        finish_queued(app).await?;
+        Ok(())
+    }
+    .await;
+    match ready {
+        Ok(()) => Ok(true),
+        Err(PaykitError::Client(AppError::Refused(
+            Refusal::Stopped | Refusal::Left | Refusal::Gone,
+        ))) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Finish what a stop right after a message was queued left out: hold each request made here
 /// that isn't held yet, so none goes before its grant, and have the outbox add no grant to a
-/// commit, whose own batch carries it. Run at the restore, at the load and before a flush.
-pub(crate) async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
+/// commit, whose own batch carries it.
+async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if queued.kind == "swap.commit" {
             app.app_mut()
@@ -172,7 +193,7 @@ pub(crate) async fn withdraw(app: &mut Paykit, hash: &[u8; 32]) -> Result<(), Ap
 }
 
 /// Write the provider's reply grant for the request `queued`, and return whether it is
-/// written. A batch the client keeps with it is remembered and sent again by the client:
+/// written: one the client can't write yet waits. A batch the client keeps with it is remembered and sent again by the client:
 /// another one would only queue behind it.
 async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppError> {
     let key = waiting_key(&queued.hash);
@@ -199,6 +220,11 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
         }))
         .await;
     if let Err(error) = submitted {
+        // Nothing was written: the client owes something first, such as its evidence after a
+        // provider loss (Dispatch spec 12.6 step 3), or has no room to keep the batch.
+        if matches!(error, AppError::Refused(Refusal::NotNow(_))) {
+            return Ok(false);
+        }
         if let Some(id) = error.kept_batch() {
             let value = [&[mark][..], &id].concat();
             app.app_mut()
@@ -489,14 +515,24 @@ async fn read_now(
         } => return Err(crate::swap::unread(reason)),
         _ => return Ok(None),
     };
-    let RecordContent::Value(json) = &held.content else {
-        return Ok(None);
-    };
-    let Ok(record) = serde_json::from_slice(json) else {
+    let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
     let upload = held.divergent || upload_current(app, &held).await?;
     Ok(Some(ReadNow { record, upload }))
+}
+
+/// The swap record `held` carries, when an automatic step may rely on it: something dates its
+/// write where a removed app made it (Dispatch spec 12.2 step 3), the wallet took the Dispatch's
+/// current write (Dispatch spec 8.2), and it reads.
+pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
+    if held.doubtful || held.flagged || held.not_taken {
+        return None;
+    }
+    let RecordContent::Value(json) = &held.content else {
+        return None;
+    };
+    serde_json::from_slice(json).ok()
 }
 
 impl ReadNow {

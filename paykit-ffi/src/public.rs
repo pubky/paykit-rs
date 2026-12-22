@@ -296,7 +296,10 @@ impl NativeWallet {
                     return Ok(app.flush().await?);
                 }
                 app.app_mut().pending_duty_events().await?;
-                crate::swap_requests::finish_queued(app).await?;
+                if !crate::swap_requests::ready_queue(app).await? {
+                    // The client says why it sends nothing.
+                    return Ok(app.flush().await?);
+                }
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
                 app.flush().await?;

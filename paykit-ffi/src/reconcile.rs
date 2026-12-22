@@ -469,7 +469,7 @@ impl From<paykit_sdk::ReconcileReport> for WalletReconciliation {
 
 /// Withdraw the `swap.commit`s a restore carried: a restored app never funds a swap committed
 /// before its restore (`specs/swap/spec.md` Section 9.3). The restore runs it right after it
-/// restored, and a load in reconcile mode and the swap's end again, in case it stopped before.
+/// restored, and each load, each flush and the swap's end again, in case it stopped before.
 /// Until its work is done the swap keeps `RESTORED_KEY`, and every queued commit came from the
 /// backup, held or not. After that only a commit the restore holds goes, since reconcile mode
 /// also follows a feed gap or a provider loss with no restore, whose commits Section 9.3 keeps.
