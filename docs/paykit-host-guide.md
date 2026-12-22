@@ -983,6 +983,25 @@ comparing them chooses its own clock tolerance. A
 payee can always date its own request later, so the comparison keeps older
 requests out of automatic payment and is not a proof.
 
+To label a payment as automatic, read the Allowance it was made under. Keep no
+list of your own. The value is the Allowance's `record`, as every Allowance
+call takes it, and it is absent for a payment by hand:
+
+- `PaymentView::allowance` (bindings `PaymentEntry.allowance`), for each
+  payment in the journal;
+- `RequestView::allowance` (bindings `OneTimeRequest.allowance`), for a paid
+  one-time request, and `PeriodView::allowance` for a paid Billing Period at
+  the payer. Both come from the stored payment proof, so they show after a
+  restore too. A payment settled since the backup isn't in `payments()` then:
+  show it from its request.
+
+`AllowanceView::totals` holds what the Allowance has paid, in the asset of its
+terms and without fees: `paid`, and apart from it `reserved`, the payments whose
+outcome the ledger doesn't hold yet. It is absent where the amount isn't known,
+such as on the Allowee's side, before the acceptance or while the ledger can't be
+read or believed: show no amount then, not zero. It is for display;
+`Paykit::reconcile_allowance` gives the usage the limits are checked against.
+
 | Case | What to show or do |
 |---|---|
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
@@ -1277,9 +1296,11 @@ A push only wakes the app: it can arrive twice or not at all. Read the feed with
 
 ### Other apps of the identity
 
-A wallet that approved itself with `approveOwnEnrollment`, restored its signer with `restoreOwnSigner` or took over signing with `takeOverSigning` is the identity's signer, so other apps ask it to join the identity: a shop connecting its server, for example. `WalletHost` has three calls for them. Each takes the identity secret, opens the signer records this device already holds and closes them again. None creates a signer, and the wallet can stay open.
+A wallet that approved itself with `approveOwnEnrollment`, restored its signer with `restoreOwnSigner` or took over signing with `takeOverSigning` is the identity's signer, so other apps ask it to join the identity: a shop connecting its server, for example. `WalletHost` has the calls for them. Each takes the identity secret, opens the signer records this device already holds and closes them again. None creates a signer, and the wallet can stay open.
 
-- `reviewApp(identitySecret, link)` checks the request in a sign-in link and returns a `ReviewedApp`. Its `summary()` holds what to show: the App ID, the scopes and Dispatch permissions as typed values, the Homeserver capabilities, the identity's own Dispatch origin, and whether the app is listed already (`renews`). `clientId` is text the app chose and nobody verified: show it only as what the app calls itself. Which apps the user may approve is the wallet's choice. Nothing is signed or sent, and these bindings don't approve another app yet. Keep the link out of logs: it holds the sign-in secret.
+- `reviewApp(identitySecret, link)` checks the request in a sign-in link and returns a `ReviewedApp`. Its `summary()` holds what to show: the App ID, the scopes and Dispatch permissions as typed values, the Homeserver capabilities, the identity's own Dispatch origin, and whether the app is listed already (`renews`). `clientId` is text the app chose and nobody verified: show it only as what the app calls itself. Which apps the user may approve is the wallet's choice. Nothing is signed or sent. A link whose relay isn't public HTTPS is refused here, with `InvalidInput`, since `approve` would never contact it. Keep the link out of logs: it holds the sign-in secret.
+- `approve(identitySecret, grants)` on that `ReviewedApp` is the user's yes, and the only thing they are asked. "Approve an app" below says what it does and what its answers mean.
+- `resumeAppApprovals(identitySecret, grants)` finishes what `approve` left and does the signer's periodic work. Call it at every start of the app and when it comes to the front; "Approve an app" recommends how often.
 - `apps(identitySecret)` lists the identity's apps, the wallet's own included, with their scopes, their certificates' expiry and their standing. The signer keeps no names: store the name the user knows an app by.
 - `revokeApp(identitySecret, appId)` removes an app for good. Show which app it is and that it can come back only with new keys, and call it once the user confirms. Then do what is left: revoke every Homeserver grant of the identity that names the returned `appRecordPath`, at once and whatever the `standing`, since the signer revokes no grant and the app can write there until then; and while the `standing` is `Revoking`, call it again later until it answers `Removed`, which it does once the new `identity.json` is published. Go by this answer: `apps` already shows `Removed` once the Dispatch took the removal. `Revoking` means the Dispatch or the Homeserver couldn't be reached or the Dispatch allows an unconditional retry.
 
@@ -1291,7 +1312,48 @@ Where another app signs for the identity, `readAppRequest(link)` still tells whi
 
 `NotSigner` means this device doesn't sign for the identity: another app or device does, or the wallet hasn't approved itself yet. Send the user to where the identity signs. Where another installation signs, `takeOverSigning` is something the user may start to sign here again, never as a question that pops up and never automatically (Dispatch spec 4.3). `SignerRestoreRequired` means that this device's signer records are behind: call `restoreOwnSigner` with the saved signer ID, as under "Replacing the signer". While the signer's enrollment, a take-over of signing, a recovery, a hand-over or an erasure is unfinished, the calls are refused: repeat the call that started it. For an unfinished enrollment or take-over of signing the refusal is `RetryLater` with the code `dispatch_unavailable`, and calling these again doesn't finish it. Any other step the user confirmed earlier and that stopped, such as another app's approval or a restore of this signer's own records, doesn't hold them back: `revokeApp` finishes it first, since the signer takes one step at a time. Once `completeEnrollment` installed the wallet, its own app is refused with `ApprovalRefused`, in a review and in a revocation. Before that, never pass the App ID that `beginEnrollment` returned to `revokeApp`.
 
-Make the calls that take the identity secret one at a time: one made while another runs fails with `Storage` and `InUse`.
+The calls that take the identity secret take turns, and don't wait for the wallet's own work. One waits at most 5 seconds for another to end, then fails with `Storage` and `InUse`: make it again later.
+
+#### Approve an app
+
+The round is the same for a shop's server and for another wallet of the identity. Only what the asking app runs differs:
+
+1. **The app asks.** It starts its own Pubky sign-in, attaches its signed app request to the sign-in link and shows the link, as a QR code or to open on the same device. A shop's server does that with the Dispatch client (`ApprovalLink::attach`), another wallet with `beginEnrollment`, `prepareEnrollment` and `dispatchAuthUrl`.
+2. **This wallet reviews.** Read the link with the Pubky client that will make the grant, then call `reviewApp`. A link that either refuses can't be approved: show nothing to accept. Show the `summary()` and ask the one question, whether to approve the app.
+3. **This wallet approves.** On the yes, call `approve`, once. It does the rest, and `resumeAppApprovals` finishes it where the process stopped or something couldn't be reached.
+4. **The app joins.** Its sign-in gives it its session with the Homeserver, and it reads its approval from the relay: a shop's server with `ApprovalLink::inbox` and then `Paykit::join`, another wallet with `dispatchAwaitApproval`, `acceptApproval`, `dispatchAckApproval` and `completeEnrollment`, in the order the [bindings' README](../paykit-ffi/README.md#receive-the-approval-from-a-separate-signer-app) gives.
+
+Another wallet joins with keys and a certificate of its own, and doesn't become the identity's signer: its calls here answer `NotSigner`. It can be revoked like any app.
+
+`approve` lists the app in the identity's `identity.json`, delivers its approval to it over the relay the link names, then asks `grants`, the host's `GrantApprover`, for the app's Homeserver grant (Dispatch spec 12.1; Dispatch wire 3.10.1). Paykit brings the relay's HTTPS client, so the host sets up nothing for it. The host's own Pubky client makes the grant: `approveGrant(link, clientId, capabilities)` approves the Pubky grant of the link as the identity, for exactly those capabilities and that client, and sends nothing else for the link.
+
+- Return once the Homeserver confirmed the grant.
+- Throw `GrantError.NotSent` only when nothing left the device. Paykit asks again later.
+- Throw `GrantError.Unknown` for a timeout, a lost connection and any other failure after sending. Paykit never asks again, so one approval gets at most one grant.
+
+Give `approveGrant` a time limit of its own, for example 30 seconds, and throw `GrantError.Unknown` when it is over. The Pubky SDK's client has no limit on a request unless the host sets one (`request_timeout`), so set it. Paykit waits less than a minute for the call, and never cancels it: a call that takes longer goes on to its end, its answer is lost, and the grant counts as unknown. Never call `WalletHost` from `approveGrant`.
+
+An approval takes a few seconds, and can take more than a minute on a bad network. Don't hold the user for it: show that the app is being connected, and let them leave after a few seconds. The call goes on without them, and what the process didn't finish is finished by `resumeAppApprovals`. To see how it went, read `apps`: an approved app is `Listed` there. How the grant went is what `approve` or a later `resumeAppApprovals` answers.
+
+One `ReviewedApp` is one yes of the user, and the yes stands for one hour (Dispatch wire 3.10.1). Once the signer starts on it the review is used up, whatever `approve` answers. A second call, also a second tap while the first call runs, is refused with `InvalidInput` and the field `review`, and changes nothing. A call refused before that leaves the review usable: for its identity secret, with `Reentrant`, with `Storage` and `InUse` because another call held the signer for 5 seconds, or with `Recovery` and the code `stopped` because the signer holds an alarm, which refuses `reviewApp` too. Make that call again when the user taps again. Everything after the yes is for `resumeAppApprovals`, which keeps to that hour. Approving the same link again is a new yes, so never do it without asking the user. While the first approval is pending it starts a new hour. Within the hour it is still the same approval, with at most one grant, and the answer says how it stands. After the hour it starts a new approval.
+
+What each `AppApprovalOutcome` means:
+
+- `Completed`: the app is approved and its grant was made. Show it as connected.
+- `Pending`: the yes is saved, and something couldn't be reached. Show that the app is still being connected. `resumeAppApprovals` goes on with it for one hour from the yes.
+- `Unconfirmed`: the app is approved, and whether its grant was made isn't known. Say that the app may be connected already: the user checks there, and signs in from it again if it isn't.
+- `Dropped`: the approval ended without a grant, because the hour is over, the app was revoked, what the user was shown changed, the relay can't take it, or the signer raised an alarm once the approval may have been sent. Say that the app wasn't connected. To try again, the user signs in from the app, or reviews the same link again, and approves again. If `approve` then answers `ApprovalRefused`, the app is likely listed already and never joined: the first case below.
+
+After any error but `Storage` this yes isn't kept, and the user reviews the link again and approves again once the cause is gone. An approval that an earlier yes to the same link saved may still be kept, and goes on within its own hour. After `Storage` the yes may be kept: fix the store and leave it to the next `resumeAppApprovals`. If that names no approval for the app and `apps` doesn't list it, nothing was kept.
+
+`ApprovalRefused` has several causes, and the bindings don't tell them apart. Look for them in this order:
+
+- `apps` shows the app as `Listed`, and it never joined, as after a `Dropped` approval: it can't be approved again before it joins, and reviewing its link again changes nothing. If the app got its approval, let it join. Otherwise the user revokes it with `revokeApp`, and the app asks again with new keys, which makes a new link.
+- What the user was shown changed since the review: review the link again and show the new `summary()`.
+- The identity has no room for another app: the user revokes one they no longer use.
+- The secret is another identity's, or the signer is in a recovery or an erasure: finish that first.
+
+`resumeAppApprovals` asks the user nothing and needs no screen. Start it in the background, and don't hold the app's start for it. It answers each approval it found unfinished, by App ID, with the same outcomes; an `Unconfirmed` one is answered at each call until its hour is over, so tell the user once. Then it does the signer's periodic work: it finishes a step that stopped, renews the certificates of the identity's apps, the wallet's own included, answers the apps' key requests, and publishes `identity.json` again where the Homeserver lost it (Dispatch spec 3.2). `periodicWorkError` says why that work stopped, if it did; the approvals' answers stand, and the next call tries again. On a device that isn't the identity's signer the call answers `NotSigner` from the device's own records, with no network request: there is nothing to do or to show. An error of the call itself (`Storage`, `NotSigner` or `SignerRestoreRequired`) ends all of it: it gives no outcome of the approvals it had already finished, and does no periodic work. On the signer's device every call reads the network, also with nothing due: about a dozen small requests one after another, up to four at the identity's Dispatch and nine through the host's `WalletHomeserver`. We recommend one call at every start, and on a return to the front only when the last one was an hour ago or left a `Pending` approval or a `periodicWorkError`: the periodic work is rarely due, so more calls mostly cost battery and data.
 
 ### Thread stack for a Rust host
 
@@ -1301,7 +1363,7 @@ The Kotlin and Swift wallet bindings run every wallet call on their own runtime 
 
 ### Calls into the host that take too long
 
-This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
+This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call, and less than a minute for `approveGrant`. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
 
 - **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
 - **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.

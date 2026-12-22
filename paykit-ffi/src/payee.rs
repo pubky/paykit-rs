@@ -432,6 +432,10 @@ pub struct PeriodView {
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
     /// is unset here: the request's is on the request itself.
     pub receipt: Option<Receipt>,
+    /// The payer's: the record key of the Allowance the period was paid under
+    /// (`AllowanceView::record`), as the proof the record holds names it (Paykit wire 4.10).
+    /// Absent for a payment by hand, and always on the payee's side.
+    pub allowance: Option<Vec<u8>>,
 }
 
 impl TryFrom<sdk::PeriodView> for PeriodView {
@@ -446,6 +450,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             may_be_paid: period.may_be_paid,
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
+            allowance: period.allowance.map(Vec::from),
         })
     }
 }

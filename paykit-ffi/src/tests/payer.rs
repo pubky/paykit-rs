@@ -575,6 +575,8 @@ async fn pay_without_request(world: &World) -> TestResult {
         store: host.store.clone(),
         rail,
         timer: host.timer.clone(),
+        relays: host.relays,
+        signer_turn: host.signer_turn.clone(),
     };
     let offline = swapped(unconfirmable.clone(), host.rail.clone());
     world.advance_ms(11 * 60_000);

@@ -76,6 +76,10 @@ pub struct OneTimeRequest {
     /// The payee's receipt the record holds, if any (Paykit wire 4.11), as this app's copy shows
     /// it: for display.
     pub receipt: Option<Receipt>,
+    /// The record key of the Allowance the request was paid under (`AllowanceView::record`), as
+    /// the proof its record holds names it (Paykit wire 4.10), so it is known after a restore
+    /// too. Absent while the record holds no proof, and for a payment by hand.
+    pub allowance: Option<Vec<u8>>,
 }
 /// What the payer sees for a request (Paykit spec 8.5).
 #[derive(uniffi::Enum)]
@@ -471,6 +475,7 @@ impl NativeWallet {
                             stopped_by: r.stopped_by.map(Into::into),
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
+                            allowance: r.allowance.map(Vec::from),
                         })
                     })
                     .collect::<Result<_, WalletError>>()?;

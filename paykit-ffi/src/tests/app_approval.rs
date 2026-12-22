@@ -7,9 +7,9 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    read_app_request, self_enroll::map_signer_error, AppPermission, AppReviewView, AppScope,
-    AppStandingView, NativeWallet, SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite,
-    WalletEnrollment, WalletError, WalletHost, WalletScopes, WalletStore,
+    fixture_relay::sign_in_url, read_app_request, self_enroll::map_signer_error, AppPermission,
+    AppReviewView, AppScope, AppStandingView, NativeWallet, SelfEnrollmentApproval, StorageError,
+    StoreEntry, StoreWrite, WalletEnrollment, WalletError, WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -18,7 +18,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{
-    enc::{b64, pubky_id, zbase32_encode},
+    enc::{b64, zbase32_encode},
     keys::{AppKeys, IdentityKey},
     labels,
     records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
@@ -33,6 +33,8 @@ use std::{
         Arc,
     },
 };
+
+pub(super) mod by_link;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -51,13 +53,7 @@ fn link(
     signer: Option<&IdentityKey>,
     origin: Option<&str>,
 ) -> TestResult<String> {
-    let mut grant = format!(
-        "pubkyauth://signin_grant?caps={}&relay=https://relay.example/inbox/&cid={}&cpk={}&secret={}",
-        auth.caps,
-        auth.client_id,
-        pubky_id(&auth.client_key),
-        b64(&auth.secret)
-    );
+    let mut grant = sign_in_url("https://relay.example/inbox/", auth);
     if let Some(signer) = signer {
         grant.push_str(&format!("&spk={}", signer.id()));
     }
@@ -82,13 +78,13 @@ fn asking(
 }
 
 /// The link of a request, naming no identity and proposing no origin.
-pub(super) fn asking_link(asking: &Asking) -> TestResult<String> {
+fn asking_link(asking: &Asking) -> TestResult<String> {
     let signed = serde_json::to_vec(asking.request.signed())?;
     link(&asking.auth, &signed, None, None)
 }
 
 /// Approve the request with the signer the wallet holds.
-pub(super) async fn approve(
+async fn approve(
     world: &World,
     host: &WalletHost,
     id: &TestIdentity,

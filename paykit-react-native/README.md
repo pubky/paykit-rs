@@ -166,7 +166,8 @@ The TypeScript bindings keep the Rust names. Kotlin names the error types
 
 ## Host contract
 
-The app supplies three host interfaces, implemented as TypeScript objects:
+The app supplies three host interfaces, implemented as TypeScript objects, and
+a fourth where its wallet approves other apps:
 
 - `WalletStore`: the protected, device-bound store, with key reads, ordered
   scans, writer acquisition and release, and a conditional commit
@@ -177,6 +178,8 @@ The app supplies three host interfaces, implemented as TypeScript objects:
 - `PaymentMethod`: the payment method. `pay`, `payment`, `allowanceHistory`,
   `verify` and `paidBy` are async and return Promises; `selectEndpoints`, `transfer`
   and `settlementId` are synchronous.
+- `GrantApprover`: makes the Homeserver grant of an app the user approved. Its
+  one method is async and returns a Promise.
 
 The [`paykit-ffi` README](../paykit-ffi/README.md) and the
 [host guide](../docs/paykit-host-guide.md) give each interface's full

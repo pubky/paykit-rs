@@ -33,5 +33,6 @@ func driveConsumers() async throws {
     try await checkPush(wallet: wallet)
     try await wallet.shutdown()
     try await checkClosedInbox(wallet: wallet, peer: fixture.payee())
+    try await checkAppApproval(fixture: fixture)
     try await fixture.finish()
 }

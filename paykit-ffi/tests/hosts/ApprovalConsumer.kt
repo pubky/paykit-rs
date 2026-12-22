@@ -1,0 +1,52 @@
+package com.synonym.paykit.tests
+
+import com.synonym.paykit.*
+
+/** The host's Homeserver grants: its Homeserver can't be reached for the first one. */
+private class Grants : GrantApprover {
+    val asked = mutableListOf<Triple<String, String, String>>()
+    override suspend fun approveGrant(link: String, clientId: String, capabilities: String) {
+        asked.add(Triple(link, clientId, capabilities))
+        if (asked.size == 1) throw GrantException.NotSent()
+    }
+}
+
+// Approve another app of the identity, as the wallet that holds its key, and finish the
+// approval at the next start (Dispatch spec 12.1; Dispatch wire 3.10.1).
+internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
+    val store = EnrollmentStore()
+    fixture.appApproval(store).use { owned ->
+        owned.host().use { host ->
+            val identity = owned.identitySecret()
+            val reference = ByteArray(16) { 33 }
+            val clientKey = ByteArray(32) { 8 }
+            val signIn = ByteArray(32) { 9 }
+            WalletEnrollment(store).use { owner ->
+                val paths = owner.beginEnrollment(reference).appRecordPath + ":rw"
+                val request = owner.prepareEnrollment(reference, "wallet.example", clientKey, paths, signIn,
+                    WalletScopes(pay = true))
+                val own = host.approveOwnEnrollment(identity, owned.dispatchOrigin(), request.signedRequest,
+                    "wallet.example", clientKey, paths, signIn)
+                owner.acceptApproval(reference, own.identity, own.claim)
+            }
+            host.completeEnrollment(reference).use { wallet ->
+                val link = owned.link()
+                val grants = Grants()
+                host.reviewApp(identity, link).use { app ->
+                    val shown = app.summary()
+                    check(shown.scopes == listOf(AppScope.Contacts) && !shown.renews)
+                    check(app.approve(identity, grants) == AppApprovalOutcome.PENDING)
+                    val resumed = host.resumeAppApprovals(identity, grants)
+                    val approval = resumed.approvals.single()
+                    check(approval.appId.contentEquals(shown.appId))
+                    check(approval.outcome == AppApprovalOutcome.COMPLETED && resumed.periodicWorkError == null)
+                    check(grants.asked == List(2) { Triple(link, shown.clientId, shown.capabilities) })
+                    owned.appJoins()
+                    val listed = host.apps(identity).single { it.appId.contentEquals(shown.appId) }
+                    check(listed.standing == AppStandingView.Listed)
+                }
+                wallet.shutdown()
+            }
+        }
+    }
+}

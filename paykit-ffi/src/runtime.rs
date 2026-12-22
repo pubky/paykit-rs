@@ -20,6 +20,10 @@ pub(crate) const PAY_LIMIT: Duration = Duration::from_secs(30);
 /// Allowance history, a proof check or a Homeserver call ([`host_call`]).
 pub(crate) const HOST_CALL_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a call that uses the identity's signer waits for another one to end. Dispatch and
+/// Homeserver calls can take longer, and the user waits for some of these calls.
+pub(crate) const SIGNER_TURN_LIMIT: Duration = Duration::from_secs(5);
+
 const WORKER_THREADS: usize = 2;
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, WalletError> {

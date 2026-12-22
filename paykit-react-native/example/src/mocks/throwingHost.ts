@@ -10,6 +10,7 @@
 // Each method leaves out the parameters it ignores. The store and the
 // Homeserver are separate objects because both have a `get`.
 import type {
+  GrantApprover,
   MethodHandoff,
   MethodOutcome,
   MethodTransferInterface,
@@ -77,5 +78,11 @@ export class ThrowingMethod implements PaymentMethod {
   }
   async paidBy(): Promise<boolean> {
     throw THROWN_TEXT;
+  }
+}
+
+export class ThrowingGrants implements GrantApprover {
+  async approveGrant(): Promise<void> {
+    throw null;
   }
 }

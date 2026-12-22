@@ -3,7 +3,7 @@ use super::{
     signer,
     storage::DeviceStore,
 };
-use crate::*;
+use crate::{relay::Relays, *};
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
@@ -72,6 +72,7 @@ pub(super) fn configured_host(
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
     host.transport = env.transport;
+    host.relays = Relays::Loopback;
     Arc::new(host)
 }
 
@@ -689,6 +690,8 @@ async fn later_checkout(
         store: host.store.clone(),
         rail: Arc::new(account.rail_without_history()),
         timer: host.timer.clone(),
+        relays: host.relays,
+        signer_turn: host.signer_turn.clone(),
     };
     wallet.shutdown().await?;
     let wallet = without_history.load(app_id.to_vec()).await?;
