@@ -293,6 +293,12 @@ actual receiving details. At the Paykit layer, this payload is opaque UTF-8
 text. Paykit stores, publishes, and transports it without interpreting its
 internal structure.
 
+An Endpoint Format's own document can define its payload. The payload of a Bitcoin address,
+`bolt11` or `lnurl` endpoint is the address, invoice or LNURL alone
+([Bitcoin](bitcoin-payment-proofs.md#payment-endpoint-payload)), and that of a USDT endpoint
+the address alone ([USDT](usdt-payment-proofs.md#payment-endpoint-payload)): no payment URI
+and no JSON object. The recommendations below are for a format without such a document.
+
 For interoperability between clients that share this identifier convention, the
 recommended payload convention is a JSON object encoded as UTF-8. Endpoint
 Format-specific code MAY require that convention for a given identifier, but
