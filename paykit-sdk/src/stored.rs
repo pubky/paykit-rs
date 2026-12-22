@@ -618,7 +618,7 @@ impl Paykit {
     /// Keep what a duty event about a stored entry says, with its mark `mark`, in one
     /// commit (module docs). Whether it was taken: `false` for an event of another kind, or
     /// one whose message can't be kept, which stays for the host.
-    pub(crate) async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
+    async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
         let mut tx = Tx::default();
         let mut shown = true;
         let taken = match event {
