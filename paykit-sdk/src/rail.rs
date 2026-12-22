@@ -340,6 +340,11 @@ impl std::fmt::Debug for PaymentEndpointCandidate {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RailPayment {
+    /// The payer: this app's own identity.
+    pub payer: [u8; 32],
+    /// The payee the attempt pays, from its entry in the payment journal, so a resumed or
+    /// repeated call names the same one.
+    pub payee: [u8; 32],
     /// The Payment Endpoint Identifier paid.
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The payload, which only the rail interprets.
@@ -418,6 +423,11 @@ impl RailPaid {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProofCheck {
+    /// The payer: the verified sender of the proof message, never an identity the proof
+    /// states.
+    pub payer: [u8; 32],
+    /// The payee: this app's own identity.
+    pub payee: [u8; 32],
     /// The Payment Endpoint Identifier the proof names.
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The payload of that endpoint, when the payee knows it.
@@ -772,6 +782,8 @@ mod tests {
     #[test]
     fn test_rail_payment_debug_hides_the_payload() {
         let payment = RailPayment {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: PaymentEndpointPayload::new("lnbc-secret-invoice").unwrap(),
             amount: PaymentAmount {

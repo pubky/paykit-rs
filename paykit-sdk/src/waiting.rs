@@ -209,11 +209,14 @@ impl Waiting {
         }
     }
 
-    /// The method's check of this proof: what it states, with no payload, since no request
-    /// names one (Paykit spec 8.4). A proof stating no amount has nothing to confirm.
-    fn check(&self) -> Option<ProofCheck> {
+    /// The method's check of this proof, sent to `payee`: what it states, with no payload,
+    /// since no request names one (Paykit spec 8.4). A proof stating no amount has nothing to
+    /// confirm.
+    fn check(&self, payee: [u8; 32]) -> Option<ProofCheck> {
         let proof = self.proof()?;
         Some(ProofCheck {
+            payer: self.stored.sender(),
+            payee,
             endpoint_id: proof.payment_endpoint_identifier.clone(),
             payload: None,
             amount: proof.amount.clone()?,
@@ -977,7 +980,7 @@ impl Paykit {
         if self.opening_held_for(&sender).await? {
             return Ok(Some(ProofWait::SenderHeld));
         }
-        let Some(check) = one.check() else {
+        let Some(check) = one.check(self.identity()) else {
             return Ok(Some(ProofWait::NotConfirmed));
         };
         match self.confirms(one, check.clone()).await {

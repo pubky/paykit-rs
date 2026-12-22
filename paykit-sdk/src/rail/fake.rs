@@ -98,6 +98,7 @@ struct Inner {
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
     call_contexts: Vec<(bool, Option<[u8; 32]>)>,
+    call_identities: Vec<([u8; 32], [u8; 32])>,
     declaration: Option<RailDeclaration>,
     endpoints: Option<Vec<PaymentEndpointIdentifier>>,
     choice: Option<Choice>,
@@ -519,6 +520,7 @@ impl FakeRail {
 
     /// Pay `amount` to `payload` under `key` outside any attempt of this SDK, as an app of
     /// another version would, with the next behaviour: the proof a payer would send with it.
+    /// The call names no identities: both are zero.
     pub async fn pay_outside(
         &self,
         endpoint_id: PaymentEndpointIdentifier,
@@ -527,6 +529,8 @@ impl FakeRail {
         key: AttemptId,
     ) -> Result<RailOutcome, RailError> {
         self.pay(RailPayment {
+            payer: [0; 32],
+            payee: [0; 32],
             endpoint_id,
             payload,
             amount,
@@ -551,6 +555,12 @@ impl FakeRail {
     /// Original user choice and Allowance key in call order, including repeats.
     pub fn pay_call_contexts(&self) -> Vec<(bool, Option<[u8; 32]>)> {
         self.lock().call_contexts.clone()
+    }
+
+    /// The payer and the payee each call of [`Rail::pay`] named, in call order, repeats
+    /// included.
+    pub fn pay_call_identities(&self) -> Vec<([u8; 32], [u8; 32])> {
+        self.lock().call_identities.clone()
     }
 
     /// The amount each call of [`Rail::pay`] under `key` was asked to transfer, repeats
@@ -856,6 +866,7 @@ impl Rail for FakeRail {
             inner
                 .call_contexts
                 .push((payment.user_started, payment.allowance_record_key));
+            inner.call_identities.push((payment.payer, payment.payee));
             let calls = inner.calls.entry(key).or_insert(0);
             *calls = calls.saturating_add(1);
             inner
@@ -1171,6 +1182,8 @@ mod tests {
 
     fn payment(key: u8, payload: &str) -> RailPayment {
         RailPayment {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: PaymentEndpointPayload::new(payload).unwrap(),
             amount: amount("1"),
@@ -1291,6 +1304,8 @@ mod tests {
         let endpoint = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
         assert!(rail.settlement_id(&endpoint, &proof).is_some());
         let check = |proof: Map<String, Value>, value: &str| ProofCheck {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: None,
             amount: amount(value),

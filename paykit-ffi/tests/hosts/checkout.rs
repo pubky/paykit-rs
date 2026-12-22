@@ -730,6 +730,8 @@ pub async fn test_callback_answers(
             served(tokio::time::timeout(limit, home.delete(identity, path)).await)
         ));
         let payment = crate::MethodPayment {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: "lnbc1checkout".into(),
             amount: Amount {
@@ -777,6 +779,8 @@ pub async fn test_callback_answers(
             }
         ));
         let proof = crate::MethodProof {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: None,
             amount: Amount {

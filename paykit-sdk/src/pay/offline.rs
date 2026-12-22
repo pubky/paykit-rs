@@ -58,6 +58,8 @@ impl Paykit {
         }
         let attempt_id = entry.attempt()?;
         let payment = RailPayment {
+            payer: self.identity(),
+            payee: entry.payee,
             endpoint_id: entry.destination.endpoint_id()?,
             payload: entry.destination.payload()?,
             amount: entry.call_amount()?,

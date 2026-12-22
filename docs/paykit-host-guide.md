@@ -32,6 +32,12 @@ Use `RailPayment::user_started` to choose the fee limit, even on a repeat.
 A scheduled payment can be automatic without one. Neither field authorizes
 a payment.
 
+`RailPayment` and `ProofCheck` name the payer's and the payee's identity, so a payment
+method whose proof is signed can bind both (Paykit spec 7.2). In `ProofCheck`, `payer` is
+the verified sender of the proof message. Check a proof against these two, never against
+an identity the proof itself states. In the bindings they are `payer` and `payee` of
+`MethodPayment` and `MethodProof`, 32 bytes each.
+
 ## Open a wallet and pay a one-time request
 
 Use `Paykit::join` with a signer-approved `JoinRequest` at enrollment. On an

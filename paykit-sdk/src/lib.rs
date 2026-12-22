@@ -230,6 +230,8 @@ mod tests {
             format!(
                 "{:?}",
                 RailPayment {
+                    payer: [7; 32],
+                    payee: [1; 32],
                     endpoint_id: id(),
                     payload: payload(),
                     amount: btc(),
@@ -242,6 +244,8 @@ mod tests {
             format!(
                 "{:?}",
                 ProofCheck {
+                    payer: [7; 32],
+                    payee: [1; 32],
                     endpoint_id: id(),
                     payload: Some(payload()),
                     amount: btc(),

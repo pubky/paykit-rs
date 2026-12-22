@@ -1305,6 +1305,8 @@ impl Paykit {
             request_created_at_ms,
         ) = payment;
         let check = ProofCheck {
+            payer: proof_stored.sender(),
+            payee: self.identity(),
             endpoint_id: proof.payment_endpoint_identifier.clone(),
             payload,
             amount,

@@ -181,6 +181,10 @@ fn invalid_answer(_: paykit_lib::Error) -> MethodError {
 /// (Paykit spec 7.2).
 #[derive(uniffi::Record)]
 pub struct MethodPayment {
+    /// The payer: the wallet's own identity, 32 bytes.
+    pub payer: Vec<u8>,
+    /// The payee this attempt pays, 32 bytes. A later call for the attempt names the same one.
+    pub payee: Vec<u8>,
     /// The selected Payment Endpoint Identifier.
     pub endpoint: String,
     /// The payload, which only the rail interprets.
@@ -247,6 +251,11 @@ pub struct MethodHandoff {
 /// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
 #[derive(uniffi::Record)]
 pub struct MethodProof {
+    /// The payer: the verified sender of the proof message, 32 bytes, never an identity the
+    /// proof states.
+    pub payer: Vec<u8>,
+    /// The payee: the wallet's own identity, 32 bytes.
+    pub payee: Vec<u8>,
     /// The selected Payment Endpoint Identifier.
     pub endpoint: String,
     /// The payload of that endpoint, when the payee knows it.
@@ -474,6 +483,8 @@ impl Rail for HostRail {
         Box::pin(async move {
             let attempt = p.idempotency_key.to_text();
             let payment = MethodPayment {
+                payer: p.payer.into(),
+                payee: p.payee.into(),
                 endpoint: p.endpoint_id.as_str().into(),
                 payload: p.payload.as_str().into(),
                 amount: (&p.amount).into(),
@@ -596,6 +607,8 @@ impl Rail for HostRail {
             bounded(
                 self.lookup_limit,
                 self.method.verify(MethodProof {
+                    payer: p.payer.into(),
+                    payee: p.payee.into(),
                     endpoint: p.endpoint_id.as_str().into(),
                     payload: p.payload.map(|p| p.as_str().to_owned()),
                     amount: (&p.amount).into(),

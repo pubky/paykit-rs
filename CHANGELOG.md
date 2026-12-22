@@ -105,6 +105,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- Payment methods are handed the payer's and the payee's identity (Paykit spec
+  7.2). `RailPayment` and `ProofCheck` gain `payer` and `payee`, and so do the
+  bindings' `MethodPayment` and `MethodProof`, as 32 bytes each. For a payment,
+  the payer is the app's own identity and the payee comes from the attempt's
+  journal entry, so a resumed or repeated call names the same one. For a proof,
+  the payer is the verified sender of the proof message, never an identity the
+  proof states. A method can use both to bind a signed proof to one payer and one
+  payee.
 
 ## [0.2.0-rc2] - 2026-12-21
 

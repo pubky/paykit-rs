@@ -92,6 +92,8 @@ function expectRedacted(value: object, description: string) {
 
 describe('redaction of lifted wallet values', () => {
   const proof = MethodProof.create({
+    payer: bytes(SECRET),
+    payee: bytes(SECRET),
     endpoint: SECRET,
     payload: SECRET,
     amount: Amount.create({ asset: 'BTC', value: SECRET }),
@@ -102,6 +104,8 @@ describe('redaction of lifted wallet values', () => {
   test('test_redaction_hides_record_fields', () => {
     const { value } = lifted(FfiConverterTypeMethodProof, proof);
     expectRedacted(value, '<MethodProof redacted>');
+    expect(text(value.payer)).toBe(SECRET);
+    expect(text(value.payee)).toBe(SECRET);
     expect(value.endpoint).toBe(SECRET);
     expect(value.payload).toBe(SECRET);
     expect(value.attemptId).toBe(SECRET);

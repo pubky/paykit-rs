@@ -28,6 +28,9 @@ pub(super) struct Account {
     clock: Arc<dyn pubky_dispatch_client::clock::Clock>,
     pub calls: AtomicUsize,
     pub last_context: std::sync::Mutex<(bool, Option<Vec<u8>>)>,
+    /// The payer and the payee of the last `pay` and of the last `verify`.
+    pub paid_parties: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
+    pub checked_parties: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     pub lookups: AtomicUsize,
     /// A proof check never answers.
     pub stall_verify: AtomicBool,
@@ -75,6 +78,8 @@ impl Account {
             clock,
             calls: AtomicUsize::new(0),
             last_context: std::sync::Mutex::new((true, None)),
+            paid_parties: std::sync::Mutex::new(None),
+            checked_parties: std::sync::Mutex::new(None),
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
             throw_after_charge: AtomicBool::new(false),
@@ -222,6 +227,7 @@ impl PaymentMethod for Account {
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
+        *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
         if self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {
@@ -302,6 +308,7 @@ impl PaymentMethod for Account {
         Ok(Some(rows.collect::<Result<_, _>>().unwrap()))
     }
     async fn verify(&self, p: MethodProof) -> Result<Option<u64>, MethodError> {
+        *self.checked_parties.lock().unwrap() = Some((p.payer, p.payee));
         if self.stall_verify.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
