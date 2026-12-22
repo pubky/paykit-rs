@@ -109,7 +109,8 @@ impl NativeWallet {
 pub enum LeaveOutcome {
     /// The app left: the Dispatch serves it no more, and its keys and state are deleted.
     Left,
-    /// Not known to have left yet. The next call tries again.
+    /// Not known to have left: the app may stay listed until the user removes it in the app
+    /// that manages the identity.
     Pending,
 }
 
@@ -275,16 +276,15 @@ impl NativeWallet {
     /// its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
     /// sign-out is the confirmation: ask nothing more.
     ///
-    /// Call it while the Homeserver session still works, since an app that publishes its record
-    /// deletes it first. It answers within `limit_ms`, 5 seconds at most, whatever the wallet
-    /// is doing. On `Pending`, go on with the sign-out: a leave that was started runs on by
-    /// itself. It is also the answer when the Dispatch couldn't be reached, or the leave failed
-    /// otherwise. While the store is kept, call this again, after a restart on the wallet that
-    /// `WalletHost::load` opens, until it answers `Left`. An app that never left stays listed
-    /// until the user removes it in the app that manages the identity.
+    /// Call it once, while the Homeserver session still works, since an app that publishes its
+    /// record deletes it first. It answers within `limit_ms`, 5 seconds at most, whatever the
+    /// wallet is doing. `Pending` is the answer when the leave takes longer, the Dispatch
+    /// couldn't be reached, or the leave failed otherwise.
     ///
-    /// After `Left`, call `NativeWallet::shutdown` and delete the store. The App ID is never
-    /// approved again: signing in again is a new enrollment.
+    /// Whatever it answered, let go of the wallet, then delete its store and keys. Don't wait
+    /// for `NativeWallet::shutdown`, which waits for a leave that still runs. Nothing is kept
+    /// or tried again later. The App ID is never approved again: signing in again is a new
+    /// enrollment.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,

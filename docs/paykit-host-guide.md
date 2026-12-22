@@ -1333,10 +1333,10 @@ This is for the wallet bindings. When the user signs out of the identity, or dis
 
 The call answers within `limitMs`, and never takes longer than 5 seconds, also while the wallet is busy or the network is down:
 
-- `Left`: the app is gone from the Dispatch. Call `shutdown` and delete the wallet's store. The identity's signer removes the app from `identity.json` at its next run. Until then, and for up to ten minutes after, other people's wallets can still act on a public endpoint they read before.
-- `Pending`: it isn't known to have left. Go on with the sign-out all the same and show no error. A leave that has started goes on by itself while the process runs, so don't wait for `shutdown`: let go of the wallet instead (`close` in Kotlin). If the host can keep the store and the App ID, it calls `load` and `leaveDispatch` again at the next start, in the background, until the answer is `Left`, or `load` fails with `Recovery` and the code `left`. Then it deletes the store.
+- `Left`: the app is gone from the Dispatch. The identity's signer removes the app from `identity.json` at its next run. Until then, and for up to ten minutes after, other people's wallets can still act on a public endpoint they read before.
+- `Pending`: it isn't known to have left, for example because the device is offline. Show no error. The app may stay listed as one of the identity's apps until the user removes it in the app that manages their pubky.
 
-When it never went through, for example because the store was deleted while the device was offline, the app stays listed as one of the identity's apps until the user removes it in the app that manages their pubky. Signing in again never brings the old app back: it is a new enrollment with a new App ID.
+Whatever it answered, an error included, finish the sign-out at once: let go of the wallet, then delete its store and the app's keys. To let go of it, call `close()` in Kotlin and `uniffiDestroy()` in React Native, and drop the last reference in Swift. Don't call `shutdown` here: it waits for a leave that still runs. Keep nothing and try nothing again at the next start. Signing in again never brings the old app back: it is a new enrollment with a new App ID.
 
 ### Thread stack for a Rust host
 
