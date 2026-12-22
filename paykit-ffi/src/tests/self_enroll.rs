@@ -193,6 +193,10 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
         wallet.end_swap_reconciliation().await,
         Err(WalletError::InvalidInput { field }) if field == "swap"
     ));
+    assert!(matches!(
+        wallet.finish_swap_reconciliation().await,
+        Err(WalletError::InvalidInput { field }) if field == "swap"
+    ));
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);

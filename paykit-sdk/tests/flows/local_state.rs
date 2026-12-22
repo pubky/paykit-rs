@@ -1000,7 +1000,7 @@ async fn test_local_state_cancellation_under_another_requests_key_parks_the_real
 }
 
 /// The client's target of bob's app `app_id`'s `payment_lists` record.
-fn lists_of(w: &World, app_id: &[u8; 16]) -> RecordTarget {
+pub(crate) fn lists_of(w: &World, app_id: &[u8; 16]) -> RecordTarget {
     let collection = Collection::PaymentLists;
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.policy(None)),

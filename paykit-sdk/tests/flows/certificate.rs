@@ -1359,7 +1359,7 @@ async fn test_certificate_renewal_dropping_pay_rechecks_no_failed_payment() {
 
 /// Whether `error` is the refusal while no reconcile under `paykit_pay` has run the payer pass
 /// since a restore.
-fn payer_pass_owed(error: &PaykitError) -> bool {
+pub(crate) fn payer_pass_owed(error: &PaykitError) -> bool {
     matches!(
         error.refusal(),
         Some(Refusal::RecoveryNeeded(
