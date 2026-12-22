@@ -534,6 +534,9 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::AttemptFailed,
         RefusalKind::NoDestination,
         RefusalKind::UnsupportedEndpoint,
+        RefusalKind::EndpointReused {
+            identifier: String::new(),
+        },
         RefusalKind::WaitingForList {
             device_clock_behind: false,
         },
@@ -656,6 +659,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::AttemptFailed
             | K::NoDestination
             | K::UnsupportedEndpoint
+            | K::EndpointReused { .. }
             | K::WaitingForList { .. }
             | K::IdentityUnavailable
             | K::IdentityUnconfirmed
@@ -906,6 +910,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
             "dispatch_too_large",    // refused by the Dispatch as over a cap, nothing applied
             "display_read_pending",  // not sent: a display read comes first
             "duties_too_large",      // nothing written by the backup
+            "endpoint_reused",       // refused before the list was stored
             "invalid_input",         // the caller's value breaks a Paykit rule
             "label",                 // refused before the request was sent
             "message_too_large",     // refused before the message was written
