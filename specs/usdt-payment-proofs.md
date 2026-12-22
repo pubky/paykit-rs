@@ -152,18 +152,19 @@ or the method **can't say yet**, and is asked again later.
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
 
-- **The recipient (check 7):** the first of these that applies decides alone. An address
-  that only a later one would allow is refused.
-  1. The payload, where the SDK hands one over. It comes from the request, or from the
-     period details that the proof message names (Paykit spec 8.2).
-  2. The address that this app offered this payer in the Private Payment List version
-     that the proof message names, while the app keeps that offer (Paykit spec 8.4). If
-     it never offered this payer that version, the proof is refused.
-  3. Any address that this payee offered for USDT, by the method's own record. This is
-     for a public endpoint, or a list whose offer the app doesn't keep.
+- **The recipient (check 7):**
+  1. A payload that the SDK hands over decides alone, even if the payee offered other
+     addresses. It comes from the request, from the period details the proof message
+     names, or from what this app offered this payer at the Private Payment List version
+     the proof message names (Paykit spec 7.2, 8.2, 8.4).
+  2. Without a payload, the recipient is any address that this payee offered for USDT,
+     by the method's own record. This is for a public endpoint, another own app's list,
+     or an offer the app no longer keeps.
 
   The check is never skipped: the payer could otherwise prove a transfer to an address
-  of its own. If the method can't read its record now, it can't say yet.
+  of its own. If the method can't read its record now, it can't say yet. The SDK doesn't
+  credit a list version that was never offered to this payer (Paykit spec 8.4), so the
+  method isn't asked about it.
 - **The expected amount** is the one the SDK hands over: the request's or the period's
   amount for this endpoint, or the `amount` the proof message states for a payment
   without a request.
@@ -293,7 +294,7 @@ test keys, and made-up receipts and blocks. It isn't evidence of a live transfer
 | `payloads` | endpoint payloads, with the address of each accepted one and `null` for a refused one |
 | `signed` | for each kind of payment, the proof message's members, the typed data, the domain separator, the struct hash, the digest, the signer and the settlement ID |
 | `chains` | what the chain source answers |
-| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is `null` where the SDK hands over no payload; `offered_addresses` then holds the method's own record, or `null` while it can't be read. `list_version` is the one the proof message names, and `list_offer` is what the app finds for it: the address it offered this payer, `never_offered` or `not_kept` |
+| `cases` | a proof with the payer, the payee, the expected amount and the chain, and the payee's answer. A case that isn't confirmed names the check above that stops it. `settlement_id` is `null` where the proof names none. `payee_address` is the address in the payload the SDK hands over, or `null` where it hands over none. `offered_addresses` is the method's own record, or `null` while it can't be read; it decides only without a payload |
 | `one_credit` | one transfer proved twice, to one payee and to two payees of one service |
 | `payer_offers` | whether the payer's app offers this endpoint for a request or a Billing Period, by the asset requested and the agreed rates |
 | `times` | confirmed times against a request's time, its deadline, the expiry of its destination and its rates |

@@ -22,7 +22,7 @@
     "payee_second_address": "0xd41c057fd1c78805AAC12B0A94a405c0461A6FBb",
     "note": "payer and payee are alice and bob of specs/v0.2/vectors/keys.json; the other two are the public keys of tests 1 and 2 of RFC 8032 section 7.1"
   },
-  "note": "of a payment_proof the profile reads only from, to, payment_endpoint_identifier, list_version, amount, proof and whether refs names a request; the other members are placeholders",
+  "note": "of a payment_proof the profile reads only from, to, payment_endpoint_identifier, amount, proof and whether refs names a request; the other members are placeholders",
   "payloads": [
     {
       "name": "checksum",
@@ -1296,10 +1296,8 @@
       "payment": "without_request",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
       "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-      "payee_address": null,
+      "payee_address": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
       "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
-      "list_version": {"generation": 1, "counter": 12},
-      "list_offer": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
       "payment_endpoint_identifier": "usdt-arbitrum-address",
       "expected_amount": {"asset": "usdt", "value": "5"},
       "chain": "current",
@@ -1314,17 +1312,15 @@
       "result": "confirmed",
       "paid_at_ms": 1772712000000,
       "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:1",
-      "why": "the address the payer was offered in the list version the proof names"
+      "why": "the SDK hands over the address this payer was offered in the list version the proof names"
     },
     {
       "name": "without_request_list_another_address",
       "payment": "without_request",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
       "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-      "payee_address": null,
+      "payee_address": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
       "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
-      "list_version": {"generation": 1, "counter": 12},
-      "list_offer": "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb",
       "payment_endpoint_identifier": "usdt-arbitrum-address",
       "expected_amount": {"asset": "usdt", "value": "5"},
       "chain": "current",
@@ -1342,39 +1338,12 @@
       "why": "the payee offered this address, but not to this payer in the list version the proof names"
     },
     {
-      "name": "without_request_list_version_never_offered",
-      "payment": "without_request",
-      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-      "payee_address": null,
-      "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
-      "list_version": {"generation": 1, "counter": 12},
-      "list_offer": "never_offered",
-      "payment_endpoint_identifier": "usdt-arbitrum-address",
-      "expected_amount": {"asset": "usdt", "value": "5"},
-      "chain": "current",
-      "finality": "current",
-      "proof": {
-        "type": "erc20-transfer-eip712",
-        "chain_id": "42161",
-        "transaction_hash": "0x5555555555555555555555555555555555555555555555555555555555555555",
-        "receipt_log_index": "0",
-        "signature": "0xeb140e1aa4dfd72faf7ebed169f5db9c481b740d3635b7769a7a3edcc88e81104575cd3cb06b0689a0526f24893ff90142ca3492cdd6e7555bcb4407dce1f4511b"
-      },
-      "result": "refused",
-      "check": 7,
-      "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
-      "why": "the payer was never offered the list version the proof names"
-    },
-    {
       "name": "without_request_list_not_kept",
       "payment": "without_request",
       "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
       "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
       "payee_address": null,
       "offered_addresses": ["0x6813eb9362372eef6200f3b1dbc3f819671cba69", "0xd41c057fd1c78805aac12b0a94a405c0461a6fbb"],
-      "list_version": {"generation": 1, "counter": 12},
-      "list_offer": "not_kept",
       "payment_endpoint_identifier": "usdt-arbitrum-address",
       "expected_amount": {"asset": "usdt", "value": "5"},
       "chain": "current",
@@ -1389,7 +1358,7 @@
       "result": "confirmed",
       "paid_at_ms": 1772712000000,
       "settlement_id": "42161:0x5555555555555555555555555555555555555555555555555555555555555555:0",
-      "why": "the app no longer keeps the offer, or another app of the payee made it: any address the payee offered counts"
+      "why": "the app no longer keeps the offer, or another own app made it: no payload is handed over, and any address the payee offered counts"
     },
     {
       "name": "one_time_request_zero",
