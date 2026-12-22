@@ -467,8 +467,36 @@ impl NativeWallet {
         })
         .await
     }
+    /// The user dismisses a request to pay: record the rejection on the original request and
+    /// return the signed message ID (Paykit spec 8.1, Paykit wire 4.7). The request then shows
+    /// `Rejected`, after a restore too, and the payee's request does once the rejection
+    /// reaches it. A rejection held because sends to the payee are held stays with the SDK
+    /// for delivery, for at most 30 days (Paykit spec 8.1).
+    ///
+    /// A subscription is rejected only before it is accepted and up to its proposal expiry:
+    /// later the call fails with `subscribed` or `deadline_passed`. A one-time request that
+    /// is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+    /// `rejected`, `cancelled` or `already_paid` once the request is so, with
+    /// `payment_in_progress` while a payment of it is being made, and with
+    /// `may_be_paid_reconcile` while one's outcome is unknown.
+    pub async fn reject_request(
+        &self,
+        id: RequestId,
+        reason: Option<String>,
+    ) -> Result<String, WalletError> {
+        let request = id.try_into()?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.reject_request(&request, reason).await?) })
+        })
+        .await
+    }
     /// Record the user's cancellation on the original request and return the signed message ID.
     /// A held outgoing cancellation stays with the SDK for delivery (Paykit spec 8.1).
+    /// It ends a subscription, or a request already accepted, which `reject_request` refuses.
+    /// A request not yet answered isn't refused either, but it then shows `Cancelled`: to
+    /// dismiss one, call `reject_request`. It fails with `rejected`, `cancelled` or
+    /// `already_paid` once the request is so, and with `payment_in_progress` or
+    /// `may_be_paid_reconcile` while a payment of it is being made or its outcome is unknown.
     pub async fn cancel_request(
         &self,
         id: RequestId,
