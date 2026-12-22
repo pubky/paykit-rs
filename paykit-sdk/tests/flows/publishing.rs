@@ -3839,7 +3839,7 @@ async fn test_publication_takes_a_list_request_naming_the_unknown_withdrawal_as_
 
 /// The shop `shop`, holding `paykit_request` and `paykit_contacts` on `store`: it reads the
 /// lists, so it can block the payer.
-async fn contacts_shop(
+pub(crate) async fn contacts_shop(
     w: &World,
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
 ) -> Paykit {
@@ -3859,8 +3859,19 @@ async fn contacts_shop(
 
 /// Alice's wallet's proof of a payment without a request to the shop app `shop`, of the fake
 /// rail's settlement `tx`, naming `version` of that app's list. Returns its `msg_id`.
-fn proof_naming(
+pub(crate) fn proof_naming(
     w: &World,
+    shop: [u8; 16],
+    version: Option<paykit_sdk::ListVersion>,
+    tx: &str,
+) -> String {
+    proof_naming_at(w, w.bob.dispatch(), shop, version, tx)
+}
+
+/// [`proof_naming`], accepted by `service`, which holds bob's inbox now.
+pub(crate) fn proof_naming_at(
+    w: &World,
+    service: &pubky_dispatch_client::testing::ScriptedDispatch,
     shop: [u8; 16],
     version: Option<paykit_sdk::ListVersion>,
     tx: &str,
@@ -3882,15 +3893,28 @@ fn proof_naming(
     };
     w.confirm_proof(&paid);
     let body = paid.to_body(0).unwrap();
-    w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop],
-        "paykit.payment_proof",
-        Vec::new(),
-        body,
-    )
+    sent_by_wallet(w, service, shop, "paykit.payment_proof", Vec::new(), body)
+}
+
+/// A message of `kind` with `refs` and `body`, signed by alice's wallet for bob's `shop` and accepted by
+/// `service`, which holds bob's inbox now.
+pub(crate) fn sent_by_wallet(
+    w: &World,
+    service: &pubky_dispatch_client::testing::ScriptedDispatch,
+    shop: [u8; 16],
+    kind: &str,
+    refs: Vec<[u8; 32]>,
+    body: serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let signed = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
+    let wallet = w.alice.identity().app_keys("wallet").app_id_bytes();
+    let cert = w.alice.dispatch().app(&wallet).cert.unwrap();
+    service
+        .send_plaintext(w.alice_id(), &cert, &signed, &[shop])
+        .unwrap();
+    pubky_dispatch_core::message::Message::parse(signed.json(), &[])
+        .unwrap()
+        .msg_id
 }
 
 /// The shop's payee record of the payment without a request settled by the fake rail's `tx`.

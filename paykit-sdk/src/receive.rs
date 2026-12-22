@@ -478,7 +478,7 @@ pub(crate) fn effect(
             crate::allowances::notice_effect(cx, notice)?;
         }
         Body::PrivatePaymentListRequest(request) => {
-            crate::publish::answers::note(cx, stored, &scopes, request, seq)?;
+            crate::publish::answers::note(cx, stored, &scopes, request)?;
         }
         _ => {}
     }
@@ -1920,6 +1920,15 @@ fn payer_reply(
                 return Err(Fail::Drop(
                     "Paykit spec 8.1: a reply from someone other than the request's payer".into(),
                 ));
+            }
+            // A request can be paid from this app's list too (Paykit spec 8.4). As for a
+            // payment without a request, only a sender admitted now gives evidence.
+            if let Body::PaymentProof(proof) = stored.body() {
+                if proof.list_version.is_some()
+                    && sender_admitted(cx, &sender, scopes)? == Some(true)
+                {
+                    crate::publish::answers::note_proof(cx, stored, proof)?;
+                }
             }
             if disputed {
                 keep_reply(cx, &request_target, stored, position)?;
@@ -4247,6 +4256,7 @@ impl Paykit {
                         .await?
                     {
                         PeriodPlace::Record { into, creates } => {
+                            Box::pin(self.note_kept_proof(&reply)).await?;
                             let mut tx = Tx::default();
                             tx.delete(&kept_key);
                             // The write goes on the heap, as `receive`'s steps do: it nests
