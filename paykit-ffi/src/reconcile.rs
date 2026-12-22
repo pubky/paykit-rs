@@ -210,10 +210,9 @@ impl NativeWallet {
     /// each `swap.commit` from before the restore is withdrawn, if the restore or a load
     /// didn't withdraw it already (`withdraw_swap_commits`), and so is each held
     /// `swap.status_request` and `swap.list_request` that Section 6 doesn't keep open, such as
-    /// one for a compacted record. The next flush sends the other held requests, with the reply grant
-    /// written first only where a record read now shows a swap that still needs the provider,
-    /// and never for one the user blocked. Every step is
-    /// safe to run again: a call stopped before its last write leaves reconcile mode on, and
+    /// one for a compacted record. The next flush sends the other held requests, with the
+    /// reply grant written first only where a record read then shows a swap that still needs
+    /// the provider, and never for one the user blocked. Every step is safe to run again: a call stopped before its last write leaves reconcile mode on, and
     /// is made again. Outside reconcile mode, with nothing the restore held, it changes
     /// nothing. While the restore question is open (`RestoreQuestionOpen`) or a provider
     /// loss's evidence upload is owed it is refused before it changes anything. A wallet

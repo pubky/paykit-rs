@@ -2192,7 +2192,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
         let request = request.ok_or("no request")?;
         world.unreachable("POST", "/recovery/upload");
         let _ = Box::pin(wallet.receive()).await;
-        let (refused, released) = wallet
+        let refused = wallet
             .with_wallet(move |app| {
                 Box::pin(async move {
                     let batch = OpBatch::new().op(OpKind::AllowPut {
@@ -2200,9 +2200,8 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    let (released, settled) = crate::swap_requests::release_requests(app).await;
-                    settled?;
-                    Ok((refused, released))
+                    crate::swap_requests::send_requests(app).await?;
+                    Ok(refused)
                 })
             })
             .await?;
@@ -2210,7 +2209,6 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
             matches!(refused, Err(AppError::Refused(Refusal::NotNow(_)))),
             "{refused:?}"
         );
-        assert!(!released);
         assert!(waits(&wallet, &request).await?);
         upload(&wallet).await;
         wallet.flush().await?;
@@ -2256,14 +2254,16 @@ fn test_swap_request_made_while_reconciling_needs_evidence_after_it_too() {
             .await?;
         restored.end_swap_reconciliation().await?;
         assert!(!restored.restore_state().await?.reconciling);
-        // It waits past the end for the evidence: each status request's record read fails.
+        // It waits past the end for the evidence: no flush can read a record at first, for it
+        // or for the restored request.
         for _ in 0..2 {
             world.unreachable("GET", "/records/");
         }
         restored.flush().await?;
-        assert_eq!(world.faults_left(), 0);
         assert!(waits(&restored, &sent.msg_id).await?);
-        restored.flush().await?;
+        for _ in 0..world.faults_left() + 1 {
+            restored.flush().await?;
+        }
         assert!(!waits(&restored, &sent.msg_id).await?);
         assert!(!reply_granted(&phone, other).await?);
         restored.shutdown().await?;
@@ -2386,17 +2386,21 @@ fn test_swap_flush_writes_one_grant_for_a_providers_requests() {
         for sent in &sent {
             assert!(waits(&wallet, &sent.msg_id).await?);
         }
+        // The provider takes none yet, so one of them is tried and the others wait with it.
         wallet.flush().await?;
+        let mut tried = 0;
         for sent in &sent {
-            assert!(!waits(&wallet, &sent.msg_id).await?);
+            tried += tries(&wallet, &sent.msg_id).await?;
         }
+        assert_eq!(tried, 1);
         assert!(reply_granted(&wallet, provider).await?);
         Ok(())
     });
 }
 
 /// The lists can't be read while several requests wait: the flush reads them once for the
-/// wallet and once for its release pass, not once for each request.
+/// wallet and once for the requests, not once for each. Then one flush tries every request,
+/// more than the outbox's pass tries at a time.
 #[test]
 fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
     run(Backend::Scripted, async |world: &World| {
@@ -2408,7 +2412,7 @@ fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
         };
         let (wallet, _) = wallet_with(world, "asker", scopes, true).await?;
         let mut sent = Vec::new();
-        for n in 0..4 {
+        for n in 0..6 {
             let provider = world.identity(&format!("provider{n}"))?.public();
             sent.push(
                 wallet
@@ -2491,10 +2495,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    let (released, settled) = crate::swap_requests::release_requests(app).await;
-                    settled?;
-                    assert!(!released);
-                    Ok(())
+                    crate::swap_requests::send_requests(app).await
                 })
             })
             .await?;
@@ -2502,10 +2503,13 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
             assert!(waits(&restored, id).await?);
         }
         restored.end_swap_reconciliation().await?;
+        assert!(swap_queue(&restored).await?.0.is_empty());
         restored.flush().await?;
+        let mut tried = 0;
         for id in &requests {
-            assert!(!waits(&restored, id).await?);
+            tried += tries(&restored, id).await?;
         }
+        assert_eq!(tried, 1);
         let provider = world.identity("provider")?.public();
         assert!(!reply_granted(&phone, provider).await?);
         Ok(())
