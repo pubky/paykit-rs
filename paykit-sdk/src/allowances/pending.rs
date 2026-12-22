@@ -649,7 +649,15 @@ impl Paykit {
             .into());
         }
         let msg_id = &previous.message().msg_id;
-        match self.send_message(msg_id).await? {
+        // A failed try leaves an answer already queued, or kept to be, on its way.
+        let delivery = match self.send_message(msg_id).await {
+            Ok(delivery) => delivery,
+            Err(error) => match self.app.delivery(msg_id).await {
+                Ok(Some(delivery)) => Some(delivery),
+                _ => return Err(error.into()),
+            },
+        };
+        match delivery {
             Some(
                 pubky_dispatch_client::app::Delivery::Kept { .. }
                 | pubky_dispatch_client::app::Delivery::Queued { .. }

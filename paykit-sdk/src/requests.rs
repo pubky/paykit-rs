@@ -618,6 +618,12 @@ pub enum PayeeStatus {
     Receipted,
 }
 
+/// A message recorded and queued that nothing more is known of now: the next flush tries it.
+const QUEUED: MessageDelivery = MessageDelivery::Queued {
+    tries: 0,
+    last_error: None,
+};
+
 /// The entries of an activity collection this app holds, and how many of its records they
 /// leave out, both from one read: what [`Paykit::payee_activity`] and [`Paykit::requests`]
 /// return. It reads as the slice of its entries.
@@ -635,7 +641,9 @@ pub struct ActivityList<T> {
     ///
     /// A record held under a policy that isn't Paykit's doesn't count. A record's key derives
     /// from its policy (Dispatch wire 1.5), so it isn't the record of any request, and the
-    /// client doesn't read it. Nor does a write the client didn't take and keeps no record of.
+    /// client doesn't read it. Nor does a write the client didn't take and keeps no record of,
+    /// nor a Billing Period's record that opens and binds while the record of its request
+    /// isn't held: no entry shows that period, and it is no request of its own.
     pub left_out: usize,
 }
 
@@ -971,7 +979,7 @@ impl Paykit {
     /// | The call's answer | The request |
     /// |---|---|
     /// | `Ok`, whatever its [`MessageDelivery`] | Recorded, or kept to be recorded by the next write or read ([`MessageDelivery::Kept`], after the network, `429` or `503`). It goes out by itself: never send a second one. |
-    /// | [`PaykitError::MaybeSent`] | It may be recorded, and may still go out with the next write or read. Look for it as after a stop, above, before sending again. |
+    /// | [`PaykitError::MaybeSent`] | The store failed and can't say whether it is recorded: it may be, and may still go out with the next write or read. Look for it as after a stop, above, before sending again. |
     /// | Any other error, a store failure included | It doesn't exist and never goes out. The host may make the call again once the error's cause is gone. |
     pub async fn send_request(&mut self, to: [u8; 32], draft: RequestDraft) -> Result<SentRequest> {
         // A delivery operation for the whole call (Paykit spec 8.1).
@@ -1062,20 +1070,25 @@ impl Paykit {
             request_hash: hash,
         });
         if let Err(error) = self.submit(batch).await {
-            let Some(batch_id) = error.kept_batch() else {
-                return Err(match error {
-                    // An error that names no kept batch means none was kept, but for a store
-                    // failure: the client gives it when it can't read whether it kept one, and
-                    // when the batch applied and saving that failed.
-                    AppError::Store(store) => PaykitError::MaybeSent(store),
-                    error => error.into(),
-                });
+            let delivery = match (error.kept_batch(), error) {
+                // The client indexes the request by its `msg_id` in the commit that keeps the
+                // batch, so `Paykit::message_delivery` answers it from there, after a reload
+                // too.
+                (Some(batch_id), _) => MessageDelivery::Kept { batch_id },
+                // An error that names no kept batch means none was kept, but for a store
+                // failure: the client gives it when it can't read whether it kept one, and
+                // when the batch applied and saving that failed. The store says which, unless
+                // it still can't be read.
+                (None, AppError::Store(store)) => match self.app.delivery(&msg_id).await {
+                    Ok(Some(delivery)) => MessageDelivery::of(delivery),
+                    Ok(None) => return Err(AppError::Store(store).into()),
+                    Err(_) => return Err(PaykitError::MaybeSent(store)),
+                },
+                (None, error) => return Err(error.into()),
             };
-            // The client indexes the request by its `msg_id` in the commit that keeps the
-            // batch, so `Paykit::message_delivery` answers it from there, after a reload too.
             return Ok(SentRequest {
                 msg_id,
-                delivery: MessageDelivery::Kept { batch_id },
+                delivery,
                 request,
             });
         }
@@ -1098,13 +1111,7 @@ impl Paykit {
             Ok(Some(delivery)) => Some(delivery),
             _ => self.app.delivery(msg_id).await.ok().flatten(),
         };
-        delivery.map_or(
-            MessageDelivery::Queued {
-                tries: 0,
-                last_error: None,
-            },
-            MessageDelivery::of,
-        )
+        delivery.map_or(QUEUED, MessageDelivery::of)
     }
 
     /// Where the message this app sent as `msg_id` is now, such as a request after the
@@ -1227,9 +1234,8 @@ impl Paykit {
         {
             match self.bound_payee_record(&held) {
                 Ok((_, record)) => bound.push((held, record)),
-                // A record that doesn't open or bind, or isn't held under a Paykit policy,
-                // isn't acted on (Paykit wire 5.3): it is left out. A failure to read it is
-                // not.
+                // A record that doesn't open or bind isn't acted on (Paykit wire 5.3): it is
+                // left out. A failure to read it is not.
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
                     left_out += 1;
                 }
@@ -2179,7 +2185,8 @@ impl Paykit {
             }
         };
         if !details.store_only {
-            self.send_message(&msg_id).await?;
+            // The receipt is recorded and queued: a failed try leaves it for the next flush.
+            self.delivered(&msg_id).await;
         }
         Ok(Some(msg_id))
     }
@@ -2270,10 +2277,16 @@ impl Paykit {
                 Err(error) => return Err(error),
             }
         };
-        on_heap(|| self.end_cancelled_request(&request_hash)).await?;
-        // Nothing is left to send when the request never left either.
-        if self.app.delivery(&msg_id).await?.is_some() {
-            self.send_message(&msg_id).await?;
+        // The cancellation is recorded and queued, so no failure from here on is the call's
+        // error. What isn't ended now is ended at the next receive, and a failed try to
+        // deliver it leaves it for the next flush. Nothing is left to send when the request
+        // never left either.
+        if on_heap(|| self.end_cancelled_request(&request_hash))
+            .await
+            .is_ok()
+            && matches!(self.app.delivery(&msg_id).await, Ok(Some(_)))
+        {
+            self.delivered(&msg_id).await;
         }
         Ok(msg_id)
     }
@@ -3609,15 +3622,17 @@ impl Paykit {
         if held {
             return Ok((msg_id, None));
         }
-        // An acceptance recorded and queued is sent whatever a try to deliver it now gives;
-        // a rejection's or cancellation's failed try is the call's error, as before.
-        if answer != Answer::Accept {
-            // Its delivery is judged on a fresh copy of the deny list, which the time spent
-            // recording it may have aged (Paykit spec 8.1, "Messages already queued").
-            self.refresh_lists_when_due().await?;
-            self.send_message(&msg_id).await?;
-        }
-        Ok((msg_id.clone(), Some(self.delivered(&msg_id).await)))
+        // The answer is recorded and queued: it goes whatever a try to deliver it now gives,
+        // so no failure from here on is the call's error. A rejection's or cancellation's
+        // delivery is judged on a fresh copy of the deny list, which the time spent recording
+        // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
+        let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();
+        let delivery = if fresh {
+            self.delivered(&msg_id).await
+        } else {
+            QUEUED
+        };
+        Ok((msg_id, Some(delivery)))
     }
 }
 

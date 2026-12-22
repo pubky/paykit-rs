@@ -16783,6 +16783,44 @@ async fn test_prepared_allowance_withdrawal_survives_an_older_in_place_import() 
     Box::pin(resume_prepared_answer(true, true)).await;
 }
 
+#[tokio::test]
+async fn test_allowances_repeated_answer_already_kept_is_no_failure_when_its_delivery_fails() {
+    use std::sync::Arc;
+
+    let w = World::new();
+    let store = Arc::new(crate::common::FailNextKeep::default());
+    let mut wallet = Box::pin(alice_on(
+        &w,
+        "original",
+        AppScopes::new().allowance_execute().build().unwrap(),
+        store.clone(),
+    ))
+    .await;
+    let mut shop = Box::pin(shop(&w)).await;
+    let record = Box::pin(proposed(&w, &mut shop, &mut wallet)).await.1;
+    // The rejection's batch can't connect and is kept. The user's repeat of the call finds it
+    // on its way, though the try to deliver it now fails.
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    let _ = wallet.reject_allowance(&record).await;
+    let (msg_id, _) = Box::pin(prepared_answer(&wallet)).await;
+    assert!(matches!(
+        wallet.app().delivery(&msg_id).await.unwrap(),
+        Some(pubky_dispatch_client::app::Delivery::Kept { .. })
+    ));
+    store.fail_next_outbox_read();
+    assert_eq!(wallet.reject_allowance(&record).await.unwrap(), msg_id);
+    wallet.flush().await.unwrap();
+    assert!(matches!(
+        wallet.app().delivery(&msg_id).await.unwrap(),
+        Some(pubky_dispatch_client::app::Delivery::Accepted { .. })
+    ));
+}
+
 /// The same explicit decision can continue on renewal, but it cannot delete a later
 /// incarnation created after an enrolled sibling closed the selected original.
 async fn prepared_answer_after_change(withdraw: bool, renew_certificate: bool) {
