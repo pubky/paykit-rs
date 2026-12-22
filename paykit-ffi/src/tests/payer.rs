@@ -68,9 +68,10 @@ fn test_shown_destination_debug_shows_only_payload_length() {
 }
 
 #[test]
-fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
-    // A request's payment names what its user was shown without public endpoints; outside a
-    // request a hash still binds only a public endpoint (Paykit spec 8.1, 8.4).
+fn test_payment_options_name_the_shown_destination_in_either_mode() {
+    // A payment of a request or without one names what its user was shown without public
+    // endpoints; a Billing Period's hash still binds only a public endpoint (Paykit spec 8.1,
+    // 8.4).
     for public in [false, true] {
         let named = PaymentOptions {
             list_app: Some(vec![3; 16]),
@@ -80,7 +81,7 @@ fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
             expected_amount: Some(btc("1")),
             ..PaymentOptions::default()
         };
-        let options = named.for_request().unwrap();
+        let options = named.naming_shown().unwrap();
         assert_eq!(options.expected_amount, Some(btc("1").try_into().unwrap()));
         assert_eq!(options.expected_payload_hash, Some([5; 32]));
         assert_eq!(options.list_app, Some([3; 16]));
@@ -100,8 +101,8 @@ fn test_payment_options_request_names_the_shown_destination_in_either_mode() {
 
 #[test]
 fn test_payment_options_expected_amount_only_with_what_was_shown() {
-    // The amount shown is named with the hash it was shown with, in a request's payment, and
-    // only a public endpoint may be named without one (Paykit spec 8.1, 8.4).
+    // The amount shown is named with the hash it was shown with, never for a Billing Period,
+    // and only a public endpoint may be named without one (Paykit spec 8.1, 8.4).
     let options = |hash: bool, amount: Option<&str>, public: bool| PaymentOptions {
         list_app: Some(vec![3; 16]),
         endpoint: Some(IDENTIFIER.into()),
@@ -110,16 +111,13 @@ fn test_payment_options_expected_amount_only_with_what_was_shown() {
         expected_amount: amount.map(btc),
         ..PaymentOptions::default()
     };
-    invalid(options(true, None, false).for_request(), "expected amount");
-    invalid(
-        options(false, Some("1"), false).for_request(),
-        "expected amount",
-    );
-    invalid(
-        options(true, Some("one"), false).for_request(),
-        "expected amount",
-    );
-    let public = options(true, None, true).for_request().unwrap();
+    for (hash, amount) in [(true, None), (false, Some("1")), (true, Some("one"))] {
+        invalid(
+            options(hash, amount, false).naming_shown(),
+            "expected amount",
+        );
+    }
+    let public = options(true, None, true).naming_shown().unwrap();
     assert_eq!(public.expected_amount, None);
     invalid(
         paykit_sdk::PayOptions::try_from(options(true, Some("1"), true)),
@@ -128,7 +126,7 @@ fn test_payment_options_expected_amount_only_with_what_was_shown() {
 }
 
 #[test]
-fn test_payment_options_request_hash_without_app_or_endpoint_invalid() {
+fn test_payment_options_hash_without_app_or_endpoint_invalid() {
     // A shown payload is one app's under one identifier (Paykit spec 8.4).
     for (list_app, endpoint) in [
         (None, Some(IDENTIFIER.to_owned())),
@@ -140,7 +138,7 @@ fn test_payment_options_request_hash_without_app_or_endpoint_invalid() {
             expected_payload_hash: Some(vec![5; 32]),
             ..PaymentOptions::default()
         };
-        invalid(unpinned.for_request(), "expected payload hash");
+        invalid(unpinned.naming_shown(), "expected payload hash");
     }
 }
 
@@ -214,7 +212,8 @@ impl Transport for IdentityUnconfirmable {
 /// refused before the wallet is reached, a payee with no list waits for one, a public payment
 /// to a payee with no public endpoint has no destination, the payee's public endpoints read
 /// and a public payment the user chose pays one, a payment to the shared Private Payment List
-/// pays it, each paid once and recorded paid. A payee whose Dispatch can't confirm its apps is
+/// pays it, each paid once and recorded paid; previews show each destination, and a payment
+/// naming one replaced since is refused. A payee whose Dispatch can't confirm its apps is
 /// read only on the user's confirmation, an expired record is reported as the app's failure
 /// (Paykit spec 4), and a method without a lookup is refused before anything is journaled.
 async fn pay_without_request(world: &World) -> TestResult {
@@ -290,13 +289,15 @@ async fn pay_without_request(world: &World) -> TestResult {
         "expected payload hash",
     );
     // A reviewed payload is one app's under one identifier: bound without either, the
-    // hash is refused (Paykit spec 8.4).
-    for (list_app, endpoint) in [
-        (None, Some("btc-lightning-bolt11".to_owned())),
-        (Some(vec![3; 16]), None),
+    // hash is refused, for a public endpoint or a list's (Paykit spec 8.4).
+    for (public_endpoints_confirmed, list_app, endpoint) in [
+        (true, None, Some("btc-lightning-bolt11".to_owned())),
+        (true, Some(vec![3; 16]), None),
+        (false, None, Some("btc-lightning-bolt11".to_owned())),
+        (false, Some(vec![3; 16]), None),
     ] {
         let unpinned = PaymentOptions {
-            public_endpoints_confirmed: true,
+            public_endpoints_confirmed,
             list_app,
             endpoint,
             expected_payload_hash: Some(vec![5; 32]),
@@ -307,40 +308,47 @@ async fn pay_without_request(world: &World) -> TestResult {
             "expected payload hash",
         );
     }
-    let private_hash = PaymentOptions {
-        expected_payload_hash: Some(vec![5; 32]),
-        ..pinned()
-    };
-    invalid(
-        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), private_hash)).await,
-        "expected payload hash",
-    );
     // A preview shows the payment's own choice: naming a destination there is refused
-    // before the request is looked up (Paykit spec 8.1).
+    // before the request or the payee is looked up (Paykit spec 8.1).
     let unknown = || crate::RequestId {
         payee: shop_id.clone(),
         request_hash: vec![0; 32],
     };
-    for named in [
-        pinned(),
-        PaymentOptions {
+    let named: [fn() -> PaymentOptions; 4] = [
+        || PaymentOptions {
+            list_app: Some(vec![3; 16]),
+            ..PaymentOptions::default()
+        },
+        || PaymentOptions {
             endpoint: Some(IDENTIFIER.into()),
-            ..default()
+            ..PaymentOptions::default()
         },
-        PaymentOptions {
+        || PaymentOptions {
             expected_payload_hash: Some(vec![5; 32]),
-            ..default()
+            ..PaymentOptions::default()
         },
-        PaymentOptions {
+        || PaymentOptions {
             expected_amount: Some(btc("1")),
-            ..default()
+            ..PaymentOptions::default()
         },
-    ] {
+    ];
+    let preview =
+        |options| payer.contact_destination_preview(shop_id.clone(), btc("0.001"), options);
+    for named in named {
         invalid(
-            Box::pin(payer.request_destination_preview(unknown(), named)).await,
+            Box::pin(payer.request_destination_preview(unknown(), named())).await,
             "preview options",
         );
+        invalid(Box::pin(preview(named())).await, "preview options");
     }
+    invalid(
+        Box::pin(payer.contact_destination_preview(vec![7; 31], btc("0.001"), default())).await,
+        "payee identity",
+    );
+    invalid(
+        Box::pin(payer.contact_destination_preview(shop_id.clone(), btc("one"), default())).await,
+        "amount",
+    );
     invalid(
         Box::pin(payer.payee_public_endpoints(vec![7; 33], false)).await,
         "payee identity",
@@ -349,6 +357,11 @@ async fn pay_without_request(world: &World) -> TestResult {
     // Before the payee shares a list the payment waits for one; the wallet never switches to
     // the public endpoints on its own (Paykit spec 8.4).
     let payment = || payer.pay_without_request(shop_id.clone(), btc("0.001"), default());
+    refused(
+        Box::pin(preview(default())).await,
+        "retry_later",
+        "waiting_for_list",
+    )?;
     refused(
         refusal(Box::pin(payment()).await),
         "retry_later",
@@ -366,6 +379,15 @@ async fn pay_without_request(world: &World) -> TestResult {
     assert!(listed.failures.is_empty());
     refused(
         refusal(Box::pin(public_payment()).await),
+        "not_sent",
+        "no_destination",
+    )?;
+    let in_public = || PaymentOptions {
+        public_endpoints_confirmed: true,
+        ..PaymentOptions::default()
+    };
+    refused(
+        Box::pin(preview(in_public())).await,
         "not_sent",
         "no_destination",
     )?;
@@ -390,8 +412,21 @@ async fn pay_without_request(world: &World) -> TestResult {
     assert_eq!(reviewed.payload, "lnbc1reviewed");
     assert_eq!(reviewed.payload_hash.len(), 32);
 
-    // A usable public endpoint changes nothing for a payment that didn't choose it: it still
-    // waits for the payee's list, and nothing is paid or journaled (Paykit spec 8.4).
+    // The public preview shows that endpoint with the three members the payment names.
+    let shown = Box::pin(preview(in_public())).await?;
+    assert_eq!(shown.app_id, reviewed.app_id);
+    assert_eq!(shown.identifier, IDENTIFIER);
+    assert_eq!(shown.payload_hash, reviewed.payload_hash);
+    assert_eq!(shown.payload, "lnbc1reviewed");
+
+    // A usable public endpoint changes nothing for a payment or a preview that didn't choose
+    // it: they still wait for the payee's list, and nothing is paid or journaled (Paykit spec
+    // 8.4).
+    refused(
+        Box::pin(preview(default())).await,
+        "retry_later",
+        "waiting_for_list",
+    )?;
     refused(
         refusal(Box::pin(payment()).await),
         "retry_later",
@@ -437,21 +472,47 @@ async fn pay_without_request(world: &World) -> TestResult {
         Some(("btc".into(), "0.002".into(), "lnbc1public".into()))
     );
 
-    // The payee shares its Private Payment List; a payment without a request pays it.
+    // The payee shares its Private Payment List, and the private preview shows it. The payee
+    // replaces it before the user pays: the payment naming what was shown is refused, and the
+    // next preview's three members pay the current one (Paykit spec 8.1, 8.4).
     Box::pin(receive(&mut seller)).await?;
-    Box::pin(seller.publish_list_to(
-        buyer,
-        BTreeMap::from([(
-            identifier.clone(),
-            paykit_lib::bodies::ListEndpoint {
-                payload: PaymentEndpointPayload::new("lnbc1list")?,
-                single_use: false,
-            },
-        )]),
-    ))
-    .await?;
-    Box::pin(received(&payer)).await?;
-    let list_attempt = paid(Box::pin(payment()).await?)?;
+    let share = async |seller: &mut Paykit, payload: &str| -> TestResult {
+        let offer = paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new(payload)?,
+            single_use: false,
+        };
+        Box::pin(seller.publish_list_to(buyer, BTreeMap::from([(identifier.clone(), offer)])))
+            .await?;
+        Box::pin(received(&payer)).await
+    };
+    let naming = |shown: &crate::ShownDestination| PaymentOptions {
+        endpoint: Some(shown.identifier.clone()),
+        list_app: Some(shown.app_id.clone()),
+        expected_payload_hash: Some(shown.payload_hash.clone()),
+        expected_amount: Some(shown.amount.clone()),
+        ..PaymentOptions::default()
+    };
+    let named = |shown| payer.pay_without_request(shop_id.clone(), btc("0.001"), naming(shown));
+    Box::pin(share(&mut seller, "lnbc1earlier")).await?;
+    let earlier = Box::pin(preview(default())).await?;
+    assert_eq!(earlier.payload, "lnbc1earlier");
+    Box::pin(share(&mut seller, "lnbc1list")).await?;
+    refused(
+        refusal(Box::pin(named(&earlier)).await),
+        "needs_user",
+        "destination_changed",
+    )?;
+    assert_eq!(calls(), 1);
+    let shown = Box::pin(preview(default())).await?;
+    assert_eq!(shown.app_id, seller.app_id());
+    assert_eq!(shown.identifier, IDENTIFIER);
+    assert_eq!(shown.payload, "lnbc1list");
+    assert_eq!(shown.payload_hash.len(), 32);
+    assert_eq!(
+        (shown.amount.asset.as_str(), shown.amount.value.as_str()),
+        ("btc", "0.001")
+    );
+    let list_attempt = paid(Box::pin(named(&shown)).await?)?;
     assert_eq!(calls(), 2);
     assert_eq!(
         account.handed(&list_attempt),
@@ -533,6 +594,11 @@ async fn pay_without_request(world: &World) -> TestResult {
         Arc::new(account.rail_without_history()),
     );
     let wallet = without_history.load(app_id).await?;
+    assert!(matches!(
+        Box::pin(wallet.contact_destination_preview(shop_id.clone(), btc("0.001"), default()))
+            .await,
+        Err(WalletError::PaymentMethodWithoutLookup)
+    ));
     assert!(matches!(
         Box::pin(wallet.pay_without_request(shop_id, btc("0.001"), default())).await,
         Err(WalletError::PaymentMethodWithoutLookup)

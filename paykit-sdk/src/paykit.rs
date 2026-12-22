@@ -2350,6 +2350,8 @@ mod tests {
         assert_send(&wallet.reject_request(&request, None));
         assert_send(&wallet.cancel_request(&request, None));
         assert_send(&wallet.pay_request(&request, PayOptions::default()));
+        assert_send(&wallet.request_destination_preview(&request, PayOptions::default()));
+        assert_send(&wallet.contact_destination_preview(&payment));
         assert_send(&wallet.pay_without_request(payment));
         assert_send(&wallet.payments());
         assert_send(&wallet.repair_activity_record(&attempt));

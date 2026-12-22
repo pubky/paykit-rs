@@ -238,15 +238,16 @@ pub enum HeldForUserReason {
         "Paykit spec 8.4: the public endpoint changed since it was reviewed or the payment planned"
     )]
     PublicEndpointChanged,
-    /// A payment of a request named the destination its user was shown
-    /// ([`crate::Paykit::request_destination_preview`]), and the payment would now use another:
+    /// A payment, of a request or without one, named the destination its user was shown
+    /// ([`crate::Paykit::request_destination_preview`],
+    /// [`crate::Paykit::contact_destination_preview`]), and the payment would now use another:
     /// the payee replaced its list, a single-use endpoint was used, a list expired, the
     /// method would transfer another amount than the one shown, or the name was never one the
     /// payee offered. No attempt, activity record or journal entry was
     /// made and nothing was handed to the payment method. The host previews again, shows the
     /// destination now chosen and pays it only once the user approves it (Paykit spec 8.1,
     /// 8.4).
-    #[error("Paykit spec 8.4: the request's destination changed since it was shown")]
+    #[error("Paykit spec 8.4: the destination changed since it was shown")]
     DestinationChanged,
 }
 
