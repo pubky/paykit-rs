@@ -148,7 +148,7 @@ or the method **can't say yet**, and is asked again later.
 | 7 | The event's recipient is the address the payee offered for this payment | refused; can't say yet while the method can't read which addresses it offered |
 | 8 | The event's sender is the signer. The transaction's own sender doesn't matter: it can be a bundler | refused |
 | 9 | The expected amount's asset is exactly `usdt` and the expected amount is above zero, and the event's amount is at least the expected amount. For a payment without a request, it equals that amount | refused |
-| 10 | Neither this app nor another system whose record it reads has counted the transfer [outside Paykit v0.2](#transfers-counted-outside-paykit-v02) | refused; can't say yet while the method can't read such a record |
+| 10 | Neither this app nor another system whose record it reads counted the transfer [outside Paykit v0.2](#transfers-counted-outside-paykit-v02) | refused; can't say yet while the method can't read such a record |
 
 A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds.
@@ -254,29 +254,31 @@ one address at separate services, one transfer can be credited by both.
 
 ### Transfers counted outside Paykit v0.2
 
-An app can also count transfers to this address outside Paykit v0.2, such as for a
-checkout of its own. It has given something for such a transfer, and no settlement mark
-shows that. The account that sent it can still sign a proof of it, for a request that is
-open now. So such an app:
+An app can have counted transfers to this address outside Paykit v0.2, such as for a
+checkout of its own. It gave something for such a transfer, and no settlement mark shows
+that. The account that sent it can still sign a proof of it, for a request that is open
+now. So:
 
-- **keeps the settlement ID of each transfer it counted there**, also in its backup, before
-  it gives anything for it, and keeps it for good. Its method refuses a proof that names
-  one of them (check 10), and can't say yet while it can't read the record;
-- **doesn't count there a transfer that Paykit has credited.**
+- **Never both at once.** While any app or system of the payee counts transfers to an
+  address outside Paykit v0.2, that address isn't offered to v0.2 payers, whether in an app
+  record, a list, a request or period details. They get a different address. The two keep
+  separate records, so both could count one transfer at the same moment.
+- **Afterwards, what was counted stays refused.** Once that has stopped for good, the
+  address is offered only if every own app that can credit a payment to it, such as the
+  payee's wallet for a shop server's request, reads the settlement IDs of the transfers
+  counted there, or if the payee can do without them, as below. Its method refuses a proof
+  that names one of them (check 10), and can't say yet while it can't read the record. The
+  record is kept for good, also in the backup.
 
-Every own app that receives a proof can credit it, such as the payee's wallet for a shop
-server's request. So an address where any app or system of the payee counts transfers
-outside Paykit v0.2 is offered to v0.2 payers, whether in a list, a request or period
-details, only if every own app that can credit a payment to it reads that record and
-refuses what it holds (check 10). Otherwise v0.2 payers get a different address. If nothing
-of the payee's counts transfers there, there is nothing to do here.
+**Without the record,** the address can be offered from 2 hours after the last transfer was
+counted there, if no own app made a request before then that this address can pay: a request
+takes no transfer dated more than the tolerance before it. An app that offers it earlier,
+such as right after an update from Paykit v0.1, leaves one gap: the account that sent a
+transfer counted in those last 2 hours can use it once more, for a request. Either way, an
+older transfer can still be shown as a payment without a request, for which the payee gives
+nothing (see below).
 
-An app that stops counting there keeps the record, and the others go on reading it, as long
-as a request for this address can be paid that any own app made before then or in the 2
-hours after, since a request takes a transfer dated up to the tolerance before it. A payee
-that updates from Paykit v0.1 made no v0.2 request before the update, so its apps can go
-without the record. What that leaves is a transfer counted in the last 2 hours before the
-update: the same account can use it once more, for a request made right after.
+If nothing of the payee's ever counted transfers there, there is nothing to do here.
 
 ### What an address in use before allows
 

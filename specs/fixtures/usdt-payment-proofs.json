@@ -707,7 +707,7 @@
       "result": "confirmed",
       "paid_at_ms": 1767225900000,
       "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
-      "why": "the transfer of the buyer's account to the payee"
+      "why": "the transfer of the payer's account to the payee"
     },
     {
       "name": "one_time_request_second_buyer",
@@ -729,7 +729,7 @@
       "result": "confirmed",
       "paid_at_ms": 1767225900000,
       "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:3",
-      "why": "another buyer, same address, amount and transaction: its own transfer"
+      "why": "another payer, same address, amount and transaction: its own transfer"
     },
     {
       "name": "one_time_request_finalized",
@@ -885,7 +885,7 @@
       "result": "refused",
       "check": 8,
       "settlement_id": "42161:0x1111111111111111111111111111111111111111111111111111111111111111:2",
-      "why": "another buyer signs for a transfer its account didn't send"
+      "why": "another payer signs for a transfer its account didn't send"
     },
     {
       "name": "one_time_request_copied_proof",
