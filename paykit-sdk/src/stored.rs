@@ -591,22 +591,28 @@ impl Paykit {
     /// change or withdraw its list again after native delivery finished and before its next
     /// receive: the previous issue's outcome is recorded while its ID still identifies that
     /// recipient's reservation. A stop ended past its 30 days tells the host at once. Its
-    /// duty is acknowledged at the next receive, as any Paykit takes. Whether it was taken.
-    pub(crate) async fn take_delivery_duty(&mut self, msg_id: &str) -> Result<bool> {
+    /// duty is acknowledged at the next receive, as any Paykit takes. Once taken, whether no
+    /// try of the message can have reached its recipient's Dispatch.
+    pub(crate) async fn take_delivery_duty(&mut self, msg_id: &str) -> Result<Option<bool>> {
         for duty in self.app.pending_duty_events().await? {
-            if duty
-                .owners
-                .iter()
-                .any(|owner| owner == crate::protocol::BACKUP_NAME)
-                && matches!(&duty.event,
-                    AppEvent::MessageUndelivered { msg_id: id, resend: false, .. }
-                    | AppEvent::DeliveryUnknown { msg_id: id, .. } if id == msg_id)
+            let Some((ended, undelivered)) = crate::send_holds::first_delivery_end(&duty.event)
+            else {
+                continue;
+            };
+            if ended == msg_id
+                && duty
+                    .owners
+                    .iter()
+                    .any(|owner| owner == crate::protocol::BACKUP_NAME)
             {
                 let id = duty.event.id().ok_or_else(PaykitError::corrupt)?;
-                return self.take_stored_event(&duty.event, &key::taken(&id)).await;
+                let taken = self
+                    .take_stored_event(&duty.event, &key::taken(&id))
+                    .await?;
+                return Ok(taken.then_some(undelivered));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Keep what a duty event about a stored entry says, with its mark `mark`, in one

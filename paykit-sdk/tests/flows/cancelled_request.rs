@@ -74,6 +74,12 @@ async fn admitted_late(w: &World, wallet: &mut Paykit, shop: &mut Paykit) {
     wallet.receive(None).await.unwrap();
 }
 
+/// How many requests `app` still marks as cancelled in its `store`.
+fn marks(store: &Arc<dyn StateStore>, app: &Paykit) -> usize {
+    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    store.scan(&ns, b"p/paykit/cr/", None, 10).unwrap().len()
+}
+
 /// Whether `events` tell of no message undelivered or possibly delivered.
 fn untold(events: &[AppEvent]) -> bool {
     !events.iter().any(|event| {
@@ -181,36 +187,106 @@ async fn test_cancelled_request_never_goes_once_another_own_apps_cancellation_is
 #[tokio::test]
 async fn test_cancelled_request_never_goes_from_its_own_kept_batch() {
     // The batch that records and queues the request applied, its answer lost, so the shop
-    // keeps it. The till cancels the request; the shop reads that while its batch still
-    // can't be sent again. The flush that settles the batch sends no request.
-    let w = World::new();
-    let mut wallet = uninviting_wallet(&w).await;
-    let mut shop = w.shop().await;
-    let mut till = seller(&w, "till", store()).await;
-    w.bob.dispatch().fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    let sent = shop
-        .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
-        .await
-        .unwrap();
-    assert!(
-        matches!(sent.delivery, MessageDelivery::Kept { .. }),
-        "{:?}",
-        sent.delivery
-    );
-    till.receive(None).await.unwrap();
-    let (record, _) = only(&till).await;
-    till.cancel_sent_request(&record, None).await.unwrap();
-    w.bob.dispatch().fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    shop.receive(None).await.unwrap();
-    assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
-    admitted_late(&w, &mut wallet, &mut shop).await;
-    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
-    assert!(wallet.requests().await.unwrap().is_empty());
+    // keeps it. The till cancels the request; the shop reads that, by a receive or through
+    // the client alone, while its batch still can't be sent again. The flush that settles
+    // the batch queues the request and doesn't send it, also when alice admits bob by then.
+    for through_client in [false, true] {
+        let w = World::new();
+        let mut wallet = uninviting_wallet(&w).await;
+        let kept = store();
+        let mut shop = seller(&w, "shop", Arc::clone(&kept)).await;
+        let mut till = seller(&w, "till", store()).await;
+        w.bob.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        let sent = shop
+            .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(sent.delivery, MessageDelivery::Kept { .. }),
+            "{:?}",
+            sent.delivery
+        );
+        till.receive(None).await.unwrap();
+        let (record, _) = only(&till).await;
+        till.cancel_sent_request(&record, None).await.unwrap();
+        w.bob.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        if through_client {
+            shop.app_mut().receive(None).await.unwrap();
+        } else {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
+        // The batch can still queue the request, so its mark stays.
+        assert_eq!(owed(&shop).await, ["paykit.payment_request"]);
+        assert_eq!(marks(&kept, &shop), 1);
+        admitted_late(&w, &mut wallet, &mut shop).await;
+        assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
+        assert!(wallet.requests().await.unwrap().is_empty());
+        // Nothing of the request can be sent any more.
+        shop.receive(None).await.unwrap();
+        assert_eq!(marks(&kept, &shop), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_never_sends_its_period_details_from_a_kept_batch() {
+    // The batch that records and queues the period details applied, its answer lost, so the
+    // shop keeps it. The till cancels the request; the shop reads that while its batch can't
+    // be sent again. The flush that settles the batch sends no details.
+    for through_client in [false, true] {
+        let w = World::new();
+        w.alice.dispatch().keep_passed_entries();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let mut till = seller(&w, "till", store()).await;
+        let now = w.clock.now_ms();
+        let request =
+            request_from(&mut shop, w.alice_id(), crate::periods::monthly(now, None)).await;
+        wallet.receive(None).await.unwrap();
+        wallet.accept_subscription(&request).await.unwrap();
+        shop.receive(None).await.unwrap();
+        till.receive(None).await.unwrap();
+        let (record, _) = only(&shop).await;
+        w.bob.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        let details = crate::periods::january_details(now + 24 * HOUR_MS);
+        let sent = shop.send_period_details(&record, details).await.unwrap();
+        assert!(
+            matches!(sent.delivery, MessageDelivery::Kept { .. }),
+            "{:?}",
+            sent.delivery
+        );
+        till.cancel_sent_request(&record, None).await.unwrap();
+        till.flush().await.unwrap();
+        let before = w.alice.dispatch().entries_from(&w.bob_id());
+        w.bob.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        if through_client {
+            shop.app_mut().receive(None).await.unwrap();
+        } else {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(owed(&shop).await, ["paykit.payment_period_details"]);
+        for _ in 0..2 {
+            shop.flush().await.unwrap();
+            let summary = shop.receive(None).await.unwrap();
+            assert!(untold(&summary.report.events), "{:?}", summary.report);
+        }
+        assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
+        assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), before);
+        wallet.receive(None).await.unwrap();
+        let held = wallet.request(&request).await.unwrap();
+        assert_eq!(held.status, RequestStatus::Cancelled);
+        assert!(held.periods.is_empty(), "{:?}", held.periods);
+    }
 }
 
 #[tokio::test]
@@ -268,7 +344,10 @@ async fn test_cancelled_request_tried_with_no_answer_still_takes_a_crossing_proo
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     let (record, _) = only(&shop).await;
     shop.cancel_sent_request(&record, None).await.unwrap();
-    shop.receive(None).await.unwrap();
+    // The request isn't tried again, and the host is told nothing of it.
+    assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
+    let summary = shop.receive(None).await.unwrap();
+    assert!(untold(&summary.report.events), "{:?}", summary.report);
     assert_eq!(only(&shop).await.1, PayeeStatus::ProofReceived);
     shop.confirm_payment(&record).await.unwrap();
     assert_eq!(only(&shop).await.1, PayeeStatus::Receipted);
@@ -304,12 +383,29 @@ async fn test_cancelled_request_ends_its_waiting_period_details() {
     assert!(held.periods.is_empty(), "{:?}", held.periods);
 }
 
+/// `backup` restored on `store`, with nothing read yet.
+async fn restored(
+    w: &World,
+    store: Arc<dyn StateStore>,
+    backup: &paykit_sdk::PaykitBackup,
+) -> Paykit {
+    Paykit::restore(
+        w.env(&w.bob, store),
+        PaykitConfig::default(),
+        backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
     // The backup still owes the request the shop cancelled after it. Restored over the same
-    // store or into a fresh one, the shop reads the cancelled record and sends no request,
-    // with no notice that the request may have been delivered.
-    for in_place in [false, true] {
+    // store, before or after the shop's next receive, or into a fresh one, the shop reads the
+    // cancelled record and sends no request, telling its host nothing of it.
+    for (in_place, received) in [(false, true), (true, false), (true, true)] {
         let w = World::new();
         let mut wallet = uninviting_wallet(&w).await;
         let kept = store();
@@ -318,23 +414,28 @@ async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
         let backup = shop.backup().await.unwrap();
         let (record, _) = only(&shop).await;
         shop.cancel_sent_request(&record, None).await.unwrap();
-        shop.receive(None).await.unwrap();
+        if received {
+            shop.receive(None).await.unwrap();
+        }
         drop(shop);
-        let mut shop = Paykit::restore(
-            w.env(&w.bob, if in_place { kept } else { store() }),
-            PaykitConfig::default(),
-            &backup,
-            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
-            w.timer(),
-        )
-        .await
-        .unwrap();
-        shop.receive(None).await.unwrap();
+        let mut shop = restored(&w, if in_place { kept } else { store() }, &backup).await;
+        let about = |events: &[AppEvent]| {
+            events.iter().any(|event| {
+                matches!(event,
+                    AppEvent::MessageUndelivered { msg_id, .. }
+                    | AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == sent.msg_id)
+            })
+        };
+        let summary = shop.receive(None).await.unwrap();
+        assert!(!about(&summary.report.events), "{:?}", summary.report);
         shop.reconcile().await.unwrap();
         shop.end_reconcile(UserConfirmed::new()).await.unwrap();
         wallet.app_mut().invite(&w.bob_id()).await.unwrap();
         shop.flush().await.unwrap();
-        shop.receive(None).await.unwrap();
+        let summary = shop.receive(None).await.unwrap();
+        assert!(!about(&summary.report.events), "{:?}", summary.report);
+        let duties = shop.unacknowledged_events().await.unwrap();
+        assert!(!about(&duties), "{duties:?}");
         wallet.receive(None).await.unwrap();
         assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
         assert!(wallet.requests().await.unwrap().is_empty());
@@ -346,4 +447,62 @@ async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
             "{notices:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_message() {
+    // Neither the request nor its cancellation went. A backup taken then, or before the
+    // report of their ends is acknowledged, says so: the restored shop tells its host of no
+    // possible delivery of either.
+    for received in [false, true] {
+        let w = World::new();
+        let _wallet = uninviting_wallet(&w).await;
+        let mut shop = seller(&w, "shop", store()).await;
+        waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+        let (record, _) = only(&shop).await;
+        shop.cancel_sent_request(&record, None).await.unwrap();
+        if received {
+            shop.receive(None).await.unwrap();
+        }
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        let mut shop = restored(&w, store(), &backup).await;
+        let summary = shop.receive(None).await.unwrap();
+        assert!(untold(&summary.report.events), "{:?}", summary.report);
+        shop.reconcile().await.unwrap();
+        shop.end_reconcile(UserConfirmed::new()).await.unwrap();
+        let summary = shop.receive(None).await.unwrap();
+        assert!(untold(&summary.report.events), "{:?}", summary.report);
+        assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
+        assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
+        let notices = shop.notices().await.unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_restored_with_its_end_not_acknowledged_tells_nothing() {
+    // The shop reads the till's cancellation and ends its waiting request; the report of that
+    // end is acknowledged only at its next receive. A backup taken before carries the report,
+    // and its cursor is past the cancelled record: the restored shop still tells its host
+    // nothing, at its first read, before it lists the records again.
+    let w = World::new();
+    let _wallet = uninviting_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    let mut till = seller(&w, "till", store()).await;
+    waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+    till.receive(None).await.unwrap();
+    let (record, _) = only(&till).await;
+    till.cancel_sent_request(&record, None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    let summary = shop.receive(None).await.unwrap();
+    assert!(untold(&summary.report.events), "{:?}", summary.report);
+    let duties = shop.unacknowledged_events().await.unwrap();
+    assert!(untold(&duties), "{duties:?}");
+    let notices = shop.notices().await.unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
 }

@@ -1636,6 +1636,13 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // The mark of a cancelled request holds back the copies the restored outbox carries
+            // of it, and says what a carried report of their end tells (Paykit spec 8.1).
+            StateKey::CancelledRequest(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::SendExemption(_) => {
                 state::restored::<crate::send_holds::SendExemption>(&key, &value, &binder)
                     .map_err(|_| unread())?;
@@ -3381,18 +3388,18 @@ impl Protocol for PaykitProtocol {
             else {
                 return Ok(Vec::new());
             };
-            let mut writes = crate::send_holds::observe_cancelled(
-                observation,
-                &activity,
-                label.as_ref(),
-                context,
-            )?;
-            writes.extend(crate::deletions::observe_receipt(
+            let mut writes = crate::deletions::observe_receipt(
                 observation,
                 &activity,
                 label.as_ref(),
                 context,
                 &|endpoint, proof| self.settlement_id(endpoint, proof),
+            )?;
+            writes.extend(crate::send_holds::observe_cancelled(
+                observation,
+                &activity,
+                label.as_ref(),
+                context,
             )?);
             return Ok(writes);
         }

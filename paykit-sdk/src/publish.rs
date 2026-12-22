@@ -1375,7 +1375,7 @@ impl Paykit {
         if let Some(issue) = prior.as_mut() {
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
-                && self.take_delivery_duty(&issue.id).await?
+                && self.take_delivery_duty(&issue.id).await?.is_some()
             {
                 if let Some(taken) = self.local_get::<ListReservation>(&at).await? {
                     issue.delivery = taken.delivery;
