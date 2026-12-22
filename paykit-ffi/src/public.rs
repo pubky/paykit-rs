@@ -288,7 +288,8 @@ impl NativeWallet {
 
     /// Try queued outbox messages again (Dispatch spec 11). In a wallet that runs `swap`, each
     /// swap request waiting for its reply grant gets it first (`specs/swap/spec.md` Section
-    /// 4.4); one whose grant can't be written now waits for the next flush.
+    /// 4.4); one whose grant can't be written now, or that isn't delivered, waits for the next
+    /// flush, which checks it again.
     pub async fn flush(&self) -> Result<(), WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
@@ -305,7 +306,10 @@ impl NativeWallet {
                 app.flush().await?;
                 let (released, settled) = crate::swap_requests::release_requests(app).await;
                 if released {
-                    app.flush().await?;
+                    let flushed = app.flush().await;
+                    // What it didn't deliver waits for the next flush's checks.
+                    crate::swap_requests::finish_queued(app).await?;
+                    flushed?;
                 }
                 settled
             })

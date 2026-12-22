@@ -210,7 +210,7 @@ impl NativeWallet {
     /// each `swap.commit` from before the restore is withdrawn, if the restore or a load
     /// didn't withdraw it already (`withdraw_swap_commits`), and so is each held
     /// `swap.status_request` and `swap.list_request` that Section 6 doesn't keep open, such as
-    /// one for a compacted record. The other held requests are released, with the reply grant
+    /// one for a compacted record. The next flush sends the other held requests, with the reply grant
     /// written first only where a record read now shows a swap that still needs the provider,
     /// and never for one the user blocked. Every step is
     /// safe to run again: a call stopped before its last write leaves reconcile mode on, and
@@ -351,8 +351,8 @@ async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), Wal
 }
 
 /// The swap's own restore steps (`specs/swap/spec.md` Section 9.3): each `swap.commit` from
-/// before the restore is withdrawn, and each held request withdrawn or released
-/// ([`crate::swap_requests::settle_requests`]). They go by what the restore still holds of the
+/// before the restore is withdrawn, and each held request withdrawn or left
+/// to the next flush ([`crate::swap_requests::settle_requests`]). They go by what the restore still holds of the
 /// swap's messages, so they run again harmlessly.
 pub(crate) async fn settle_swap_held(app: &mut paykit_sdk::Paykit) -> Result<(), WalletError> {
     withdraw_swap_commits(app).await?;
