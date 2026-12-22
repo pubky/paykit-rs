@@ -6495,8 +6495,9 @@ async fn test_blocked_return_kept_floor_batch_holds_an_open_restore_verdict() {
         .unwrap();
     let mut hold: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     // An open hold as a restore holds it before its verdict: its own widening still owed,
-    // and no re-send asked yet.
+    // no re-send asked yet, and no bound.
     hold["d"]["verdict"] = serde_json::json!("open");
+    hold["d"]["bound_ms"] = serde_json::Value::Null;
     hold["d"]["asks_queued"] = serde_json::json!(false);
     hold["d"]["asked"] = serde_json::json!([]);
     if hold["d"]["widening_from_ms"].is_null() {

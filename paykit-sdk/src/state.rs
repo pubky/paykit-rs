@@ -40,7 +40,7 @@
 //! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
-//! | `rh` | the cursor verdict, earlier holds and block windows for restored requests (`hold.rs`) | |
+//! | `rh` | the cursor verdict, the holds on requests with their bounds, and the block windows of a restore (`hold.rs`) | |
 //! | `hc/<record key>/<hold identifier>` | the user confirmed a held request under that hold (`he`) | |
 //! | `hb/<record key>/<hold identifier>` | the restore under that hold carried the backup's confirmation of an earlier hold | |
 //! | `rsc/<record key>` | an Allowance whose consent this restore marked for confirmation, until the held cursor settles it | |
@@ -2657,7 +2657,7 @@ pub(crate) mod key {
     pub(crate) const SETTLED_OBLIGATION: &str = "so/";
     /// `ps/<obligation>`: the payments of an obligation seen made (`ObligationPaidSeen`).
     pub(crate) const OBLIGATION_PAID_SEEN: &str = "ps/";
-    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_missed_hold`).
+    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_holds`).
     pub(crate) const MISSED_END_UNKNOWN: &str = "mu";
     pub(crate) const HOLD_CONFIRMED: &str = "hc/";
     pub(crate) const HOLD_CONFIRMED_BEFORE: &str = "hb/";
@@ -4478,6 +4478,41 @@ mod tests {
                 },
                 partial_is_valid,
             );
+        }
+    }
+
+    #[test]
+    fn test_restore_hold_load_and_restore_require_a_hold_for_each_bound() {
+        use crate::hold::RestoreVerdict::{Clean, NotClean, Open};
+
+        let binder = Binder::unblinded([1; 32]);
+        let key = key::RESTORE_HOLD.as_bytes();
+        for (verdict, bound_ms, earlier, earlier_bound_ms, valid) in [
+            (NotClean, Some(7), false, None, true),
+            (NotClean, Some(7), true, Some(5), true),
+            (Clean, None, true, Some(5), true),
+            (Open, None, true, Some(5), true),
+            // This restore's own bound without its own hold known to stay.
+            (Open, Some(7), false, None, false),
+            (Clean, Some(7), false, None, false),
+            (Clean, Some(7), true, Some(5), false),
+            // An earlier hold's bound without that hold.
+            (NotClean, Some(7), false, Some(5), false),
+            (Clean, None, false, Some(5), false),
+        ] {
+            let bytes = encode(&RestoreHold {
+                verdict,
+                bound_ms,
+                earlier,
+                earlier_bound_ms,
+                ..RestoreHold::of(0, None)
+            })
+            .unwrap();
+            let case = (bound_ms, earlier, earlier_bound_ms);
+            let read = bound::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
+            let read = restored::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
         }
     }
 

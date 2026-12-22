@@ -3243,7 +3243,7 @@ impl Protocol for PaykitProtocol {
     /// is no time: the item sets the hold's end as not known (`mu`), which holds every open
     /// request, and leaves the bound an earlier item set in place, since this step can't
     /// read it; the receive bounds the hold once its read completes, by the service time it
-    /// verified then (`Paykit::bound_missed_hold`). The confirmations of an earlier hold go
+    /// verified then (`Paykit::bound_holds`). The confirmations of an earlier hold go
     /// in the same commit, so none releases the new one. The copy of the shared records counts as not listed from the item on (`ml`,
     /// Paykit spec 8.1, "Records not listed yet"), until Paykit's own listing at the end of
     /// the receive (`Paykit::list_records`): the client lists them right after the item,

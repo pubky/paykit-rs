@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 224 at N, 224 at 8N
+  store calls: 225 at N, 225 at 8N
   entries read or scanned: 42 at N, 70 at 8N
   store bytes scanned: 7850 at N, 12148 at 8N
   reads by key family (calls; entries; bytes):
@@ -32,7 +32,7 @@ axis: records
     list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -119,7 +119,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 224 at N, 224 at 8N
+  store calls: 225 at N, 225 at 8N
   entries read or scanned: 48 at N, 118 at 8N
   store bytes scanned: 13124 at N, 54340 at 8N
   reads by key family (calls; entries; bytes):
@@ -139,7 +139,7 @@ axis: messages
     list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -226,7 +226,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 224 at N, 224 at 8N
+  store calls: 225 at N, 225 at 8N
   entries read or scanned: 52 at N, 150 at 8N
   store bytes scanned: 19758 at N, 107412 at 8N
   reads by key family (calls; entries; bytes):
@@ -246,7 +246,7 @@ axis: journal
     list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

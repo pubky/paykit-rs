@@ -2,7 +2,7 @@
 //! the same hold after a `missed` item.
 //!
 //! A backup can predate a payee's cancellation of a request it holds open: the restored app
-//! would see the request payable. So every restore from a backup holds every open request,
+//! would see the request payable. So every restore from a backup holds the open requests,
 //! as the restore itself sets it: [`crate::protocol::PaykitProtocol`]'s restore step adds the
 //! hold to the writes it installs, in the restore's one commit, so no restore can leave it
 //! out. The hold stays in force until the client's verdict on the restore is known
@@ -18,10 +18,16 @@
 //! (`hb/`), which never release this restore's own hold. A `missed` item (Dispatch spec 8.2)
 //! shows the service deleted entries before the app read them, a payee's cancellation
 //! possibly among them: the protocol's `missed` step sets the same hold (`mh`) and drops
-//! every confirmation of an earlier one, in the commit that passes the item. An item whose
-//! end isn't known (the client's `u64::MAX`) holds every open request (`mu`) until a read
-//! that completes bounds it by the service time verified then
-//! ([`Paykit::bound_missed_hold`]). While a request is held:
+//! every confirmation of an earlier one, in the commit that passes the item.
+//!
+//! Every hold reaches up to its bound, by one rule ([`Reach`]), so a request made later
+//! isn't held. A `missed` item's is its last acceptance time. A restore's, and that of an
+//! item whose end isn't known (the client's `u64::MAX`, `mu`), is the service time verified
+//! at the first read that completes with a feed page of the identity's service now, once the
+//! hold is in force ([`Paykit::bound_holds`]); until then it holds every open request. A request past the
+//! bound can still be an old one its payee dated ahead, come again without its cancellation:
+//! nothing marks a copy sent again. So one accepted far from its date is paid or accepted
+//! only by hand ([`Paykit::left_to_the_user`]). While a request is held:
 //!
 //! - no automatic attempt is made on it, and a handoff made before is not repeated at a
 //!   resume;
@@ -117,6 +123,11 @@ impl HoldEnd {
 }
 
 impl HeldRequest {
+    /// Whether both views are of the same request under the same hold.
+    fn names(&self, other: &Self) -> bool {
+        self.record == other.record && self.epoch == other.epoch
+    }
+
     /// The request's activity record key.
     pub fn record(&self) -> [u8; 32] {
         self.record
@@ -160,9 +171,13 @@ pub(crate) struct RestoreHold {
     pub(crate) asked: Vec<[u8; 32]>,
     /// Whether the backup held a restore's hold in force itself, of an earlier restore
     /// that isn't clean, or one of a backup before it: that hold, which covers entries
-    /// before this backup's position, holds every open request as before, whatever this
-    /// restore's verdict, and a confirmation the backup holds (`hb/`) releases it.
+    /// before this backup's position, goes on up to its own bound, whatever this restore's
+    /// verdict, and a confirmation the backup holds (`hb/`) releases it.
     pub(crate) earlier: bool,
+    /// The bound of that earlier hold ([`Reach`]), as the backup held it, or as set since:
+    /// `None` while it holds every open request.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) earlier_bound_ms: Option<u64>,
     /// Whether that earlier restore's re-sends were still to be asked for in the backup:
     /// they are asked for, from the earlier of the two times, whatever this restore's
     /// verdict.
@@ -170,6 +185,10 @@ pub(crate) struct RestoreHold {
     /// The client's verdict on this restore, as Paykit took it
     /// ([`Paykit::take_restore_verdict`]).
     pub(crate) verdict: RestoreVerdict,
+    /// The bound of this restore's own hold ([`Reach`]), set once the verdict isn't clean
+    /// ([`Paykit::bound_holds`]): `None` while it holds every open request.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) bound_ms: Option<u64>,
     /// The start of this restore's block window until its marks and floor are applied.
     /// A clean restore keeps it in case a later cursor report ends the clean verdict.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -234,6 +253,7 @@ impl RestoreHold {
     pub(crate) fn of(cursor_time_ms: u64, before: Option<&RestoreHold>) -> Self {
         let own = resend_from(cursor_time_ms);
         let earlier_asks = before.is_some_and(RestoreHold::asks_owed);
+        let earlier = before.and_then(RestoreHold::reach);
         Self {
             resend_from_ms: match before {
                 Some(before) if earlier_asks => own.min(before.resend_from_ms),
@@ -241,9 +261,11 @@ impl RestoreHold {
             },
             asks_queued: false,
             asked: Vec::new(),
-            earlier: before.is_some_and(RestoreHold::holds_all),
+            earlier: earlier.is_some(),
+            earlier_bound_ms: earlier.and_then(Reach::bound_ms),
             earlier_asks,
             verdict: RestoreVerdict::Open,
+            bound_ms: None,
             widening_from_ms: Some(own),
             widening_read: None,
             earlier_widening: before.and_then(RestoreHold::owed_before),
@@ -279,10 +301,38 @@ impl RestoreHold {
         self.verdict != RestoreVerdict::Clean
     }
 
-    /// Whether the hold holds every open request, this restore's own or an earlier one the
-    /// backup held: what a backup of this state carries over ([`RestoreHold::earlier`]).
-    pub(crate) fn holds_all(&self) -> bool {
-        self.in_force() || self.earlier
+    /// How far this restore's own hold reaches, while it is in force.
+    fn own_reach(&self) -> Option<Reach> {
+        self.in_force().then(|| Reach::of(self.bound_ms))
+    }
+
+    /// How far the earlier hold the backup held reaches, if it held one.
+    fn earlier_reach(&self) -> Option<Reach> {
+        self.earlier.then(|| Reach::of(self.earlier_bound_ms))
+    }
+
+    /// How far the holds reach together, this restore's own and an earlier one the backup
+    /// held: what a backup of this state carries over ([`RestoreHold::earlier`]).
+    fn reach(&self) -> Option<Reach> {
+        Reach::covering_both(self.own_reach(), self.earlier_reach())
+    }
+
+    /// Set the bounds still missing to `verified_ms`: this restore's own once its verdict
+    /// isn't clean, never while that isn't known, and an earlier hold's whatever the
+    /// verdict. A bound once set stays.
+    fn bound_by(&mut self, verified_ms: u64) {
+        if self.verdict == RestoreVerdict::NotClean {
+            self.bound_ms.get_or_insert(verified_ms);
+        }
+        if self.earlier {
+            self.earlier_bound_ms.get_or_insert(verified_ms);
+        }
+    }
+
+    /// Whether a hold in force has no bound yet.
+    fn bound_owed(&self) -> bool {
+        self.verdict == RestoreVerdict::NotClean && self.bound_ms.is_none()
+            || self.earlier && self.earlier_bound_ms.is_none()
     }
 
     /// The widening still to be applied as of the first read it kept, once a later report
@@ -311,13 +361,16 @@ impl RestoreHold {
         }
     }
 
-    /// Earlier re-sends belong to a carried hold. Partial or completed progress
-    /// belongs to a restore that had re-sends to queue.
+    /// Earlier re-sends and an earlier bound belong to a carried hold, and a restore's own
+    /// bound to a verdict that isn't clean. Partial or completed progress belongs to a
+    /// restore that had re-sends to queue.
     pub(crate) fn is_valid(&self) -> bool {
         (!self.earlier_asks || self.earlier)
             && (!self.asks_queued || self.has_resend_duty())
             && (self.asked.is_empty() || self.asks_due())
             && self.asked.windows(2).all(|pair| pair[0] < pair[1])
+            && (self.bound_ms.is_none() || self.verdict == RestoreVerdict::NotClean)
+            && (self.earlier_bound_ms.is_none() || self.earlier)
             && self.in_order()
     }
 
@@ -341,8 +394,109 @@ pub(crate) fn resend_from(cursor_time_ms: u64) -> u64 {
     cursor_time_ms.saturating_sub(CLOCK_TOLERANCE_MS)
 }
 
+/// How far a hold reaches: the one rule for a restore's and a `missed` item's (Paykit spec
+/// 7.2, "What a restore loses" and "What a `missed` item loses").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Its bound isn't known yet: every open request.
+    Every,
+    /// Up to its bound, a service time in Unix milliseconds: no earlier than any time at
+    /// which a cancellation this app never saw may have been accepted.
+    UpTo(u64),
+}
+
+impl Reach {
+    /// The reach of a hold whose bound is kept as `bound_ms`, `None` while it isn't known.
+    fn of(bound_ms: Option<u64>) -> Self {
+        bound_ms.map_or(Self::Every, Self::UpTo)
+    }
+
+    /// The bound as it is kept.
+    fn bound_ms(self) -> Option<u64> {
+        match self {
+            Self::Every => None,
+            Self::UpTo(bound) => Some(bound),
+        }
+    }
+
+    /// The reach that covers both holds, `None` for one not in force.
+    fn covering_both(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(Self::UpTo(a)), Some(Self::UpTo(b))) => Some(Self::UpTo(a.max(b))),
+            (Some(_), Some(_)) => Some(Self::Every),
+            (one, other) => one.or(other),
+        }
+    }
+
+    /// What the hold makes of the open request of `record` (Paykit spec 7.2, "What a restore
+    /// loses"). Up to a bound, one the app's inbox accepted no later than it is held whatever
+    /// its signed `created_at` says, a date its payee chooses: that the app first saw a
+    /// request later rests on the service's time alone. One accepted later is held only when
+    /// created earlier than the bound plus the clock tolerance, as an old request sent again
+    /// is: a request created later can't have had its cancellation among what this app never
+    /// saw. A request with no acceptance time is held; a record with no request has none to
+    /// hold.
+    ///
+    /// One the hold leaves alone may still be an old one, dated ahead by its payee, read with
+    /// its cancellation by the lost installation, and sent again alone. Its date can't tell,
+    /// so one accepted more than the clock tolerance before or after it is left to the user,
+    /// however long after the bound: the app can't see its first acceptance, nor rely on a
+    /// sender to stop at its replay deadline (Paykit spec 9). One accepted close to its date
+    /// is taken as sent when it was made. A recurring request already accepted is past the
+    /// answer this decides.
+    fn judge(self, record: &ActivityRecord) -> Judged {
+        let Self::UpTo(bound) = self else {
+            return Judged::Held;
+        };
+        let Some((request, body)) = crate::requests::request_of(record) else {
+            return Judged::New;
+        };
+        let created = request.message().created_at_ms;
+        match request.accepted_at() {
+            Some(accepted)
+                if accepted > bound && created >= bound.saturating_add(CLOCK_TOLERANCE_MS) =>
+            {
+                let answered = body.is_recurring() && crate::requests::accepted(record);
+                if !answered && accepted.abs_diff(created) > CLOCK_TOLERANCE_MS {
+                    Judged::LeftToTheUser
+                } else {
+                    Judged::New
+                }
+            }
+            _ => Judged::Held,
+        }
+    }
+
+    /// Whether the open request of `record` is held.
+    fn holds(self, record: &ActivityRecord) -> bool {
+        self.judge(record) == Judged::Held
+    }
+}
+
+/// The refusal of an automatic payment or acceptance of a request no hold covers, left to
+/// the user ([`Paykit::left_to_the_user`]).
+pub(crate) fn may_be_sent_again() -> Refusal {
+    Refusal::NotAutomatic(
+        "Paykit spec 7.2: the request may be an old one sent again after a restore or a \
+         `missed` item"
+            .into(),
+    )
+}
+
+/// What a hold makes of an open request ([`Reach::judge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    /// Held until the user confirms it.
+    Held,
+    /// Not held, and paid or accepted only by hand: it may be an old one that came again
+    /// without its cancellation.
+    LeftToTheUser,
+    /// Made after everything the hold covers.
+    New,
+}
+
 /// The hold a `missed` item set (`p/mh`), bounded. An item whose end isn't known sets `p/mu`
-/// instead, which holds every open request until [`Paykit::bound_missed_hold`] writes this.
+/// instead, which holds every open request until [`Paykit::bound_holds`] writes this.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MissedHold {
@@ -356,17 +510,6 @@ impl MissedHold {
     /// The hold bounded by `bound_ms` ([`MissedHold::bound_ms`]).
     pub(crate) fn bounded_by(bound_ms: u64) -> Self {
         Self { bound_ms }
-    }
-
-    /// Whether the open request `request` is held (Paykit spec 7.2, 9). One the app held at
-    /// the item, its inbox having accepted it no later than the bound, is held. One first
-    /// seen after the item is held only when its signed `created_at` is earlier than the
-    /// bound plus the clock tolerance: a request created later can't have had its
-    /// cancellation among the entries missed. A request with no acceptance time is held.
-    pub(crate) fn holds(&self, request: &paykit_lib::records::StoredMessage) -> bool {
-        let bound = self.bound_ms;
-        let held_at_item = request.accepted_at().is_none_or(|at| at <= bound);
-        held_at_item || request.message().created_at_ms < bound.saturating_add(CLOCK_TOLERANCE_MS)
     }
 }
 
@@ -657,15 +800,11 @@ impl Paykit {
     /// `missed` item: one of them set the hold, the user hasn't confirmed this request
     /// since, and it is open.
     /// After a restore every open request is held until the client's verdict shows the
-    /// restore clean, which lifts the hold ([`Paykit::take_restore_verdict`]); after any
-    /// other, every open request is held, one first seen after the restore too: no
-    /// time the app can see proves a request new, since its creation time is the
-    /// counterparty's and a request from before the backup can come again with a later
-    /// acceptance time (Paykit spec 7.2, "What a restore loses": nothing releases the hold
-    /// automatically). After a `missed` item, a request first seen after it is held only
-    /// when created before the item's last acceptance time plus the clock tolerance
-    /// ([`MissedHold::holds`]); while the end of an item isn't known (`mu`), every open
-    /// request is held, as after a restore.
+    /// restore clean, which lifts the hold ([`Paykit::take_restore_verdict`]). After any
+    /// other restore, and after a `missed` item, the hold reaches up to its bound
+    /// ([`Reach`]): a request made later isn't held, and nothing releases one that is
+    /// automatically (Paykit spec 7.2, "What a restore loses"). While a bound isn't known,
+    /// every open request is held ([`Paykit::bound_holds`]).
     ///
     /// A restore carries the holds its backup held: an earlier restore's
     /// ([`RestoreHold::earlier`]) and a `missed` item's (`mh`, `mu`), with the user's
@@ -722,19 +861,13 @@ impl Paykit {
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
         let hold = reads.restore_hold(self).await?;
-        let own = hold.as_ref().is_some_and(RestoreHold::in_force);
-        let unbounded = hold.as_ref().is_some_and(RestoreHold::holds_all)
-            || reads.missed_end_unknown(self).await?;
-        if !unbounded {
-            let Some(missed) = reads.missed_hold(self).await? else {
-                return Ok(false);
-            };
-            let Some((request, _)) = crate::requests::request_of(record) else {
-                return Ok(false);
-            };
-            if !missed.holds(request) {
-                return Ok(false);
-            }
+        let holds = |reach: Option<Reach>| reach.is_some_and(|reach| reach.holds(record));
+        let own = holds(hold.as_ref().and_then(RestoreHold::own_reach));
+        if !own
+            && !holds(hold.as_ref().and_then(RestoreHold::earlier_reach))
+            && !holds(reads.missed_reach(self).await?)
+        {
+            return Ok(false);
         }
         if payment_ended(record, crossing_payee) {
             return Ok(false);
@@ -755,6 +888,27 @@ impl Paykit {
                 .local_get::<bool>(&key::hold_confirmed_before(record_key, &epoch))
                 .await?
                 .is_none())
+    }
+
+    /// Whether the open request of `record`, which no hold covers, is paid or accepted only
+    /// by hand after a restore that isn't clean or a `missed` item: it may be an old one that
+    /// came again without its cancellation ([`Judged::LeftToTheUser`]). The user needs no
+    /// confirmation for it.
+    pub(crate) async fn left_to_the_user(&self, record: &ActivityRecord) -> Result<bool> {
+        self.left_to_the_user_with(&mut HoldReads::default(), record)
+            .await
+    }
+
+    /// [`Paykit::left_to_the_user`], with the hold's own values taken from `reads`.
+    pub(crate) async fn left_to_the_user_with(
+        &self,
+        reads: &mut HoldReads,
+        record: &ActivityRecord,
+    ) -> Result<bool> {
+        let hold = reads.restore_hold(self).await?;
+        let restored = hold.as_ref().and_then(RestoreHold::reach);
+        let reach = Reach::covering_both(restored, reads.missed_reach(self).await?);
+        Ok(reach.is_some_and(|reach| reach.judge(record) == Judged::LeftToTheUser))
     }
 
     /// The hold over the request at `record_key`, as [`HeldRequest`] shows it: what
@@ -802,7 +956,9 @@ impl Paykit {
             return Ok(None);
         }
         let held = self.held_request(record_key).await?;
-        if confirmed != Some(&held) {
+        // The identifier tells which hold the user saw, since every new one changes it. What
+        // else the view shows may change under the same hold, as when its bound is set.
+        if !confirmed.is_some_and(|seen| seen.names(&held)) {
             return Err(Refusal::HeldAfterRestore {
                 held: Box::new(held),
             }
@@ -814,36 +970,70 @@ impl Paykit {
         }))
     }
 
-    /// Bound the hold of a `missed` item whose end isn't known (`mu`), at a receive whose
-    /// read completed: by the highest service time the app verified (Dispatch spec 10.1), no
-    /// earlier than any acceptance time of the entries the item stands for, since the
-    /// client noted the time of the answer that showed the item, or of a later one, before
-    /// the commit that passed it. The bound is the later of that time and the bound of an
-    /// earlier item, which the `missed` step left in place; written, with `mu` cleared, in
-    /// one commit, so a crash before it leaves every open request held. While no service
-    /// time is verified, nothing changes: every open request stays held.
-    pub(crate) async fn bound_missed_hold(&mut self) -> Result<()> {
-        if self
+    /// Set the bounds still missing ([`Reach`]): of a restore's hold once its verdict isn't
+    /// clean, of an earlier one its backup held, and of a `missed` item whose end isn't
+    /// known (`mu`). Called at a receive whose read completed with a feed page of generation
+    /// `page_generation`, once the verdict is taken: the client noted that page's time, so
+    /// the highest service time it verified (Dispatch spec 10.1) is that time or a later one,
+    /// never only one kept from before the read (Paykit spec 7.2, "What a restore loses"). It
+    /// is no earlier than anything the lost installation read, which its inbox had accepted
+    /// before the restore, or before the report that ended a clean verdict, nor than any entry
+    /// the item stands for.
+    ///
+    /// That holds for a page of the service the identity uses now. One it has moved away from
+    /// may still answer, and its clock says nothing of what the new one accepted. So the own
+    /// `identity.json` is read again here, once per bound, and must name the generation the
+    /// page is of. When it doesn't, or can't be read, no bound is set, every open request stays
+    /// held, and the next read tries again. The receive told any held change before its read
+    /// ([`Paykit::held_change_settled_before_read`]), so a renewal may be taken here.
+    ///
+    /// An item's bound is the later of it and the bound of an earlier item, which the
+    /// `missed` step left in place. All in one commit, so a crash before it leaves every
+    /// open request held. The hold's identifier stays: a bound sets no new hold, so an
+    /// answer the user gives to it counts.
+    pub(crate) async fn bound_holds(&mut self, page_generation: u64) -> Result<()> {
+        let restored = if self.hold_bound_owed {
+            self.local_get::<RestoreHold>(key::RESTORE_HOLD)
+                .await?
+                .filter(RestoreHold::bound_owed)
+        } else {
+            None
+        };
+        let end_unknown = self
             .local_get::<bool>(key::MISSED_END_UNKNOWN)
             .await?
-            .is_none()
+            .is_some();
+        if restored.is_none() && !end_unknown {
+            self.hold_bound_owed = false;
+            return Ok(());
+        }
+        if Box::pin(self.own_identity_read_now()).await?.is_err()
+            || self.app.own_identity().generation() != page_generation
         {
             return Ok(());
         }
         let Some(verified) = self.service_time() else {
             return Ok(());
         };
-        let earlier = self
-            .local_get::<MissedHold>(key::MISSED_HOLD)
-            .await?
-            .map_or(0, |hold| hold.bound_ms);
         let mut tx = Tx::default();
-        tx.put(
-            key::MISSED_HOLD,
-            &MissedHold::bounded_by(earlier.max(verified)),
-        )?;
-        tx.delete(key::MISSED_END_UNKNOWN);
-        self.local_commit(tx).await
+        if let Some(mut hold) = restored {
+            hold.bound_by(verified);
+            tx.put(key::RESTORE_HOLD, &hold)?;
+        }
+        if end_unknown {
+            let earlier = self
+                .local_get::<MissedHold>(key::MISSED_HOLD)
+                .await?
+                .map_or(0, |hold| hold.bound_ms);
+            tx.put(
+                key::MISSED_HOLD,
+                &MissedHold::bounded_by(earlier.max(verified)),
+            )?;
+            tx.delete(key::MISSED_END_UNKNOWN);
+        }
+        self.local_commit(tx).await?;
+        self.hold_bound_owed = false;
+        Ok(())
     }
 
     /// The user has seen that the payee may have cancelled `request` since the backup the
@@ -903,6 +1093,7 @@ impl Paykit {
             .saturating_add(CLOCK_TOLERANCE_MS);
         let mut tx = Tx::default();
         let mut hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
+        self.hold_bound_owed = hold.as_ref().is_some_and(RestoreHold::bound_owed);
         let held = hold.clone();
         if let Some(cursor) = self.local_get::<u64>(key::CURSOR_TIME).await? {
             if cursor > bound {
@@ -1726,6 +1917,7 @@ impl Paykit {
             tx.delete(&format!("{}{rest}", key::RESTORE_APPROVALS));
         }
         tx.put(key::RESTORE_HOLD, &hold)?;
+        self.hold_bound_owed = true;
         self.local_commit(tx).await
     }
 
@@ -1733,7 +1925,9 @@ impl Paykit {
     /// A confirmed clean page releases only this restore's hold and the consents it marked.
     /// An ahead or unknown verdict keeps the hold. If a later page ends a clean verdict,
     /// replace the confirmation epoch and require the re-sends and block window again.
-    /// All changes from one verdict commit together. Returns whether the lists are due.
+    /// All changes from one verdict commit together. A verdict that isn't clean sets no
+    /// bound: the hold holds every open request until [`Paykit::bound_holds`], so its bound
+    /// is never from before the report. Returns whether the lists are due.
     pub(crate) async fn take_restore_verdict(&mut self) -> Result<bool> {
         let clean = match self.app.restore_held_cursor() {
             None => return Ok(false),
@@ -1829,6 +2023,7 @@ impl Paykit {
             for (rest, _) in self.local_scan::<bool>(key::RESTORE_CONSENTS).await? {
                 tx.delete(&format!("{}{rest}", key::RESTORE_CONSENTS));
             }
+            self.hold_bound_owed = true;
         }
         tx.put(key::RESTORE_HOLD, &hold)?;
         self.local_commit(tx).await?;
@@ -2067,6 +2262,15 @@ impl HoldReads {
         Ok(self.missed_hold.flatten())
     }
 
+    /// How far the hold of the `missed` items reaches, if there was one.
+    async fn missed_reach(&mut self, app: &Paykit) -> Result<Option<Reach>> {
+        if self.missed_end_unknown(app).await? {
+            return Ok(Some(Reach::Every));
+        }
+        let missed = self.missed_hold(app).await?;
+        Ok(missed.map(|hold| Reach::UpTo(hold.bound_ms)))
+    }
+
     async fn epoch(&mut self, app: &Paykit) -> Result<Option<HoldEpoch>> {
         if self.epoch.is_none() {
             self.epoch = Some(app.local_get::<HoldEpoch>(key::HOLD_EPOCH).await?);
@@ -2162,6 +2366,154 @@ mod tests {
         assert!(!reversed.in_order());
     }
 
+    /// Alice's record of bob's request, one-time or recurring, signed at `created_ms` and
+    /// accepted by her inbox at `accepted_at`.
+    fn record(created_ms: u64, accepted_at: Option<u64>, recurring: bool) -> ActivityRecord {
+        use crate::testkit::Party;
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let mut body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": "order-1",
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        });
+        if recurring {
+            body["recurrence"] = serde_json::json!({
+                "anchor": "2026-01-01T00:00:00.000Z", "ends_at": null, "every": 1,
+                "starts_at": "2026-01-01T00:00:00.000Z", "unit": "month",
+            });
+        }
+        let body = body.as_object().cloned().unwrap();
+        let kind = "paykit.payment_request";
+        let request = bob.message_accepted(&alice, kind, body, created_ms, accepted_at);
+        let side = paykit_lib::records::ActivitySide::Payer;
+        let mut record = crate::activity::empty(side, bob.id());
+        crate::activity::place(&mut record, crate::activity::Role::Request, request);
+        record
+    }
+
+    #[test]
+    fn test_restore_hold_reaches_a_request_by_its_acceptance_then_its_date() {
+        use crate::testkit::NOW;
+        let reach = Reach::UpTo(NOW);
+        let far = NOW + pubky_dispatch_core::records::DAY_MS;
+        for (created, accepted, held) in [
+            // Accepted by the bound, or at a time not known: held whatever the date.
+            (far, Some(NOW - 1), true),
+            (far, Some(NOW), true),
+            (NOW + CLOCK_TOLERANCE_MS, Some(NOW), true),
+            (far, None, true),
+            // Accepted later: the date decides.
+            (NOW + CLOCK_TOLERANCE_MS - 1, Some(NOW + 1), true),
+            (NOW + CLOCK_TOLERANCE_MS, Some(NOW + 1), false),
+            (far, Some(NOW + 1), false),
+        ] {
+            let record = record(created, accepted, false);
+            assert_eq!(reach.holds(&record), held, "{created} {accepted:?}");
+            assert!(Reach::Every.holds(&record));
+        }
+    }
+
+    #[test]
+    fn test_restore_hold_leaves_a_request_accepted_far_from_its_date_to_the_user() {
+        use crate::testkit::NOW;
+        use pubky_dispatch_core::records::DAY_MS;
+        let reach = Reach::UpTo(NOW);
+        let created = NOW + 5 * DAY_MS;
+        for (accepted, left) in [
+            (created, false),
+            (created - CLOCK_TOLERANCE_MS, false),
+            (created + CLOCK_TOLERANCE_MS, false),
+            (created - CLOCK_TOLERANCE_MS - 1, true),
+            (created + CLOCK_TOLERANCE_MS + 1, true),
+            // However long after the bound.
+            (NOW + 31 * DAY_MS, true),
+            (NOW + 300 * DAY_MS, true),
+            // Held: the hold decides.
+            (NOW, false),
+        ] {
+            for recurring in [false, true] {
+                let record = record(created, Some(accepted), recurring);
+                assert_eq!(
+                    reach.judge(&record) == Judged::LeftToTheUser,
+                    left,
+                    "{accepted}"
+                );
+                assert_eq!(Reach::Every.judge(&record), Judged::Held);
+            }
+        }
+    }
+
+    #[test]
+    fn test_restore_hold_bounds_set_once_where_a_hold_is_in_force() {
+        let restored = |verdict, earlier| RestoreHold {
+            verdict,
+            earlier,
+            ..RestoreHold::of(10_000, None)
+        };
+        // The verdict not known, or clean: this restore's own hold gets no bound.
+        for verdict in [RestoreVerdict::Open, RestoreVerdict::Clean] {
+            let mut hold = restored(verdict, false);
+            assert!(!hold.bound_owed());
+            hold.bound_by(20_000);
+            assert_eq!((hold.bound_ms, hold.earlier_bound_ms), (None, None));
+            // The earlier hold's is set whatever this verdict.
+            let mut hold = restored(verdict, true);
+            assert!(hold.bound_owed());
+            hold.bound_by(20_000);
+            assert_eq!((hold.bound_ms, hold.earlier_bound_ms), (None, Some(20_000)));
+        }
+        let mut hold = restored(RestoreVerdict::NotClean, true);
+        assert!(hold.bound_owed());
+        hold.bound_by(20_000);
+        assert_eq!(
+            (hold.bound_ms, hold.earlier_bound_ms),
+            (Some(20_000), Some(20_000))
+        );
+        // Once set, a bound stays.
+        assert!(!hold.bound_owed());
+        hold.bound_by(30_000);
+        assert_eq!(
+            (hold.bound_ms, hold.earlier_bound_ms),
+            (Some(20_000), Some(20_000))
+        );
+    }
+
+    #[test]
+    fn test_restore_hold_of_carries_the_bound_that_covers_every_hold() {
+        let carried = |verdict, bound_ms, earlier, earlier_bound_ms| {
+            let before = RestoreHold {
+                verdict,
+                bound_ms,
+                earlier,
+                earlier_bound_ms,
+                ..RestoreHold::of(10_000, None)
+            };
+            let hold = RestoreHold::of(20_000, Some(&before));
+            assert_eq!(hold.bound_ms, None);
+            (hold.earlier, hold.earlier_bound_ms)
+        };
+        use RestoreVerdict::{Clean, NotClean, Open};
+        // Nothing in force: nothing carried.
+        assert_eq!(carried(Clean, None, false, None), (false, None));
+        // One hold in force: its bound, or none while it has none.
+        assert_eq!(carried(NotClean, Some(7), false, None), (true, Some(7)));
+        assert_eq!(carried(NotClean, None, false, None), (true, None));
+        assert_eq!(carried(Open, None, false, None), (true, None));
+        assert_eq!(carried(Clean, None, true, Some(5)), (true, Some(5)));
+        // Two: the later bound, and none while either has none.
+        assert_eq!(carried(NotClean, Some(7), true, Some(5)), (true, Some(7)));
+        assert_eq!(carried(NotClean, Some(5), true, Some(7)), (true, Some(7)));
+        assert_eq!(carried(NotClean, Some(7), true, None), (true, None));
+        assert_eq!(carried(NotClean, None, true, Some(5)), (true, None));
+        assert_eq!(carried(Open, None, true, Some(5)), (true, None));
+    }
+
     fn extra<T: serde::de::DeserializeOwned + Serialize>(value: T) {
         let mut value = serde_json::to_value(value).unwrap();
         value
@@ -2177,13 +2529,15 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_hold_requires_its_block_window_members() {
+    fn test_restore_hold_requires_its_block_window_and_bound_members() {
         let hold = serde_json::to_value(RestoreHold::of(300_000, None)).unwrap();
         for name in [
             "widening_from_ms",
             "widening_read",
             "earlier_widening",
             "earlier_unread_from_ms",
+            "bound_ms",
+            "earlier_bound_ms",
         ] {
             let mut missing = hold.clone();
             missing.as_object_mut().unwrap().remove(name).unwrap();
