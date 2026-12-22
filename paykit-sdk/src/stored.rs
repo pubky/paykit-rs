@@ -62,7 +62,9 @@
 //! taken, one by one (`App::ack_event_with`), so they don't pile up for a host that
 //! acknowledges only its own: housekeeping, which decides nothing. An event it doesn't take,
 //! such as `AppEvent::ListsUnverified`, which the host shows the user, stays for the host,
-//! and never holds back the acknowledgement of a later one Paykit took.
+//! and never holds back the acknowledgement of a later one Paykit took. The mark
+//! says whether the host is shown the event: the end of a delivery that a request's
+//! cancellation gave up is left out of what it reads (Paykit spec 8.1).
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
@@ -589,29 +591,36 @@ impl Paykit {
     /// change or withdraw its list again after native delivery finished and before its next
     /// receive: the previous issue's outcome is recorded while its ID still identifies that
     /// recipient's reservation. A stop ended past its 30 days tells the host at once. Its
-    /// duty is acknowledged at the next receive, as any Paykit takes. Whether it was taken.
-    pub(crate) async fn take_delivery_duty(&mut self, msg_id: &str) -> Result<bool> {
+    /// duty is acknowledged at the next receive, as any Paykit takes. Once taken, whether no
+    /// try of the message can have reached its recipient's Dispatch.
+    pub(crate) async fn take_delivery_duty(&mut self, msg_id: &str) -> Result<Option<bool>> {
         for duty in self.app.pending_duty_events().await? {
-            if duty
-                .owners
-                .iter()
-                .any(|owner| owner == crate::protocol::BACKUP_NAME)
-                && matches!(&duty.event,
-                    AppEvent::MessageUndelivered { msg_id: id, resend: false, .. }
-                    | AppEvent::DeliveryUnknown { msg_id: id, .. } if id == msg_id)
+            let Some((ended, undelivered)) = crate::send_holds::first_delivery_end(&duty.event)
+            else {
+                continue;
+            };
+            if ended == msg_id
+                && duty
+                    .owners
+                    .iter()
+                    .any(|owner| owner == crate::protocol::BACKUP_NAME)
             {
                 let id = duty.event.id().ok_or_else(PaykitError::corrupt)?;
-                return self.take_stored_event(&duty.event, &key::taken(&id)).await;
+                let taken = self
+                    .take_stored_event(&duty.event, &key::taken(&id))
+                    .await?;
+                return Ok(taken.then_some(undelivered));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Keep what a duty event about a stored entry says, with its mark `mark`, in one
     /// commit (module docs). Whether it was taken: `false` for an event of another kind, or
     /// one whose message can't be kept, which stays for the host.
-    async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
+    pub(crate) async fn take_stored_event(&mut self, event: &AppEvent, mark: &str) -> Result<bool> {
         let mut tx = Tx::default();
+        let mut shown = true;
         let taken = match event {
             AppEvent::MessagesHeldAtRestore { .. } => {
                 let owed = self
@@ -693,6 +702,10 @@ impl Paykit {
             {
                 true
             }
+            _ if self.ended_by_cancellation(event).await? => {
+                shown = false;
+                true
+            }
             // A `resend_request` given up settles its delivery evidence in the same commit,
             // so an overlapping recovery request may go (Paykit spec 7.2).
             _ if self.take_expired_stop(&mut tx, event).await? => {
@@ -702,7 +715,7 @@ impl Paykit {
             _ => self.take_reply_ask_duty(&mut tx, event).await?,
         };
         if taken {
-            tx.put(mark, &true)?;
+            tx.put(mark, &shown)?;
             self.local_commit(tx).await?;
         }
         Ok(taken)
@@ -890,7 +903,7 @@ impl Paykit {
                 // declare that it states who paid leaves the payer unknown, and the entry is
                 // taken with no effect, so it goes with no notice, before the method is asked
                 // anything (Paykit spec 8.4, "Who paid").
-                if !self.states_payer() {
+                if !self.states_payer(&proof.payment_endpoint_identifier) {
                     return Ok(Some(Place::Taken));
                 }
                 // The receive's one answer for this proof, which the judgement of its opening
@@ -900,21 +913,18 @@ impl Paykit {
                     &proof.payment_endpoint_identifier,
                     &proof.proof,
                 ) {
-                    crate::rail::SettlementAnswer::Named(id) => id,
+                    crate::rail::Settled::Named(id) => id,
                     // The method can't say now: kept, asked again after each later receive,
                     // and given up at its 30 days (Paykit spec 8.4, "Opened once verified").
-                    crate::rail::SettlementAnswer::NotNow => return Ok(Some(Place::AwaitsWrite)),
+                    crate::rail::Settled::NotNow => return Ok(Some(Place::AwaitsWrite)),
                     // A proof that names no settlement keeps nothing: taken with no effect, so
                     // its entry goes with no notice (Paykit spec 8.4, "Opened once verified").
-                    _ => return Ok(Some(Place::Taken)),
+                    crate::rail::Settled::NoSettlement => return Ok(Some(Place::Taken)),
                 };
                 record(
-                    ActivityTarget::payee(
-                        natural_key::payee_payment_record(
-                            &proof.payment_endpoint_identifier,
-                            &settlement,
-                        ),
-                        None,
+                    ActivityTarget::payment_received(
+                        &proof.payment_endpoint_identifier,
+                        settlement,
                     ),
                     Role::Proof,
                     true,
@@ -3050,7 +3060,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(wallet.app_id(), payee);
         let rail = std::sync::Arc::new(crate::rail::FakeRail::new());
-        rail.confirm_payment(&attempt, &endpoint, amount, proof);
+        rail.confirm_payment(&attempt, None, amount, proof);
         wallet.rail = std::sync::Arc::clone(&rail) as std::sync::Arc<dyn crate::rail::Rail>;
         assert_eq!(
             Box::pin(note_committed(&mut wallet, stored_id)).await,

@@ -41,7 +41,11 @@ const PAYLOAD = 'lnbc1checkout';
 const REFERENCE = 'checkout-7';
 
 export const testEndpoints = [
-  EndpointSupport.create({ identifier: ENDPOINT, fractionDigits: 8 }),
+  EndpointSupport.create({
+    identifier: ENDPOINT,
+    fractionDigits: 8,
+    statesPayer: false,
+  }),
 ];
 
 /** The bytes of ASCII `text`, such as an attempt ID or a JSON proof. */
@@ -143,6 +147,11 @@ export class CheckoutMethod implements PaymentMethod {
       proof.endpoint === ENDPOINT &&
       (proof.payload === undefined || proof.payload === PAYLOAD);
     return valid ? this.paidAt : undefined;
+  }
+
+  // Never asked: the checkout's endpoint can't state who paid.
+  async paidBy(): Promise<boolean> {
+    return false;
   }
 
   settlementId(

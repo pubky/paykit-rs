@@ -418,10 +418,18 @@ async fn test_destinations_list_of_a_removed_app_shadows_no_current_one() {
             single_use: false,
         },
     );
+    let expires_at = w.clock.now_ms() + 30 * 24 * crate::common::HOUR_MS;
+    w.offered_to_alice(
+        &mut seller_wallet,
+        list_version(1, 1),
+        &endpoints,
+        expires_at,
+    )
+    .await;
     let body = paykit_lib::bodies::PrivatePaymentList {
         version: list_version(1, 1),
         payment_endpoints: endpoints,
-        expires_at: w.clock.now_ms() + 30 * 24 * crate::common::HOUR_MS,
+        expires_at,
     }
     .to_body()
     .unwrap();
@@ -1018,6 +1026,17 @@ async fn test_destinations_malformed_endpoint_of_one_app_falls_to_another_apps()
         "btc-bitcoin-p2wpkh",
         "bc1qwallet",
     );
+    let offered = paykit_lib::bodies::ListEndpoint {
+        payload: paykit_lib::PaymentEndpointPayload::new("bc1qwallet").unwrap(),
+        single_use: false,
+    };
+    w.offered_to_alice(
+        &mut seller_wallet,
+        list_version(1, 1),
+        &[(crate::common::endpoint("btc-bitcoin-p2wpkh"), offered)].into(),
+        w.clock.now_ms() + 30 * 24 * crate::common::HOUR_MS,
+    )
+    .await;
     wallet.receive(None).await.unwrap();
     let outcome = wallet
         .pay_without_request(paykit_sdk::UnrequestedPayment::new(

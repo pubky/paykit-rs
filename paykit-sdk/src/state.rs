@@ -37,9 +37,10 @@
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
+//! | `cr/<request hash>` | a mark: this request of the identity's is cancelled, so no first delivery of it or of its period details goes, and the host is told of none; written in the commit that takes the cancelled record, whichever own app cancelled it and whatever waits then, and gone once no `qs/` entry names the request and no kept batch can still queue a message of it (`send_holds.rs`, Paykit spec 8.1); restored | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
-//! | `rh` | the cursor verdict, earlier holds and block windows for restored requests (`hold.rs`) | |
+//! | `rh` | the cursor verdict, the holds on requests with their bounds, and the block windows of a restore (`hold.rs`) | |
 //! | `hc/<record key>/<hold identifier>` | the user confirmed a held request under that hold (`he`) | |
 //! | `hb/<record key>/<hold identifier>` | the restore under that hold carried the backup's confirmation of an earlier hold | |
 //! | `rsc/<record key>` | an Allowance whose consent this restore marked for confirmation, until the held cursor settles it | |
@@ -54,6 +55,7 @@
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
 //! | `lp/<recipient>/<generation>/<message hash>` | outstanding original publication batch IDs, kept atomically before submission and retained across restore | yes |
 //! | `lres/<recipient>` | the applied list, its publisher and original signed message, its first delivery outcome (open, undelivered or unknown) and any kept confirmation of another version, prior offers' latest possible expiry, and the interval of an outstanding withdrawal | yes |
+//! | `lof/<recipient>/<generation>/<counter>` | what that version of the recipient's list offered it: each endpoint with its payload, none for a withdrawal, and the version's expiry; written in the commit that reserves the version, whatever becomes of its delivery, and gone 30 days after that expiry (`publish/offers.rs`, Paykit spec 8.4, "Only what it offered"); an in-place restore keeps the versions of both copies | yes |
 //! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind: never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
@@ -91,7 +93,7 @@
 //! | `ud/<sender>` | a mark of a sender's entries dropped unverified, as `pd/` holds (`marks.rs`) | |
 //! | `kw/<sender>` | a mark of a sender's entries the client dropped while they waited for a scope key, as `pd/` holds, with the data epochs they waited for; it asks only while the app holds every key of those epochs (`marks.rs`) | |
 //! | `pr/<sender>/<record key>/<msg_id>` | a payer's reply, or a payee's period details, for a request the app holds no record of yet, or whose record it holds but can't open, read or bind, kept until it does, placed only once the record names its sender, a proof of a payment without a request for the payee's record of its settlement that the app holds but can't read, placed once it reads naming its sender and removed if it names another, or a receipt for a payer record the app holds but can't read and that isn't paused as divergent, kept until it reads, and moved to `dw/` if it reads paused (`receive.rs`), or a counterparty's Allowance answer the receive step took, which it never writes into the record's response itself: a rejection placed after the read, or kept before the app holds its Allowance record, or waiting over a record seen divergent for the user's confirmation; an acceptance kept unplaced if it would fill the record's empty `response` (Paykit spec 8.3.1; `allowances.rs`); each with the feed `seq` its entry was read at, which orders it (`records::KeptOrder`) | |
-//! | `dt/<event ID>` | a duty event the SDK has taken (`stored.rs`), until it is acknowledged; never restored: a restore's events are taken again, which changes nothing, since a dropped entry's time is already in its sender's mark | |
+//! | `dt/<event ID>` | a duty event the SDK has taken (`stored.rs`), until it is acknowledged, and whether the host is shown it; never restored: a restore's events are taken again, which changes nothing, since a dropped entry's time is already in its sender's mark | |
 //! | `dv/<record key>` | the pause mark of a record the app has seen divergent: paused until the user confirms, or the write the user confirmed over, with the write a credit's refusal showed it at and the write a credit's confirmation was given over, which is always the write that showing names, at or before the plain confirmation: any other stored state reads as a corrupt store (`divergent.rs`); a restore installs it paused, neither shown nor confirmed for a credit | |
 //! | `dw/<record key>/<role>/<sender>/<msg_id>` | a received message, by its sender and `msg_id`, whose write over a divergent record waits for the user's confirmation, or for the messages kept over the record before it, to write into its record later, in the order its inbox accepted them (by acceptance time, then the feed `seq` its entry was read at, as the kept replies are, never by `msg_id`), a receipt over a payer record that doesn't read included, written once the record also reads, and one kept in `pr/` whose record read paused; never one from anyone but the counterparty of a record that reads; given up at its 30 days, also one that no longer points to its record (`divergent.rs`) | |
 //! | `hw/<sender>/<msg_id>` | the ID of the batch the client keeps of the later write of a kept message (a stored entry's, a reply's kept before its record, one kept over a divergent record, a stored Allowance message), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, the message is neither written again nor given up (`stored.rs`); never restored, since the client's kept batches aren't | |
@@ -1109,7 +1111,8 @@ impl Stored for crate::restore_held::HeldPass {
 impl sealed::Sealed for bool {}
 
 /// A mark, which every writer sets `true`; the payer pass's is `false` once the host was
-/// handed its report (`Paykit::payer_pass_told`).
+/// handed its report (`Paykit::payer_pass_told`), and a taken event's while the host isn't
+/// shown the event (`Paykit::shown_events`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -1129,12 +1132,12 @@ impl Stored for bool {
             | StateKey::LeftOut { .. }
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
-            | StateKey::Taken(_)
+            | StateKey::CancelledRequest(_)
                 if *self =>
             {
                 Ok(())
             }
-            StateKey::PayerPassOwed => Ok(()),
+            StateKey::PayerPassOwed | StateKey::Taken(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1537,6 +1540,18 @@ impl Stored for crate::publish::ListReservation {
                     && binder.app_id().is_none_or(|app| self.publisher == app) =>
             {
                 self.check()
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for crate::publish::offers::ListOffer {}
+impl Stored for crate::publish::offers::ListOffer {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::ListOffer { recipient, version } if recipient != binder.identity() => {
+                self.check(recipient, *version)
             }
             _ => corrupt(),
         }
@@ -2655,7 +2670,7 @@ pub(crate) mod key {
     pub(crate) const SETTLED_OBLIGATION: &str = "so/";
     /// `ps/<obligation>`: the payments of an obligation seen made (`ObligationPaidSeen`).
     pub(crate) const OBLIGATION_PAID_SEEN: &str = "ps/";
-    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_missed_hold`).
+    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_holds`).
     pub(crate) const MISSED_END_UNKNOWN: &str = "mu";
     pub(crate) const HOLD_CONFIRMED: &str = "hc/";
     pub(crate) const HOLD_CONFIRMED_BEFORE: &str = "hb/";
@@ -2666,6 +2681,7 @@ pub(crate) mod key {
     pub(crate) const LIST_RESERVATIONS: &str = "lres/";
     pub(crate) const PUBLICATION_HISTORY: &str = "lhi/";
     pub(crate) const LIST_RECIPIENTS: &str = "lrec/";
+    pub(crate) const LIST_OFFERS: &str = "lof/";
     pub(crate) const LIST_DISCOVERY: &str = "ld";
     pub(crate) const LISTS_READ: &str = "lr";
     /// The provider loss the lists were last read under: its lost generation plus one, or 0
@@ -2688,6 +2704,8 @@ pub(crate) mod key {
     pub(crate) const HELD_ANSWERS: &str = "ha/";
     /// `qs/<msg_id>`: the rejections and payer's cancellations this app queued.
     pub(crate) const QUEUED_STOPS: &str = "qs/";
+    /// `cr/<request hash>`: the own requests a cancellation gives up.
+    pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
     /// `ex/<msg_id>`: why an outgoing acceptance may go while sends are held.
     pub(crate) const SEND_EXEMPTIONS: &str = "ex/";
     pub(crate) const LISTED_CERT: &str = "lc";
@@ -2927,7 +2945,7 @@ pub(crate) mod key {
     pub(crate) const OWN_BLOCKS: &str = "bk/";
     pub(crate) const TAKEN: &str = "dt/";
 
-    /// The mark of the duty event `id`, taken.
+    /// The mark of the duty event `id`, taken: whether the host is shown it.
     pub(crate) fn taken(id: &pubky_dispatch_client::app::EventId) -> String {
         format!("{TAKEN}{id}")
     }
@@ -3067,6 +3085,10 @@ pub(crate) mod key {
         format!("{QUEUED_STOPS}{msg_id}")
     }
 
+    pub(crate) fn cancelled_request(request_hash: &[u8; 32]) -> String {
+        format!("{CANCELLED_REQUESTS}{}", b64(request_hash))
+    }
+
     pub(crate) fn seen_records(payee: &[u8; 32], app_id: &[u8; 16]) -> String {
         format!("ar/{}/{}", b64(payee), b64(app_id))
     }
@@ -3202,6 +3224,15 @@ pub(crate) mod key {
         format!("{LIST_RESERVATIONS}{}", b64(recipient))
     }
 
+    pub(crate) fn list_offer(recipient: &[u8; 32], version: paykit_lib::ListVersion) -> String {
+        format!(
+            "{LIST_OFFERS}{}/{}/{}",
+            b64(recipient),
+            num(version.generation()),
+            num(version.counter())
+        )
+    }
+
     pub(crate) fn own_block(pubky: &[u8; 32]) -> String {
         format!("{OWN_BLOCKS}{}", b64(pubky))
     }
@@ -3278,6 +3309,11 @@ pub(crate) enum StateKey {
     ListRecipient([u8; 32]),
     ListReservation([u8; 32]),
     PublicationHistory([u8; 32]),
+    /// `lof/<recipient>/<generation>/<counter>`: what a version of its list offered it.
+    ListOffer {
+        recipient: [u8; 32],
+        version: paykit_lib::ListVersion,
+    },
     Publication(PublicationKey),
     ListDiscovery,
     /// A warning once per bucket or settlement.
@@ -3419,6 +3455,8 @@ pub(crate) enum StateKey {
     SendExemption(String),
     /// `qs/<msg_id>`: a rejection or payer's cancellation the app queued.
     QueuedStop(String),
+    /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
+    CancelledRequest([u8; 32]),
     /// `ar/<payee>/<app>`: a payee app's records a reader has seen.
     SeenRecords {
         payee: [u8; 32],
@@ -3720,6 +3758,18 @@ impl StateKey {
                     }
                     "lres" => Self::ListReservation(b64_32(rest)?),
                     "lhi" => Self::PublicationHistory(b64_32(rest)?),
+                    "lof" => {
+                        let (recipient, rest) = rest.split_once('/')?;
+                        let (generation, counter) = rest.split_once('/')?;
+                        Self::ListOffer {
+                            recipient: b64_32(recipient)?,
+                            version: paykit_lib::ListVersion::new(
+                                number(generation)?,
+                                number(counter)?,
+                            )
+                            .ok()?,
+                        }
+                    }
                     "sb" => Self::SettlementBucket(b64_32(rest)?),
                     "sm" => {
                         let (record, mark) = rest.split_once('/')?;
@@ -3841,6 +3891,7 @@ impl StateKey {
                     "side" => Self::Side(msg_id(rest)?),
                     "ex" => Self::SendExemption(msg_id(rest)?),
                     "qs" => Self::QueuedStop(msg_id(rest)?),
+                    "cr" => Self::CancelledRequest(b64_32(rest)?),
                     "ha" => {
                         let (payee, id) = rest.split_once('/')?;
                         Self::HeldAnswer {
@@ -4471,6 +4522,41 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_hold_load_and_restore_require_a_hold_for_each_bound() {
+        use crate::hold::RestoreVerdict::{Clean, NotClean, Open};
+
+        let binder = Binder::unblinded([1; 32]);
+        let key = key::RESTORE_HOLD.as_bytes();
+        for (verdict, bound_ms, earlier, earlier_bound_ms, valid) in [
+            (NotClean, Some(7), false, None, true),
+            (NotClean, Some(7), true, Some(5), true),
+            (Clean, None, true, Some(5), true),
+            (Open, None, true, Some(5), true),
+            // This restore's own bound without its own hold known to stay.
+            (Open, Some(7), false, None, false),
+            (Clean, Some(7), false, None, false),
+            (Clean, Some(7), true, Some(5), false),
+            // An earlier hold's bound without that hold.
+            (NotClean, Some(7), false, Some(5), false),
+            (Clean, None, false, Some(5), false),
+        ] {
+            let bytes = encode(&RestoreHold {
+                verdict,
+                bound_ms,
+                earlier,
+                earlier_bound_ms,
+                ..RestoreHold::of(0, None)
+            })
+            .unwrap();
+            let case = (bound_ms, earlier, earlier_bound_ms);
+            let read = bound::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
+            let read = restored::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
+        }
+    }
+
+    #[test]
     fn test_recovery_checkpoint_optional_time_and_waiting_preserved() {
         for waiting in [None, Some(vec![[1; 32]]), Some(vec![[1; 32], [2; 32]])] {
             for restored_at_ms in [None, Some(7)] {
@@ -4605,6 +4691,9 @@ mod tests {
             key::MISSED_END_UNKNOWN,
             serde_json::json!(false)
         ));
+        let taken = format!("{}{}-7", key::TAKEN, "05".repeat(16));
+        assert!(reads::<bool>(&taken, serde_json::json!(true)));
+        assert!(reads::<bool>(&taken, serde_json::json!(false)));
         assert!(reads::<MissedHold>(
             key::MISSED_HOLD,
             serde_json::json!({ "bound_ms": 9 })
@@ -5054,6 +5143,13 @@ mod tests {
                 key::publication_history(&pubky),
                 StateKey::PublicationHistory(pubky),
             ),
+            (
+                key::list_offer(&pubky, paykit_lib::ListVersion::new(2, 7).unwrap()),
+                StateKey::ListOffer {
+                    recipient: pubky,
+                    version: paykit_lib::ListVersion::new(2, 7).unwrap(),
+                },
+            ),
             (key::journal(&attempt), StateKey::Journal(attempt)),
             (
                 key::attempt_facts(&attempt),
@@ -5171,6 +5267,10 @@ mod tests {
             (key::side(id), StateKey::Side(id.into())),
             (key::send_exemption(id), StateKey::SendExemption(id.into())),
             (key::queued_stop(id), StateKey::QueuedStop(id.into())),
+            (
+                key::cancelled_request(&pubky),
+                StateKey::CancelledRequest(pubky),
+            ),
             (
                 key::held_answer(&pubky, id),
                 StateKey::HeldAnswer {

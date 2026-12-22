@@ -150,7 +150,7 @@ fn request_target(request: &RequestRef) -> pubky_dispatch_client::app::RecordTar
     activity_target(request, Collection::PayerActivity)
 }
 
-fn activity_target(
+pub(crate) fn activity_target(
     request: &RequestRef,
     family: paykit_lib::collections::Collection,
 ) -> pubky_dispatch_client::app::RecordTarget {
@@ -198,7 +198,7 @@ async fn recover_activity_with_phone_write(
     recover_activity_writes(w, wallet, phone, &[(target, delete_held)]).await
 }
 
-async fn recover_activity_writes(
+pub(crate) async fn recover_activity_writes(
     w: &World,
     wallet: &mut Paykit,
     phone: &mut Paykit,

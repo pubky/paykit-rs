@@ -3877,6 +3877,13 @@ async fn seller_wallet_list(w: &World, wallet: &Paykit, expires_at: u64) -> Payk
             single_use: false,
         },
     );
+    w.offered_to_alice(
+        &mut seller_wallet,
+        list_version(1, 1),
+        &endpoints,
+        expires_at,
+    )
+    .await;
     let body = paykit_lib::bodies::PrivatePaymentList {
         version: list_version(1, 1),
         payment_endpoints: endpoints,

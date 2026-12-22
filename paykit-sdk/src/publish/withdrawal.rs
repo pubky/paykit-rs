@@ -321,7 +321,9 @@ impl Paykit {
         if issue.choice != recipient.choice {
             return Ok(None);
         }
-        if issue.delivery == FirstDelivery::Open && self.take_delivery_duty(&issue.id).await? {
+        if issue.delivery == FirstDelivery::Open
+            && self.take_delivery_duty(&issue.id).await?.is_some()
+        {
             let Some(taken) = self.local_get::<ListReservation>(&at).await? else {
                 return Ok(None);
             };

@@ -1252,13 +1252,15 @@ impl Paykit {
         }
         // So does a held send this installation gave up and told the host of: an in-place
         // restore keeps the notice it was told with, given up or possibly delivered (Paykit
-        // spec 8.1, "Undelivered messages").
-        if self
+        // spec 8.1, "Undelivered messages"). A cancellation given up with its request never
+        // went, and the host is told of neither ("Cancelled before delivery").
+        if let Some(stop) = self
             .local_get::<crate::send_holds::QueuedStop>(&key::queued_stop(&message.msg_id))
             .await?
-            .is_some_and(|stop| stop.told)
         {
-            return Ok(());
+            if stop.told || self.given_up_with_request(&stop).await? {
+                return Ok(());
+            }
         }
         let key = key::restored_delivery(&message.to, &message.msg_id, &stored.hash());
         if self.kept_notice(&key).await?.is_none() {

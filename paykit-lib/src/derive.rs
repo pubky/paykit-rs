@@ -15,7 +15,6 @@
 
 use pubky_dispatch_core::enc::{derive, hash, lp, u64be};
 use pubky_dispatch_core::ident::NamingKey;
-use serde_json::{Map, Value};
 
 use crate::identifiers::{AllowanceId, AttemptId, PaymentEndpointIdentifier};
 
@@ -243,14 +242,6 @@ pub fn occurrence_tag_blinded(blinded: &[u8; 32]) -> [u8; OCCURRENCE_TAG_LEN] {
     out.copy_from_slice(&tag[..OCCURRENCE_TAG_LEN]);
     out
 }
-
-/// A reader of the settlement ID of a payment proof (Paykit wire 1.5), from the Payment
-/// Endpoint Identifier paid and the proof's `proof` object: the payment method's own reader,
-/// from the rail the host supplies. Paykit defines no settlement ID and reads no proof
-/// itself; the bytes are the method's, and `None` is a proof that names none, which isn't
-/// credited as a payment without a request.
-pub type SettlementIdReader<'a> =
-    dyn Fn(&PaymentEndpointIdentifier, &Map<String, Value>) -> Option<Vec<u8>> + 'a;
 
 #[cfg(test)]
 mod tests {
