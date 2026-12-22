@@ -1071,9 +1071,20 @@ the backup came from may have delivered it.
 
 ### Sending queued messages
 
-The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and can return `Ok` with messages still queued. `receive` retries some messages, such as the batches it keeps and a queued Private Payment List, but it doesn't drive the outbox. Call `flush` on a schedule of the host's choice, for example after each `receive`, when the app comes to the foreground, when it reconnects, and on a timer.
+The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and can return `Ok` with messages still queued. In the wallet bindings it tries Paykit's messages and the swap requests in turn, at most 20 seconds each. `receive` retries some messages, such as the batches it keeps and a queued Private Payment List, but it doesn't drive the outbox. Call `flush` on a schedule of the host's choice, for example after each `receive`, when the app comes to the foreground, when it reconnects, and on a timer.
 
 A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
+
+### Paying with a swap
+
+A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
+
+1. `swapOpenPayment` with the checked quote and the payment. It answers `Pending` with the attempt ID, and nothing is paid. A payment for another amount or endpoint than the quote delivers is refused.
+2. `swapCommit` with that ID in the record's `paykit.attempt_id`. A record that names an attempt not opened for its quote is refused.
+3. When the contract comes, verify it with its lockup and hold invoice, and write it with `swapWriteRecord`. The write is refused (`FenceClosed`) past the quote's `valid_until`: don't fund.
+4. `swapFundPayment`, for a submarine swap with the signed lockup not yet broadcast. It records that funding starts, before the funding deadline or not at all, and only then calls the payment method's `pay` with the attempt ID. `pay` pays the hold invoice, or broadcasts exactly that lockup, and answers pending until the swap completes. A record that pays an attempt takes its first funding evidence from this call only.
+
+`Unfunded` from either ending call means that no payment was started and none will be: the attempt ended, and a record with a contract holds `unfunded`. An error leaves the attempt as it is, so call again. `swapFailPayment` ends an attempt that will not be funded, only on proof read from the Dispatch: no commit was made, the provider refused it, the quote expired with no contract, or the funding deadline passed. Until then it answers `RetryLater`. After a restart, `payments` lists the attempts that still wait with `commitPending`; take each on with these two calls.
 
 ### Selling with a request
 

@@ -61,7 +61,11 @@ pub(super) struct Account {
     /// The account's history lives only on the device, so a restore of the device may lose
     /// what it recorded after the backup ([`Account::rail`]).
     history_survives_restore: bool,
+    /// The endpoint identifier the account pays.
+    pays: &'static str,
 }
+/// The endpoint identifier an account pays unless told otherwise.
+const LIGHTNING: &str = "btc-lightning-bolt11";
 #[derive(Clone, Copy)]
 enum Coverage {
     Complete,
@@ -92,6 +96,14 @@ impl Account {
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
             history_survives_restore: true,
+            pays: LIGHTNING,
+        }
+    }
+    /// The same account, paying the endpoint `identifier` instead.
+    pub fn paying(self, identifier: &'static str) -> Self {
+        Self {
+            pays: identifier,
+            ..self
         }
     }
     /// The same account, declared with a history that lives only on the device.
@@ -153,7 +165,11 @@ impl Account {
             history_survives_restore: self.history_survives_restore,
             ..Self::declaration(true)
         };
-        HostRail::new(self.clone(), declaration, Self::endpoints()).with_pay_limit(self.pay_limit)
+        let endpoints = vec![(
+            paykit_lib::PaymentEndpointIdentifier::new(self.pays).unwrap(),
+            Some(8),
+        )];
+        HostRail::new(self.clone(), declaration, endpoints).with_pay_limit(self.pay_limit)
     }
     /// A rail over this account whose lookups last for good but whose history doesn't
     /// survive a restore: the method an Allowance resume after a restore serves (Paykit spec
@@ -203,7 +219,7 @@ impl PaymentMethod for Account {
         Ok(SelectedEndpoints {
             payable: candidates
                 .into_iter()
-                .filter(|c| c.identifier == "btc-lightning-bolt11")
+                .filter(|c| c.identifier == self.pays)
                 .map(|c| c.id)
                 .collect(),
             failures: Vec::new(),

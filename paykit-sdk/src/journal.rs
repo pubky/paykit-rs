@@ -1852,6 +1852,10 @@ pub struct PaymentView {
     /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
+    /// The payment ended with no payment started: its wait on a staged commit ended before
+    /// the handoff, or the method refused the call. A host that funds a swap records the swap
+    /// unfunded on it (Paykit spec 7.2, "Waiting before the handoff").
+    pub never_started: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that
     /// doesn't read, so `done` and the proof aren't written, and the attempt stays open
     /// (Paykit spec 7.2 step 3). It settles once the record reads again, at
@@ -1888,6 +1892,7 @@ impl JournalEntry {
             commit_pending: self.commit_pending,
             restored: self.restored,
             paid_by_method: self.rail_proof.is_some(),
+            never_started: self.ended_unfunded || self.failed_before_call,
             record_held: self.record_held,
             receipt: None,
         })

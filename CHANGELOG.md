@@ -127,6 +127,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   send again too. Accepting or rejecting an Allowance that already ended or is
   conflicted returns `AllowanceEnded` or `AllowanceConflicted` while the check is
   pending, not `HeldForUser`.
+- A swap can pay a Paykit payment from the wallet bindings: `swap_open_payment`
+  opens the attempt, `swap_fund_payment` funds it on the swap's record and
+  `swap_fail_payment` ends it on proof that nothing was funded. **Breaking:**
+  `swap_write_record` takes no `fence_end_ms`; it sets the deadlines of the
+  first contract and the first funding evidence itself. `PaymentView` gains
+  `never_started`, and the bindings' `PaymentEntry` `commit_pending`.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the

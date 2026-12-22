@@ -41,7 +41,7 @@ fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestRes
     Ok(())
 }
 
-async fn receive(wallet: &NativeWallet, generation: u64) -> TestResult {
+pub(super) async fn receive(wallet: &NativeWallet, generation: u64) -> TestResult {
     for _ in 0..12 {
         let page = wallet.receive().await?;
         if page.generation >= generation
@@ -298,7 +298,7 @@ fn test_recovery_members_require_the_recovery_grant() {
     run(Backend::Service, no_recovery_grant);
 }
 
-async fn shop(world: &World, wallet: &NativeWallet) -> TestResult<Paykit> {
+pub(super) async fn shop(world: &World, wallet: &NativeWallet) -> TestResult<Paykit> {
     let owner = world.identity("shop")?;
     let mut signer = Box::pin(signer::serving(world, "shop")).await?;
     let grant = AppScopes::new().request().build()?;

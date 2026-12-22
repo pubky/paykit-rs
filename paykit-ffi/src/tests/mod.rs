@@ -27,6 +27,7 @@ use crate::fixture_signer as signer;
 mod statement;
 mod storage;
 mod swap;
+mod swap_payment;
 mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;

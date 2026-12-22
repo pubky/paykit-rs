@@ -18,7 +18,6 @@ use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::time::parse_rfc3339;
 use swap_protocol::client::{self, Held, Role};
 use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
@@ -783,20 +782,7 @@ impl ReadNow {
     /// acceptance, or its `created_at` when it came inside a status. `false` when the record
     /// doesn't tell.
     fn funding_deadline_passed(&self, now_ms: u64) -> bool {
-        let start =
-            self.record
-                .contract
-                .as_ref()
-                .and_then(|kept| match kept.accepted_at.as_deref() {
-                    Some(at) => parse_rfc3339(at).ok(),
-                    None => Message::parse(&unb64(&kept.msg).ok()?, &[])
-                        .ok()
-                        .map(|message| message.created_at_ms),
-                });
-        let quote = self.record.quote.as_deref().and_then(quote_of);
-        start.zip(quote).is_some_and(|(start, quote)| {
-            now_ms > start.saturating_add(quote.body.fund_within_secs.saturating_mul(1000))
-        })
+        crate::swap::funding_deadline_ms(&self.record).is_some_and(|deadline| now_ms > deadline)
     }
 }
 
