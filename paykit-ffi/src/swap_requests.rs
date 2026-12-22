@@ -786,6 +786,12 @@ pub(crate) fn deleted(held: &SharedRecord) -> bool {
         && !held.divergent
 }
 
+/// Whether a write over `held` may replace a copy that shows what this one lacks: conflicting
+/// uploads are kept only until a newer write (Dispatch spec 12.6 step 3).
+pub(crate) fn may_lack(held: &SharedRecord) -> bool {
+    held.divergent || held.different_write_at_held_version
+}
+
 /// The swap record `held` carries, when an automatic step may rely on it: something dates its
 /// write where a removed app made it (Dispatch spec 12.2 step 3), the wallet took the Dispatch's
 /// current write (Dispatch spec 8.2), and it reads.

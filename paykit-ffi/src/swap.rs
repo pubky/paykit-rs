@@ -5,7 +5,7 @@
 //! and refunds; these calls sign, record, queue and keep.
 
 use crate::swap_payment::fundable;
-use crate::swap_requests::deleted;
+use crate::swap_requests::{deleted, may_lack, pair_doubted};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -610,6 +610,11 @@ impl NativeWallet {
     /// An upload after a provider loss with no contract takes only recovery's writes
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
+    /// A write over conflicting copies removes the others, so it sets `uploaded`: the record's
+    /// missing members prove nothing any more, and nobody funds it. `RetryLater` where the
+    /// record would show the swap unfunded, refused or compacted, since a removed copy may show
+    /// its funding.
+    ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
     /// quote's `valid_until`, and the first funding evidence (`funding_started` on a reverse
@@ -665,11 +670,17 @@ pub(crate) async fn write_record(
             return Err(later("a newer write waits to be taken"));
         }
         let stored = held.as_ref().map(stored_record).transpose()?.flatten();
+        if stored.is_none() && held.as_ref().is_some_and(|held| !deleted(held)) {
+            return Err(later("the record's deletion can't be relied on now"));
+        }
         // A write over an upload after a provider loss sets `uploaded`, so the
         // record still shows it once live again; merged as over an uploaded
         // record, whose missing members prove nothing (Section 6, `uploaded`).
+        // So is one over conflicting copies: they are gone once it lands, also where the
+        // current one is a live write.
+        let conflicting = held.as_ref().is_some_and(may_lack);
         let over_upload = match &held {
-            Some(held) => upload_current(app, held).await?,
+            Some(held) => conflicting || upload_current(app, held).await?,
             None => false,
         };
         // The host can't claim an upload, which would lift the fences of a live record.
@@ -703,6 +714,11 @@ pub(crate) async fn write_record(
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
         }
+        // The copy this write would remove may show a funding, and with it gone nothing would
+        // question an end this one shows (`swap_payment_outcome`).
+        if conflicting && shows_end(&mine) {
+            return Err(later("conflicting copies of an ended swap's record"));
+        }
         if !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
         }
@@ -729,6 +745,15 @@ pub(crate) async fn write_record(
     }
     // The record kept changing: the last conflict, for the host to retry.
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
+}
+
+/// Whether `record`, marked `uploaded`, still says by itself that nothing pays the payee:
+/// unfunded other than by a timeout pair that isn't final, which the mark undoes, refused, or
+/// compacted.
+pub(crate) fn shows_end(record: &SwapRecord) -> bool {
+    record.compacted.is_some()
+        || (record.unfunded && (record.final_at.is_some() || !pair_doubted(record, true)))
+        || (record.holds_refusal() && !record.holds_contract())
 }
 
 /// Whether `mine` may replace `stored` as far as `recovered` goes (Section 6): it comes with the

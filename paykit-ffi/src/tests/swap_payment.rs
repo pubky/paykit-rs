@@ -9,8 +9,9 @@ use super::{
     wallet::{enrolled_wallet, run},
     TestResult,
 };
-use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
+use crate::swap::{deadline_between, funding_deadline_ms, quote_of, shows_end};
 use crate::swap_payment::settled;
+use crate::swap_requests::may_lack;
 use crate::{
     swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
     PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
@@ -1242,6 +1243,13 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
             .await?;
         let mut held = held.into_iter().next().ok_or("no record")?;
         assert!(settled(&held)?.is_some());
+        assert!(!may_lack(&held));
+        let mut other = held.clone();
+        other.different_write_at_held_version = true;
+        assert!(may_lack(&other));
+        other.different_write_at_held_version = false;
+        other.divergent = true;
+        assert!(may_lack(&other));
         held.divergent = true;
         assert!(waits(settled(&held)));
         held.divergent = false;
@@ -1261,6 +1269,50 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
             doubt(&mut held);
             assert!(waits(settled(&held)));
         }
+        Ok(())
+    });
+}
+
+/// Which records say by themselves, once marked `uploaded`, that nothing pays the payee.
+#[test]
+fn test_swap_record_shows_an_end_that_a_lost_copy_may_undo() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        let record = serde_json::to_value(buyer.read().await?)?;
+        let ends = |change: fn(&mut Value)| -> Res<bool> {
+            let mut record = record.clone();
+            change(&mut record);
+            Ok(shows_end(&serde_json::from_value(record)?))
+        };
+        let pair = |record: &mut Value| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+        };
+        assert!(!ends(|_| {})?);
+        assert!(ends(|record| record["unfunded"] = json!(true))?);
+        // A timeout pair is undone by the mark, unless the record is final by it.
+        assert!(!ends(pair)?);
+        assert!(ends(|record| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        })?);
+        // A refusal is an end only while no contract stands beside it.
+        assert!(!ends(
+            |record| record["refusal"] = json!({"message": record["commit"], "request": null})
+        )?);
+        assert!(ends(|record| {
+            record["refusal"] = json!({"message": record["commit"], "request": null});
+            record["contract"] = Value::Null;
+        })?);
+        assert!(ends(|record| {
+            record["compacted"] = json!({
+                "quote": b64(&[1; 32]), "commit": b64(&[2; 32]), "contract": null,
+                "refusal": null, "valid_until": 1, "amount_sat": "1",
+                "payment_hash": "11".repeat(32), "provider_pubkey": null, "lock": null,
+            });
+        })?);
         Ok(())
     });
 }
