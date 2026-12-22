@@ -194,7 +194,12 @@ pub enum Refusal {
     /// Own lookups outside a restore). The last alone can lift: once the executor's own payment
     /// method says that attempt failed.
     ///
-    /// The user may still pay it by hand. At an open attempt's first handoff this is an
+    /// Also, after a restore that isn't clean or a `missed` item, a request that may be an old
+    /// one sent again: the inbox accepted it more than 5 minutes before or after its
+    /// `created_at` (Paykit spec 7.2, "What a restore loses"). A recurring request is refused
+    /// automatic acceptance for that too.
+    ///
+    /// The user may still pay or accept it by hand. At an open attempt's first handoff this is an
     /// [`Self::AttemptFailed`].
     #[error("Paykit spec 8.2, 8.3: not paid automatically: {0}")]
     NotAutomatic(String),

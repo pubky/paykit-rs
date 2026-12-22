@@ -1738,6 +1738,12 @@ pub async fn held(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_sdk:
         .expect("the request is held")
 }
 
+/// Whether `refusal` leaves a request to the user, no hold covering it: it may be an old one
+/// sent again after a restore or a `missed` item (Paykit spec 7.2).
+pub fn may_be_sent_again(refusal: &paykit_sdk::Refusal) -> bool {
+    matches!(refusal, paykit_sdk::Refusal::NotAutomatic(why) if why.contains("Paykit spec 7.2"))
+}
+
 /// Options confirming the current hold when this request can be shown as held.
 pub async fn over_hold(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_sdk::PayOptions {
     match app.request(request).await.ok().and_then(|view| view.held) {

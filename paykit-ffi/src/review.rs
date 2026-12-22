@@ -237,7 +237,9 @@ pub enum RefusalKind {
     /// under its Allowance: outside its terms, or its lifetime limit used up with nothing
     /// reserved that could come back, the Allowance the payment was reserved under expired before
     /// its first handoff, or it was set up before a provider loss and never granted here:
-    /// end it and set up a new one (Paykit spec 8.3). The user may still pay it by hand.
+    /// end it and set up a new one (Paykit spec 8.3). Or, after a restore or a `missed` item,
+    /// the request may be an old one sent again, which is never paid or accepted
+    /// automatically (Paykit spec 7.2). The user may still pay or accept it by hand.
     NotAutomatic,
     /// All retained period slots may have an open attempt.
     AttemptedPeriodsFull,
