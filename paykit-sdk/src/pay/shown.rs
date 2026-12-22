@@ -526,7 +526,9 @@ impl Paykit {
     ///
     /// The preview writes and sends what [`Paykit::request_destination_preview`] does, and
     /// answers from what this app keeps, the service time included, by which the period has
-    /// started or its deadline passed: the host calls [`Paykit::receive`] first.
+    /// started or its deadline passed: the host calls [`Paykit::receive`] first. Signed details
+    /// named with [`PayOptions::with_period_details`] select what is listed as they select what
+    /// is paid: set them on the preview and on the payment.
     ///
     /// # Errors
     ///
@@ -572,8 +574,8 @@ impl Paykit {
     /// They are of the payment's own mode ([`PayOptions::mode`]): the payee's Private Payment
     /// Lists, or its public endpoints in [`PaymentMode::Public`]. A private preview never
     /// answers with a public endpoint: the host asks for those with a second preview, whose
-    /// mode only says which destinations to show, and labels them public. The
-    /// user's approval of that review is what confirms the public payment.
+    /// mode only says which destinations to show. The user's approval of that review is what
+    /// confirms the public payment.
     ///
     /// The preview writes and sends what [`Paykit::request_destination_preview`] does: no
     /// attempt, claim, activity record or journal entry. It asks the payment method to select

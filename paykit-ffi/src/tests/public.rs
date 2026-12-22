@@ -453,8 +453,8 @@ async fn reported_event_id(world: &World) -> TestResult {
     .await?;
     refused(
         change_endpoint(&restored).await,
-        "retry_later",
-        "client_not_now",
+        "needs_user",
+        "own_record_held",
     )?;
 
     restored.build_on_held_record(told).await?;
@@ -497,8 +497,8 @@ async fn another_event_id(world: &World) -> TestResult {
     assert_ne!(second, first);
     refused(
         change_endpoint(&restored).await,
-        "retry_later",
-        "client_not_now",
+        "needs_user",
+        "own_record_held",
     )?;
     refused(
         restored.build_on_held_record(first).await,
@@ -507,8 +507,8 @@ async fn another_event_id(world: &World) -> TestResult {
     )?;
     refused(
         change_endpoint(&restored).await,
-        "retry_later",
-        "client_not_now",
+        "needs_user",
+        "own_record_held",
     )?;
 
     restored.build_on_held_record(second).await?;

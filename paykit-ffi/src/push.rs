@@ -227,17 +227,17 @@ impl NativeWallet {
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
     /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-    /// `push_not_registered`, with nothing sent, without a registration at the current
-    /// service: call `register_push`. Refused as `client_not_now` when the registration kept
-    /// changing, as for `register_push`. After a
-    /// `push_relay_refused` the old push key may no longer be active and the saved setting
-    /// holds the refused inputs: call `register_push` again with correct ones. When a first
-    /// read is owed, the call makes it first, as `register_push` does. Fails
-    /// with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-    /// valid one, as for `register_push`, and, with the registration left as it is, for an
-    /// origin on another host than the relay URL of a registration that is set. One that
-    /// isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
-    /// keeps its relay URL to itself until then.
+    /// `push_not_registered` without a finished registration at the current service: call
+    /// `register_push`, which also finishes one that was interrupted. Refused as
+    /// `client_not_now` when the registration kept changing, as for `register_push`. After a
+    /// `push_relay_refused` the old push key may no longer be active and the saved setting holds
+    /// the refused inputs: call `register_push` again with correct ones. When a first read is
+    /// owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
+    /// relay origin`), before any call, for an origin that isn't a valid one, as for
+    /// `register_push`, and, with the registration left as it is, for an origin on another host
+    /// than the relay URL of a registration that is set. One that isn't set yet, after an
+    /// interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
+    /// itself until then.
     pub async fn rotate_push_key(
         &self,
         relay: WalletPushRelay,
@@ -254,8 +254,8 @@ impl NativeWallet {
                 }
                 match app.app_mut().rotate_push_key(&relay).await {
                     Ok(rotated) => Ok(rotated.into()),
-                    // The client's one other refusal for now, a registration that kept
-                    // changing, needs one to rotate.
+                    // With none finished, a rotation that finds one interrupted and one that
+                    // kept changing end the same way: `register_push` is the call to make.
                     Err(error) if current.is_none() => Err(crate::error::not_now_as(
                         error.into(),
                         crate::error::PUSH_NOT_REGISTERED,

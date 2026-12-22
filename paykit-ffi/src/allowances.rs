@@ -343,6 +343,11 @@ pub struct AllowanceView {
     /// since: read `allowance_resume` for the offer or why there is none (Paykit spec 8.3,
     /// Resuming on confirmation).
     pub resume_needed: bool,
+    /// What the Allowance has paid, from its ledger as this app's copy shows it. Absent where
+    /// no amount is known: on the Allowee's side, before an acceptance, and for a ledger that
+    /// can't be read, believed or added up. Never a smaller amount instead (Paykit spec 8.3,
+    /// Paykit wire 5.5).
+    pub totals: Option<AllowanceTotals>,
     /// Whether the counterparty is blocked, when the deny list is known (Paykit spec 8.1).
     pub blocked: Option<bool>,
 }
@@ -363,7 +368,28 @@ impl From<sdk::AllowanceView> for AllowanceView {
             confirmation_needed: view.confirmation_needed,
             hold: Arc::new(AllowanceHold(view.hold)),
             resume_needed: view.resume_needed,
+            totals: view.totals.map(Into::into),
             blocked: view.blocked,
+        }
+    }
+}
+
+/// What an Allowance's ledger states of the payments made under it, in the asset of its terms
+/// and without fees (Paykit wire 5.5): for display. The usage its limits are checked against
+/// is `reconcile_allowance`'s.
+#[derive(uniffi::Record)]
+pub struct AllowanceTotals {
+    /// The amount paid: the payments whose outcome the ledger holds as made.
+    pub paid: Amount,
+    /// The amount of the payments whose outcome the ledger doesn't hold yet, made or not.
+    pub reserved: Amount,
+}
+
+impl From<sdk::AllowanceTotals> for AllowanceTotals {
+    fn from(totals: sdk::AllowanceTotals) -> Self {
+        Self {
+            paid: (&totals.paid).into(),
+            reserved: (&totals.reserved).into(),
         }
     }
 }

@@ -461,8 +461,8 @@ private fun throwingCallbacks() {
 }
 
 /// A host whose callbacks die with an Error, not an Exception, each naming itself: the store,
-/// the Homeserver and the payment method.
-private class DyingCallbacks : ReceiptReader(), WalletStore {
+/// the Homeserver, the payment method and the grants.
+private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     private fun die(callback: String): Nothing = throw AssertionError(callback)
     override fun get(namespace: String, key: ByteArray): ByteArray? = die("store.get")
     override fun scan(namespace: String, prefix: ByteArray, after: ByteArray?, limit: UInt): List<StoreEntry> =
@@ -482,6 +482,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore {
     override suspend fun allowanceHistory(payer: ByteArray): List<MethodHandoff>? = die("method.allowance_history")
     override suspend fun verify(proof: MethodProof): ULong? = die("method.verify")
     override suspend fun paidBy(proof: MethodProof, sender: ByteArray): Boolean = die("method.paid_by")
+    override suspend fun approveGrant(link: String, clientId: String, capabilities: String) = die("grants.approve_grant")
 }
 
 /// A method whose `pay` dies with an Error after the attempt is journaled, and whose lookup
@@ -553,11 +554,11 @@ private fun dyingCallbacks() = runBlocking {
         val answered = testMethodAnswers(host, testDeclaration, testEndpoints, proof)
         check(answered.selected == null && answered.selectionFailure == "method_unknown")
         check(answered.transferAmount == null && answered.settlementId == null)
-        check(testCallbackAnswers(host, host, host) == listOf(
+        check(testCallbackAnswers(host, host, host, host) == listOf(
             "store.get=unknown", "store.scan=unknown", "store.acquire=unknown", "store.commit_if=unknown",
             "store.release=unknown", "home.get=unknown", "home.put=unknown", "home.delete=unknown",
             "method.pay=possibly_sent", "method.payment=unknown", "method.allowance_history=unknown",
-            "method.verify=unknown", "method.paid_by=unknown",
+            "method.verify=unknown", "method.paid_by=unknown", "grants.approve_grant=unknown",
         ))
         payThroughADyingMethod()
         // Each callback's Error was reported, once per call: `pay` died twice, here and in the
@@ -566,7 +567,7 @@ private fun dyingCallbacks() = runBlocking {
             "store.get", "store.scan", "store.acquire", "store.commit_if", "store.release",
             "method.select_endpoints", "method.transfer", "method.settlement_id",
             "home.get", "home.put", "home.delete", "method.payment", "method.allowance_history",
-            "method.verify", "method.paid_by",
+            "method.verify", "method.paid_by", "grants.approve_grant",
         ).associateWith { 1 } + ("method.pay" to 2)
         withTimeout(10_000) {
             while (reported != expected) delay(10)

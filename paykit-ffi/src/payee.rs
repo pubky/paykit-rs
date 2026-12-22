@@ -432,6 +432,10 @@ pub struct PeriodView {
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
     /// is unset here: the request's is on the request itself.
     pub receipt: Option<Receipt>,
+    /// The payer's: the record key of the Allowance the period was paid under
+    /// (`AllowanceView::record`), as the proof the record holds names it (Paykit wire 4.10).
+    /// Absent for a payment by hand, and always on the payee's side.
+    pub allowance: Option<Vec<u8>>,
 }
 
 impl TryFrom<sdk::PeriodView> for PeriodView {
@@ -446,6 +450,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             may_be_paid: period.may_be_paid,
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
+            allowance: period.allowance.map(Vec::from),
         })
     }
 }
@@ -779,13 +784,13 @@ impl NativeWallet {
     /// batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
     ///
     /// A call that fails left no request, and none goes out later, whatever its error,
-    /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`): the
-    /// request may be recorded and may still go out. After it, and after a stop during the
-    /// call, `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
-    /// order's own Payment Reference in `payee_activity`: send again only if no record has it
-    /// and its `left_out` is zero.
-    /// A replacement for a cancelled request needs a fresh reference, saved before this call;
-    /// keep the first request's hash for a late proof.
+    /// `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
+    /// store that failed and couldn't be read then either: the request may be recorded and may
+    /// still go out. After it, and after a stop during the call, `receive` to the end of the
+    /// feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
+    /// Reference in `payee_activity`: send again only if no record has it and its `left_out` is
+    /// zero. A replacement for a cancelled request needs a fresh reference, saved before this
+    /// call; keep the first request's hash for a late proof.
     pub async fn send_request(
         &self,
         to: Vec<u8>,

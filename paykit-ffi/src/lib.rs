@@ -17,6 +17,9 @@ mod error;
 mod events;
 mod executor;
 mod extensions;
+#[cfg(any(test, feature = "test-wallet"))]
+#[path = "../tests/hosts/relay.rs"]
+mod fixture_relay;
 #[cfg(feature = "test-wallet")]
 #[path = "../tests/hosts/service.rs"]
 mod fixture_service;
@@ -24,6 +27,7 @@ mod fixture_service;
 #[path = "../tests/hosts/signer.rs"]
 mod fixture_signer;
 mod flights;
+mod link_approval;
 mod lists;
 mod method;
 mod notices;
@@ -36,6 +40,7 @@ mod public;
 mod push;
 mod receive;
 mod reconcile;
+mod relay;
 mod requests;
 mod restore;
 mod review;
@@ -44,6 +49,7 @@ mod self_enroll;
 mod statement;
 mod store;
 mod swap;
+mod swap_payment;
 mod swap_requests;
 mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
@@ -52,7 +58,7 @@ pub use allowances::*;
 pub use app_approval::*;
 pub use approval::*;
 #[cfg(feature = "test-wallet")]
-pub use checkout::{enrolled_test_checkout, CheckoutFixture};
+pub use checkout::{enrolled_test_checkout, AppApprovalFixture, CheckoutFixture};
 pub use config::*;
 pub use contacts::*;
 pub use enrollment::*;
@@ -65,6 +71,7 @@ pub use executor::*;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use extensions::*;
+pub use link_approval::*;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use lists::*;
@@ -94,6 +101,7 @@ pub use self_enroll::*;
 pub use statement::*;
 pub use store::*;
 pub use swap::*;
+pub use swap_payment::*;
 pub use wallet::*;
 uniffi::setup_scaffolding!();
 #[cfg(test)]

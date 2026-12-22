@@ -512,6 +512,7 @@ impl Paykit {
                 held: None,
                 divergent: false,
                 receipt: None,
+                allowance: None,
                 manual_only: self.came_back_from_block(&stored).await?,
                 periods: Vec::new(),
             });

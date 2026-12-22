@@ -37,11 +37,14 @@ pub enum WalletError {
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
     /// another app or device: `identity.json` names it only by a random number. Show it as a
     /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
-    /// calls that by itself. `WalletHost::review_app`, `apps` and `revoke_app` also answer it
-    /// where this installation holds no signer records for the identity.
+    /// calls that by itself. `WalletHost::review_app`, `apps`, `revoke_app` and
+    /// `resume_app_approvals`, and `ReviewedApp::approve`, also answer it where this
+    /// installation holds no signer records for the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
-    /// The approval failed verification against the chosen identity and authentication request.
+    /// The approval failed verification against the chosen identity and authentication request,
+    /// or the identity's signer refuses the app's request or this step. The causes aren't told
+    /// apart: `ReviewedApp::approve` lists those of an approval.
     #[error("approval verification failed")]
     ApprovalRefused,
     /// The native secure random generator could not produce the required key material.
@@ -208,7 +211,6 @@ impl WalletError {
     }
 
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
-    #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
             Self::NeedsUser { failure }
@@ -245,8 +247,12 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
-/// `rotate_push_key` without a registration at the current service: `register_push` first.
+/// `rotate_push_key` without a finished registration at the current service: `register_push`
+/// first, which also finishes one that was interrupted.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
+/// A change of the app's own record that the Dispatch client doesn't sign now: a read may
+/// clear it, or the user or the signer first, and the client doesn't say which.
+pub(crate) const OWN_RECORD_HELD: (Category, &str) = (Category::NeedsUser, "own_record_held");
 /// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
 pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
     (Category::NeedsUser, "record_report_outdated");
@@ -259,16 +265,27 @@ pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "back
 pub(crate) const BACKUP_UNUSABLE: (Category, &str) = (Category::NeedsUser, "backup_unusable");
 /// A swap quote the wallet committed to before: one commit per quote.
 pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
+/// A swap's record nobody funds on any more, such as one from before a provider loss.
+pub(crate) const SWAP_NOT_FUNDABLE: (Category, &str) = (Category::NeedsUser, "swap_not_fundable");
+/// A swap with no contract that the user resolved: the attempt that waits on it stays open.
+pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_resolved");
+/// A swap's record this build can't read, such as one a newer app wrote.
+pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
+    (Category::NeedsUser, "swap_record_unreadable");
 
-/// The answers one call gives of its own ([`not_now_as`]), for the host guide's table.
+/// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 6] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     PUSH_NOT_REGISTERED,
+    OWN_RECORD_HELD,
     RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,
     SWAP_QUOTE_USED,
+    SWAP_NOT_FUNDABLE,
+    SWAP_RESOLVED,
+    SWAP_RECORD_UNREADABLE,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.
@@ -341,6 +358,11 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
         Category::Permanent => WalletError::Permanent { failure },
         Category::Recovery => WalletError::Recovery { failure },
     }
+}
+
+/// A failure one call finds itself, with the case and the code it gives of its own.
+pub(crate) fn own_failure((category, code): (Category, &str)) -> WalletError {
+    into_error(failure(category, code))
 }
 
 /// `error` as the host gets it, with `own` for the Dispatch client's refusal for now
@@ -869,6 +891,11 @@ impl From<PaykitError> for WalletError {
                 let category = match category {
                     Recovery => Recovery,
                     OutcomeUnknown => OutcomeUnknown,
+                    // As `OWN_RECORD_HELD`: the client's refusal for now of its own record may
+                    // last until someone acts.
+                    RetryLater if matches!(error, AppError::Refused(AppRefusal::NotNow(_))) => {
+                        NeedsUser
+                    }
                     RetryLater => RetryLater,
                     NeedsUser | NotSent | Permanent => NeedsUser,
                 };

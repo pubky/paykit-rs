@@ -1,7 +1,7 @@
 //! Self-enrollment approval for apps that hold the user's Pubky identity key
 //! (Paykit spec 3.1, 3.2; Dispatch spec 12.1).
 
-use crate::{fixed, SignerStore, WalletError, WalletHost};
+use crate::{fixed, runtime::SIGNER_TURN_LIMIT, SignerStore, WalletError, WalletHost};
 use paykit_sdk::PaykitError;
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, HomeserverWriter, Refusal as AppRefusal},
@@ -19,6 +19,7 @@ use pubky_dispatch_signer::{
     UserConfirmed, VaultError,
 };
 use std::{fmt, sync::Arc};
+use tokio::sync::OwnedMutexGuard;
 use zeroize::Zeroizing;
 
 /// Result of reviewing and approving this app's own enrollment with the identity key
@@ -124,10 +125,9 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         )
         | SignerError::InvalidData(_)
         | SignerError::Protocol(_) => WalletError::ApprovalRefused,
-        SignerError::Refused(SignerRefusal::ClockOff { .. }) => crate::error::not_now_as(
-            AppError::Refused(AppRefusal::NotNow("device clock off dispatch time".into())).into(),
-            crate::error::DEVICE_CLOCK_OFF,
-        ),
+        SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
+            crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
+        }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent
             | SignerRefusal::FirstEnrollmentHeld
@@ -186,6 +186,16 @@ pub(crate) fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerErr
 }
 
 impl WalletHost {
+    /// Wait for the other calls of this host that use the signer's records, which take one
+    /// writer: until the answer is dropped, no other one starts. After [`SIGNER_TURN_LIMIT`] it
+    /// is refused as a store in use, so a call the host makes from inside another one, or one
+    /// behind a slow network, ends too.
+    pub(crate) async fn signer_turn(&self) -> Result<OwnedMutexGuard<()>, WalletError> {
+        tokio::time::timeout(SIGNER_TURN_LIMIT, self.signer_turn.clone().lock_owned())
+            .await
+            .map_err(|_| StoreError::InUse.into())
+    }
+
     pub(crate) fn signer_env(
         &self,
         identity: [u8; 32],
@@ -302,6 +312,7 @@ impl WalletHost {
 
         let this = self.clone();
         crate::runtime::run(move || async move {
+            let _turn = this.signer_turn().await?;
             let vault = Arc::new(EphemeralVault(secret));
             let keyring = IdentityKeyring::open(vault.clone())
                 .map_err(SignerError::from)
@@ -457,6 +468,7 @@ impl WalletHost {
         let protocols = paykit_protocols()?;
         let this = self.clone();
         crate::runtime::run(move || async move {
+            let _turn = this.signer_turn().await?;
             let vault = Arc::new(EphemeralVault(secret));
             let open_keyring = || {
                 IdentityKeyring::open(vault.clone())

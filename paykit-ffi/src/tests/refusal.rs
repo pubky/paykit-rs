@@ -1440,8 +1440,8 @@ fn test_wallet_errors_pending_endpoint_change_keeps_what_its_cause_needs() {
             "needs_user",
         ),
         (
-            AppError::Refused(AppRefusal::NotNow("a read owed".into())),
-            "retry_later",
+            AppError::Refused(AppRefusal::NotNow("a renewal refused".into())),
+            "needs_user",
         ),
         (
             AppError::Refused(AppRefusal::RecoveryRequired { generation: 4 }),

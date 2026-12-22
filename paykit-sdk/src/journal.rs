@@ -1224,9 +1224,11 @@ impl JournalEntry {
     /// (`Abandoned`): the batch that opened it may have written it into the Allowance ledger,
     /// which outlives the claim. The ledger may list it as not `done` for good, and only an
     /// attempt this journal still holds is released once the payment method doesn't know it,
-    /// so the entry is never pruned (Paykit spec 8.3, Own lookups outside a restore).
+    /// so the entry is never pruned (Paykit spec 8.3, Own lookups outside a restore). An entry
+    /// a restore brought back releases nothing, so it goes with the others.
     pub(crate) fn unpaid_under_allowance(&self) -> bool {
         self.allowance.is_some()
+            && !self.restored
             && matches!(self.stage, Stage::Finished | Stage::Abandoned)
             && self.rail_proof.is_none()
     }
@@ -1836,6 +1838,10 @@ pub struct PaymentView {
     /// The Billing Period paid, for a recurring request (Paykit spec 8.2); `None` for a
     /// one-time request and a payment without one.
     pub billing_period: Option<paykit_lib::periods::PeriodRef>,
+    /// The record key of the Allowance this payment was made under
+    /// ([`crate::AllowanceView::record`]), so the host shows it as automatic; `None` for a
+    /// payment the user or the host's own policy started.
+    pub allowance: Option<[u8; 32]>,
     /// The amount.
     pub amount: PaymentAmount,
     /// The identifier paid.
@@ -1852,6 +1858,10 @@ pub struct PaymentView {
     /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
+    /// The payment ended with no payment started: its wait on a staged commit ended before
+    /// the handoff, or the method refused the call. A host that funds a swap records the swap
+    /// unfunded on it (Paykit spec 7.2, "Waiting before the handoff").
+    pub never_started: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that
     /// doesn't read, so `done` and the proof aren't written, and the attempt stays open
     /// (Paykit spec 7.2 step 3). It settles once the record reads again, at
@@ -1880,6 +1890,7 @@ impl JournalEntry {
             payee: self.payee,
             request_hash: self.request_hash()?,
             billing_period: self.period()?,
+            allowance: None,
             amount: self.amount.amount()?,
             paid: self.paid_amount()?,
             rate: self.price.as_ref().map(KeptPrice::rate).transpose()?,
@@ -1888,6 +1899,7 @@ impl JournalEntry {
             commit_pending: self.commit_pending,
             restored: self.restored,
             paid_by_method: self.rail_proof.is_some(),
+            never_started: self.ended_unfunded || self.failed_before_call,
             record_held: self.record_held,
             receipt: None,
         })

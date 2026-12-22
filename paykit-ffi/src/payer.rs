@@ -138,9 +138,10 @@ impl NativeWallet {
     ///
     /// The preview answers in the mode asked for. Without `public_endpoints_confirmed` it shows
     /// the payee's Private Payment Lists, never a public endpoint. With it, it shows the public
-    /// endpoints; here the flag only selects what to show, the review labels them public, and
-    /// the user's tap on Pay is the confirmation. A host previews in private mode first, and in
-    /// public mode when that finds nothing it can pay.
+    /// endpoints; here the flag only selects what to show, and the user's yes to that review
+    /// is the confirmation. Whether the review says they are public is the host's choice. A
+    /// host previews in private mode first, and in public mode when that finds nothing it can
+    /// pay.
     ///
     /// It asks the payment method to select and for the amount it would transfer, never to pay
     /// or to look a payment up, and writes no payment state. With a

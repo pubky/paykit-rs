@@ -1248,9 +1248,9 @@ async fn shop_on(
 }
 
 #[tokio::test]
-async fn test_one_time_send_says_maybe_when_the_store_loses_the_batchs_state() {
-    // The store fails around the request's own batch, kept or applied, and can't say so: the
-    // answer isn't a plain store failure, and the look the docs name finds the one request.
+async fn test_one_time_send_finds_its_request_when_the_store_loses_the_batchs_state() {
+    // The store fails around the request's own batch, kept or applied, and answers again: the
+    // call looks, and reports the one request sent.
     for recurring in [false, true] {
         for applied in [false, true] {
             let w = World::new();
@@ -1263,25 +1263,54 @@ async fn test_one_time_send_says_maybe_when_the_store_loses_the_batchs_state() {
             } else {
                 draft("1", w.clock.now_ms())
             };
-            let reference = asked.payment_reference.clone();
             if applied {
                 store.lose_settle_answer();
             } else {
                 store.lose_keep_answer();
                 store.fail_next_pending_read();
             }
-            let error = shop.send_request(w.alice_id(), asked).await.unwrap_err();
-            assert!(matches!(error, PaykitError::MaybeSent(_)), "{error:?}");
-            assert!(!error.is_wait());
+            let sent = shop.send_request(w.alice_id(), asked).await.unwrap();
+            assert_eq!(
+                matches!(sent.delivery, MessageDelivery::Kept { .. }),
+                !applied,
+                "{:?}",
+                sent.delivery
+            );
             while shop.receive(None).await.unwrap().report.more {}
             shop.flush().await.unwrap();
             let listed = shop.payee_activity().await.unwrap();
             assert_eq!(listed.left_out, 0);
             assert_eq!(listed.len(), 1, "recurring {recurring}, applied {applied}");
-            assert_eq!(listed[0].payment_reference, Some(reference));
+            assert_eq!(listed[0].request_hash, sent.request.map(|r| r.request_hash));
             assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn test_one_time_send_says_maybe_while_the_store_cant_say() {
+    // The store loses the answer of the commit that keeps the batch, and nothing of the batch
+    // reads after it: the answer isn't a plain store failure, and the look the docs name finds
+    // the one request.
+    let w = World::new();
+    w.alice.dispatch().keep_passed_entries();
+    let _wallet = w.wallet("wallet").await;
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+    let asked = draft("1", w.clock.now_ms());
+    let reference = asked.payment_reference.clone();
+    store.lose_keep_answer();
+    store.fail_pending_reads();
+    let error = shop.send_request(w.alice_id(), asked).await.unwrap_err();
+    assert!(matches!(error, PaykitError::MaybeSent(_)), "{error:?}");
+    assert!(!error.is_wait());
+    store.heal_pending();
+    while shop.receive(None).await.unwrap().report.more {}
+    shop.flush().await.unwrap();
+    let listed = shop.payee_activity().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (1, 0));
+    assert_eq!(listed[0].payment_reference, Some(reference));
+    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
 }
 
 #[tokio::test]
@@ -1293,7 +1322,7 @@ async fn test_one_time_send_reports_a_queued_request_when_the_delivery_doesnt_re
     let _wallet = w.wallet("wallet").await;
     let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
     let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
-    store.fail_outbox_after_settle();
+    store.fail_outbox_after_queue();
     let sent = shop
         .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
         .await
@@ -1321,14 +1350,15 @@ async fn test_one_time_send_reports_a_queued_request_when_the_delivery_doesnt_re
 }
 
 #[tokio::test]
-async fn test_one_time_send_that_fails_before_its_batch_leaves_no_request() {
-    // A store failure before the batch comes bare: no request exists, and none goes out.
+async fn test_one_time_send_whose_batch_isnt_kept_leaves_no_request() {
+    // The store fails the commit that would keep the batch, applying nothing, and answers
+    // again: it comes as a plain store failure, no request exists, and none goes out.
     let w = World::new();
     w.alice.dispatch().keep_passed_entries();
     let _wallet = w.wallet("wallet").await;
-    let store = std::sync::Arc::new(FailingRecordReads::default());
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
     let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
-    store.arm();
+    store.fail_before_keep();
     let error = shop
         .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
         .await
@@ -1340,12 +1370,119 @@ async fn test_one_time_send_that_fails_before_its_batch_leaves_no_request() {
         ),
         "{error:?}"
     );
-    store.heal();
     while shop.receive(None).await.unwrap().report.more {}
     shop.flush().await.unwrap();
     let listed = shop.payee_activity().await.unwrap();
     assert_eq!((listed.len(), listed.left_out), (0, 0));
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
+}
+
+/// `app`'s message `msg_id`, recorded and queued by a call that reported no failure when the
+/// try to deliver it failed, goes out once `store` answers again.
+async fn goes_out_later(
+    app: &mut paykit_sdk::Paykit,
+    store: &crate::common::FailNextKeep,
+    msg_id: &str,
+) {
+    store.heal_outbox();
+    app.flush().await.unwrap();
+    assert!(matches!(
+        app.message_delivery(msg_id).await.unwrap(),
+        Some(MessageDelivery::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_one_time_answer_recorded_and_queued_is_no_failure_of_the_call() {
+    // The payer's rejection and cancellation are recorded and queued, and the try to deliver
+    // them fails: the call answers with the message, never as if nothing was sent.
+    for cancel in [false, true] {
+        let w = World::new();
+        let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+        let mut wallet = w
+            .wallet_on("wallet", std::sync::Arc::clone(&store) as _)
+            .await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        store.fail_outbox_after_queue();
+        let msg_id = if cancel {
+            wallet.cancel_request(&request, None).await
+        } else {
+            wallet.reject_request(&request, None).await
+        }
+        .unwrap();
+        goes_out_later(&mut wallet, &store, &msg_id).await;
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            shop.payee_activity().await.unwrap()[0].status,
+            if cancel {
+                PayeeStatus::Cancelled
+            } else {
+                PayeeStatus::Rejected
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_one_time_sent_request_cancelled_is_no_failure_when_its_delivery_fails() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    store.fail_outbox_after_queue();
+    let msg_id = shop.cancel_sent_request(&record, None).await.unwrap();
+    goes_out_later(&mut shop, &store, &msg_id).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn test_one_time_receipt_recorded_and_queued_is_no_failure_when_its_delivery_fails() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    store.fail_outbox_after_queue();
+    let msg_id = shop.confirm_payment(&record).await.unwrap().unwrap();
+    goes_out_later(&mut shop, &store, &msg_id).await;
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Receipted
+    );
+}
+
+#[tokio::test]
+async fn test_one_time_resend_request_queued_is_no_failure_when_its_delivery_fails() {
+    let w = World::new();
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut wallet = w
+        .wallet_on("wallet", std::sync::Arc::clone(&store) as _)
+        .await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    store.fail_outbox_after_queue();
+    let ask =
+        paykit_sdk::ResendSelection::default().with_request_hashes(vec![request.request_hash]);
+    let msg_id = wallet.request_resend(w.bob_id(), ask).await.unwrap();
+    goes_out_later(&mut wallet, &store, &msg_id).await;
 }
 
 fn unreachable_ops() -> pubky_dispatch_client::testing::Fault {

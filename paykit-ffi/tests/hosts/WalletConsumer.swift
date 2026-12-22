@@ -1,6 +1,13 @@
 import Foundation
 import Paykit
 
+/// The grants of a device that approves no app.
+final class NoGrants: GrantApprover {
+    func approveGrant(link: String, clientId: String, capabilities: String) async throws {
+        preconditionFailure("granted without a signer")
+    }
+}
+
 /// The signed enrollment request can be recovered by a different host handle.
 final class EnrollmentStore: WalletStore, @unchecked Sendable {
     private let lock = NSLock()
@@ -300,6 +307,8 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
             capabilities: "path:rw", dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
         (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
         (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
+        (ResumedAppApproval(appId: app, outcome: .pending), "ResumedAppApproval"),
+        (ResumedAppApprovals(approvals: [], periodicWorkError: .NotSigner), "ResumedAppApprovals"),
     ]
     for (value, name) in descriptions {
         let expected = "\(name)(<redacted>)"
@@ -327,6 +336,11 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     do {
         _ = try await sameDevice.apps(identitySecret: Data(repeating: 1, count: 32))
         preconditionFailure("listed apps without a signer")
+    } catch WalletError.NotSigner {}
+    do {
+        _ = try await sameDevice.resumeAppApprovals(
+            identitySecret: Data(repeating: 1, count: 32), grants: NoGrants())
+        preconditionFailure("resumed approvals without a signer")
     } catch WalletError.NotSigner {}
     do {
         _ = try readAppRequest(link: "pubkyauth://signin_grant")

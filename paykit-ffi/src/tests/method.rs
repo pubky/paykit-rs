@@ -78,7 +78,11 @@ pub(super) struct Account {
     /// The account's history lives only on the device, so a restore of the device may lose
     /// what it recorded after the backup ([`Account::rail`]).
     history_survives_restore: bool,
+    /// The endpoint identifier the account pays.
+    pays: &'static str,
 }
+/// The endpoint identifier an account pays unless told otherwise.
+const LIGHTNING: &str = "btc-lightning-bolt11";
 /// What the account is told when it is asked whether a proof's sender paid.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PayerQuestion {
@@ -125,6 +129,14 @@ impl Account {
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
             history_survives_restore: true,
+            pays: LIGHTNING,
+        }
+    }
+    /// The same account, paying the endpoint `identifier` instead.
+    pub fn paying(self, identifier: &'static str) -> Self {
+        Self {
+            pays: identifier,
+            ..self
         }
     }
     /// The same account, with an endpoint declared as one whose payer the account states.
@@ -182,8 +194,11 @@ impl Account {
     /// The endpoint the account pays, with its fractional digits and whether the account
     /// states who paid it.
     pub fn endpoints(states_payer: bool) -> Vec<SupportedEndpoint> {
+        Self::endpoints_at(LIGHTNING, states_payer)
+    }
+    fn endpoints_at(identifier: &str, states_payer: bool) -> Vec<SupportedEndpoint> {
         vec![SupportedEndpoint {
-            id: paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            id: paykit_lib::PaymentEndpointIdentifier::new(identifier).unwrap(),
             fraction_digits: Some(8),
             states_payer,
         }]
@@ -198,7 +213,7 @@ impl Account {
         HostRail::new(
             self.clone(),
             declaration,
-            Self::endpoints(self.states_payer),
+            Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
     }
@@ -211,7 +226,7 @@ impl Account {
         HostRail::new(
             self.clone(),
             declaration,
-            Self::endpoints(self.states_payer),
+            Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
     }
@@ -220,7 +235,7 @@ impl Account {
         HostRail::new(
             self.clone(),
             Self::declaration(false),
-            Self::endpoints(self.states_payer),
+            Self::endpoints_at(self.pays, self.states_payer),
         )
         .with_pay_limit(self.pay_limit)
     }
@@ -258,7 +273,7 @@ impl PaymentMethod for Account {
     ) -> Result<SelectedEndpoints, MethodError> {
         let other = self.other_endpoint.lock().unwrap();
         let mut payable = Vec::new();
-        for identifier in std::iter::once("btc-lightning-bolt11").chain(other.as_deref()) {
+        for identifier in std::iter::once(self.pays).chain(other.as_deref()) {
             payable.extend(
                 candidates
                     .iter()

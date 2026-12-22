@@ -279,12 +279,19 @@ pub struct PaymentEntry {
     pub request_hash: Option<Vec<u8>>,
     /// The named Billing Period when this payment belongs to a recurring request.
     pub period: Option<BillingPeriod>,
+    /// The record key of the Allowance this payment was made under (`AllowanceView::record`):
+    /// show such a payment as automatic. Absent for a payment made under none.
+    pub allowance: Option<Vec<u8>>,
     /// The amount.
     pub amount: Amount,
     /// The selected Payment Endpoint Identifier.
     pub endpoint: String,
     /// Where it stands.
     pub stage: PaymentStage,
+    /// The attempt waits for its swap's contract: nothing was handed off, and
+    /// `swap_fund_payment` or `swap_fail_payment` ends the wait (Paykit spec 7.2, "Waiting
+    /// before the handoff").
+    pub commit_pending: bool,
     /// The entry came back from a backup.
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
@@ -323,9 +330,11 @@ impl NativeWallet {
                             payee: p.payee.into(),
                             request_hash: p.request_hash.map(Vec::from),
                             period: p.billing_period.map(Into::into),
+                            allowance: p.allowance.map(Vec::from),
                             amount: (&p.amount).into(),
                             endpoint: p.endpoint_id.as_str().into(),
                             stage: p.stage.into(),
+                            commit_pending: p.commit_pending,
                             restored: p.restored,
                             paid_by_method: p.paid_by_method,
                             record_held: p.record_held,
