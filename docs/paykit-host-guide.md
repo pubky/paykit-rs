@@ -124,7 +124,8 @@ Preview again and show the new one, leaving out `rate_authorized` and
 `confirmed_refusals`): they were given for the old one, and the preview asks
 for what the new one needs. When nothing can be paid at all, the payment is
 refused for that instead, such as with `WaitingForList`. A request paid to
-public endpoints keeps the public endpoints' rule, `PublicEndpointChanged`.
+public endpoints keeps the public endpoints' rule for a payload replaced,
+`PublicEndpointChanged`.
 
 The preview never calls the payment method to pay or look a payment up, and
 writes no payment state: no journal entry, attempt, claim, activity record,
@@ -139,7 +140,8 @@ and the preview is refused with `Refusal::Destination`. With no usable list, the
 only when one is due, as any list request is sent (reading the deny list
 first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
 a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
-the payment refuses it.
+the payment refuses it, or with `CounterpartyBlocked` when it would have to be
+asked for a list, also while an earlier list request is unanswered.
 
 ```rust
 use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
@@ -175,32 +177,40 @@ private destination, call it again in `PaymentMode::Public` (bindings:
 `public_endpoints_confirmed`), where the mode only selects what to show. The
 review shows the recipient, the amount and whether the destination is private
 or public, which is the mode previewed. The user's Pay on it is the
-confirmation. Then call `pay_without_request` in the same mode, naming what was
-shown as for a request, its amount included.
+confirmation. Then call `pay_without_request` with the options of the preview,
+the user's confirmations included, naming what was shown as for a request, its
+amount included. Keep the mode: a `ShownDestination` doesn't say whether it is
+private or public, and the payment pays in the mode it is given.
 
 The payment is made only to that destination and for that amount. When it is
 refused with
 `DestinationChanged`, `PublicEndpointChanged` or `NoDestination`, nothing was
 paid: preview again and show a new review. Never retry a private payment in
-public mode without one. A preview with a destination to show sends nothing.
-With no usable list, a private one asks the contact for a list, at most once a
-day for each app and version held, and answers `WaitingForList`: preview again
-after a `receive`.
+public mode without one. When nothing can be paid any more, the refusal is the
+one of a payment naming nothing, such as `WaitingForList` once the contact was
+asked for a list. A change found after the attempt was recorded refuses it with
+`AttemptFailed`: nothing was paid either.
+
+A preview with a destination to show sends nothing. With no usable list, a
+private one asks the contact for a list, at most once a day for each app and
+version held, and answers `WaitingForList`: preview again after a `receive`. A
+blocked contact is asked for none: the preview answers `CounterpartyBlocked`,
+as the payment does, until the user unblocks it.
 
 ```rust
 use paykit_sdk::{
-    PayOptions, PayResult, Paykit, PaymentAmount, PaymentMode, Result, ShownDestination,
-    UnrequestedPayment,
+    PayOptions, PayResult, Paykit, PaymentAmount, Result, ShownDestination, UnrequestedPayment,
 };
 
 async fn contact_review(
     wallet: &mut Paykit,
     contact: [u8; 32],
     amount: &PaymentAmount,
-    mode: PaymentMode,
+    // The mode to show, with what the user confirmed so far.
+    options: &PayOptions,
 ) -> Result<ShownDestination> {
-    let payment = UnrequestedPayment::new(contact, amount.clone())
-        .with_options(PayOptions::default().with_mode(mode));
+    let payment =
+        UnrequestedPayment::new(contact, amount.clone()).with_options(options.clone());
     wallet.contact_destination_preview(&payment).await
 }
 
@@ -208,11 +218,11 @@ async fn pay_contact(
     wallet: &mut Paykit,
     contact: [u8; 32],
     amount: &PaymentAmount,
-    mode: PaymentMode,
+    // The same options as the preview's.
+    options: PayOptions,
     shown: &ShownDestination,
 ) -> PayResult {
-    let options = PayOptions::default()
-        .with_mode(mode)
+    let options = options
         .with_list_app(shown.app_id)
         .with_endpoint(shown.endpoint_id.clone())
         .with_expected_payload_hash(shown.payload_hash)

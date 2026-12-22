@@ -123,10 +123,12 @@ pub struct PayOptions {
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
     /// record or a journal entry is made; the newer signed record is still kept (Paykit
     /// spec 4). One withdrawn before the attempt is recorded is refused with
-    /// [`Refusal::NoDestination`]. A replacement or a withdrawal found by a check after the
-    /// attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`] for
-    /// [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff that
-    /// may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
+    /// [`Refusal::NoDestination`]. With `expected_amount` set, one the payment method no longer
+    /// pays is refused with [`crate::HeldForUserReason::DestinationChanged`] when it would pay
+    /// another public endpoint of the payee. A replacement or a withdrawal found by a check
+    /// after the attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`]
+    /// for [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff
+    /// that may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
     ///
     /// For a payment of a one-time request ([`Paykit::pay_request`]) or without a request
     /// ([`Paykit::pay_without_request`]) to a Private Payment List, or to the request's own
@@ -3111,6 +3113,8 @@ impl Paykit {
         let chosen = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
             Ok(chosen) => chosen,
             Err(gone) => {
+                // Read again for every app: the failures told are that read's.
+                public_failures.clear();
                 let current = Box::pin(self.request_destination(
                     &request.payee,
                     &stored,
@@ -3588,12 +3592,16 @@ impl Paykit {
     /// original attempt and its payer activity can be recorded (Paykit spec 8.4).
     ///
     /// A payment approved on a [`Paykit::contact_destination_preview`] names what was shown
-    /// ([`PayOptions::expected_payload_hash`], [`PayOptions::expected_amount`]), in the mode it
-    /// was previewed in, and is made only to it and for that amount, or refused before any
-    /// write with
-    /// [`crate::HeldForUserReason::DestinationChanged`], or
-    /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public endpoint (Paykit spec
-    /// 8.4). It never changes from a private destination to a public one.
+    /// ([`PayOptions::expected_payload_hash`], [`PayOptions::expected_amount`]) and is made only
+    /// to it and for that amount. When it would now use another, it is refused before any
+    /// write with [`crate::HeldForUserReason::DestinationChanged`], or
+    /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
+    /// nothing can be paid any more, it is refused as a payment naming nothing is, such as with
+    /// [`Refusal::WaitingForList`] once the payee was asked for a list, or
+    /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
+    /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
+    /// never changes between private and public on its own: the caller passes the mode it
+    /// previewed with, which a [`ShownDestination`] doesn't carry.
     ///
     /// # Errors
     ///
@@ -3668,6 +3676,8 @@ impl Paykit {
         let chosen = match Named::judge(options, shown_amount.as_ref(), chosen)? {
             Ok(chosen) => chosen,
             Err(gone) => {
+                // Read again for every app: the failures told are that read's.
+                public_failures.clear();
                 let current = Box::pin(self.list_destination(
                     payee,
                     None,
@@ -6144,8 +6154,17 @@ impl Paykit {
             due.push((mark, app_id, held_version));
         }
         // A preview enters the send path, with its deny-list read, only for a request due
-        // (Paykit spec 8.1, "Showing the destination").
+        // (Paykit spec 8.1, "Showing the destination"). With none due, a payee the copy held
+        // names as blocked is refused as the payment refuses it: it is asked for no list.
         if previewing && due.is_empty() {
+            if self.denied_reading(payee, Reads::Only).await? {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::CounterpartyBlocked(
+                        crate::receive::SENDS_BLOCKED,
+                    ))
+                    .into(),
+                );
+            }
             return Ok(());
         }
         self.refuse_while_sends_held(payee).await?;

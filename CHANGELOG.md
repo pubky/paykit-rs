@@ -50,6 +50,24 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   only for the destination shown. A request payment to public endpoints keeps
   its own rule for a replaced payload, and may set `expected_amount` too. In the bindings, `expected_payload_hash` on `pay_request` no
   longer needs `public_endpoints_confirmed`.
+- A payer app can show where a payment to a contact goes before the user
+  approves it, and pay only that (Paykit spec 8.1, 8.4).
+  `Paykit::contact_destination_preview(payment)` and
+  `NativeWallet::contact_destination_preview(payee, amount, options)` return
+  the `ShownDestination` a payment without a request would use, in private or
+  in public mode, and write no payment state. A private preview never shows a
+  public endpoint. `pay_without_request` to a Private Payment List may now
+  set `expected_payload_hash` with `list_app`, `endpoint` and
+  `expected_amount`, as a request payment may, which was refused as a usage
+  error until now: it is made only to that payload and for that amount. It is
+  refused with `HeldForUserReason::DestinationChanged` before any write when
+  it would now use another destination or transfer another amount, and as a
+  payment naming nothing is when nothing can be paid any more. A change found
+  after the attempt is recorded refuses it with `Refusal::AttemptFailed`,
+  nothing paid. A payment to a public endpoint may set `expected_amount` too,
+  and is then refused with `DestinationChanged` when the method no longer pays
+  that endpoint but would pay another. The host pays in the mode it previewed:
+  a `ShownDestination` doesn't say which.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
@@ -148,20 +166,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
-- A payer app can show where a payment to a contact goes before the user
-  approves it, and pay only that (Paykit spec 8.1, 8.4).
-  `Paykit::contact_destination_preview(payment)` and
-  `NativeWallet::contact_destination_preview(payee, amount, options)` return
-  the `ShownDestination` a payment without a request would use, in private or
-  in public mode, and write no payment state. A private preview never shows a
-  public endpoint. `pay_without_request` to a Private Payment List may now
-  set `expected_payload_hash` with `list_app`, `endpoint` and
-  `expected_amount`, as a request payment may: it is made only to that payload
-  and for that amount, and refused with
-  `HeldForUserReason::DestinationChanged` before any write when that
-  destination is no longer offered or the method would transfer another
-  amount. Until now it was refused as a usage error. A payment to a public
-  endpoint may set `expected_amount` too.
 
 ## [0.2.0-rc2] - 2026-12-21
 

@@ -154,7 +154,8 @@ pub struct PaymentOptions {
     /// its rate first. Refused as invalid input when it is missing beside a hash without
     /// `public_endpoints_confirmed`, without a hash, and for any other payment. With
     /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-    /// without a preview.
+    /// without a preview. When it is set there and the method no longer pays that endpoint but
+    /// would pay another public one, the payment is refused with `destination_changed` too.
     #[uniffi(default = None)]
     pub expected_amount: Option<Amount>,
 }
@@ -442,7 +443,8 @@ impl NativeWallet {
     /// and keeps only the public records it saw and a divergence it found. With no usable
     /// list it sends a list request only when one is due, as any list request is sent, and
     /// answers `waiting_for_list`. A request the payment would hold answers with the same
-    /// refusal; a payee the deny list held names as blocked answers `blocked`, without a new
+    /// refusal; a payee the deny list held names as blocked answers `blocked`, or
+    /// `counterparty_blocked` when it would have to be asked for a list, without a new
     /// read of it. As `pay_request`, a method without a history lookup is refused. Invalid
     /// input with `list_app`, `endpoint`, `expected_payload_hash` or `expected_amount` set:
     /// the preview shows the payment's own choice.
