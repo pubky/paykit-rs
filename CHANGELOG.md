@@ -7,30 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A payment says which Allowance it was made under, so a host can label it as
-  automatic. `PaymentView::allowance` has the Allowance's record key for each
-  entry of `Paykit::payments` (bindings `PaymentEntry.allowance`).
-  `RequestView::allowance` (bindings `OneTimeRequest.allowance`) and
-  `PeriodView::allowance` have it for a paid one-time request and a paid
-  Billing Period, from the stored payment proof (Paykit wire 4.10), so also
-  after a restore from an older backup. It is absent for a payment by hand.
-- `AllowanceView::totals`, the new `AllowanceTotals`, has the amounts `paid`
-  and `reserved` that the Allowance's ledger states (Paykit wire 5.5), in the
-  asset of its terms and without fees. It is absent where no amount is known,
-  such as at the seller or for a ledger that can't be read or added up.
-  `paykit-lib` computes them with `Ledger::totals`.
-- `Paykit::end_allowance` ends an accepted Allowance from its own record alone
-  (Paykit spec 8.3, "Ending"). It was refused while any pending proposal this
-  app holds couldn't be read, one of another Allowance included.
-- After a confirmed resume, a complete payment history that omits another
-  installation's later attempt, or lists it as failed, no longer leaves the
-  doubt of a payment seen running on it (Paykit spec 7.2, 8.3). The attempt
-  stays reserved as before.
-- The journal entry a restore brought back of a payment that ended unpaid
-  under an Allowance is pruned with the others. It was kept for good, though
-  only an entry of an attempt this installation made itself releases one
-  (Paykit spec 8.3, "Own lookups outside a restore").
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
