@@ -313,8 +313,8 @@ wallet whose method states who paid for other endpoints doesn't state it for the
 
 ## Size
 
-The larger proof is at most 187 bytes as compact JSON. A Payment Proof message may have
-16 KiB (Paykit spec 5), so no size check is needed before paying.
+The larger proof is at most 187 bytes as compact JSON. An app counts that when it checks,
+before paying, that the whole Payment Proof message fits in 16 KiB (Paykit spec 5).
 
 ## Trust
 
