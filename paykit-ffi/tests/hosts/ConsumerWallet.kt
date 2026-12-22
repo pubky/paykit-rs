@@ -38,6 +38,7 @@ internal fun driveConsumers() = runBlocking {
                         checkPush(wallet)
                         wallet.shutdown()
                         checkClosedInbox(wallet, fixture.payee())
+                        checkAppApproval(fixture)
                     }
                 }
                 fixture.finish()

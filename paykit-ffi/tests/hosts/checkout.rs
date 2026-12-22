@@ -1,7 +1,7 @@
 //! An enrolled shop for exercising the native host clients on the local Dispatch harness.
 use crate::{
-    Amount, EndpointSupport, HostRail, MethodDeclaration, PaymentMethod, RequestId, RuntimeTimer,
-    WalletConfig, WalletError, WalletHost, WalletStore,
+    fixture_relay::Relay, relay::Relays, Amount, EndpointSupport, HostRail, MethodDeclaration,
+    PaymentMethod, RequestId, RuntimeTimer, WalletConfig, WalletError, WalletHost, WalletStore,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -10,6 +10,7 @@ use paykit_lib::{
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft, RequestRef};
 use pubky_dispatch_client::{
     store::MemoryStore,
+    testing::TestIdentity,
     transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
 };
 use pubky_dispatch_core::{
@@ -124,6 +125,8 @@ impl CheckoutFixture {
             store,
             rail: rail.clone(),
             timer: Arc::new(RuntimeTimer),
+            relays: Relays::Loopback,
+            signer_turn: Arc::default(),
         });
         // The shop sells, pays the requests a payee wallet sends it, and proposes Allowances
         // in either role (Paykit spec 3.1).
@@ -271,8 +274,27 @@ impl CheckoutFixture {
             // Another device: the host's calls in progress on this one are not its own.
             rail: Arc::new(device_rail(&self.method)),
             timer: self.host.timer.clone(),
+            relays: self.host.relays,
+            signer_turn: Arc::default(),
             store,
         })
+    }
+
+    /// Start another identity, whose key the host holds, for a wallet kept in `store` that isn't
+    /// enrolled yet, and an app that asks to join the identity over a sign-in relay.
+    pub async fn app_approval(
+        self: Arc<Self>,
+        store: Arc<dyn WalletStore>,
+    ) -> Result<Arc<AppApprovalFixture>, WalletError> {
+        crate::runtime::run(move || async move {
+            harness(async move || {
+                AppApprovalFixture::open(self, store)
+                    .await
+                    .map_err(|_| WalletError::invalid("test app approval setup"))
+            })
+            .await
+        })
+        .await
     }
 
     /// Let the current device rotate its receive key on its next ordinary foreground read.
@@ -634,6 +656,82 @@ impl CheckoutFixture {
     }
 }
 
+/// An identity whose key the host's wallet holds, and an app that asks to join it over a
+/// sign-in relay (Dispatch spec 12.1; Dispatch wire 3.10.1).
+#[derive(uniffi::Object)]
+pub struct AppApprovalFixture {
+    checkout: Arc<CheckoutFixture>,
+    host: Arc<WalletHost>,
+    identity: TestIdentity,
+    app: Asking,
+    relay: Arc<Relay>,
+}
+
+impl AppApprovalFixture {
+    const ORIGIN: &str = "https://keeper.payments.test";
+
+    async fn open(
+        checkout: Arc<CheckoutFixture>,
+        store: Arc<dyn WalletStore>,
+    ) -> Result<Arc<Self>, Box<dyn Error>> {
+        let (identity, app) = {
+            let world = checkout.world.lock().await;
+            let world = world.as_ref().ok_or("test service closed")?;
+            let identity = world.identity("keeper")?;
+            world.add_dispatch(Self::ORIGIN, &[&identity]).await?;
+            let keys = world.app_keys(&identity, "books")?;
+            (identity, Asking::for_scopes(keys, &["paykit_contacts"])?)
+        };
+        Ok(Arc::new(Self {
+            host: checkout.host_for_store(store),
+            relay: Relay::start()?,
+            checkout,
+            identity,
+            app,
+        }))
+    }
+}
+
+#[uniffi::export]
+impl AppApprovalFixture {
+    /// The host of the identity's own wallet.
+    pub fn host(&self) -> Arc<WalletHost> {
+        self.host.clone()
+    }
+    /// The identity key the host keeps for its user.
+    pub fn identity_secret(&self) -> Vec<u8> {
+        self.identity.key().secret_bytes().into()
+    }
+    /// The Dispatch the identity uses.
+    pub fn dispatch_origin(&self) -> String {
+        Self::ORIGIN.into()
+    }
+    /// The sign-in link the app shows.
+    pub fn link(&self) -> Result<String, WalletError> {
+        self.relay
+            .link(&self.app)
+            .map_err(|_| WalletError::invalid("test sign-in link"))
+    }
+    /// The app reads its approval from the relay and joins the identity with it.
+    pub async fn app_joins(self: Arc<Self>) -> Result<(), WalletError> {
+        crate::runtime::run(move || async move {
+            harness(async move || {
+                let world = self.checkout.world.lock().await;
+                let world = world
+                    .as_ref()
+                    .ok_or(WalletError::invalid("test service closed"))?;
+                let (identity, rail) = (self.identity.public(), self.host.rail.clone());
+                self.relay
+                    .joins(world, &self.app, identity, rail)
+                    .await
+                    .map_err(|_| WalletError::invalid("test app join"))
+            })
+            .await
+        })
+        .await
+    }
+}
+
 /// Read the shop's feed until it is done and every record its scopes read is listed
 /// (Paykit spec 6).
 async fn shop_listed(seller: &mut Paykit) -> Result<(), WalletError> {
@@ -692,8 +790,9 @@ pub async fn test_callback_answers(
     store: Arc<dyn WalletStore>,
     home: Arc<dyn crate::WalletHomeserver>,
     method: Arc<dyn PaymentMethod>,
+    grants: Arc<dyn crate::GrantApprover>,
 ) -> Result<Vec<String>, WalletError> {
-    use crate::{runtime::host_call, HomeserverError, MethodError, StorageError};
+    use crate::{runtime::host_call, GrantError, HomeserverError, MethodError, StorageError};
     fn stored<T>(answer: Result<T, StorageError>) -> &'static str {
         match answer {
             Ok(_) => "answered",
@@ -830,6 +929,17 @@ pub async fn test_callback_answers(
             match host_call(until(), call).await {
                 None => "no_answer",
                 Some(answer) => unknown(answer.map(|_| ())),
+            }
+        ));
+        let text = String::from("callback-check");
+        let call = async move { grants.approve_grant(text.clone(), text.clone(), text).await };
+        answers.push(format!(
+            "grants.approve_grant={}",
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(Ok(())) => "answered",
+                Some(Err(GrantError::Unknown)) => "unknown",
+                Some(Err(GrantError::NotSent)) => "refused",
             }
         ));
         Ok(answers)

@@ -12,6 +12,8 @@
 // Reasons are written here, or are error types, cases and failure codes.
 // They never contain secrets, payloads, proofs or store bytes.
 import {
+  AppApprovalOutcome,
+  GrantError,
   MethodError,
   PaymentDecision_Tags,
   PaymentOptions,
@@ -24,6 +26,7 @@ import {
   testCallbackAnswers,
   testMethodAnswers,
   testOutsideTextError,
+  type GrantApprover,
   type NativeWalletInterface,
   type PaymentMethod,
   type WalletFailureInterface,
@@ -37,6 +40,7 @@ import {
   testEndpoints,
 } from './mocks/checkoutMethod';
 import {
+  ThrowingGrants,
   ThrowingHomeserver,
   ThrowingMethod,
   ThrowingStore,
@@ -183,6 +187,88 @@ async function stepCheckout(): Promise<string> {
   return 'enrolled, paid the checkout and read its receipt';
 }
 
+/** The host's Homeserver grants: nothing of the first one leaves the device. */
+class Grants implements GrantApprover {
+  readonly asked: string[] = [];
+  async approveGrant(
+    link: string,
+    clientId: string,
+    capabilities: string
+  ): Promise<void> {
+    this.asked.push([link, clientId, capabilities].join(' '));
+    if (this.asked.length === 1) {
+      throw new GrantError.NotSent();
+    }
+  }
+}
+
+/**
+ * The Kotlin and Swift approval consumers: a wallet that holds its identity's
+ * key enrolls itself, approves another app from its sign-in link, and
+ * finishes the approval at the next start.
+ */
+async function stepApproveApp(): Promise<string> {
+  const fixture = await enrolledTestCheckout(
+    new InMemoryWalletStore(),
+    new CheckoutMethod(),
+    testDeclaration,
+    testEndpoints
+  );
+  const store = new InMemoryWalletStore();
+  const owned = await fixture.appApproval(store);
+  const host = owned.host();
+  const identity = owned.identitySecret();
+  const reference = filled(16, 33);
+  const clientKey = filled(32, 8);
+  const signIn = filled(32, 9);
+  const owner = new WalletEnrollment(store);
+  const info = await owner.beginEnrollment(reference);
+  const capabilities = `${info.appRecordPath}:rw`;
+  const request = await owner.prepareEnrollment(
+    reference,
+    'wallet.example',
+    clientKey,
+    capabilities,
+    signIn,
+    WalletScopes.create({ pay: true })
+  );
+  const own = await host.approveOwnEnrollment(
+    identity,
+    owned.dispatchOrigin(),
+    request.signedRequest,
+    'wallet.example',
+    clientKey,
+    capabilities,
+    signIn
+  );
+  await owner.acceptApproval(reference, own.identity, own.claim);
+  const wallet = await host.completeEnrollment(reference);
+
+  const link = owned.link();
+  const grants = new Grants();
+  const app = await host.reviewApp(identity, link);
+  const shown = app.summary();
+  const first = await app.approve(identity, grants);
+  check(first === AppApprovalOutcome.Pending, 'the approval did not wait');
+  const resumed = await host.resumeAppApprovals(identity, grants);
+  check(
+    resumed.approvals.length === 1 &&
+      sameBytes(resumed.approvals[0]!.appId, shown.appId) &&
+      resumed.approvals[0]!.outcome === AppApprovalOutcome.Completed &&
+      resumed.periodicWorkError === undefined,
+    'the approval was not finished'
+  );
+  const asked = [link, shown.clientId, shown.capabilities].join(' ');
+  check(
+    grants.asked.length === 2 && grants.asked.every((of) => of === asked),
+    'the grant was not asked for as reviewed'
+  );
+  await owned.appJoins();
+  await wallet.shutdown();
+  await fixture.finish();
+  return 'approved another app and finished it at the next start';
+}
+
 /**
  * What Paykit makes of each host callback that throws or rejects with
  * anything but its declared error: unknown, never success, and a `pay`
@@ -202,13 +288,15 @@ const EXPECTED_CALLBACK_ANSWERS = [
   'method.allowance_history=unknown',
   'method.verify=unknown',
   'method.paid_by=unknown',
+  'grants.approve_grant=unknown',
 ];
 
 async function stepCallbacks(): Promise<string> {
   const answers = await testCallbackAnswers(
     new ThrowingStore(),
     new ThrowingHomeserver(),
-    new ThrowingMethod()
+    new ThrowingMethod(),
+    new ThrowingGrants()
   );
   const wrong = EXPECTED_CALLBACK_ANSWERS.filter(
     (expected, index) => answers[index] !== expected
@@ -361,6 +449,12 @@ export const STEPS = [
     name: 'checkout',
     title: 'Enroll, pay a checkout and read its receipt',
     run: stepCheckout,
+    timeoutMs: 180_000,
+  },
+  {
+    name: 'approve_app',
+    title: 'Approve another app of the identity',
+    run: stepApproveApp,
     timeoutMs: 180_000,
   },
   {
