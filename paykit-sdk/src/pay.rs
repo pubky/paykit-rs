@@ -6041,7 +6041,7 @@ impl Paykit {
     /// # Errors
     ///
     /// The method's error for the whole call; [`RailError::InvalidSelection`] for an ID that
-    /// isn't one of the candidates', or one returned twice, or both as payable and in error:
+    /// isn't one of the candidates', or one returned twice, or both as payable and undecided:
     /// the method answered about something it wasn't asked.
     fn rail_order(&self, gathered: &[Choice], amount: Option<&PaymentAmount>) -> Result<Ordered> {
         let mut candidates = Vec::with_capacity(gathered.len());
@@ -6072,15 +6072,15 @@ impl Paykit {
             }
             payable.push(at);
         }
-        let mut errors: Vec<(usize, RailError)> = Vec::new();
-        for failed in selection.errors {
+        let mut undecided: Vec<(usize, RailError)> = Vec::new();
+        for failed in selection.undecided {
             let at = place(failed.id)?;
-            if payable.contains(&at) || errors.iter().any(|(e, _)| *e == at) {
+            if payable.contains(&at) || undecided.iter().any(|(e, _)| *e == at) {
                 return Err(RailError::InvalidSelection("a candidate ID twice".into()).into());
             }
-            errors.push((at, failed.error));
+            undecided.push((at, failed.error));
         }
-        let error = errors
+        let error = undecided
             .into_iter()
             .min_by_key(|(at, _)| *at)
             .map(|(_, error)| error);

@@ -437,7 +437,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
 private class ThrowingMethod(private val declared: Boolean) : ReceiptReader() {
     private fun fail(): Nothing =
         if (declared) throw MethodException.Unknown("callback failed") else error("callback crashed")
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints = fail()
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints = fail()
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer = fail()
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? = fail()
 }
@@ -473,7 +473,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore {
     override suspend fun get(identity: ByteArray, path: String): ByteArray? = die("home.get")
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = die("home.put")
     override suspend fun delete(identity: ByteArray, path: String) = die("home.delete")
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints =
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints =
         die("method.select_endpoints")
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer = die("method.transfer")
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? = die("method.settlement_id")

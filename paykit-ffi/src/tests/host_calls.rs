@@ -50,7 +50,7 @@ impl PaymentMethod for Stalled {
     ) -> Result<SelectedEndpoints, MethodError> {
         Ok(SelectedEndpoints {
             payable: Vec::new(),
-            failures: Vec::new(),
+            undecided: Vec::new(),
         })
     }
     fn transfer(
@@ -646,7 +646,7 @@ impl PaymentMethod for Scripted {
     ) -> Result<SelectedEndpoints, MethodError> {
         Ok(SelectedEndpoints {
             payable: Vec::new(),
-            failures: Vec::new(),
+            undecided: Vec::new(),
         })
     }
     fn transfer(

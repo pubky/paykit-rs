@@ -148,8 +148,8 @@ pub use pubky_dispatch_client::app::{
 pub use publish::history::PublicationConflict;
 pub use publish::UnknownListDelivery;
 pub use rail::{
-    CandidateError, CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail,
-    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
+    CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
+    RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
@@ -267,7 +267,7 @@ mod tests {
             format!(
                 "{:?}",
                 EndpointSelection::new(vec![CandidateId::new(0)])
-                    .with_error(CandidateId::new(1), RailError::Unavailable("down".into()))
+                    .with_undecided(CandidateId::new(1), RailError::Unavailable("down".into()))
             ),
             format!("{draft:?}"),
             format!(

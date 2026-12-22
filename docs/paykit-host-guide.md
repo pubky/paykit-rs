@@ -1482,6 +1482,18 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | Empty or nonempty Private Payment List | Withdrawn and told, as every withdrawal is. A fresh empty withdrawal is owed and goes once the app holds plain `paykit_request`. Until that withdrawal is reserved, the list's `ListDeliveryUnknown` notice also stands, and the list calls report `Refusal::ListDeliveryUnknown`; the receive that reserves it removes the notice as superseded, so a host may not see it. Show the previous list, reapply the user's withdrawals, then call `publish_list_to` again for each counterparty with its set. |
 | Extension message | Withdrawn. The extension's owner may send again through its own call. |
 
+## The payment method's choice of endpoints
+
+`select_endpoints` gets every Payment Endpoint a payment may take and answers which of them the method pays (Paykit spec 7.2). Put each candidate in one of three places:
+
+| Place | When | With nothing payable |
+|---|---|---|
+| In `payable`, best first | The method pays it | |
+| In `undecided` | The method can't tell now and may in a moment: its node starts, or has no connection | The payment ends as one to try again, and the payee is asked for nothing |
+| In neither | The method doesn't pay it: an unsupported endpoint, an invalid address, a payment method switched off, an amount it can't send | The payment is refused, and the payee may be asked for a newer Private Payment List |
+
+`requested_amount` is what the payee asked for, or the user entered, in its own asset: dollars for a dollar request. It isn't what an endpoint gets. Don't refuse a Bitcoin endpoint because it is in dollars: `transfer` gets the amount computed for that endpoint.
+
 ## The payment method's proof
 
 A method reports a payment made with its proof, a JSON object the payer's app signs into the `paykit.payment_proof` message the payee receives (Paykit wire 4.10). The wallet accepts any proof that reads as an object, because the money has already moved: refusing it would leave a paid payment open for good. Keep a proof inside the limits that message has:
