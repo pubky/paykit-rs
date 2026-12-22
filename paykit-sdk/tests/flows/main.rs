@@ -45,6 +45,7 @@ mod own_record;
 mod paid_after_failure;
 mod payment_time;
 mod period_credit;
+mod period_destination;
 mod period_payments;
 mod periods;
 mod protected_records;

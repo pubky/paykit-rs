@@ -110,7 +110,7 @@ impl NativeWallet {
     ) -> Result<PaymentResult, WalletError> {
         let payee = fixed(payee, "payee identity")?;
         let amount = PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
-        let options = options.naming_shown()?;
+        let options = options.try_into()?;
         let payment = UnrequestedPayment::new(payee, amount).with_options(options);
         let rail = self.rail();
         self.with_wallet(move |app| {

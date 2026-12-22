@@ -33,7 +33,7 @@ const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// A monthly request for 1 btc from the start of the world's clock, paid to one invoice of
 /// the sending app, its proposal open a day.
-fn monthly() -> RequestDraft {
+pub(crate) fn monthly() -> RequestDraft {
     let mut endpoints = BTreeMap::new();
     endpoints.insert(
         endpoint("btc-lightning-bolt11"),
@@ -77,16 +77,16 @@ fn fractional_monthly() -> Recurrence {
     .unwrap()
 }
 
-fn january() -> PeriodRef {
+pub(crate) fn january() -> PeriodRef {
     periods(1)[0]
 }
 
-fn february() -> PeriodRef {
+pub(crate) fn february() -> PeriodRef {
     periods(2)[1]
 }
 
 /// Details for `period`, paid to `invoice`, valid until `expires_at`.
-fn details(period: PeriodRef, invoice: &str, expires_at: u64) -> PeriodDetails {
+pub(crate) fn details(period: PeriodRef, invoice: &str, expires_at: u64) -> PeriodDetails {
     let mut endpoints = BTreeMap::new();
     endpoints.insert(
         endpoint("btc-lightning-bolt11"),
@@ -114,7 +114,7 @@ async fn requested(
 
 /// `wallet` accepts `draft`'s subscription and the shop reads it. Returns the request and
 /// the shop's record of it.
-async fn subscribed_to(
+pub(crate) async fn subscribed_to(
     w: &World,
     shop: &mut Paykit,
     wallet: &mut Paykit,
@@ -138,7 +138,7 @@ fn refusal(error: &PaykitError) -> Refusal {
         .unwrap_or_else(|| panic!("{error:?}"))
 }
 
-async fn by_user(
+pub(crate) async fn by_user(
     app: &mut Paykit,
     request: &RequestRef,
     period: PeriodRef,
@@ -149,7 +149,7 @@ async fn by_user(
         .outcome
 }
 
-async fn by_policy(
+pub(crate) async fn by_policy(
     app: &mut Paykit,
     request: &RequestRef,
     period: PeriodRef,
@@ -195,7 +195,7 @@ async fn request_record(w: &World, app: &Paykit, request: &RequestRef) -> Activi
     payer_record(w, app, &natural).await.unwrap()
 }
 
-async fn period_record(
+pub(crate) async fn period_record(
     w: &World,
     app: &Paykit,
     request: &RequestRef,
@@ -643,10 +643,9 @@ async fn test_period_payments_later_period_with_per_period_endpoints_has_no_dest
 }
 
 #[tokio::test]
-async fn test_period_payments_per_period_destination_refuses_an_expected_payload() {
-    // A period paid to its signed details is never paid to a reviewed public endpoint, so an
-    // expected payload hash is the caller's mistake, even before any details are current
-    // (Paykit spec 8.4).
+async fn test_period_payments_expected_payload_without_what_it_was_shown_with_refused() {
+    // A payload hash without the app, identifier and amount it was shown with is the
+    // caller's mistake, even before any details are current (Paykit spec 8.4).
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
@@ -1784,7 +1783,7 @@ async fn test_period_payments_divergent_records_pause_their_periods_until_confir
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
 
-async fn priced_period_on(
+pub(crate) async fn priced_period_on(
     with_endpoints: bool,
     base: Arc<dyn StateStore>,
     period_deadline_s: Option<u64>,
