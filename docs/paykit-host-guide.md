@@ -1068,9 +1068,11 @@ A shared record the Dispatch shows divergent pauses the payments, credits and or
 
 ### Replacing the signer
 
-The wallet that holds the identity key can restore the signer on a new installation with `Signer::restore_new`, on the user's confirmation, from the identity key in the new installation's keyring and the signer's encrypted backup on the Homeserver; exporting the key and importing it there are the wallet's. Once the old installation sees its successor, `Signer::status` reports `ManagedBy` with the new installation: show which installation signs now, and stop offering signer actions on the old one.
+The wallet that holds the identity key can restore the signer on a new installation with `Signer::restore_new`, on the user's confirmation, from the identity key in the new installation's keyring and the signer's encrypted backup on the Homeserver; exporting the key and importing it there are the wallet's. That call takes the role from whichever installation signs: a Rust host makes it only when the user asked to sign from the new installation, never by itself at sign-in. Once the old installation sees its successor, `Signer::status` reports `ManagedBy` with the new installation: show which installation signs now, and stop offering signer actions on the old one.
 
-In the Kotlin and Swift bindings, make this restore with `restoreOwnSigner`. Call it after `approveOwnEnrollment` returns `SignerRestoreRequired`, and only on the user's confirmation.
+In the Kotlin and Swift bindings, a wallet carries on as the signer by itself only while the identity's signer is still the one it had: after `approveOwnEnrollment` returns `SignerRestoreRequired`, call `restoreOwnSigner` with the signer ID saved in the wallet's backup, then call `approveOwnEnrollment` again. The confirmation that restore needs is the user's own action: restoring the wallet, or setting up or signing in to their profile on this device. Ask no extra question. Save the ID a call returns in that backup as soon as the call returns. A wallet with no saved ID has no automatic call: only `takeOverSigning`, which the user starts.
+
+`NotSigner` means that another installation signs, such as Pubky Ring after the user moved signing there. Show as a status that another installation manages the identity, with `takeOverSigning` as something the user may start, never as a question that pops up and never automatically (Dispatch spec 4.3). A take-over the user started that stopped part way is finished by the next call, an automatic one included.
 
 ## Notices and errors
 
@@ -1266,7 +1268,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 
 ## Wallet errors
 
-The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `RestoreQuestionOpen`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A payment the call started may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
+The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `RestoreQuestionOpen`, `NotSigner`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A payment the call started may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
 
 | Case | What it means |
 |---|---|

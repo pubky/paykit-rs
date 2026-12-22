@@ -76,7 +76,7 @@ async fn wallet_on(
     let wallet_host = host(world, root.path(), account);
     // A second app of the identity restores the identity's signer on its device first.
     if !first {
-        wallet_host.restore_own_signer(secret.into()).await?;
+        wallet_host.take_over_signing(secret.into()).await?;
     }
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![44; 16];
