@@ -14,6 +14,7 @@
 //! A restored wallet reconciles the signed message's disposition through its notices
 //! (Paykit spec 7.2). A receipt may also be recorded without requesting delivery.
 
+use paykit_lib::bodies::check_size;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::{check_sender_for_request, may_send, Kind, Side};
@@ -634,7 +635,39 @@ impl Paykit {
     ) -> Result<SignedMessage> {
         let mut message = OutgoingMessage::new(to, kind.as_str(), body);
         message.refs = refs;
-        Ok(self.app.sign_message(message)?)
+        self.sign_message(message)
+    }
+
+    /// Sign `message` once, as [`Paykit::sign`]. Every message Paykit sends is signed here, so
+    /// one its recipient would drop for its size is refused as the caller's input, before it is
+    /// written or queued (Paykit wire 4.1). A payment proof isn't refused here: it is signed
+    /// once the money has moved, when the caller has nothing left to shorten. Its stored copy
+    /// still has to pass the size rule.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::MessageTooLarge`], and the client's errors.
+    pub(crate) fn sign_message(&self, message: OutgoingMessage) -> Result<SignedMessage> {
+        if message.kind == Kind::PaymentProof.as_str() {
+            return Ok(self.app.sign_message(message)?);
+        }
+        let check = |kind: &str, len: usize| {
+            check_size(kind, len).map_err(|rule| Refusal::MessageTooLarge {
+                kind: kind.to_owned(),
+                rule: rule.to_string(),
+            })
+        };
+        // The body alone first: the client refuses to sign what fits in no envelope, with an
+        // error that doesn't say the caller's input is too long. Other kinds have no limit of
+        // their own.
+        if Kind::from_kind(&message.kind).is_some_and(Kind::is_recorded_in_activity) {
+            let body = serde_json::to_vec(&message.body)
+                .map_err(|_| Refusal::Usage("the message body doesn't serialize".into()))?;
+            check(&message.kind, body.len())?;
+        }
+        let signed = self.app.sign_message(message)?;
+        check(signed.kind(), signed.plaintext().json().len())?;
+        Ok(signed)
     }
 
     /// Sign a payee follow-up under the authenticated sale's policy (Paykit spec 3.4).
@@ -1212,6 +1245,11 @@ mod own_message_tests {
                 ("requests.rs", 3),
             ]),
             "an own message's stored copy is made somewhere new: queue it in the same batch"
+        );
+        assert_eq!(
+            count("self.app.sign_message("),
+            named(&[("records.rs", 2)]),
+            "a message is signed past the size check of `Paykit::sign_message`"
         );
         // Every stored message is built in one of these: a received message kept
         // (`KeptMessage::stored`) or parked by the client (`parked_message`), an own message's

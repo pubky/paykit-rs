@@ -290,6 +290,18 @@ Third published build of Paykit v0.2, for integration work. It is not the launch
   `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
   `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
   The host guide says when to save, accept and acknowledge.
+- A message over its recipient's size limit has a refusal of its own,
+  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
+  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
+  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
+  wire 4.1). Such a call already failed with nothing written or sent, but as a
+  library or client error (the library's is `Permanent` in the bindings), so a
+  host that handled that error for an over-long input now handles the refusal. A
+  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
+  without a request now spells its amount without needless zeros: before, one
+  spelled long enough to take its proof over the limit was paid, and its outcome
+  then couldn't be written. For the same reason one in an asset of more than 64
+  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
 
 ## [0.2.0-rc2] - 2026-12-21
 

@@ -879,8 +879,9 @@ impl Paykit {
     /// its copy isn't known, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
-    /// as a payment deadline of the other kind of request, or both kinds; the
-    /// client's errors. A failure that leaves the request's batch kept (the network, `429`,
+    /// as a payment deadline of the other kind of request, or both kinds;
+    /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
+    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
     /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
     /// and queued by the app's next write or read, so the host doesn't send a second one.
     /// After any other error but a store failure nothing of the request was kept, and the
@@ -938,7 +939,7 @@ impl Paykit {
         let body = request.to_body()?;
         let mut message = OutgoingMessage::new(to, Kind::PaymentRequest.as_str(), body);
         message.invite_code = draft.invite_code;
-        let signed = self.app.sign_message(message)?;
+        let signed = self.sign_message(message)?;
         let msg_id = signed.msg_id().to_owned();
         let hash = signed.hash();
         // The payee's request record, from the signed request, in the batch that queues it
@@ -3988,6 +3989,50 @@ mod stop_order_tests {
             Some(accepted_at),
         )
         .unwrap()
+    }
+
+    /// Every message Paykit sends is signed by `sign`: each kind activity records store is
+    /// signed at exactly 16384 bytes of JSON and refused one byte over, or too large for any
+    /// envelope, a payment proof and every other kind are signed past it (Paykit wire 4.1).
+    #[tokio::test]
+    async fn test_requests_sign_refuses_each_recorded_kind_over_its_size() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let shop = w.join(&w.bob, "shop", scopes).await;
+        let alice = w.alice.identity().public();
+        let bounded = [
+            Kind::PaymentRequest,
+            Kind::PaymentRequestAcceptance,
+            Kind::PaymentRequestRejection,
+            Kind::PaymentRequestCancellation,
+            Kind::PaymentPeriodDetails,
+            Kind::PaymentReceipt,
+        ];
+        let limit = paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
+        for kind in Kind::ALL {
+            let sign = |padding: usize| {
+                let body = serde_json::json!({ "padding": "x".repeat(padding) });
+                shop.sign(alice, kind, Vec::new(), crate::testkit::object(body))
+            };
+            let len = |padding| sign(padding).unwrap().plaintext().json().len();
+            let fill = limit - len(0);
+            assert_eq!(len(fill), limit, "{kind:?}");
+            if !bounded.contains(&kind) {
+                assert_eq!(len(fill + 1), limit + 1, "{kind:?}");
+                continue;
+            }
+            for padding in [fill + 1, 100_000] {
+                let refused = sign(padding).map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(
+                        refused.refusal(),
+                        Some(Refusal::MessageTooLarge { kind: named, rule })
+                            if named == kind.as_str() && rule.contains("Paykit wire 4.1")
+                    ),
+                    "{kind:?}: {refused:?}"
+                );
+            }
+        }
     }
 
     /// Two valid stops of one request, from two of the payee's apps, accepted in the same

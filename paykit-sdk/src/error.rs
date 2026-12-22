@@ -316,6 +316,15 @@ pub enum Refusal {
     /// A value the caller gave breaks a rule: the text names it.
     #[error("usage: {0}")]
     Usage(String),
+    /// The message the call would send is larger than its recipient takes (Paykit wire 4.1):
+    /// the values the caller gave are too long. Nothing was written or queued.
+    #[error("the {kind} message is too large: {rule}")]
+    MessageTooLarge {
+        /// The message's kind.
+        kind: String,
+        /// The rule it breaks.
+        rule: String,
+    },
     /// `done` waits for the payer's activity record, which it never goes without (Paykit
     /// spec 7.2 step 3): the record holds a value that doesn't read, with no copy this app
     /// trusts, or is gone with nothing to rebuild it from. Nothing was written.
