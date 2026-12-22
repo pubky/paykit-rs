@@ -25,6 +25,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   a request, Billing Periods, under an Allowance, and staged. `payment_outcomes` now
   keeps the outcome of `fund_staged_attempt` too. `resume_payments` and `reconcile`
   return a stop as before. No API or stored shape changes.
+- Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
+  `swap_request_status` or `swap_request_list` is queued offline and waits
+  until the next `NativeWallet::flush` has written the grant, also when the
+  wallet's copy of the lists shows one. No grant goes to a provider the user
+  blocked, and no new commit or request; `swap_release` withdraws a request
+  still queued. After a restore the swap's end withdraws the held requests the
+  swap no longer keeps open and writes the grant again only where a record read
+  then shows a swap that still needs the provider. `swap_request_list` takes
+  `user_chose`, the choice that grants a listing while the wallet reconciles;
+  `swap_take` refuses `Refusal`, as it does `Status`;
+  `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
+  new. `swap-protocol` moves to `cb40261`.
 
 ## [0.2.0-rc3] - 2026-12-22
 
