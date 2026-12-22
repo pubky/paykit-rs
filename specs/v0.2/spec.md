@@ -736,7 +736,7 @@ Targets are measured by counting requests per action. Latency is judged on a sta
   - mandatory Delivery Confirmations;
   - Receipt Location and Receipt Access;
   - polling each contact.
-- **Payment proof profiles:** the ERC-20 Payment Proof profile (`specs/erc20-payment-proofs.md`) doesn't apply as written, since it binds `paymentRequestId` and `conversionQuoteId`, which v0.2 replaces (`specs/v0.2/wire-format.md` Section 4.2). A profile for v0.2 is decided later (Section 16).
+- **Payment proof profiles:** the ERC-20 Payment Proof profile (`specs/erc20-payment-proofs.md`) doesn't apply as written, since it binds `paymentRequestId` and `conversionQuoteId`, which v0.2 replaces (`specs/v0.2/wire-format.md` Section 4.2). USDT on Arbitrum One has its own profile for v0.2, `specs/usdt-payment-proofs.md`.
 
 ## 16. Left to apps or later
 
@@ -746,7 +746,6 @@ What the Dispatch leaves to apps or decides later is in the Pubky Dispatch spec 
   - offline endpoint issuing;
   - deferring an occurrence for later reconsideration, kept in the executor's own state: it grants no authority to pay and binds no other app, as in v0.1 (`specs/allowances.md`, "Payment Request integration").
 - **Decided later:**
-  - a v0.2 ERC-20 Payment Proof profile (Section 15).
   - Allowances that pay requests priced in another asset, for example a subscription priced in usd paid from a btc Allowance. For v0.2 an Allowance pays only requests in its own asset, as in v0.1 (Section 8.3); a payee that wants automatic payment in another asset bills in that asset at its own rate. A later term can widen this without breaking older executors, which keep refusing.
 - **No migration from v0.1.** v0.2 replaces v0.1: v0.1 and v0.2 apps can't pay each other, so the payer and the payee both update to v0.2, and a v0.2 app reads and writes no v0.1 state. What was open under v0.1 is set up again under v0.2:
   - each app requests its v0.2 grant under Section 3.4. Neither the app nor the signer searches for, converts or reissues v0.1 grants.
