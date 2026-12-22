@@ -733,8 +733,8 @@ pub(super) fn ledger_change<'a>(
 
 impl Paykit {
     /// The Dispatch alarm that stopped this wallet after an Allowance ledger rollback
-    /// (Paykit spec 8.3, Dispatch spec 10.1). Show its reason until the signer resolves
-    /// the provider move or loss. The alarm survives reopening the wallet.
+    /// (Paykit spec 8.3, Dispatch spec 10.1). Show that payments are paused and why.
+    /// Don't offer a provider move. The alarm survives reopening the wallet.
     pub fn ledger_alarm(&self) -> Option<Alarm> {
         self.app
             .alarm()
