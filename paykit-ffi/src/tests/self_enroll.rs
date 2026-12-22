@@ -946,6 +946,7 @@ impl<'a> Installation<'a> {
                 auth.secret.into(),
                 WalletScopes {
                     pay: true,
+                    manage_contacts: true,
                     ..Default::default()
                 },
             )
@@ -1033,7 +1034,9 @@ async fn publish_older(world: &World, id: &TestIdentity, file: &[u8]) -> TestRes
 
 /// An installation another one took over from answers `NotSigner`, an automatic restore
 /// included: it signs, delivers and publishes nothing, and its app goes on working. The
-/// user's take-over brings the role back in place (Dispatch spec 4.3, 12.8).
+/// user's take-over brings the role back in place, also when an automatic call finishes it,
+/// and on an installation that doesn't know yet that it lost the role (Dispatch spec 4.3,
+/// 12.8).
 async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
     let id = world.identity("superseded")?;
     world.add_dispatch(ORIGIN, &[&id]).await?;
@@ -1052,6 +1055,11 @@ async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
     let asked = first.ask(3).await?;
     let request: SignedDoc = serde_json::from_slice(&asked.signed)?;
     let request = AppRequest::verify(&request)?.hash();
+    let refused = first.device_backup()?.restore(&saved).await;
+    assert!(
+        matches!(refused, Err(WalletError::NotSigner)),
+        "{refused:?}"
+    );
     // The first call reads that another installation signs, the next one knows it.
     for _ in 0..2 {
         let refused = first.approve(&asked).await;
@@ -1081,13 +1089,22 @@ async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
     assert!(wallet.admits(peer.into()).await?);
     wallet.shutdown().await?;
 
-    assert_eq!(first.take_over().await?, saved);
+    let unaware = second.device_backup()?;
+    world.unreachable("PUT", "/identity");
+    let stopped = first.take_over().await;
+    assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
+    assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+    assert_eq!(first.restore(&saved).await?, saved);
     first.join(asked).await?.shutdown().await?;
     let refused = second.approve(&second.ask(4).await?).await;
     assert!(
         matches!(refused, Err(WalletError::NotSigner)),
         "{refused:?}"
     );
+    assert_eq!(at_dispatch(world, &id).await?.body().signer, saved);
+    assert_eq!(unaware.take_over().await?, taken);
+    let named = at_dispatch(world, &id).await?.body().signer;
+    assert_eq!(named.to_vec(), taken);
     Ok(())
 }
 
@@ -1281,6 +1298,122 @@ async fn self_enrollment_restore_loses_the_role(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A restore whose version the Dispatch took, with the backup and `identity.json` refused by
+/// the Homeserver, is finished by the same call again, with no other version: the wallet's
+/// restore on an empty store, and the user's take-over in place (Dispatch spec 4.3, 12.8).
+async fn self_enrollment_restore_without_its_backup(world: &World) -> TestResult {
+    let ids = [
+        (world.identity("unwritten-restored")?, false),
+        (world.identity("unwritten-taken")?, true),
+    ];
+    let all: Vec<_> = ids.iter().map(|(id, _)| id).collect();
+    world.add_dispatch(ORIGIN, &all).await?;
+    for (id, by_user) in &ids {
+        let first = Installation::new(world, id)?;
+        first.join(first.ask(1).await?).await?.shutdown().await?;
+        let saved = at_dispatch(world, id).await?.body().signer;
+        let second = Installation::new(world, id)?;
+        let returning = if *by_user {
+            second.take_over().await?;
+            &first
+        } else {
+            &second
+        };
+        let restore = async || {
+            if *by_user {
+                returning.take_over().await
+            } else {
+                returning.restore(&saved).await
+            }
+        };
+        let before = at_dispatch(world, id).await?;
+        let files = published(world, id).await?;
+        world.files().fail_writes(2, false);
+        let stopped = restore().await;
+        assert!(
+            matches!(&stopped, Err(WalletError::RetryLater { failure })
+                if failure.code() == "homeserver"),
+            "{stopped:?}, by the user {by_user}"
+        );
+        let held = at_dispatch(world, id).await?;
+        assert_eq!(held.version(), before.version() + 1);
+        assert_ne!(held.body().signer, before.body().signer);
+        assert!(published(world, id).await? == files);
+
+        assert_eq!(restore().await?, held.body().signer);
+        assert_eq!(at_dispatch(world, id).await?.hash(), held.hash());
+        let written = published(world, id).await?;
+        assert!(written[0] != files[0] && written[1] != files[1]);
+        let asked = returning.ask(3).await?;
+        returning.join(asked).await?.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A copy put back behind versions its installation signed since is restored by one call, the
+/// wallet's or the user's: while it doesn't know yet that it is behind, and with a delivery
+/// still pending, which the Dispatch refuses (Dispatch spec 12.8).
+async fn self_enrollment_copy_behind_with_a_pending_delivery(world: &World) -> TestResult {
+    let id = world.identity("put-back-pending")?;
+    world.add_dispatch(ORIGIN, &[&id]).await?;
+    let first = Installation::new(world, &id)?;
+    first.join(first.ask(1).await?).await?.shutdown().await?;
+    let unaware = first.device_backup()?;
+    let asked = first.ask(2).await?;
+    world.unreachable("PUT", "/identity");
+    assert!(first.approve(&asked).await.is_err() && world.faults_left() == 0);
+    let (pending, pending_too) = (first.device_backup()?, first.device_backup()?);
+    first.join(asked).await?.shutdown().await?;
+    first.join(first.ask(3).await?).await?.shutdown().await?;
+    let saved = at_dispatch(world, &id).await?.body().signer;
+
+    for (copy, by_user) in [(unaware, false), (pending, false), (pending_too, true)] {
+        let before = at_dispatch(world, &id).await?;
+        let restored = if by_user {
+            copy.take_over().await?
+        } else {
+            copy.restore(&saved).await?
+        };
+        assert_eq!(restored, saved);
+        let named = at_dispatch(world, &id).await?;
+        assert_eq!(named.version(), before.version() + 1);
+        assert_eq!(named.body().signer, saved);
+    }
+    Ok(())
+}
+
+/// What a later call can pass is never final: a first enrollment that isn't finished, and an
+/// answer no key signs in the service's place, to either read of the account (Dispatch spec
+/// 12.8).
+async fn self_enrollment_restore_retries(world: &World) -> TestResult {
+    let id = world.identity("retried")?;
+    world.add_dispatch(ORIGIN, &[&id]).await?;
+    let assert_retry = |answer: Result<Vec<u8>, WalletError>| {
+        assert!(
+            matches!(&answer, Err(WalletError::RetryLater { failure })
+                if failure.code() == "dispatch_unavailable"),
+            "{answer:?}"
+        );
+    };
+    let first = Installation::new(world, &id)?;
+    let asked = first.ask(1).await?;
+    world.unreachable("PUT", "/identity");
+    assert!(first.approve(&asked).await.is_err() && world.faults_left() == 0);
+    assert_retry(first.restore(&[1; 16]).await);
+    assert_retry(first.take_over().await);
+    first.join(asked).await?.shutdown().await?;
+
+    let saved = at_dispatch(world, &id).await?.body().signer;
+    let fresh = Installation::new(world, &id)?;
+    for path in ["/account", "/apps"] {
+        world.refuse("GET", path, 503, "unavailable");
+        assert_retry(fresh.restore(&saved).await);
+        assert_eq!(world.faults_left(), 0);
+    }
+    fresh.restore(&saved).await?;
+    Ok(())
+}
+
 /// An installation without signer records, and one put back behind a version it signed
 /// itself, answer `SignerRestoreRequired`, which the restore with the saved signer ID settles
 /// (Dispatch spec 12.8).
@@ -1381,6 +1514,32 @@ fn test_self_enrollment_restore_that_lost_the_role_is_not_signer_on_scripted() {
 #[test]
 fn test_self_enrollment_restore_that_lost_the_role_is_not_signer_on_postgresql() {
     run(Backend::Service, self_enrollment_restore_loses_the_role);
+}
+
+#[test]
+fn test_self_enrollment_finishes_a_restore_without_its_backup_on_scripted() {
+    run(
+        Backend::Scripted,
+        self_enrollment_restore_without_its_backup,
+    );
+}
+
+#[test]
+fn test_self_enrollment_finishes_a_restore_without_its_backup_on_postgresql() {
+    run(Backend::Service, self_enrollment_restore_without_its_backup);
+}
+
+#[test]
+fn test_self_enrollment_restores_a_copy_behind_in_one_call() {
+    run(
+        Backend::Scripted,
+        self_enrollment_copy_behind_with_a_pending_delivery,
+    );
+}
+
+#[test]
+fn test_self_enrollment_restore_reports_what_can_pass_as_a_retry() {
+    run(Backend::Scripted, self_enrollment_restore_retries);
 }
 
 #[test]
