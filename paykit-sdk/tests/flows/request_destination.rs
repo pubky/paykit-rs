@@ -20,13 +20,13 @@ use crate::common::{
     btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
 };
 
-const LIGHTNING: &str = "btc-lightning-bolt12";
-const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
+pub(crate) const LIGHTNING: &str = "btc-lightning-bolt12";
+pub(crate) const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
 const ACCOUNT: &str = "usd-ach-account";
 
 /// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
 /// reusable Lightning identifier.
-async fn lightning_list(
+pub(crate) async fn lightning_list(
     w: &World,
     shop: &mut Paykit,
     wallets: &[[u8; 16]],
@@ -38,7 +38,7 @@ async fn lightning_list(
 
 /// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
 /// reusable identifier `id`.
-async fn list_of(
+pub(crate) async fn list_of(
     w: &World,
     shop: &mut Paykit,
     wallets: &[[u8; 16]],
@@ -68,7 +68,7 @@ async fn any_list_request(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> 
 }
 
 /// The payment options naming `shown`, as a host builds them once the user approved it.
-fn naming(shown: &ShownDestination) -> PayOptions {
+pub(crate) fn naming(shown: &ShownDestination) -> PayOptions {
     PayOptions::default()
         .with_list_app(shown.app_id)
         .with_endpoint(shown.endpoint_id.clone())
@@ -76,11 +76,11 @@ fn naming(shown: &ShownDestination) -> PayOptions {
         .with_expected_amount(shown.amount.clone())
 }
 
-fn hash(payload: &str) -> [u8; 32] {
+pub(crate) fn hash(payload: &str) -> [u8; 32] {
     pubky_dispatch_core::enc::hash(payload.as_bytes())
 }
 
-fn held_changed(error: &PaykitError) -> bool {
+pub(crate) fn held_changed(error: &PaykitError) -> bool {
     matches!(
         error.refusal(),
         Some(paykit_sdk::Refusal::HeldForUser(
@@ -102,7 +102,7 @@ async fn nothing_written(w: &World, wallet: &Paykit, request: &RequestRef, appli
 }
 
 /// The Paykit keys of `wallet`'s store, with their values.
-async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
+pub(crate) async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
     wallet
         .app()
         .protocol_scan("paykit", b"")
@@ -114,7 +114,10 @@ async fn kept(wallet: &Paykit) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// The Paykit keys written or deleted between `before` and `after`.
-fn changed(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+pub(crate) fn changed(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
     let mut keys: Vec<String> = after
         .iter()
         .filter(|(key, value)| before.get(*key) != Some(*value))
@@ -133,7 +136,7 @@ fn changed(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>
 /// What a preview may keep (Paykit spec 8.1, "Showing the destination"): the public records
 /// it saw and a divergence it found; when one is due, a list request, its mark and what its
 /// delivery's read of the lists keeps (the copy, its time and the service time observed).
-fn kept_by_preview(keys: &[String], list_request: bool) {
+pub(crate) fn kept_by_preview(keys: &[String], list_request: bool) {
     let request_keys = ["lq/", "qs/"];
     let lists_read = ["lf", "lr", "lu", "lt", "sv", "fg", "dl"];
     for key in keys {
@@ -147,7 +150,7 @@ fn kept_by_preview(keys: &[String], list_request: bool) {
 }
 
 /// Bob's shop publishes `endpoints` as its public endpoints.
-fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
+pub(crate) fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
     let ids: Vec<&str> = endpoints.iter().map(|(id, _)| *id).collect();
     let offered: serde_json::Map<String, serde_json::Value> = endpoints
         .iter()
@@ -165,19 +168,19 @@ fn publish_endpoints(w: &World, endpoints: &[(&str, &str)]) {
     );
 }
 
-fn public() -> PayOptions {
+pub(crate) fn public() -> PayOptions {
     PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()))
 }
 
 /// [`nothing_written`], for a request whose view shows its payee blocked.
-async fn unpaid(w: &World, wallet: &Paykit, applied: usize) {
+pub(crate) async fn unpaid(w: &World, wallet: &Paykit, applied: usize) {
     assert!(wallet.payments().await.unwrap().is_empty());
     assert_eq!(w.alice.dispatch().applied().len(), applied);
     assert!(w.rail.all_executions().is_empty());
 }
 
 /// The payload money moved to for the wallet's only payment.
-async fn paid_payload(w: &World, wallet: &Paykit) -> String {
+pub(crate) async fn paid_payload(w: &World, wallet: &Paykit) -> String {
     let payments = wallet.payments().await.unwrap();
     assert_eq!(payments.len(), 1);
     w.rail.paid_payload(&payments[0].attempt_id).unwrap()
@@ -630,7 +633,22 @@ async fn test_request_destination_required_app_names_only_that_app() {
 
 /// Alice's wallet, holding `paykit_contacts`, with a request from bob's shop that its list
 /// pays.
-async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
+pub(crate) async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
+    let (mut wallet, mut shop) = contacts_wallet_unlisted(w).await;
+    lightning_list(
+        w,
+        &mut shop,
+        &[wallet.app_id()],
+        list_version(1, 1),
+        "lno1shop",
+    )
+    .await;
+    let request = any_list_request(w, &mut shop, &mut wallet).await;
+    (wallet, shop, request)
+}
+
+/// As [`contacts_wallet`], with no list held of bob's shop and no request.
+pub(crate) async fn contacts_wallet_unlisted(w: &World) -> (Paykit, Paykit) {
     let mut wallet = w
         .join_with(
             &w.alice,
@@ -645,21 +663,22 @@ async fn contacts_wallet(w: &World) -> (Paykit, Paykit, RequestRef) {
         )
         .await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    let mut shop = w.shop().await;
-    lightning_list(
-        w,
-        &mut shop,
-        &[wallet.app_id()],
-        list_version(1, 1),
-        "lno1shop",
+    let shop = w.shop().await;
+    (wallet, shop)
+}
+
+/// Whether `error` says bob is blocked and so asked for no list.
+pub(crate) fn held_blocked(error: &PaykitError) -> bool {
+    matches!(
+        error.refusal(),
+        Some(Refusal::HeldForUser(
+            HeldForUserReason::CounterpartyBlocked(_)
+        ))
     )
-    .await;
-    let request = any_list_request(w, &mut shop, &mut wallet).await;
-    (wallet, shop, request)
 }
 
 /// The blocked payment `error` refuses.
-fn blocked_payment(error: &PaykitError) -> paykit_sdk::BlockedPayment {
+pub(crate) fn blocked_payment(error: &PaykitError) -> paykit_sdk::BlockedPayment {
     match error.refusal() {
         Some(Refusal::Blocked { payment }) => (**payment).clone(),
         _ => panic!("{error:?}"),
@@ -667,7 +686,7 @@ fn blocked_payment(error: &PaykitError) -> paykit_sdk::BlockedPayment {
 }
 
 /// The deny-list reads in the router's log since `from`.
-fn list_reads(w: &World, from: usize) -> usize {
+pub(crate) fn list_reads(w: &World, from: usize) -> usize {
     w.router.log()[from..]
         .iter()
         .filter(|line| line.starts_with("GET ") && line.contains("/allow"))
@@ -875,6 +894,72 @@ async fn test_request_destination_public_endpoint_chosen_by_the_caller_paid() {
 }
 
 #[tokio::test]
+async fn test_request_destination_public_endpoint_no_longer_payable_held() {
+    // The method stops paying the public endpoint shown, and would pay bob's other one: the
+    // payment naming it is refused as changed before any write, and a new preview shows the
+    // other. With neither payable, it is refused for that; and one the user picked without a
+    // preview keeps the refusal of an endpoint the method doesn't pay (Paykit spec 8.4).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ONCHAIN)]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish_endpoints(&w, &[(LIGHTNING, "lno1tips"), (ONCHAIN, "bc1qtips")]);
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    let shown = wallet
+        .request_destination_preview(&request, public())
+        .await
+        .unwrap();
+    assert_eq!(shown.endpoint_id.as_str(), LIGHTNING);
+    let named = naming(&shown).with_mode(public().mode);
+    let mut picked = named.clone();
+    picked.expected_amount = None;
+    let applied = w.alice.dispatch().applied().len();
+
+    w.rail.set_endpoint_identifiers(vec![endpoint(ONCHAIN)]);
+    let result = wallet.pay_request(&request, named.clone()).await;
+    assert!(result.public_failures.is_empty());
+    let refused = result.outcome.unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    nothing_written(&w, &wallet, &request, applied).await;
+    let refused = wallet
+        .pay_request(&request, picked)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
+        "{refused:?}"
+    );
+    nothing_written(&w, &wallet, &request, applied).await;
+
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint("btc-lightning-bolt11")]);
+    let refused = wallet
+        .pay_request(&request, named)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
+        "{refused:?}"
+    );
+    nothing_written(&w, &wallet, &request, applied).await;
+
+    w.rail.set_endpoint_identifiers(vec![endpoint(ONCHAIN)]);
+    let again = wallet
+        .request_destination_preview(&request, public())
+        .await
+        .unwrap();
+    assert_eq!(again.payload.as_str(), "bc1qtips");
+    let named = naming(&again).with_mode(public().mode);
+    let outcome = wallet.pay_request(&request, named).await.outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(paid_payload(&w, &wallet).await, "bc1qtips");
+}
+
+#[tokio::test]
 async fn test_request_destination_public_payload_replaced_or_withdrawn_refused() {
     // The public endpoint shown is replaced, then withdrawn: the payment naming it is refused
     // under the public endpoints' rule each time, before any write (Paykit spec 8.4).
@@ -1060,21 +1145,7 @@ async fn test_request_destination_outstanding_list_request_reads_nothing_more() 
     // grows old. A preview within the day sends nothing and reads no list, keeping nothing
     // (Paykit spec 8.1, "Showing the destination"; 8.4, No usable list).
     let w = World::new();
-    let mut wallet = w
-        .join_with(
-            &w.alice,
-            "wallet",
-            paykit_sdk::AppScopes::new()
-                .pay()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            paykit_sdk::PaykitConfig::default(),
-            store(),
-        )
-        .await;
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    let mut shop = w.shop().await;
+    let (mut wallet, mut shop) = contacts_wallet_unlisted(&w).await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     let request = any_list_request(&w, &mut shop, &mut wallet).await;
     let waits = wallet
@@ -1105,8 +1176,52 @@ async fn test_request_destination_outstanding_list_request_reads_nothing_more() 
     assert!(wallet.payments().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn test_request_destination_blocked_with_a_list_request_outstanding_refused() {
+    // Alice asked bob for a list, then blocked him. The preview says so as the payment does,
+    // from the copy of the deny list held, also once that is old: it reads no list, sends
+    // nothing and keeps nothing (Paykit spec 8.1; 8.4, No usable list).
+    let w = World::new();
+    let (mut wallet, mut shop) = contacts_wallet_unlisted(&w).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    let waits = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(waits.refusal(), Some(Refusal::WaitingForList { .. })),
+        "{waits:?}"
+    );
+    wallet.flush().await.unwrap();
+    wallet.block(&w.bob_id()).await.unwrap();
+    let sent = w.bob.dispatch().entries_from(&w.alice_id());
+    for wait in [0, paykit_sdk::LISTS_REFRESH_MS] {
+        w.clock.advance_ms(wait);
+        let before = w.router.log().len();
+        let stored = kept(&wallet).await;
+        let refused = wallet
+            .request_destination_preview(&request, PayOptions::default())
+            .await
+            .unwrap_err();
+        assert!(held_blocked(&refused), "{refused:?}");
+        assert_eq!(list_reads(&w, before), 0);
+        assert_eq!(kept(&wallet).await, stored);
+        let refused = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(held_blocked(&refused), "{refused:?}");
+    }
+    wallet.flush().await.unwrap();
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
+    assert!(wallet.payments().await.unwrap().is_empty());
+    assert!(w.rail.all_executions().is_empty());
+}
+
 /// The transfer a refusal by the transfer check shows the user.
-fn quote_of(refused: &PaykitError) -> paykit_sdk::TransferQuote {
+pub(crate) fn quote_of(refused: &PaykitError) -> paykit_sdk::TransferQuote {
     match refused.refusal() {
         Some(Refusal::Transfer { quote, .. }) => (**quote).clone(),
         _ => panic!("not a transfer refusal: {refused:?}"),

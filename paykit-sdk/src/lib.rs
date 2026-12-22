@@ -19,7 +19,8 @@
 //!   recurring requests' subscriptions and Billing Periods
 //!   ([`Paykit::accept_subscription`], [`Paykit::send_period_details`], [`Paykit::pay_period`]),
 //!   paying ([`Paykit::pay_request`], [`Paykit::pay_without_request`],
-//!   [`Paykit::resume_payments`]), receiving ([`Paykit::receive`]), reconciliation
+//!   [`Paykit::resume_payments`]), showing where a payment goes before it is approved
+//!   ([`Paykit::request_destination_preview`], [`Paykit::contact_destination_preview`]), receiving ([`Paykit::receive`]), reconciliation
 //!   ([`Paykit::reconcile`]) and Allowances ([`Paykit::propose_allowance`],
 //!   [`Paykit::accept_allowance`], [`Paykit::reject_allowance`], [`Paykit::end_allowance`],
 //!   [`Paykit::allowances`]).

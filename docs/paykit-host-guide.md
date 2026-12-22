@@ -124,7 +124,8 @@ Preview again and show the new one, leaving out `rate_authorized` and
 `confirmed_refusals`): they were given for the old one, and the preview asks
 for what the new one needs. When nothing can be paid at all, the payment is
 refused for that instead, such as with `WaitingForList`. A request paid to
-public endpoints keeps the public endpoints' rule, `PublicEndpointChanged`.
+public endpoints keeps the public endpoints' rule for a payload replaced,
+`PublicEndpointChanged`.
 
 The preview never calls the payment method to pay or look a payment up, and
 writes no payment state: no journal entry, attempt, claim, activity record,
@@ -139,7 +140,8 @@ and the preview is refused with `Refusal::Destination`. With no usable list, the
 only when one is due, as any list request is sent (reading the deny list
 first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
 a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
-the payment refuses it.
+the payment refuses it, or with `CounterpartyBlocked` when it would have to be
+asked for a list, also while an earlier list request is unanswered.
 
 ```rust
 use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
@@ -166,6 +168,67 @@ async fn pay_what_was_shown(
         .with_expected_payload_hash(shown.payload_hash)
         .with_expected_amount(shown.amount.clone());
     wallet.pay_request(request, options).await
+}
+```
+
+Paying a contact without a request takes one review and one Pay too (Paykit
+spec 8.4). Call `contact_destination_preview` in private mode. If there is no
+private destination, call it again in `PaymentMode::Public` (bindings:
+`public_endpoints_confirmed`), where the mode only selects what to show. The
+review shows the recipient, the amount and whether the destination is private
+or public, which is the mode previewed. The user's Pay on it is the
+confirmation. Then call `pay_without_request` with the options of the preview,
+the user's confirmations included, naming what was shown as for a request, its
+amount included. Keep the mode: a `ShownDestination` doesn't say whether it is
+private or public, and the payment pays in the mode it is given.
+
+The payment is made only to that destination and for that amount. When it is
+refused with
+`DestinationChanged`, `PublicEndpointChanged` or `NoDestination`, nothing was
+paid: preview again and show a new review. Never retry a private payment in
+public mode without one. When nothing can be paid any more, the refusal is the
+one of a payment naming nothing, such as `WaitingForList` once the contact was
+asked for a list. A change found after the attempt was recorded refuses it with
+`AttemptFailed`: nothing was paid either.
+
+A preview with a destination to show sends nothing. With no usable list, a
+private one asks the contact for a list, at most once a day for each app and
+version held, and answers `WaitingForList`: preview again after a `receive`. A
+blocked contact is asked for none: the preview answers `CounterpartyBlocked`,
+as the payment does, until the user unblocks it.
+
+```rust
+use paykit_sdk::{
+    PayOptions, PayResult, Paykit, PaymentAmount, Result, ShownDestination, UnrequestedPayment,
+};
+
+async fn contact_review(
+    wallet: &mut Paykit,
+    contact: [u8; 32],
+    amount: &PaymentAmount,
+    // The mode to show, with what the user confirmed so far.
+    options: &PayOptions,
+) -> Result<ShownDestination> {
+    let payment =
+        UnrequestedPayment::new(contact, amount.clone()).with_options(options.clone());
+    wallet.contact_destination_preview(&payment).await
+}
+
+async fn pay_contact(
+    wallet: &mut Paykit,
+    contact: [u8; 32],
+    amount: &PaymentAmount,
+    // The same options as the preview's.
+    options: PayOptions,
+    shown: &ShownDestination,
+) -> PayResult {
+    let options = options
+        .with_list_app(shown.app_id)
+        .with_endpoint(shown.endpoint_id.clone())
+        .with_expected_payload_hash(shown.payload_hash)
+        .with_expected_amount(shown.amount.clone());
+    let payment = UnrequestedPayment::new(contact, amount.clone()).with_options(options);
+    wallet.pay_without_request(payment).await
 }
 ```
 
@@ -1092,6 +1155,16 @@ Paykit's calls are deeply nested futures. They run on the stack of the thread th
 
 The Kotlin and Swift wallet bindings run every wallet call on their own runtime threads, each with a 4 MiB stack, so their hosts set nothing.
 
+### Calls into the host that take too long
+
+This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
+
+- **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
+- **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.
+- **Give every request some limit of its own.** A write that never ends blocks every later write of that file until the app restarts.
+
+A Homeserver `put` or `delete` that Paykit stopped waiting for may still take effect, so its outcome is unknown and Paykit makes the write again later. It starts a write of a file only once the earlier ones of that file have ended, so a late one never lands over a newer one. A write that doesn't get its turn within the 10 seconds isn't made and counts as timed out. The [bindings' README](../paykit-ffi/README.md#threads-waiting-and-the-payment-method) has the details.
+
 ## After a restore or a provider loss
 
 ### Restoring a backup
@@ -1431,7 +1504,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `contact_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |
