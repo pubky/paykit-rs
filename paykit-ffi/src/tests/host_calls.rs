@@ -397,6 +397,36 @@ async fn test_host_calls_homeserver_write_without_its_turn_is_never_made() {
     assert_eq!(files.file(id, path), Some(vec![3]));
 }
 
+/// A write whose turn comes exactly at its deadline is answered as timed out, so it isn't made.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_homeserver_write_with_its_turn_at_the_deadline_is_never_made() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(TestHomeserver::new());
+    let (host, gate) = slow_host(root.path(), files.clone(), false);
+    let (id, path) = ([26; 32], "/pub/record");
+    let first = within(host.writer.put(id, path.into(), vec![1])).await;
+    assert!(matches!(first, Err(TransportError::Timeout)));
+    let asked = Instant::now();
+    let mut second = host.writer.put(id, path.into(), vec![2]);
+    let early = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(early, &mut second).await.is_err());
+    // The first one ends at the second's deadline, before the second looks at the clock.
+    tokio::time::sleep_until(asked + runtime::HOST_CALL_LIMIT).await;
+    gate.go.add_permits(1);
+    while gate.ended() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(second.await, Err(TransportError::Timeout)));
+    assert_eq!(asked.elapsed(), runtime::HOST_CALL_LIMIT);
+    // It gave its turn back: the third is made, and the second never was.
+    gate.go.add_permits(2);
+    within(host.writer.put(id, path.into(), vec![3]))
+        .await
+        .unwrap();
+    assert_eq!((gate.started(), gate.ended()), (2, 2));
+    assert_eq!(files.file(id, path), Some(vec![3]));
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_host_calls_lookup_past_its_limit_runs_on_and_its_answer_is_thrown_away() {
     let attempt = AttemptId::from_bytes([26; 16]);

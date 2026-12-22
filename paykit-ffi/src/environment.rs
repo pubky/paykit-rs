@@ -113,6 +113,11 @@ async fn write(
     let turn = timeout_at(until, turn(file).lock_owned())
         .await
         .map_err(|_| TransportError::Timeout)?;
+    // A turn that comes at the deadline is still granted, and the caller is answered at once
+    // with a timeout: the write must not start after that.
+    if Instant::now() >= until {
+        return Err(TransportError::Timeout);
+    }
     let call = async move {
         let answer = call.await;
         drop(turn);
