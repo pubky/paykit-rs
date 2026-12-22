@@ -239,8 +239,9 @@ impl NativeWallet {
     /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
     ///
     /// A list with a single-use endpoint is signed once: a changed list needs a new payload
-    /// for each of them, and one offered before is refused as `EndpointReused`, naming its
-    /// identifier (Paykit spec 8.4, "Reusable and single-use endpoints").
+    /// for each of them, and one that a list this app holds now already has is refused as
+    /// `EndpointReused`, naming its identifier (Paykit spec 8.4, "Reusable and single-use
+    /// endpoints").
     pub async fn publish_list_to(
         &self,
         recipient: Vec<u8>,

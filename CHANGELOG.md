@@ -15,11 +15,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   in the bindings is unchanged and stays the endpoint of a request or of a
   Billing Period's details. A set with a single-use endpoint is signed once: a
   list request, a renewal, a restore or a delivery of unknown outcome never
-  signs it again, and it raises no `ListDeliveryUnknown`. A changed set needs a new
-  payload for each single-use endpoint; one that a list this app holds already
-  has is refused with the new `Refusal::EndpointReused` (bindings
-  `RefusalKind::EndpointReused`, code `endpoint_reused`), naming its
-  identifier. The host guide's section "Single-use endpoints" has the rules.
+  signs it again, and it raises no `ListDeliveryUnknown`. A changed set needs a
+  new payload for each single-use endpoint. A payload that a set this app holds
+  already has, single-use in either of the two, is refused with the new
+  `Refusal::EndpointReused` (bindings `RefusalKind::EndpointReused`, code
+  `endpoint_reused`), naming its identifier. The host guide's section
+  "Single-use endpoints" has the rules.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was

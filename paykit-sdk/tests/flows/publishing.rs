@@ -2504,7 +2504,10 @@ async fn test_publication_replaces_an_undelivered_withdrawal_only_when_due() {
     assert_eq!(w.record_writes(&w.bob, &key), 3);
 }
 
-async fn give_up_withdrawal(shop: &mut Paykit, payer: [u8; 32]) -> ListPublicationRecord {
+pub(crate) async fn give_up_withdrawal(
+    shop: &mut Paykit,
+    payer: [u8; 32],
+) -> ListPublicationRecord {
     shop.app_mut().hold_queued(&payer).await.unwrap();
     shop.withdraw_list_from(payer).await.unwrap();
     let target = target(shop, &payer, shop.app().own_identity().generation());

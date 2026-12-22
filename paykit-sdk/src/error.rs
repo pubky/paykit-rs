@@ -313,10 +313,11 @@ pub enum Refusal {
     /// A recovery step clears this, as the reason names; no wait does.
     #[error("recovery needed: {0}")]
     RecoveryNeeded(crate::RecoveryReason),
-    /// A changed Private Payment List offers a payload again that is single-use: it is in
-    /// the counterparty's current list or in another counterparty's. Every changed list with
-    /// a single-use endpoint needs a new payload for each of them (Paykit spec 8.4,
-    /// "Reusable and single-use endpoints"). Nothing was stored or sent.
+    /// A changed Private Payment List offers a payload again that is single-use: the
+    /// counterparty's current set or another counterparty's holds it, and it is marked
+    /// single-use there or in the changed list. Every changed list needs a new payload for
+    /// each single-use endpoint (Paykit spec 8.4, "Reusable and single-use endpoints").
+    /// Nothing was stored or sent.
     #[error(
         "Paykit spec 8.4: the payload under {} was offered before: a changed list needs a new \
          payload for each single-use endpoint",

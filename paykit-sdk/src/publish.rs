@@ -843,8 +843,8 @@ impl Paykit {
     /// never sent again, only replaced by a changed set. [`Refusal::Usage`] for the app's own
     /// identity or no endpoints (withdraw with [`Paykit::withdraw_list_from`] instead);
     /// [`Refusal::EndpointReused`] when a changed set offers a payload again that is
-    /// single-use, naming its identifier: nothing is stored, and the set needs a new payload
-    /// for each single-use endpoint;
+    /// single-use, in this set or in the one held, naming its identifier: nothing is stored,
+    /// and the set needs a new payload for each single-use endpoint;
     /// [`Refusal::ScopeMissing`] without `paykit_request`. [`Refusal::HeldForUser`] while the
     /// deny list holds the recipient; [`Refusal::NotNow`] while its copy isn't known, or
     /// while an earlier publication is unresolved. A store or client failure. The call makes
@@ -885,7 +885,7 @@ impl Paykit {
             .as_ref()
             .is_some_and(|prior| prior.chosen && prior.endpoints == offered);
         if !unchanged {
-            self.refuse_reused_endpoint(&recipient, &endpoints).await?;
+            self.refuse_reused_endpoint(&endpoints).await?;
         }
         let endpoints = offered;
         let choice = match prior {
@@ -908,25 +908,22 @@ impl Paykit {
         self.refuse_unknown_list(&recipient).await
     }
 
-    /// Refuse a changed set that offers a single-use payload already in a list this app
-    /// holds: two payers, or one payer twice, would be offered the same payload, and its
-    /// payment could be credited to the wrong one (Paykit spec 8.4, "Reusable and single-use
-    /// endpoints"). A payload another counterparty holds as single-use is refused however
-    /// this set marks it.
+    /// Refuse a changed set that shares a payload with a set this app holds, for this
+    /// counterparty or another, when either set marks it single-use: two payers, or one payer
+    /// twice, would be offered the same payload, and its payment could be credited to the
+    /// wrong one (Paykit spec 8.4, "Reusable and single-use endpoints").
     async fn refuse_reused_endpoint(
         &self,
-        recipient: &[u8; 32],
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
     ) -> Result<()> {
         for (_, held) in self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
             .await?
         {
-            let another = held.recipient != *recipient;
             for (identifier, endpoint) in endpoints {
                 if held.endpoints.values().any(|other| {
                     other.payload == endpoint.payload.as_str()
-                        && (endpoint.single_use || another && other.single_use)
+                        && (endpoint.single_use || other.single_use)
                 }) {
                     return Err(Refusal::EndpointReused {
                         identifier: identifier.clone(),

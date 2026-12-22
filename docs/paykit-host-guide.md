@@ -1049,11 +1049,11 @@ Mark an endpoint `single_use` when its payload is reserved for one payment by th
 
 The SDK signs a set with a single-use endpoint once. No list request, restore, age or unknown delivery signs it again, because the counterparty may have paid it already. So the host replaces it:
 
-- **When to set a new one:** when its address or invoice receives a payment, before its invoice expires, and before the list is 30 days old, when it expires.
-- **New payloads in every changed set:** any change to such a set, in the shared details too, needs a new payload for each single-use endpoint. An address the counterparty saw in the last list may be paid already, and a newer list would offer it again as unused. An address another counterparty has would make it unclear who paid. A changed set that offers one again is refused with `Refusal::EndpointReused`, naming the endpoint's identifier (`endpoint_reused` in the bindings); nothing is stored or sent. The same set again, unchanged, is never refused.
+- **When to set a new one:** when its address or invoice receives a payment, before its invoice expires, and before the list itself expires, 30 days after it was signed.
+- **New payloads in every changed set:** any change to such a set, in the shared details too, needs a new payload for each single-use endpoint. An address the counterparty saw in the last list may be paid already, and a newer list would offer it again as unused. An address another counterparty has would make it unclear who paid. A changed set that offers one again is refused with `Refusal::EndpointReused`, naming the endpoint's identifier (`endpoint_reused` in the bindings); nothing is stored or sent. Marking the same payload reusable instead doesn't change that. The same set again, unchanged, is never refused.
 - **Never reuse a payload:** the SDK compares only with the sets it holds now. It can't tell that an address was in an earlier set, in a set withdrawn since or in one from before a restore, so take each one new from the wallet.
+- **After a restore:** the SDK holds no set, and a wallet restored from an older backup may not know the addresses it gave out after that backup. Take ones that can't be among them, such as addresses further ahead than any it may have given out.
 - **Invoices last as long as the list:** give an invoice in such a set an expiry of 30 days where the wallet can. A shorter one needs a new set, with a new address, each time it nears its expiry.
-
 
 ### Sharing a Private Payment List from several selling apps
 
