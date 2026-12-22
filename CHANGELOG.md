@@ -29,6 +29,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   at every way in, as before. Discard such a store and start from an empty one,
   or restore a backup this version made into an empty store; the host guide's
   section on stores and backups of another version has the details.
+- The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
+  can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
+  shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
+  request not yet answered it still shows `Cancelled`.
+- `Paykit::payee_activity_left_out` (`payee_activity_left_out` in the bindings)
+  counts the `payee_activity` records the app holds that
+  `Paykit::payee_activity` leaves out because it can't open or bind them. A
+  host sends a request again only while it is zero (host guide, "Selling with a
+  request"). `payee_activity` is unchanged.
 - A Private Payment List can hold single-use endpoints, such as an address
   reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
   `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
