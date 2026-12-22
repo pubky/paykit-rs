@@ -19,10 +19,10 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::{check_sender_for_request, may_send, Kind, Side};
 use paykit_lib::records::{
-    ActivityRecord, ActivitySide, AllowanceRecord, PaymentListRecord, RecordBinding, StoredMessage,
+    ActivityRecord, ActivitySide, AllowanceRecord, PaymentListRecord, StoredMessage,
 };
 use paykit_lib::scopes::CertificateMemo;
-use paykit_lib::{Body, Label};
+use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     LocalWrite, OpBatch, OutgoingMessage, ReceivedMessage, RecordTarget, SharedRecord,
     SignedMessage,
@@ -896,8 +896,9 @@ pub(crate) fn bind_list(
 /// derives, recomputed with the reader's own naming key.
 ///
 /// `None` when it can't be told here, and the ordinary rules judge the value: a collection
-/// without this binding, or a value that doesn't read. `Some(Err)` for a value that belongs at no key under this policy: an activity record whose messages
-/// name another label, or a payment without a request lacking what its key is made of.
+/// without this binding, or a value that doesn't read. `Some(Err)` for a value that belongs at
+/// no key under this policy: an activity record whose messages name another label, or a
+/// payment without a request lacking what its key is made of.
 pub(crate) fn value_target(
     collection: Collection,
     label: Option<&Label>,
@@ -953,26 +954,9 @@ fn activity_natural_key(
             "Paykit wire 5.3: a message names another label than the record's policy",
         ));
     }
-    if record.binding().ok()? == RecordBinding::Unrequested {
-        let holds_proof = matches!(
-            record.proof.as_ref().map(StoredMessage::body),
-            Some(Body::PaymentProof(_))
-        );
-        match side {
-            ActivitySide::Payer if record.attempt_id.is_none() => {
-                return Some(Err(
-                    "Paykit wire 5.3: a payment without a request names attempt_id",
-                ));
-            }
-            ActivitySide::Payee if !holds_proof => {
-                return Some(Err(
-                    "Paykit wire 5.3: a payee's payment without a request holds its proof",
-                ));
-            }
-            _ => {}
-        }
-    }
-    record.natural_key(own).ok().map(Ok)
+    Some(record.natural_key(own).map_err(|_| {
+        "Paykit wire 5.3: a payment without a request lacks what its record's key is made of"
+    }))
 }
 
 /// The client's target of the `payment_lists` record of a payee app.

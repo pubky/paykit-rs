@@ -1743,7 +1743,6 @@ impl Paykit {
         &mut self,
         held: &SharedRecord,
         stored: &StoredMessage,
-        settlement: Option<&SettlementId>,
         order: Order,
         kept_key: &str,
     ) -> Result<()> {
@@ -1797,7 +1796,8 @@ impl Paykit {
                 record,
                 role,
                 seen: view.version,
-                settlement: settlement.map(SettlementId::to_text),
+                // Only a proof of a payment without a request is kept with one.
+                settlement: None,
                 message: KeptMessage::taken(stored, order.1),
             };
             tx.put(&key::divergent_write(&record, role, &id.0, &id.1), &kept)?;

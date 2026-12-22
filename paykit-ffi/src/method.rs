@@ -330,11 +330,12 @@ pub trait PaymentMethod: Send + Sync {
     /// of it, whatever the endpoint (Paykit wire 1.5): naming it apart would give one
     /// settlement two marks. The ID is 1 to 1,024 bytes: an empty or longer one is taken as a
     /// failure, so a method whose own names are longer returns their hash. Null for a proof
-    /// that names none. Fail when the method can't say now, as when its own source can't be reached: a requested proof is then credited
-    /// by nothing until the method answers. Failing never fails a receive, even for a proof
-    /// the method fails on every time. A method through the bindings can't state who paid, so
-    /// nothing is kept of a proof of a payment without a request, whatever this returns, and
-    /// no such payment is credited (Paykit spec 8.4, "Who paid").
+    /// that names none. Fail when the method can't say now, as when its own source can't be
+    /// reached: a requested proof is then credited by nothing until the method answers.
+    /// Failing never fails a receive, even for a proof the method fails on every time. A
+    /// method through the bindings can't state who paid, so nothing is kept of a proof of a
+    /// payment without a request, whatever this returns, and no such payment is credited
+    /// (Paykit spec 8.4, "Who paid").
     fn settlement_id(
         &self,
         endpoint: String,

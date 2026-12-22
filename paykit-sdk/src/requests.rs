@@ -1136,11 +1136,13 @@ impl Paykit {
     /// Without fixed endpoints, the method verifies the destination itself.
     ///
     /// **One payment, one occurrence**, as in v0.1: a payment whose settlement this app has
-    /// credited to another request, Billing Period or payment without a request of the same
-    /// payer, that record holding a proof of the same settlement with its receipt, is `None`
-    /// too. Its proof stays in its record and gets no receipt. The settlement is the one the
-    /// payment method names ([`crate::Rail::settlement_id`]): whether one transaction can
-    /// pay two occurrences is the method's rule, not Paykit's. A proof without a receipt,
+    /// credited to another request, Billing Period or payment without a request, of any
+    /// payer, is `None` too: that record's receipt is for the settlement the record names,
+    /// and also for the one the payment method names now for its proof (Paykit wire 5.3,
+    /// Settlement credited). The proof checked stays in its record and gets no receipt. Its
+    /// settlement is the one the payment method names ([`crate::Rail::settlement_id`]):
+    /// whether one transaction can pay two occurrences is the method's rule, not Paykit's. A
+    /// proof without a receipt,
     /// such as late evidence, credits nothing. When two occurrences present one
     /// settlement, either may be credited.
     ///

@@ -845,8 +845,8 @@ impl NativeWallet {
         .await
     }
 
-    /// Return each retained signed receipt once, including restored receipts, under its verified
-    /// source key once the payment method can establish it (Paykit spec 6).
+    /// Return each retained signed receipt once, including restored receipts, at the record it
+    /// was credited in, whatever the payment method can say now (Paykit spec 6).
     pub async fn retained_payee_receipts(&self) -> Result<Vec<RetainedReceipt>, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {

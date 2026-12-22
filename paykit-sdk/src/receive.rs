@@ -222,12 +222,9 @@ pub(crate) enum Filed {
     NotNow,
 }
 
-/// What the payment method says of the settlement a proof, `proof` on its endpoint, names,
-/// by the step's one answer for it.
-pub(crate) type AskSettled<'a> = &'a dyn Fn(
-    &paykit_lib::PaymentEndpointIdentifier,
-    &serde_json::Map<String, serde_json::Value>,
-) -> crate::rail::Settled;
+/// What the payment method says of the settlement the proof of the step's message names.
+pub(crate) type AskSettled<'a> =
+    &'a dyn Fn(&paykit_lib::bodies::PaymentProof) -> crate::rail::Settled;
 
 /// The writes `stored`, a message that passed check 10, causes, added to `cx` (module docs).
 pub(crate) fn effect(
@@ -1189,7 +1186,6 @@ fn held_bound_record(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn place(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
@@ -1853,7 +1849,6 @@ fn keeps_stored_of(
 /// payment without a request.
 // The step's inputs and what the method answers or declares for its proof, each its own
 // value, as `effect` passes them.
-#[allow(clippy::too_many_arguments)]
 fn payer_reply(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
@@ -1973,7 +1968,7 @@ fn payer_reply(
                 }
                 return Ok(true);
             }
-            let settlement = match settled(&proof.payment_endpoint_identifier, &proof.proof) {
+            let settlement = match settled(proof) {
                 crate::rail::Settled::Named(settlement) => settlement,
                 // The method can't say now which settlement it names: the proof is kept as a
                 // reply before its record all the same, under no record key yet, as new state
@@ -4226,14 +4221,7 @@ impl Paykit {
                         .shared_record(&record_key)
                         .await?
                         .ok_or_else(crate::error::PaykitError::corrupt)?;
-                    Box::pin(self.keep_over_paused(
-                        &held,
-                        &reply,
-                        target.settlement.as_ref(),
-                        order,
-                        &kept_key,
-                    ))
-                    .await?;
+                    Box::pin(self.keep_over_paused(&held, &reply, order, &kept_key)).await?;
                     continue;
                 }
                 // A receipt goes into the payer's record it names, which now reads, and a

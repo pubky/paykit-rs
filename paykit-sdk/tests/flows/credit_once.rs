@@ -92,19 +92,22 @@ async fn carols_wallet(w: &World) -> Paykit {
 }
 
 /// `shop`, an app of `payee`, credits `record` with no mark: its settlement's bucket takes
-/// none, and the user confirms the credit (Paykit spec 8.1 step 4).
-async fn credited_without_a_mark(payee: &TestSigner, shop: &mut Paykit, record: &[u8; 32]) {
+/// none, and the user confirms the credit (Paykit spec 8.1 step 4). Returns the receipt.
+async fn credited_without_a_mark(
+    payee: &TestSigner,
+    shop: &mut Paykit,
+    record: &[u8; 32],
+) -> String {
     payee.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
         code: pubky_dispatch_core::http::ErrorCode::TooLarge,
         current: serde_json::Value::Null,
     });
     let details = ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new());
-    assert!(shop
-        .confirm_payment_with(record, details)
+    shop.confirm_payment_with(record, details)
         .await
         .unwrap()
-        .is_some());
+        .unwrap()
 }
 
 /// The records `shop` lists with a receipt, Billing Periods included.
@@ -168,20 +171,29 @@ async fn test_credit_once_request_refused_while_the_method_cant_name_the_earlier
     // The first request is credited with no mark, so only its record says so. The method then
     // can't say which settlement its proof names. A second request paid in the same
     // settlement, by the same payer or another, is refused as credited elsewhere all the
-    // same, and so it stays once the method answers.
+    // same, and so it stays once the method answers. The first, checked and confirmed by the
+    // user again, keeps the one receipt it has.
     for same_payer in [true, false] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut carol = carols_wallet(&w).await;
         let mut shop = w.shop().await;
         let (_, first) = paid_request(&w, &mut shop, &mut wallet, FIRST_ON, SETTLEMENT).await;
-        credited_without_a_mark(&w.bob, &mut shop, &first).await;
+        let receipt = credited_without_a_mark(&w.bob, &mut shop, &first).await;
         let payer = if same_payer { &mut wallet } else { &mut carol };
         let (_, second) = paid_request(&w, &mut shop, payer, SECOND_ON, SETTLEMENT).await;
         cant_name_first(&w, true);
         refused_as_credited_elsewhere(&mut shop, &second).await;
         cant_name_first(&w, false);
         refused_as_credited_elsewhere(&mut shop, &second).await;
+        let writes = w.record_writes(&w.bob, &first);
+        assert!(shop.verify_payment(&first).await.unwrap().is_some());
+        let again = ReceiptDetails::new()
+            .with_maybe_credited_confirmed(UserConfirmed::new())
+            .with_unmarked_credit_confirmed(UserConfirmed::new());
+        let repeated = shop.confirm_payment_with(&first, again).await.unwrap();
+        assert_eq!(repeated, Some(receipt));
+        assert_eq!(w.record_writes(&w.bob, &first), writes);
         assert_eq!(credited(&shop).await, vec![first]);
     }
 }
@@ -477,14 +489,18 @@ async fn test_credit_once_false_settlement_in_an_open_record_credits_nothing() {
 #[tokio::test]
 async fn test_credit_once_another_labels_credit_refused_by_its_mark() {
     // A selling app under one label credits its request. An app under another label can't read
-    // that record, and the method can't name its proof: the settlement's mark refuses the
-    // second credit (Paykit wire 5.7).
+    // that record, which names its settlement as any other, and the method can't name its
+    // proof: the settlement's mark refuses the second credit (Paykit wire 5.3, 5.7).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop1 = w.labelled_shop("shop1", "shop1").await;
     let mut shop2 = w.labelled_shop("shop2", "shop2").await;
     let (_, first) = paid_request(&w, &mut shop1, &mut wallet, FIRST_ON, SETTLEMENT).await;
     assert!(shop1.confirm_payment(&first).await.unwrap().is_some());
+    assert_eq!(
+        value_of(&shop1, &first).await["settlement_id"],
+        serde_json::json!(pubky_dispatch_core::enc::b64(&named(&w, SETTLEMENT)))
+    );
     cant_name_first(&w, true);
     let (_, second) = paid_request(&w, &mut shop2, &mut wallet, SECOND_ON, SETTLEMENT).await;
     refused_as_credited_elsewhere(&mut shop2, &second).await;
