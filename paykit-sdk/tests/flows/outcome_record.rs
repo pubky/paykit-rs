@@ -348,23 +348,15 @@ async fn made_without_its_acceptance(
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    // The store fails the commit that queues the acceptance: that store failure stops the
-    // wallet, so the call returns it, with the payment in flight in the journal.
+    // The store fails the commit that queues the acceptance, once the method may be paying:
+    // the call tells the payment pending, and the journal keeps it in flight.
     store.refuse_queue.store(true, Ordering::SeqCst);
     w.rail.next(Behaviour::Hang);
-    let refused = wallet
+    let told = wallet
         .pay_request(&request, PayOptions::default())
         .await
         .outcome;
-    assert!(
-        matches!(
-            &refused,
-            Err(paykit_sdk::PaykitError::Client(
-                pubky_dispatch_client::app::AppError::Store(_)
-            ))
-        ),
-        "{refused:?}"
-    );
+    assert!(matches!(&told, Ok(PayOutcome::Pending { .. })), "{told:?}");
     store.refuse_queue.store(false, Ordering::SeqCst);
     let attempt_id = wallet.payments().await.unwrap()[0].attempt_id;
     phone.receive(None).await.unwrap();

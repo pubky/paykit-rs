@@ -794,10 +794,12 @@ impl Paykit {
     /// in it yet: a held decision waits for its placing, which may bring the counterparty's
     /// stop, receipt or conflict (Paykit spec 7.2, 8.1, 8.3). The one list of every family
     /// that can hold such a message: kept replies (`pr/`), kept payee cancellations (`kc/`),
-    /// an Allowance's kept end (`ae/`), conflict (`cf/`), conflict evidence (`ax/`) and a
-    /// pending proposal's conflict (`pc/`), and the client's stored entries noted and not
-    /// placed (`se/`). Messages kept over a divergent record (`dw/`) pause it, which waits
-    /// already (`Paykit::held_record_paused`).
+    /// an Allowance's kept end (`ae/`), conflict (`cf/`) and a pending proposal's conflict
+    /// (`pc/`), and the client's stored entries noted and not placed (`se/`). Messages kept
+    /// over a divergent record (`dw/`) pause it, which waits already
+    /// (`Paykit::held_record_paused`). An Allowance's conflict evidence (`ax/`) isn't one: it
+    /// may never settle, and an end never waits for it (Paykit spec 8.3, "Conflicted"). Once
+    /// it establishes the conflict, that is kept as one (`cf/`, `pc/`).
     pub(crate) async fn unplaced_for(
         &self,
         records: &[[u8; 32]],
@@ -823,7 +825,6 @@ impl Paykit {
                     .local_get::<KeptMessage>(&key::conflict(record))
                     .await?
                     .is_some()
-                || self.unresolved_allowance(record).await?
                 || self
                     .local_get::<crate::allowances::PendingConflict>(&key::pending_conflict(record))
                     .await?
@@ -988,7 +989,6 @@ mod tests {
         };
         let original = proposal("0.10");
         let second = proposal("0.20");
-        let deferred = proposal("0.30");
         let end = sign(
             Kind::AllowanceEnd,
             vec![original.hash()],
@@ -1024,7 +1024,6 @@ mod tests {
             ("pc/", pending, key::pending_conflict(&pending), &second),
             ("cf/", allowance, key::conflict(&allowance), &second),
             ("se/", request_key, note_key, &request),
-            ("ax/", pending, key::allowance_evidence(&pending), &deferred),
         ];
         let mut competing = None;
         for (prefix, record, at, message) in rows {
@@ -1048,19 +1047,6 @@ mod tests {
                         .local_put(&at, competing.as_ref().expect("cf/ competing proposal"))
                         .await
                         .unwrap();
-                }
-                "ax/" => {
-                    // A competing proposal cannot be placed over the divergent original.
-                    w.alice
-                        .dispatch()
-                        .make_divergent([0x5a; 16], pending, [1; 32])
-                        .unwrap();
-                    Box::pin(wallet.receive(None)).await.unwrap();
-                    receive(&mut wallet).await;
-                    w.clock.advance_ms(crate::KEPT_MESSAGE_MS);
-                    wallet.app_mut().rotate().await.unwrap();
-                    wallet.app_mut().flush_cursor().await.unwrap();
-                    Box::pin(wallet.receive(None)).await.unwrap();
                 }
                 "se/" => {
                     // The refused request write leaves the verified entry in the client's store.
@@ -1187,7 +1173,6 @@ mod tests {
             ("key::kept_cancellations(", "kc/"),
             ("key::allowance_ends(", "ae/"),
             ("key::conflict(", "cf/"),
-            ("self.unresolved_allowance(", "ax/"),
             ("key::pending_conflict(", "pc/"),
             ("key::stored_notes_of(", "se/"),
         ];

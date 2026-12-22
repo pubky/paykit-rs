@@ -286,10 +286,31 @@ impl NativeWallet {
             .await
     }
 
-    /// Try queued outbox messages again (Dispatch spec 11).
+    /// Try queued outbox messages again (Dispatch spec 11). In a wallet that runs `swap`, each
+    /// swap request waiting for its reply grant gets it first (`specs/swap/spec.md` Section
+    /// 4.4); one whose grant can't be written now waits for the next flush.
     pub async fn flush(&self) -> Result<(), WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.flush().await?) }))
-            .await
+        self.with_wallet(|app| {
+            Box::pin(async move {
+                if !app.app().protocols().contains(swap_protocol::PROTOCOL) {
+                    return Ok(app.flush().await?);
+                }
+                app.app_mut().pending_duty_events().await?;
+                if !crate::swap_requests::ready_queue(app).await? {
+                    // The client says why it sends nothing.
+                    return Ok(app.flush().await?);
+                }
+                // It reads the lists when they are due, so a provider blocked on another own
+                // app is known before a grant, and sends a grant kept earlier again.
+                app.flush().await?;
+                let (released, settled) = crate::swap_requests::release_requests(app).await;
+                if released {
+                    app.flush().await?;
+                }
+                settled
+            })
+        })
+        .await
     }
 
     /// Read the delivery retained for a message ID, or none if the client keeps no entry, including
