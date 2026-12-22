@@ -7,17 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- `Paykit::lists_waiting_for_endpoints` (`lists_waiting_for_endpoints` in the
-  bindings) names each counterparty whose Private Payment List has a single-use
-  endpoint and needs a new set from the host, with one reason: `Used`,
-  `Expiring`, `Requested` or `NotDelivered` (Paykit spec 8.4). It reads the
-  local store only. A counterparty leaves the answer once `publish_list_to`
-  stored its next set; the host guide's "Single-use endpoints" has the steps.
-- A payment proof naming a single-use endpoint of an app's newest list is now
-  held as a list request naming that list, also where the payment method can't
-  state who paid (Paykit spec 8.4, "Answering a list request"). The host's next
-  set answers it, and counts within the bound of four such answers in 24 hours.
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
