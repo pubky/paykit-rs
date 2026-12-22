@@ -418,11 +418,12 @@ pub enum RequestStatus {
     /// This app's attempt is open, and no restore left it in doubt.
     BeingPaidHere,
     /// "Being handled by your other wallet": another own app's attempt is open and not
-    /// orphaned.
+    /// orphaned, and no restore left an attempt of this app's in doubt.
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, an own
-    /// open attempt a restore left in doubt, or a one-time request whose payer record lost
-    /// its payment history to deletion (Paykit spec 6, 7.1, 7.2, 8.3).
+    /// open attempt a restore left in doubt, also while another own app's attempt is open,
+    /// or a one-time request whose payer record lost its payment history to deletion (Paykit
+    /// spec 6, 7.1, 7.2, 8.3).
     MayBePaid,
     /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
     Paid,
@@ -2531,7 +2532,20 @@ impl Paykit {
         // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
         // while it may be paid.
         let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
-        for start in &record.attempted_periods {
+        let mut attempted = record.attempted_periods.clone();
+        // A restored attempt may have no batch at the Dispatch: only its journal entry then
+        // names the period (Paykit spec 7.2, "What a restore loses").
+        for entry in self.open_payments(reads).await? {
+            if !entry.restored || entry.payee != payee || entry.request_hash()? != Some(hash) {
+                continue;
+            }
+            if let Some(period) = entry.period()? {
+                attempted.push(period.start_secs());
+            }
+        }
+        attempted.sort_unstable();
+        attempted.dedup();
+        for start in &attempted {
             let recurrence = request.recurrence.as_ref();
             let period = recurrence.and_then(|r| r.by_start_secs(*start).ok().flatten());
             let target = ActivityTarget::payer(natural_key::period_record(&payee, &hash, *start));
@@ -2762,6 +2776,19 @@ impl Paykit {
         })
     }
 
+    /// This app's open journal entries, read once for all of `reads`.
+    async fn open_payments<'a>(
+        &self,
+        reads: &'a mut ListReads,
+    ) -> Result<&'a [crate::journal::JournalEntry]> {
+        if reads.open_payments.is_none() {
+            let mut journal = self.journal().await?;
+            journal.retain(crate::journal::JournalEntry::open);
+            reads.open_payments = Some(journal);
+        }
+        Ok(reads.open_payments.as_deref().unwrap_or_default())
+    }
+
     /// Whether a restore left a payment of `obligation` by this app in doubt (Paykit spec 7.2,
     /// What a restore loses): a restored journal entry still open with no proof from the
     /// method, whether or not a claim lists its attempt, or an own open attempt of `view` no
@@ -2773,15 +2800,10 @@ impl Paykit {
         view: Option<&pubky_dispatch_core::claims::ClaimView>,
         reads: &mut ListReads,
     ) -> Result<bool> {
-        if reads.open_payments.is_none() {
-            let mut journal = self.journal().await?;
-            journal.retain(crate::journal::JournalEntry::open);
-            reads.open_payments = Some(journal);
-        }
-        let open: Vec<&crate::journal::JournalEntry> = reads
-            .open_payments
+        let open: Vec<&crate::journal::JournalEntry> = self
+            .open_payments(reads)
+            .await?
             .iter()
-            .flatten()
             .filter(|e| &e.obligation == obligation)
             .collect();
         if open.iter().any(|e| e.left_in_doubt_by_restore()) {
@@ -2869,15 +2891,18 @@ impl Paykit {
         if let Some(view) = view {
             match view.status {
                 ClaimStatus::Settled => return Ok(Some(RequestStatus::Paid)),
-                ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
-                    let doubt = self.left_in_doubt_by_restore(obligation, Some(&view), reads);
-                    return Ok(Some(if doubt.await? {
-                        RequestStatus::MayBePaid
-                    } else {
-                        RequestStatus::BeingPaidHere
-                    }));
-                }
                 ClaimStatus::Attempting => {
+                    // This app's own attempt a restore left in doubt may have paid, whichever
+                    // app's attempt the claim shows open (Paykit spec 7.2).
+                    if self
+                        .left_in_doubt_by_restore(obligation, Some(&view), reads)
+                        .await?
+                    {
+                        return Ok(Some(RequestStatus::MayBePaid));
+                    }
+                    if view.owner == Some(self.app_id()) {
+                        return Ok(Some(RequestStatus::BeingPaidHere));
+                    }
                     // Another own app's attempt stays open once orphaned, until it is
                     // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
                     // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt

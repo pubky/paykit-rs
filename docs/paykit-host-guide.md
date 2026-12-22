@@ -124,7 +124,8 @@ Preview again and show the new one, leaving out `rate_authorized` and
 `confirmed_refusals`): they were given for the old one, and the preview asks
 for what the new one needs. When nothing can be paid at all, the payment is
 refused for that instead, such as with `WaitingForList`. A request paid to
-public endpoints keeps the public endpoints' rule, `PublicEndpointChanged`.
+public endpoints keeps the public endpoints' rule for a payload replaced,
+`PublicEndpointChanged`.
 
 The preview never calls the payment method to pay or look a payment up, and
 writes no payment state: no journal entry, attempt, claim, activity record,
@@ -139,7 +140,8 @@ and the preview is refused with `Refusal::Destination`. With no usable list, the
 only when one is due, as any list request is sent (reading the deny list
 first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
 a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
-the payment refuses it.
+the payment refuses it, or with `CounterpartyBlocked` when it would have to be
+asked for a list, also while an earlier list request is unanswered.
 
 ```rust
 use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
@@ -166,6 +168,67 @@ async fn pay_what_was_shown(
         .with_expected_payload_hash(shown.payload_hash)
         .with_expected_amount(shown.amount.clone());
     wallet.pay_request(request, options).await
+}
+```
+
+Paying a contact without a request takes one review and one Pay too (Paykit
+spec 8.4). Call `contact_destination_preview` in private mode. If there is no
+private destination, call it again in `PaymentMode::Public` (bindings:
+`public_endpoints_confirmed`), where the mode only selects what to show. The
+review shows the recipient, the amount and whether the destination is private
+or public, which is the mode previewed. The user's Pay on it is the
+confirmation. Then call `pay_without_request` with the options of the preview,
+the user's confirmations included, naming what was shown as for a request, its
+amount included. Keep the mode: a `ShownDestination` doesn't say whether it is
+private or public, and the payment pays in the mode it is given.
+
+The payment is made only to that destination and for that amount. When it is
+refused with
+`DestinationChanged`, `PublicEndpointChanged` or `NoDestination`, nothing was
+paid: preview again and show a new review. Never retry a private payment in
+public mode without one. When nothing can be paid any more, the refusal is the
+one of a payment naming nothing, such as `WaitingForList` once the contact was
+asked for a list. A change found after the attempt was recorded refuses it with
+`AttemptFailed`: nothing was paid either.
+
+A preview with a destination to show sends nothing. With no usable list, a
+private one asks the contact for a list, at most once a day for each app and
+version held, and answers `WaitingForList`: preview again after a `receive`. A
+blocked contact is asked for none: the preview answers `CounterpartyBlocked`,
+as the payment does, until the user unblocks it.
+
+```rust
+use paykit_sdk::{
+    PayOptions, PayResult, Paykit, PaymentAmount, Result, ShownDestination, UnrequestedPayment,
+};
+
+async fn contact_review(
+    wallet: &mut Paykit,
+    contact: [u8; 32],
+    amount: &PaymentAmount,
+    // The mode to show, with what the user confirmed so far.
+    options: &PayOptions,
+) -> Result<ShownDestination> {
+    let payment =
+        UnrequestedPayment::new(contact, amount.clone()).with_options(options.clone());
+    wallet.contact_destination_preview(&payment).await
+}
+
+async fn pay_contact(
+    wallet: &mut Paykit,
+    contact: [u8; 32],
+    amount: &PaymentAmount,
+    // The same options as the preview's.
+    options: PayOptions,
+    shown: &ShownDestination,
+) -> PayResult {
+    let options = options
+        .with_list_app(shown.app_id)
+        .with_endpoint(shown.endpoint_id.clone())
+        .with_expected_payload_hash(shown.payload_hash)
+        .with_expected_amount(shown.amount.clone());
+    let payment = UnrequestedPayment::new(contact, amount.clone()).with_options(options);
+    wallet.pay_without_request(payment).await
 }
 ```
 
@@ -450,9 +513,9 @@ journal before any restore write. If an SDK-restored store is still in
 reconciliation on startup, reopen it with the SDK load constructors.
 
 Back up after a `Rotated` event and after the app's own changes. Also back up
-when either `generation` or `sequence` in the receive report differs from its
-value in the last uploaded backup. A receive can advance the cursor even
-without events.
+when the receive report's `generation` or `sequence` (`report.cursor.generation`
+or `report.cursor.seq` in Rust) differs from its value in the last uploaded
+backup. A receive can advance the cursor even without events.
 
 A backup restored in place, into the store of the installation it came from, keeps
 what that installation still holds that stops a payment or records the payment
@@ -1051,7 +1114,11 @@ Call it:
 - **At app start and after a restore:** call `publish_list_to` for each counterparty with its current set; an unchanged set sends nothing new. A restore carries no set: until the host sets a counterparty's list, that counterparty is owed only the withdrawal the restore requires, and setting one counterparty's list changes nothing for another.
 - **A change to the shared details:** call `publish_list_to` for each counterparty with its new set.
 
-If the client gives up delivery with an unknown outcome, show nothing. The contact's wallet asks for the list when it needs it. Publishing the same set again returns `Refusal::ListDeliveryUnknown`. A changed set, a reply to the contact's request or a withdrawal can still go through (Paykit spec 8.4, "Publishing", and 9).
+If the client gives up delivery of a nonempty list with an unknown outcome, show nothing. The contact's wallet asks for the list when it needs it. Publishing the same set again returns `Refusal::ListDeliveryUnknown`. A changed set, a reply to the contact's request or a first withdrawal can still go through (Paykit spec 8.4, "Publishing", and 9).
+
+If delivery of the withdrawal is unknown, ask the user nothing. While the contact's wallet considers the earlier list usable, it may pay those endpoints without asking for another list. Until `payable_until_ms`, keep the endpoints able to receive and keep watching them. `None` means there's no known time limit.
+
+Repeating `withdraw_list_from` returns `Refusal::ListDeliveryUnknown` and sends nothing. Only `send_list_again` sends another withdrawal, and it takes the refusal's value (the exact refusal in the bindings' `sendListAgain`) as the user's confirmation. So offer it where the user withdraws the list again by hand, never as a question of the wallet's own.
 
 ### Sharing a Private Payment List from several selling apps
 
@@ -1096,6 +1163,16 @@ A push only wakes the app: it can arrive twice or not at all. Read the feed with
 Paykit's calls are deeply nested futures. They run on the stack of the thread that polls them, on top of the host's own frames. The repository's figures are approximate: the deepest wallet flow needs under 0.5 MiB of stack in a release build and under 1.9 MiB in a debug build, as the note on the wallet bindings' thread stack size says (`paykit-ffi/src/runtime.rs`), and the stack budget of the SDK's enrolled-restore test records about 1.5 to 1.6 MiB in a debug build on macOS arm64 (`paykit-sdk/tests/flows/common.rs`). The figures differ with the compiler and the target. Give each thread that polls Paykit 4 MiB, as the wallet bindings do: set it with `std::thread::Builder::stack_size`, or with `thread_stack_size` on a Tokio runtime builder for the threads that runtime starts. `thread_stack_size` covers only the runtime's own threads: a future passed to `Runtime::block_on` or run by `#[tokio::main]`, and every task of a current-thread runtime, is polled on the calling thread, so either spawn Paykit's calls onto a multi-thread runtime or create the calling thread with `std::thread::Builder::stack_size`. A stack overflow aborts the process; it isn't an error the host can catch.
 
 The Kotlin and Swift wallet bindings run every wallet call on their own runtime threads, each with a 4 MiB stack, so their hosts set nothing.
+
+### Calls into the host that take too long
+
+This is for the wallet bindings. Paykit waits for an async call into the host for a fixed time: 30 seconds for `pay`, 10 seconds for `payment`, `allowanceHistory`, `verify` and each `WalletHomeserver` call. Past it the wallet call goes on or answers without that answer. Paykit never cancels the host's call: it may go on after Paykit stopped waiting, and after the wallet closed. A late answer is thrown away, except `pay`'s, which the wallet records.
+
+- **Answer a callback only when its request is really over.** Limit the request itself, never only the waiting for it. If a `put` callback gives up while its request still runs, Paykit takes that write as ended and starts the next one, and the old one can still land last.
+- **A callback may take longer than Paykit waits.** Paykit then treats the outcome as unknown, and later writes of that file wait for the call to end.
+- **Give every request some limit of its own.** A write that never ends blocks every later write of that file until the app restarts.
+
+A Homeserver `put` or `delete` that Paykit stopped waiting for may still take effect, so its outcome is unknown and Paykit makes the write again later. It starts a write of a file only once the earlier ones of that file have ended, so a late one never lands over a newer one. A write that doesn't get its turn within the 10 seconds isn't made and counts as timed out. The [bindings' README](../paykit-ffi/README.md#threads-waiting-and-the-payment-method) has the details.
 
 ## After a restore or a provider loss
 
@@ -1227,7 +1304,7 @@ service.
 | `NoticeKind::StopNotRecorded` | The record no longer shows the user's stop. `Notice::stop` names what it was for, as the call that stops it again takes it: `StopSubject::Request` for a request the user was asked to pay (`cancel_request` or `reject_request`), `StopSubject::SentRequest` for one the user sent (`cancel_sent_request` with its `record`), `StopSubject::Allowance` for an Allowance (`end_allowance` with its `record`). Show that request or Allowance as still open, and let the user stop it again with that call. A counterparty can have several open at once, so go by the subject, never by the counterparty alone (Paykit spec 7.2). |
 | `NoticeKind::RequestsNotRecorded` | A request of `counterparty` wasn't recorded: the wallet already holds as many requests not yet accepted as Paykit allows, 128 of that sender or 512 of all senders together, as `request_count` says (`RequestCount::Sender` or `RequestCount::AllSenders`). Nothing of the request was kept, and the sender gets no reply. It is told once per sender, and again only after the wallet has recorded a request of that sender since. For the count of all senders, `most_counted` names up to 8 senders holding the most counted requests: offer to block one that floods, which frees its share as soon as the block is written. Blocked senders, and the Allowees of the user's own Allowances in force, don't take from the count of all senders. A request stops counting once it is paid or the user accepts it, or 30 days after the wallet's inbox accepted it; rejecting, cancelling or letting it expire doesn't free it. The same message sent again is a duplicate and isn't recorded, except after a restore that lost the wallet's record of having taken it, when it is judged again: to be paid, the sender makes a new request once there is room (Paykit spec 8.1, "Requests not yet accepted"). Each notice is its own, by the time it was raised: acknowledging one never removes a later one. |
 | `NoticeKind::PossiblyDelivered` | Reconcile the original message with its recipient using its ID and signed hash. Acknowledging the notice records that the host has seen it. It authorizes no send or replacement. |
-| `NoticeKind::ListDeliveryUnknown` | Show nothing. The contact's wallet asks for the list when it needs it. If a withdrawal didn't arrive, the contact may still pay the earlier list. Acknowledging the notice authorizes nothing. `publish_list_to` for a chosen counterparty and `withdraw_list_from` for a withdrawn one report `Refusal::ListDeliveryUnknown`; a call that changes the list sends the new version instead. |
+| `NoticeKind::ListDeliveryUnknown` | For a nonempty list, show nothing. The contact's wallet asks when it needs the list. For a withdrawal, ask nothing. Keep the earlier endpoints able to receive and watch them until the refusal's `payable_until_ms`. Repeating `publish_list_to` with the same set or `withdraw_list_from` returns `Refusal::ListDeliveryUnknown` and sends nothing. A changed set still goes. Acknowledging the notice authorizes nothing. |
 | `NoticeKind::BlockedMessagesLost` | Show the affected counterparty and acceptance-time range. Consult the payment method for payments that may have been among the lost messages. |
 | `NoticeKind::SettlementBucketFull` | A wallet needn't ask anything. A warning from a bucket read has no payer. Explain to the shop operator that issuing a receipt without a mark can let the merchant's other wallets credit the same settlement again. The exception is a notice raised by a quota refusal of a new bucket, when `confirm_payment` fails with the Dispatch's `quota_exceeded` naming `record_keys`: the credit then waits for room with its receipt and mark, and can't be made by hand, so offer no receipt without a mark. `with_unmarked_credit_confirmed` has no effect until the kept batch applies or is dropped. |
 | `NoticeKind::SettlementMarksChanged` | Show the bucket and the own app that signed its current value. The wallet checks the current write again and restores the retained marks that fit. |
@@ -1332,7 +1409,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::NoDestination` | Show why no endpoint could be used, including failed public app reads if available. When its text says the device clock is behind, a destination expired by the service's time: tell the user the device clock is behind. |
 | `Refusal::UnsupportedEndpoint` | Ask the user to choose a compatible endpoint or payment method. |
 | `Refusal::WaitingForList` | Show that a newer Private Payment List was requested. A public destination is a separate user choice. When `device_clock_behind` is set, a list expired by the service's time while the device clock is behind it: tell the user the device clock is behind. A list in `held_lists()` waits because its record was deleted, doesn't read, or is absent: the SDK never creates a held list's record over an absent key, since an absence can be a delete the service forgot. After a delete, or over an absent key, it can wait indefinitely; the payee's public endpoints or a request's own destination remain the way to pay. |
-| `Refusal::ListDeliveryUnknown` | Show nothing. The contact's wallet asks for the list when it needs it. A withdrawal by `withdraw_list_from` still stands. |
+| `Refusal::ListDeliveryUnknown` | If `UnknownListDelivery::withdrawal()` is false, show nothing. The contact's wallet asks when needed. If true, ask nothing. The withdrawal stands. Keep the earlier endpoints able to receive and watch them until `payable_until_ms()`. |
 | `Refusal::Transfer` | Show the actual transfer quote and return that exact quote only on confirmation; a quote that changed since is refused again with a new one, unless the transfer now passes the check on its own. |
 | `Refusal::PricedByRate` | Obtain authorization for this exact quote from the user or their bounded policy (Scheduling a Billing Period). |
 | `Refusal::IdentityUnavailable` | Refresh the required identity before retrying. |
@@ -1355,7 +1432,7 @@ The Kotlin and Swift wallets report a failed call as one of six cases, each carr
 
 | Case | What it means |
 |---|---|
-| `NeedsUser` | Show a status on the affected item unless the host handles the code silently. Ask only when the code calls for a payment decision. The bindings accept the same `failure.refusal` in `confirmedRefusals` only for `held_after_restore`, `blocked`, `may_be_paid`, `transfer` and `priced_by_rate`. For `attempt_failed` with one of those causes, the corresponding refusal is `attemptedFailure()`. |
+| `NeedsUser` | Show a status on the affected item unless the host handles the code silently. Ask only if the instructions below for that code and call require a user decision. The bindings accept the same `failure.refusal` in `confirmedRefusals` only for `held_after_restore`, `blocked`, `may_be_paid`, `transfer` and `priced_by_rate`. For `attempt_failed` with one of those causes, the corresponding refusal is `attemptedFailure()`. |
 | `RetryLater` | Waiting, or a later call such as `receive`, changes it with no user action. Wait `retryAfterMs` when it is set. |
 | `OutcomeUnknown` | The call may have taken effect. Reconcile before trying again. |
 | `NotSent` | No payment was made and no message went out. Fix the cause, then make the call again. An attempt's own writes may have happened: a failed attempt is stored closed, and a single-use endpoint it used is left out of a retry. |
@@ -1383,7 +1460,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `transfer` | `Refusal::Transfer` | `NeedsUser` | Show the amount asked beside the amount and asset the payment method would transfer, or that it can't tell; on the user's yes pass the refusal back. |
 | `priced_by_rate` | `Refusal::PricedByRate` | `NeedsUser` | Get the user's authorization for this quote; then pass the refusal back. |
 | `loss_changed` | `Refusal::LossChanged` | `NeedsUser` | Show the current provider-loss boundary and ask again with it. |
-| `list_delivery_unknown` | `Refusal::ListDeliveryUnknown` | `NeedsUser` | Show nothing. The contact's wallet asks for the list when it needs it. |
+| `list_delivery_unknown` | `Refusal::ListDeliveryUnknown` | `NeedsUser` | For a nonempty list, show nothing. The contact's wallet asks when needed. For a withdrawal, ask nothing. Keep the earlier endpoints able to receive and watch them until `payableUntilMs`. |
 | `divergent` | `Refusal::Divergent` | `NeedsUser` | Show the records; `confirmDivergent` with the observation shown, then `receive`. |
 | `maybe_credited` | `Refusal::MaybeCredited` | `NeedsUser` | A wallet shows the payment as received but unconfirmed and asks nothing. Only a shop operator should credit it by hand after confirming the risk of a second credit. |
 | `settlement_bucket_full` | `Refusal::SettlementBucketFull` | `NeedsUser` | A wallet shows the payment as received but unconfirmed and asks nothing. Only a shop operator should authorize a receipt without a mark. |
@@ -1436,7 +1513,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `contact_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |
