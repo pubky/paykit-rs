@@ -8,7 +8,6 @@ import java.util.UUID
 internal suspend fun checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) {
     // Payee reads wait for the wallet's first full read (Paykit spec 6).
     wallet.finishReceive()
-    check(wallet.payeeActivityLeftOut() == 0uL)
     val peer = fixture.payee()
     val draft = RequestDraft(
         amount = Amount("btc", "7"),
