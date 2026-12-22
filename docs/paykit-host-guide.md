@@ -1057,6 +1057,10 @@ request the user's shop sent, or `end_allowance` for an Allowance. List them wit
 `requests`, where a request from a blocked payee shows `RequestStatus::Blocked`, with
 `payee_activity` for the requests the shop sent, and with `allowances`.
 
+To hide blocked contacts on your screens, take `blocked_counterparties`: it answers from
+the wallet's own copy of the list, with no network request. A `receive` reads the list
+again once it is due; for a fresh answer use `allow_list`.
+
 When the user unblocks a counterparty with `unblock`, show the subscriptions and
 Allowances with it that resume paying automatically, from the same calls, so the user
 can end any they no longer want before its next period is due. An unblocked subscription

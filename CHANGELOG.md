@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- `Paykit::blocked_counterparties` (`blocked_counterparties` in the bindings)
+  lists the identities the user has blocked, sorted, from the app's own copy of
+  the deny list, with no network request. It holds those for which
+  `Paykit::counterparty_blocked` answers `true`: this app's own blocks and
+  unblocks count at once, and another app's once a `receive` reads the list
+  again. For a fresh answer use `allow_list`.
 - A Private Payment List can hold single-use endpoints, such as an address
   reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
   `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
