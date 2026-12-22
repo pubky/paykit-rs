@@ -105,6 +105,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- `PayeeActivity` (bindings `PayeeRequest`) gains `payment_reference` and
+  `destination`, both from the signed request and `None` for a payment without
+  one. A selling host that stopped during `send_request` finds the request by
+  its reference: the host guide's section on selling with a request says how.
 
 ## [0.2.0-rc2] - 2026-12-21
 

@@ -45,6 +45,26 @@ impl TryFrom<RequestDestination> for sdk::RequestDestination {
     }
 }
 
+impl From<sdk::RequestDestination> for RequestDestination {
+    fn from(destination: sdk::RequestDestination) -> Self {
+        match destination {
+            sdk::RequestDestination::Endpoints(endpoints) => Self::Endpoints {
+                endpoints: endpoints
+                    .into_iter()
+                    .map(|(identifier, payload)| ListEndpoint {
+                        identifier: identifier.as_str().into(),
+                        payload: payload.as_str().into(),
+                    })
+                    .collect(),
+            },
+            sdk::RequestDestination::RequiredApp(app_id) => Self::RequiredApp {
+                app_id: app_id.into(),
+            },
+            sdk::RequestDestination::Any => Self::Any,
+        }
+    }
+}
+
 /// A fixed Conversion Rate for an asset or an asset and rail (Paykit wire 4.4).
 #[derive(uniffi::Record)]
 pub struct ConversionRate {
@@ -403,6 +423,12 @@ pub struct PayeeRequest {
     pub payer: Vec<u8>,
     /// The request hash, absent for a payment without a request (Paykit wire 5.3).
     pub request_hash: Option<Vec<u8>>,
+    /// The signed request's Payment Reference, absent for a payment without a request
+    /// (Paykit wire 4.5).
+    pub payment_reference: Option<String>,
+    /// Where the signed request is paid, absent for a payment without a request
+    /// (Paykit wire 4.5).
+    pub destination: Option<RequestDestination>,
     /// The amount from the request or the proof (Paykit wire 4.5, 4.10).
     pub amount: Option<Amount>,
     /// The label of the selling scope (Paykit spec 3.1).
@@ -428,6 +454,8 @@ impl TryFrom<sdk::PayeeActivity> for PayeeRequest {
             record: entry.record.into(),
             payer: entry.payer.into(),
             request_hash: entry.request_hash.map(Vec::from),
+            payment_reference: entry.payment_reference.map(|r| r.as_str().into()),
+            destination: entry.destination.map(Into::into),
             amount: entry.amount.as_ref().map(Into::into),
             label: entry.label,
             attempt_id: entry.attempt_id.map(|id| id.to_text()),
@@ -632,7 +660,9 @@ impl NativeWallet {
     /// Sign a one-time or recurring request under the wallet's selling label, record and queue
     /// it together, then deliver it to the admitting payer. Held sends create nothing. A kept
     /// batch retries automatically. After a store failure, check activity after the next write
-    /// before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5).
+    /// before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
+    /// `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
+    /// order's own Payment Reference in `payee_activity`: send again only if no record has it.
     pub async fn send_request(
         &self,
         to: Vec<u8>,
@@ -647,7 +677,9 @@ impl NativeWallet {
     }
 
     /// List all bound requests sent and payments received without a request. A failed read
-    /// returns an error for the whole list (Paykit spec 6, Paykit wire 5.3).
+    /// returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). A wallet that has
+    /// just joined calls `receive` first, which lists the records; until then this fails with
+    /// `records_not_listed` (`RetryLater`).
     pub async fn payee_activity(&self) -> Result<Vec<PayeeRequest>, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
