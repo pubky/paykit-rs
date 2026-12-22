@@ -3,11 +3,13 @@
 //! payload reviewed").
 
 use super::*;
+use crate::periods::PeriodPayer;
 
 /// A destination a payment can be made to now, one of those
-/// [`Paykit::request_destination_preview`] or [`Paykit::contact_destination_preview`] lists in
-/// the payment method's order (Paykit spec 8.1, "Showing the destination"). The host shows
-/// them on its approval screen, and the payment the user approves names the one they chose:
+/// [`Paykit::request_destination_preview`], [`Paykit::period_destination_preview`] or
+/// [`Paykit::contact_destination_preview`] lists in the payment method's order (Paykit spec
+/// 8.1, "Showing the destination"). The host shows them on its approval screen, and the
+/// payment the user approves names the one they chose:
 /// [`PayOptions::list_app`] set to `app_id`, [`PayOptions::endpoint`] to `endpoint_id`,
 /// [`PayOptions::expected_payload_hash`] to `payload_hash` and [`PayOptions::expected_amount`]
 /// to `amount` (Paykit spec 8.4, "The payload reviewed"), with each of its `confirmations`.
@@ -102,10 +104,10 @@ impl Named {
     /// they name with it, for [`Named::judge`]; `list_app` and `endpoint` stay, and select as
     /// they always do. No hash is taken when they name none, or for public endpoints, whose
     /// reviewed payload binds the read itself ([`PayOptions::expected_payload_hash`]);
-    /// `own_endpoints` says the payment is of a request paid to its own endpoints, whatever
-    /// the mode. A hash without the app, identifier and amount it was shown with is the
-    /// caller's mistake: another app or identifier offering the same payload is never paid in
-    /// its place (Paykit spec 8.4).
+    /// `own_endpoints` says the payment is of a request paid to its own endpoints, or a Billing
+    /// Period's to its signed details', whatever the mode. A hash without the app, identifier
+    /// and amount it was shown with is the caller's mistake: another app or identifier offering
+    /// the same payload is never paid in its place (Paykit spec 8.4).
     pub(crate) fn take(
         options: &mut PayOptions,
         own_endpoints: bool,
@@ -229,7 +231,8 @@ impl Named {
     /// another payload: the payee replaced it since it was shown. Judged before the payment
     /// method is asked to select or price any of them, so a replaced payload is held as
     /// changed, never refused for a transfer or a price the user wasn't shown (Paykit spec
-    /// 8.4).
+    /// 8.4). Only a Billing Period's signed details are asked about first, since those the
+    /// method can't pay leave the earlier ones to be paid (Paykit spec 8.2).
     pub(crate) fn refuse_replaced(&self, gathered: &[Choice]) -> Result<()> {
         for choice in gathered {
             let destination = &choice.destination;
@@ -360,6 +363,74 @@ fn amount_changed(options: &PayOptions, looked: &Result<Found>, shown: &PaymentA
 }
 
 impl Paykit {
+    /// The destinations `found` for a preview of a payment to `payee`, of the request
+    /// `request_hash` names if any, as it lists them (Paykit spec 8.1, "Showing the
+    /// destination"): those that pass the check the payment makes before its first write
+    /// ([`Paykit::payee_checks_before_write`]). The payee's `identity.json` is taken once, and
+    /// its refusal is every destination's; one the copy no longer lets through is left out, and
+    /// the first refusal is the preview's when none is left. Public endpoints are judged on the
+    /// app records just read, once each, also where a newer `identity.json` came since: the
+    /// payment makes its own fresh read of both before it pays (Paykit spec 4, 7.2).
+    pub(crate) async fn shown_destinations(
+        &mut self,
+        payee: &[u8; 32],
+        request_hash: Option<&[u8; 32]>,
+        found: Found,
+        options: &PayOptions,
+    ) -> Result<Vec<ShownDestination>> {
+        crate::paykit::check_orphan_window_override(
+            options.orphan_after_s,
+            &self.config,
+            self.rail.as_ref(),
+        )?;
+        let identity = self
+            .payee_identity(
+                payee,
+                Need::of(&found.first.carrier),
+                Initiator::User,
+                options
+                    .unconfirmed_identity_confirmed
+                    .map(Confirmation::any),
+            )
+            .await??;
+        let own = self.identity();
+        let now = self.now();
+        let mut shown = Vec::new();
+        let mut refused = None;
+        for chosen in found.every() {
+            let mut checked = self.destination_valid(
+                payee,
+                &chosen.destination,
+                &chosen.carrier,
+                None,
+                request_hash,
+                &identity.doc,
+                now,
+            );
+            // The app that signed a Billing Period's rate may be another one than the
+            // destination's.
+            if let Some(KeptPrice {
+                source: crate::journal::KeptRateSource::PeriodDetails { details, .. },
+                ..
+            }) = &chosen.price
+            {
+                let details = details.stored(&own)?;
+                checked = checked.and_then(|()| {
+                    crate::destination::current_rate_source(&identity.doc, &details, now)
+                        .map_err(Refusal::Destination)
+                });
+            }
+            match checked {
+                Ok(()) => shown.push(ShownDestination::of(&chosen)?),
+                Err(refusal) => refused = refused.or(Some(refusal)),
+            }
+        }
+        match refused {
+            Some(refusal) if shown.is_empty() => Err(refusal.into()),
+            _ => Ok(shown),
+        }
+    }
+
     /// The destinations a payment of the one-time request can be made to now, in the payment
     /// method's order, for the host to show before the user approves the payment (Paykit spec
     /// 8.1, "Showing the destination"). Each passed the payment's own checks, with exactly its
@@ -431,6 +502,59 @@ impl Paykit {
         }
     }
 
+    /// The destinations a payment of one Billing Period of a subscription can be made to now, in
+    /// the payment method's order, for the host to show before the user approves the payment
+    /// (Paykit spec 8.1, "Showing the destination"; 8.2). The host then calls
+    /// [`Paykit::pay_period`] for the same period, naming the one the user chose with its
+    /// confirmations, as for a one-time request ([`Paykit::request_destination_preview`]), in
+    /// the mode it previewed.
+    ///
+    /// They are those a payment naming none would choose from: the request's destination, or
+    /// for a later period of a request with `per_period_endpoints` the endpoints of its latest
+    /// signed details that offer one it can use. The user's payment is made to the destination
+    /// shown while the details carrying it are valid. It is refused before any write once
+    /// later ones offer another payload under that app and identifier that the method can pay,
+    /// unless it authorizes a rate of the details shown: it stays with those. Under per-period
+    /// conversion terms the [`Refusal::PricedByRate`] of a destination names the signed details
+    /// its rate comes from, and the payment is made at that rate.
+    ///
+    /// The preview writes and sends what [`Paykit::request_destination_preview`] does, and
+    /// answers from what this app keeps, the service time included, by which the period has
+    /// started or its deadline passed: the host calls [`Paykit::receive`] first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::pay_period`] before its first write, except
+    /// [`Refusal::AttemptedPeriodsFull`], which the payment judges by the claims of other
+    /// periods, and otherwise as [`Paykit::request_destination_preview`].
+    pub async fn period_destination_preview(
+        &mut self,
+        request: &RequestRef,
+        period: &PeriodRef,
+        options: PayOptions,
+    ) -> Result<Vec<ShownDestination>> {
+        refuse_decided_preview(&options)?;
+        // A delivery operation for the whole call, as the list request may be sent.
+        let _delivery = self.delivery_operation();
+        let mut public_failures = Vec::new();
+        let planned = on_heap(|| {
+            self.plan_period_payment(
+                request,
+                period,
+                PeriodPayer::User,
+                options,
+                None,
+                Reads::Only,
+                &mut public_failures,
+            )
+        })
+        .await?;
+        match planned {
+            Planned::Shown(shown) => Ok(shown),
+            Planned::Pay(_) => Err(PaykitError::corrupt()),
+        }
+    }
+
     /// The destinations `payment`, one without a request, can be made to now, in the payment
     /// method's order, each passed by the checks [`Paykit::pay_without_request`] makes, for the
     /// host to show before the user approves the payment (Paykit spec 8.1, "Showing the
@@ -476,14 +600,6 @@ impl Paykit {
             )
         })
         .await?;
-        crate::paykit::check_orphan_window_override(
-            options.orphan_after_s,
-            &self.config,
-            self.rail.as_ref(),
-        )?;
-        found
-            .every()
-            .map(|chosen| ShownDestination::of(&chosen))
-            .collect()
+        on_heap(|| self.shown_destinations(&payment.payee, None, found, &options)).await
     }
 }
