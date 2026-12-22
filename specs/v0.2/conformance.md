@@ -264,20 +264,20 @@ A payee's record names the settlement its receipt is for, or, for a payment with
 
 Required library cases:
 
-- *Read:* a request record and a period record with a receipt and a settlement ID, and with a receipt and `null`; a record of a payment without a request with a settlement ID, with a receipt and without one; IDs of 1 and of 1,024 bytes.
-- *Refused:* a payee's receipt with no `settlement_id` member; a settlement named in a payee's request or period record without a receipt, or in a payer's record; a payment without a request whose member is missing or `null`, or names another settlement than its key; an empty ID, and one of 1,025 bytes.
+- *Read:* a payee's request record and period record with a receipt and a settlement ID, and with a receipt and `null`; a payee's record of a payment without a request with a settlement ID, with a receipt and without one; IDs of 1 and of 1,024 bytes; a payer's records, one of a payment without a request included, with no `settlement_id`, with a receipt and without one.
+- *Refused:* a `payee_activity` record with a receipt and no `settlement_id` member; a settlement named in a payee's request or period record without a receipt, or in a `payer_activity` record; a `payee_activity` record of a payment without a request whose member is missing or `null`, or names another settlement than its key; an empty ID, and one of 1,025 bytes.
 - *Later writes:* one that changes the member, or drops it, is ignored and shown with its writer.
 - *Size:* a period record with eight details, a proof and a receipt, each of the largest size, takes an ID of 1,024 bytes within the limit of a shared record value.
 
-Required wallet outcomes. In each, R1 is an occurrence credited with settlement S without a mark, and the app's payment method can't say now which settlement R1's proof names:
+Required wallet outcomes. Unless a case says otherwise, R1 is a request or a Billing Period credited by hand with settlement S and without a mark, and the app's payment method can't say now which settlement R1's proof names:
 
 - A proof of S for another request or another Billing Period is refused as credited to another occurrence, by hand too, at every own app that holds R1's record, one whose payment method never answered for R1's proof included. It is refused too where the app holds R1's receipt only among its verified receipts, and where R1's payer is another counterparty and R1's record is divergent. There is one receipt in all.
 - A proof of another settlement is credited at once.
-- With R1 a payment without a request, its record stays listed with its receipt.
-- With R1 a payment without a request whose record is open and has no receipt, the record stays listed, nothing is credited by it and it holds no other credit. It is credited without its user once the method names S again and the credit can be made.
-- Where R1's record names S and the app's payment method names another settlement T for R1's proof, the record is still shown, and neither S nor T is credited to another occurrence.
-- Where the payment method of the app that credited R1 named none, another own app whose method names S refuses a second credit of S.
-- With R1 credited with its mark by an app holding only a labelled selling scope, an app that can't read that label's records refuses S by its mark.
+- With R1 a payment without a request, credited with its mark before the payment method stopped answering, its record stays listed with its receipt, and a proof of S for another occurrence is refused.
+- With R1 a payment without a request whose record is open and was never credited, so that it has no receipt and S no mark, the record stays listed, nothing is credited by it and it holds no other credit. It is credited without its user once the method names S again and the credit can be made. A proof of S for a request, which the method does name, is credited in the meantime once the bucket of S reads, and R1 then stays without a receipt.
+- Where R1's record names S and the app's payment method answers and names another settlement T for R1's proof, the record is still shown, and neither S nor T is credited to another occurrence.
+- Where the payment method of the app that credited R1 by hand named none, so that R1's record holds `null`, another own app whose method answers and names S refuses a second credit of S.
+- With R1 credited with its mark by an app holding only a labelled selling scope, an app that can't read that label's records refuses S by its mark, whatever its payment method can say of R1's proof.
 - No question is put to the user, and no notice, error text or diagnostic output shows a settlement ID.
 
 ### One Allowance per request

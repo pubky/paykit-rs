@@ -829,16 +829,17 @@ One message per role (spec 6).
 
 `request_hash`, `billing_period` and `earlier_details` appear only in a period record, `attempt_id` and `unrequested` only in that of a payment without a request, and `allowance_id` and `reassociations` only in a payer's request record, each by the record's binding (below), and `manual_only` only where the table says; a record that carries one anywhere else is invalid (vectors: `sealed.json` `activity_records`).
 
-**Settlement credited** (spec 8.1 step 4). Only a `payee_activity` record names a settlement:
+**Settlement credited** (spec 8.1 step 4). Only a `payee_activity` record names a settlement. A `payer_activity` record has no `settlement_id`, with a receipt or without one, and binds as below without it. In a `payee_activity` record:
 
 - **A payment without a request:** the record carries `settlement_id` from its first write, with a receipt or without one, and never as `null`. With the endpoint its proof names, it gives the record's key (1.5).
 - **A request or a Billing Period:** the record carries `settlement_id` exactly when it holds a `receipt`, and the batch that stores the receipt writes it, with a mark or without one (5.7): the settlement ID the writer's payment method named for the stored proof, or `null` when the method named none.
 
-A payee record that holds a `receipt` and lacks the member is invalid, and so is a record of a payment without a request whose member is missing or `null`, a payee's request or period record that names a settlement without a `receipt`, a `payer_activity` record that names one, and a value that is empty or longer than 1,024 bytes. In a record that names none and holds no receipt, `null` is the same as absent.
+A `payee_activity` record is invalid when it holds a `receipt` and lacks the member, when it is of a payment without a request and its member is missing or `null`, when it is a request or period record that names a settlement without a `receipt`, and when the member is empty or longer than 1,024 bytes. A `payer_activity` record that names a settlement is invalid. In a `payer_activity` record, and in a payee's request or period record without a receipt, `null` is the same as absent.
 
-A reader binds a record of a payment without a request by the settlement the member names, and shows every record by it, never by its own payment method: a method that names another settlement, names none or can't say now makes no record invalid and hides none. The member restricts and never grants:
+A reader binds a `payee_activity` record of a payment without a request by the settlement the member names, and shows every `payee_activity` record by it, never by its own payment method: a method that names another settlement, names none or can't say now makes no record invalid and hides none. The member restricts and never grants:
 
-- Before a credit, the app counts both the settlement another occurrence's record names and the one its own payment method names for that occurrence's proof. Where the two differ, neither is credited again. A method that names none, or can't say now, adds nothing and holds no other credit (its limit is in spec 13, One credit per settlement).
+- Before a credit, the app counts another occurrence only when it holds a verified receipt for it, in its record or among the receipts it retains (Verified receipts, above). That receipt is for the settlement the occurrence's record names, and also for the one the app's own payment method names for the occurrence's proof. Where the two differ, neither is credited again. A method that names none, or can't say now, adds nothing and holds no other credit (its limit is in spec 13, One credit per settlement). Every credit, one made by hand included, stores its receipt (spec 8.1 step 4), so none is missed for want of one.
+- A settlement named in a record without a receipt, such as that of a payment without a request received and not yet credited, is no credit, and by that alone refuses none. If another occurrence is credited with it first, the open record isn't credited. A record the app can't open, or one shown divergent, still holds a credit as spec 8.1 step 4 says.
 - An app credits a proof only by the settlement its own payment method names for it, or by hand where the method names none (spec 8.1 step 4). It credits an open record of a payment without a request only when the method names the settlement the record names.
 
 A reader that has seen the member, a `null` beside a receipt included, ignores, and shows with its writer, a later write that changes or drops it, as it does for a role (Seen roles, below).
@@ -849,7 +850,7 @@ A payment without a request to a public endpoint made while the payer's own Disp
 
 A request record sits at the key derived from `record_blind(C, lp(payee, request hash))`, a period record at `record_blind(C, lp(payee, request hash, u64(period start)))`, where `C` is the collection's opaque ID (Dispatch wire 1.5). Readers check that the stored request's hash matches the record key, recomputing it with their own naming key.
 
-**Binding** (Dispatch spec 8.2): every stored message names the record's obligation by its own signed fields, never by the record's unsigned members. No signed field names the settlement of a payment without a request, so there alone the record's own `settlement_id` does (Settlement credited, above). The fields are:
+**Binding** (Dispatch spec 8.2): every stored message names the record's obligation by its own signed fields, never by the record's unsigned members. No signed field names the settlement of a payment without a request, so in its `payee_activity` record, and there alone, the record's own `settlement_id` does (Settlement credited, above); its `payer_activity` record is bound by its attempt ID (1.5). The fields are:
 
 - the request hash at its place in `refs`: first in an acceptance, rejection, cancellation, period details and proof, second in a receipt, after the proof hash it confirms (4.6 to 4.11);
 - for a Billing Period, the signed `billing_period` of the period details, proof and receipt.
