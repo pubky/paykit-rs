@@ -1496,6 +1496,7 @@ pub(crate) fn entry_waits(error: &PaykitError) -> bool {
         PaykitError::Rail(RailError::Refused(_) | RailError::InvalidSelection(_))
         | PaykitError::SettlementNoticeUnavailable { .. }
         | PaykitError::PublicEndpointChangePending(_)
+        | PaykitError::MaybeSent(_)
         | PaykitError::Lib(_)
         | PaykitError::Homeserver(_) => false,
     }

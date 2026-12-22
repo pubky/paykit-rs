@@ -684,7 +684,7 @@ impl Paykit {
                 .app
                 .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &local)
                 .await?;
-            self.delivered(&msg_id).await?;
+            self.delivered(&msg_id).await;
             Ok(())
         })
     }

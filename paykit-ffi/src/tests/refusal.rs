@@ -784,6 +784,7 @@ fn every_other_failure() -> Vec<WalletError> {
         PaykitError::Rail(RailError::InvalidSelection(reason())),
         PaykitError::Homeserver(TransportError::Timeout),
         PaykitError::Conflict(reason()),
+        PaykitError::MaybeSent(pubky_dispatch_client::error::StoreError::Unknown),
         PaykitError::Lib(paykit_lib::Error::Invalid(reason())),
         PaykitError::Lib(paykit_lib::Error::Validation(reason())),
     ]);

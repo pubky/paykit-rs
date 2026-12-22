@@ -1232,6 +1232,122 @@ async fn test_one_time_request_kept_is_sent_once_by_the_next_write() {
     assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
 }
 
+/// Bob's shop on `store`.
+async fn shop_on(
+    w: &World,
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> paykit_sdk::Paykit {
+    w.join_with(
+        &w.bob,
+        "shop",
+        paykit_sdk::AppScopes::new().request().build().unwrap(),
+        paykit_sdk::PaykitConfig::default(),
+        store,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_one_time_send_says_maybe_when_the_store_loses_the_batchs_state() {
+    // The store fails around the request's own batch, kept or applied, and can't say so: the
+    // answer isn't a plain store failure, and the look the docs name finds the one request.
+    for recurring in [false, true] {
+        for applied in [false, true] {
+            let w = World::new();
+            w.alice.dispatch().keep_passed_entries();
+            let _wallet = w.wallet("wallet").await;
+            let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+            let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+            let asked = if recurring {
+                crate::periods::monthly(w.clock.now_ms(), None)
+            } else {
+                draft("1", w.clock.now_ms())
+            };
+            let reference = asked.payment_reference.clone();
+            if applied {
+                store.lose_settle_answer();
+            } else {
+                store.lose_keep_answer();
+                store.fail_next_pending_read();
+            }
+            let error = shop.send_request(w.alice_id(), asked).await.unwrap_err();
+            assert!(matches!(error, PaykitError::MaybeSent(_)), "{error:?}");
+            assert!(!error.is_wait());
+            while shop.receive(None).await.unwrap().report.more {}
+            shop.flush().await.unwrap();
+            let listed = shop.payee_activity().await.unwrap();
+            assert_eq!(listed.left_out, 0);
+            assert_eq!(listed.len(), 1, "recurring {recurring}, applied {applied}");
+            assert_eq!(listed[0].payment_reference, Some(reference));
+            assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_one_time_send_reports_a_queued_request_when_the_delivery_doesnt_read() {
+    // The request is recorded and queued, and the store then fails: the call still reports it
+    // sent, so the host doesn't send a second one.
+    let w = World::new();
+    w.alice.dispatch().keep_passed_entries();
+    let _wallet = w.wallet("wallet").await;
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+    store.fail_outbox_after_settle();
+    let sent = shop
+        .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
+        .await
+        .unwrap();
+    assert_eq!(
+        sent.delivery,
+        MessageDelivery::Queued {
+            tries: 0,
+            last_error: None
+        }
+    );
+    store.heal_outbox();
+    shop.flush().await.unwrap();
+    assert!(matches!(
+        shop.message_delivery(&sent.msg_id).await.unwrap(),
+        Some(MessageDelivery::Accepted { .. })
+    ));
+    let listed = shop.payee_activity().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].request_hash,
+        Some(sent.request.unwrap().request_hash)
+    );
+    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 1);
+}
+
+#[tokio::test]
+async fn test_one_time_send_that_fails_before_its_batch_leaves_no_request() {
+    // A store failure before the batch comes bare: no request exists, and none goes out.
+    let w = World::new();
+    w.alice.dispatch().keep_passed_entries();
+    let _wallet = w.wallet("wallet").await;
+    let store = std::sync::Arc::new(FailingRecordReads::default());
+    let mut shop = shop_on(&w, std::sync::Arc::clone(&store) as _).await;
+    store.arm();
+    let error = shop
+        .send_request(w.alice_id(), draft("1", w.clock.now_ms()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(pubky_dispatch_client::app::AppError::Store(_))
+        ),
+        "{error:?}"
+    );
+    store.heal();
+    while shop.receive(None).await.unwrap().report.more {}
+    shop.flush().await.unwrap();
+    let listed = shop.payee_activity().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (0, 0));
+    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
+}
+
 fn unreachable_ops() -> pubky_dispatch_client::testing::Fault {
     pubky_dispatch_client::testing::Fault::Unreachable {
         path: "/ops".into(),

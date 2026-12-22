@@ -602,7 +602,7 @@ impl Paykit {
                 .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
                 .await?;
             if allow_delivery {
-                on_heap(|| self.delivered(&msg_id)).await?;
+                on_heap(|| self.delivered(&msg_id)).await;
             }
         }
         Ok(())
@@ -1013,7 +1013,7 @@ impl Paykit {
                     self.local_commit(writes).await?;
                 }
                 if !is_fenced {
-                    on_heap(|| self.delivered(&msg_id)).await?;
+                    on_heap(|| self.delivered(&msg_id)).await;
                 }
             }
             Err(error) if error.kept_batch().is_some() => (),

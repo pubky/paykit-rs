@@ -964,14 +964,15 @@ impl Paykit {
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
     /// as a payment deadline of the other kind of request, or both kinds;
     /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
-    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
-    /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
-    /// and queued by the app's next write or read, so the host doesn't send a second one.
-    /// After any other error but a store failure nothing of the request was kept, and the
-    /// host may send it again. A store failure is returned bare when the client can't tell
-    /// whether it kept the batch, which may still go out with the next write or read: a
-    /// host that retries after one reads [`Paykit::payee_activity`] and
-    /// [`ActivityList::left_out`] after its next write first.
+    /// nothing recorded or queued; the client's errors; [`PaykitError::MaybeSent`].
+    ///
+    /// The error says whether the request can exist or still go out:
+    ///
+    /// | The call's answer | The request |
+    /// |---|---|
+    /// | `Ok`, whatever its [`MessageDelivery`] | Recorded, or kept to be recorded by the next write or read ([`MessageDelivery::Kept`], after the network, `429` or `503`). It goes out by itself: never send a second one. |
+    /// | [`PaykitError::MaybeSent`] | It may be recorded, and may still go out with the next write or read. Look for it as after a stop, above, before sending again. |
+    /// | Any other error, a store failure included | It doesn't exist and never goes out. The host may make the call again once the error's cause is gone. |
     pub async fn send_request(&mut self, to: [u8; 32], draft: RequestDraft) -> Result<SentRequest> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1062,7 +1063,13 @@ impl Paykit {
         });
         if let Err(error) = self.submit(batch).await {
             let Some(batch_id) = error.kept_batch() else {
-                return Err(error.into());
+                return Err(match error {
+                    // An error that names no kept batch means none was kept, but for a store
+                    // failure: the client gives it when it can't read whether it kept one, and
+                    // when the batch applied and saving that failed.
+                    AppError::Store(store) => PaykitError::MaybeSent(store),
+                    error => error.into(),
+                });
             };
             // The client indexes the request by its `msg_id` in the commit that keeps the
             // batch, so `Paykit::message_delivery` answers it from there, after a reload too.
@@ -1076,7 +1083,7 @@ impl Paykit {
         // queued for the next flush, and the call still reports it sent, so the caller
         // doesn't send a second request.
         Ok(SentRequest {
-            delivery: self.delivered(&msg_id).await?,
+            delivery: self.delivered(&msg_id).await,
             msg_id,
             request,
         })
@@ -1084,8 +1091,9 @@ impl Paykit {
 
     /// Where `msg_id`, recorded and queued, is once a try to deliver it now is made: a try
     /// that fails leaves it queued for the next flush, and the call still reports it sent,
-    /// so the caller doesn't send a second message.
-    pub(crate) async fn delivered(&mut self, msg_id: &str) -> Result<MessageDelivery> {
+    /// so the caller doesn't send a second message. So does a store that can't say now how
+    /// far it got: the message is queued, and [`Paykit::message_delivery`] says it later.
+    pub(crate) async fn delivered(&mut self, msg_id: &str) -> MessageDelivery {
         let delivery = match self.send_message(msg_id).await {
             Ok(Some(delivery)) => Some(delivery),
             _ => self.app.delivery(msg_id).await.ok().flatten(),
@@ -2557,6 +2565,7 @@ impl Paykit {
         // same bound records: under the fixed policy, as `periods_of` finds them.
         let collection = Collection::PayerActivity;
         let mut bound = Vec::new();
+        let mut left_out = 0;
         for held in self.app.records_of(collection.name()).await? {
             match self.bind_held(&held, ActivitySide::Payer, None) {
                 Some(record) => bound.push((held, record)),
@@ -2567,7 +2576,6 @@ impl Paykit {
         let mut periods = self.group_periods(
             bound
                 .iter()
-        let mut left_out = 0;
                 .filter(|(held, _)| collection.policy_label(&held.policy) == Some(None))
                 .map(|(held, record)| (held.key, None, record.clone())),
         )?;
@@ -3609,7 +3617,7 @@ impl Paykit {
             self.refresh_lists_when_due().await?;
             self.send_message(&msg_id).await?;
         }
-        Ok((msg_id.clone(), Some(self.delivered(&msg_id).await?)))
+        Ok((msg_id.clone(), Some(self.delivered(&msg_id).await)))
     }
 }
 

@@ -2320,7 +2320,7 @@ impl Paykit {
                     };
                     Box::pin(self.keep_original_create(&record_key, proof)).await?;
                 }
-                Box::pin(self.delivered(&msg_id)).await?
+                Box::pin(self.delivered(&msg_id)).await
             }
             Err(error) => match error.kept_batch() {
                 Some(batch_id) => MessageDelivery::Kept { batch_id },
@@ -2397,7 +2397,7 @@ impl Paykit {
                 if origin.is_some_and(|o| {
                     o.cause == EndCause::ProviderLoss && o.message_hash == queued.hash
                 }) {
-                    Box::pin(self.delivered(&queued.msg_id)).await?;
+                    Box::pin(self.delivered(&queued.msg_id)).await;
                 }
             }
         }
@@ -2665,7 +2665,7 @@ impl Paykit {
                 .collect();
             match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
                 Ok(()) => {
-                    on_heap(|| self.delivered(&msg_id)).await?;
+                    on_heap(|| self.delivered(&msg_id)).await;
                     // A notice not delivered now goes with the next flush.
                     for notice in notices {
                         let _ = on_heap(|| self.send_message(&notice)).await;

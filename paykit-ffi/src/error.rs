@@ -853,6 +853,8 @@ impl From<PaykitError> for WalletError {
                 };
                 (category, failure)
             }
+            // The request may be recorded and may still go out: the host looks for it first.
+            PaykitError::MaybeSent(_) => failure(OutcomeUnknown, "maybe_sent"),
             PaykitError::Rail(error) => match error {
                 paykit_sdk::RailError::Unavailable(_) => failure(RetryLater, "method_unknown"),
                 paykit_sdk::RailError::Refused(_) => failure(NotSent, "method_not_submitted"),

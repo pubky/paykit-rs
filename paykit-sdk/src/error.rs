@@ -436,6 +436,12 @@ pub enum PaykitError {
     /// The reported signing refusal must be resolved before the client can publish it.
     #[error("public endpoint change pending: {0}")]
     PublicEndpointChangePending(#[source] AppError),
+    /// The store failed around the write that records and queues a request, and couldn't say
+    /// whether it was recorded: the request may be recorded and may still go out with the next
+    /// write or read. The caller looks before it sends another
+    /// ([`crate::Paykit::send_request`]).
+    #[error("the request may have been recorded and may still be sent: {0}")]
+    MaybeSent(#[source] StoreError),
     /// A Paykit rule of `paykit-lib`: caller input that fails a structural check
     /// (`Validation`), or network or shared data that breaks a rule (`Invalid`).
     #[error(transparent)]

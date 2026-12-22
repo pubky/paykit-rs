@@ -964,7 +964,7 @@ impl Paykit {
             }
         };
         Ok(SentMessage {
-            delivery: self.delivered(&msg_id).await?,
+            delivery: self.delivered(&msg_id).await,
             msg_id,
         })
     }
