@@ -614,6 +614,18 @@ async fn cancellations(world: &World) -> TestResult {
         .iter()
         .any(|r| r.request == request && r.status == sdk::RequestStatus::Cancelled));
 
+    // Input too long for the payer to take the request is told as such, and records nothing.
+    let long = RequestDraft {
+        metadata_json: Some(format!(r#"{{"note":"{}"}}"#, "x".repeat(16_384)).into_bytes()),
+        ..draft()
+    };
+    refused(
+        wallet.send_request(peer.into(), long).await,
+        "not_sent",
+        "message_too_large",
+    )?;
+    assert_eq!(wallet.payee_activity().await?.len(), 1);
+
     let start = world.now_ms();
     let rule = AnchoredRule::new(start, 1, Unit::Day)?;
     let period = rule.period(0)?.into();

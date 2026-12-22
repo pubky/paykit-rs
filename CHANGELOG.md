@@ -7,15 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- Wallet bindings: Paykit never cancels an async call into the host. Past its
-  limit, or when nobody waits for it any more, Paykit stops waiting and the
-  host's call runs to its end; a late answer other than `pay`'s is thrown away.
-  Cancelling one on Paykit's own thread could abort an Android app whose
-  callback was waiting inside another native library. A Homeserver `put` or
-  `delete` now starts only once the earlier ones of the same file have ended,
-  so a late write never lands over a newer one. Hosts answer a callback only
-  when its request is really over, and give every request a limit of its own: a
-  write that never ends blocks later writes of that file until the app restarts.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the
@@ -28,6 +19,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `swap_take` refuses `Refusal`, as it does `Status`;
   `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
   new. `swap-protocol` moves to `cb40261`.
+
+## [0.2.0-rc3] - 2026-12-22
+
+Third published build of Paykit v0.2, for integration work. It is not the launch build.
+
+- Wallet bindings: Paykit never cancels an async call into the host. Past its
+  limit, or when nobody waits for it any more, Paykit stops waiting and the
+  host's call runs to its end; a late answer other than `pay`'s is thrown away.
+  Cancelling one on Paykit's own thread could abort an Android app whose
+  callback was waiting inside another native library. A Homeserver `put` or
+  `delete` now starts only once the earlier ones of the same file have ended,
+  so a late write never lands over a newer one. Hosts answer a callback only
+  when its request is really over, and give every request a limit of its own: a
+  write that never ends blocks later writes of that file until the app restarts.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was
@@ -130,6 +135,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   entry, so a resumed or repeated call carries the same values. They let a
   host apply its own rules to an automatic payment, such as a fee limit, and
   grant no authority. A Rust `Rail` built by hand sets both members.
+- A wallet that is its identity's signer can review another app's request to
+  join the identity, list the identity's apps and revoke one:
+  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
+  review shows the scopes and permissions as typed values, and an app's
+  client ID as the unverified text it is. Nothing approves another app yet.
+  A revocation names the path whose Homeserver grants the host revokes, and
+  is done once `identity.json` is published without the app. `apps` names
+  that path too (`AppSummaryView::app_record_path`), for a revocation that is
+  kept but ended with an error, unless `apps` itself returns `NotSigner` or
+  `SignerRestoreRequired`.
+  `WalletError::NotSigner` answers a device that isn't the identity's
+  signer.
+- `read_app_request` in the bindings tells which app asks to join from its
+  sign-in link alone, for a wallet that isn't its identity's signer. It also
+  gives the request's hash (`AppRequestView::request_hash`), so that a
+  statement signed for exactly that request can be checked against it.
 - The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
@@ -168,6 +189,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `destination`, both from the signed request and `None` for a payment without
   one. A selling host that stopped during `send_request` finds the request by
   its reference: the host guide's section on selling with a request says how.
+- The request views carry more of the request's signed terms, for display.
+  `RequestView` and `PayeeActivity` gain `payment_deadline`,
+  `accepted_endpoint_identifiers`, `conversion` and `metadata`, and
+  `PayeeActivity` also `recurrence`, `created_at_ms` and
+  `proposal_expires_at_ms`, so a selling app can rebuild its list of sent
+  requests after a restore. In the bindings, `OneTimeRequest`,
+  `RecurringRequest` and `PayeeRequest` gain `metadata_json`,
+  `accepted_endpoint_identifiers`, `conversion` and the payment deadline
+  (`payment_deadline_ms` for a one-time request, `period_deadline_s` for a
+  recurring one); `RecurringRequest` also gains `created_at_ms`, and
+  `PayeeRequest` the three that `PayeeActivity` gains. Metadata is untrusted
+  text and never shows in `Debug`.
+  `acceptance_created_at_ms` on `RequestView`, `PayeeActivity`,
+  `RecurringRequest` and `PayeeRequest` is the signed `created_at` of the
+  request's acceptance, `None` while the record holds none.
+  `stop_reason` on `RequestView`, `PayeeActivity` and the three binding types
+  is the reason the other side gave when it rejected or cancelled the request:
+  free text, never proof of a payment.
+  `RequestView` and `RecurringRequest` also gain `destination`, and with
+  `PayeeActivity` and `PayeeRequest` `per_period_endpoints`: without that flag
+  the destination serves every Billing Period, which a payer's host checks
+  before the user accepts.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
@@ -260,6 +303,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
   `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
   The host guide says when to save, accept and acknowledge.
+- A message over its recipient's size limit has a refusal of its own,
+  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
+  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
+  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
+  wire 4.1). Such a call already failed with nothing written or sent, but as a
+  library or client error (the library's is `Permanent` in the bindings), so a
+  host that handled that error for an over-long input now handles the refusal. A
+  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
+  without a request now spells its amount without needless zeros: before, one
+  spelled long enough to take its proof over the limit was paid, and its outcome
+  then couldn't be written. For the same reason one in an asset of more than 64
+  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
 
 ## [0.2.0-rc2] - 2026-12-21
 

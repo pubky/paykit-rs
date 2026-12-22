@@ -8,10 +8,17 @@
 //! The sizes are of the default debug profile, where frames are largest. A release build
 //! needs far less, and passes them with room to spare.
 
-use super::{method::Account, signer, storage::DeviceStore, wallet::host, TestResult};
+use super::{
+    app_approval::{approve, asking_link},
+    method::Account,
+    signer,
+    storage::DeviceStore,
+    wallet::host,
+    TestResult,
+};
 use crate::{PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
 use pubky_dispatch_core::records::AuthRequest;
-use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::future::Future;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +60,9 @@ const EXPORTS: &[&str] = &[
     "restore_own_signer",
     "take_over_signing",
     "approve_own_enrollment",
+    "review_app",
+    "apps",
+    "revoke_app",
 ];
 
 /// Drive `future` to its end on this thread, as a foreign caller does: it is moved to the
@@ -114,7 +124,8 @@ async fn call<T: Send + 'static>(name: &str, call: impl FnOnce() -> T + Send + '
 
 /// A wallet's life through the exports, from a process whose runtime isn't built yet:
 /// enrolled, used, shut down, loaded, let go and restored on a new device; then another
-/// identity enrolls its own wallet with its key, and restores its signer on a third device.
+/// identity enrolls its own wallet with its key, reviews, lists and revokes another app, and
+/// restores its signer on a third device.
 /// Each call ends as the test expects it to.
 async fn lifecycle(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
@@ -273,7 +284,7 @@ async fn own_key(world: &World) -> TestResult {
         )
         .await?;
     let secret = id.key().secret_bytes().to_vec();
-    let (approving, key) = (wallet_host, secret.clone());
+    let (signing, approving, key) = (wallet_host.clone(), wallet_host, secret.clone());
     let approved = call("approve_own_enrollment", move || {
         block_on(approving.approve_own_enrollment(
             key,
@@ -287,6 +298,22 @@ async fn own_key(world: &World) -> TestResult {
     })
     .await?;
     assert_eq!(approved.identity, id.public().to_vec());
+    // Another app joins the identity, then is revoked.
+    let books = Asking::for_scopes(world.app_keys(&id, "books")?, &["paykit_contacts"])?;
+    let (reviewing, key, link) = (signing.clone(), secret.clone(), asking_link(&books)?);
+    call("review_app", move || {
+        block_on(reviewing.review_app(key, link))
+    })
+    .await?;
+    approve(world, &signing, &id, &books).await?;
+    let (listing, key) = (signing.clone(), secret.clone());
+    let apps = call("apps", move || block_on(listing.apps(key))).await?;
+    assert_eq!(apps.len(), 2);
+    let (key, app_id) = (secret.clone(), books.keys.app_id_bytes().into());
+    call("revoke_app", move || {
+        block_on(signing.revoke_app(key, app_id))
+    })
+    .await?;
     let other = tempfile::tempdir()?;
     let account = Arc::new(Account::open(other.path(), world.clock().clone()));
     let restoring = host(world, other.path(), account);

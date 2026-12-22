@@ -36,7 +36,8 @@ pub enum WalletError {
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
     /// another app or device: `identity.json` names it only by a random number. Show it as a
     /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
-    /// calls that by itself.
+    /// calls that by itself. `WalletHost::review_app`, `apps` and `revoke_app` also answer it
+    /// where this installation holds no signer records for the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
     /// The approval failed verification against the chosen identity and authentication request.
@@ -369,6 +370,7 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::Label => (NotSent, "label"),
         K::Recurring => (NotSent, "recurring"),
         K::Usage => (NotSent, "usage"),
+        K::MessageTooLarge => (NotSent, "message_too_large"),
         // The attempt was written and then failed before money moved: it is closed. A
         // failure with its cause comes as the cause's case.
         K::AttemptFailed => (Permanent, "attempt_failed"),
