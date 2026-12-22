@@ -1,6 +1,7 @@
 //! Same-executor accounting after a device restore (Paykit spec 8.3).
 
 mod approval;
+mod believed;
 mod checkpoint;
 mod compaction;
 mod evidence;
@@ -12,6 +13,7 @@ pub use ledger::with_early_ledger_compaction;
 pub use resume::with_pause_before_last_resume_read;
 mod outcomes;
 mod preparation;
+pub(crate) use believed::HeldWrites;
 pub(crate) use evidence::OwnWrite;
 pub(crate) use preparation::LedgerProposal;
 mod restore;

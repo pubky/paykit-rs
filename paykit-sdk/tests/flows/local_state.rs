@@ -65,7 +65,7 @@ pub(crate) async fn put(app: &mut Paykit, key: &str, value: &Value) {
 }
 
 /// Delete `key` of Paykit's state.
-async fn delete(app: &mut Paykit, key: &str) {
+pub(crate) async fn delete(app: &mut Paykit, key: &str) {
     app.app_mut()
         .protocol_commit(
             "paykit",
