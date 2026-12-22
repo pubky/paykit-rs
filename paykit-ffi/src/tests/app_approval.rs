@@ -295,6 +295,14 @@ async fn review_refuses(world: &World) -> TestResult {
         let asking = asking(world, &own.id, "books", &scopes, sign_in)?;
         assert!(refused(&asking_link(&asking)?).await);
     }
+    // A Homeserver path the app chose itself: the review can't show it to the user.
+    let paths = Asking::for_scopes_with_paths(
+        world.app_keys(&own.id, "books")?,
+        LABELLED,
+        &["/pub/books.example/"],
+        [24; 32],
+    )?;
+    assert!(refused(&asking_link(&paths)?).await);
     // A link with no app request, and one whose capabilities aren't the signed ones.
     let whole = asking_link(&books)?;
     let without = whole.split("&x-pubky-dispatch").next().unwrap_or_default();

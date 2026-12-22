@@ -1302,8 +1302,8 @@ mod tests {
         let joined = LossBoundary::added_after(2, UNTIL);
         let second = LossBoundary {
             generation: 3,
-            declared_at_ms: UNTIL + 1_000,
-            uncertain_until_ms: UNTIL + LOSS_WINDOW_MS - 1,
+            declared_at_ms: UNTIL - 1_000,
+            uncertain_until_ms: UNTIL - 1_000 + LOSS_WINDOW_MS,
         };
         let kept = LossBoundary {
             uncertain_until_ms: joined.uncertain_until_ms,
