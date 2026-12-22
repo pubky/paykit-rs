@@ -131,6 +131,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   spec 8.4). These changes alter stored list state: a store or backup that
   release candidate 2 or an earlier build wrote is refused by its schema
   version, as the entry on version 5 says.
+- A Private Payment List is renewed before it expires (Paykit wire 4.13,
+  Renewal). Once less than half of its 30 days is left by the service's time,
+  a receive sends the counterparty a newer version with the endpoints the
+  host set, at most 20 renewals in one receive, the oldest lists first. A
+  blocked counterparty's renewal goes after the unblock, and a list whose
+  delivery is unknown still waits for the user. A list's `expires_at` is now
+  30 days after the service's time instead of the device clock's. No call
+  changes.
 - Paykit's local state is at schema version 5. A store or backup holding
   Paykit state of another version, such as one release candidate 2 wrote, is
   refused at every way in, as before. Discard such a store and start from an
@@ -142,14 +150,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
-- A Private Payment List is renewed before it expires (Paykit wire 4.13,
-  Renewal). Once less than half of its 30 days is left by the service's time,
-  a receive sends the counterparty a newer version with the endpoints the
-  host set, at most 20 renewals in one receive, the oldest lists first. A
-  blocked counterparty's renewal goes after the unblock, and a list whose
-  delivery is unknown still waits for the user. A list's `expires_at` is now
-  30 days after the service's time instead of the device clock's. No call
-  changes.
 
 ## [0.2.0-rc2] - 2026-12-21
 
