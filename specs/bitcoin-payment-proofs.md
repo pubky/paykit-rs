@@ -14,8 +14,7 @@ It covers these identifiers of the
 | `btc-<network>-p2wpkh`, `btc-<network>-p2tr`, `btc-<network>-p2sh`, `btc-<network>-p2pkh`, with `bitcoin`, `testnet`, `signet` or `regtest` as the network | `bitcoin-onchain-script` |
 | `btc-lightning-bolt11`, `btc-lightning-lnurl` | `bitcoin-bolt11-preimage` |
 
-`btc-lightning-bolt12` has no proof yet. A payee can't credit a payment to it, so an
-app doesn't take or pay a request or a Billing Period with it.
+`btc-lightning-bolt12` has no proof yet, so a payee can't credit a payment to it.
 
 ## Payment Endpoint Payload
 
@@ -94,8 +93,9 @@ or the method **can't say yet**, and is asked again later.
 |---|---|---|
 | 1 | The proof message names an on-chain identifier, and `type` and `script` are as above | refused |
 | 2 | The payee gave the address to this payer for this payment, as below | refused |
-| 3 | The chain source answers, and it is on the network the identifier names | can't say yet |
-| 4 | The confirmed payments to the address add up to at least the expected amount | can't say yet |
+| 3 | The expected amount's asset is exactly `btc` | refused |
+| 4 | The chain source answers, and it is on the network the identifier names | can't say yet |
+| 5 | The confirmed payments to the address add up to at least the expected amount | can't say yet |
 
 **Check 2** depends on where the destination came from:
 
@@ -110,7 +110,7 @@ If the wallet can't read its record now, it can't say yet. Only the app that gav
 an address has that record. Another app of the payee refuses such a proof, which
 credits nothing and changes nothing for the first app.
 
-**Check 4** adds up every output to the address in the current chain, whichever
+**Check 5** adds up every output to the address in the current chain, whichever
 transaction made it and **whether or not it was spent since**. An app that counts only
 unspent outputs can no longer credit a payment once the payee has spent it.
 
@@ -118,8 +118,12 @@ A payment that passes them all is confirmed at the timestamp of its block, in
 milliseconds. When several payments add up, it is the block with which the sum, taken
 in chain order, first reaches the expected amount.
 
-- **The expected amount** is the request's or the period's amount in `btc`, rounded up
-  once to whole satoshis (Paykit spec 7.2 step 1).
+- **The expected amount** is the one the SDK hands over: the request's or the period's
+  amount for this endpoint, rounded up once to whole satoshis (Paykit spec 7.2 step 1).
+- **It can be in another asset** (check 3), and the SDK doesn't refuse that: a request in
+  `usd` without a rate for this endpoint comes with its amount in `usd`. The method has
+  nothing to compare the two by, so it refuses every asset but `btc`. Assets are compared
+  exactly (Paykit wire 1.2).
 - **More than expected** is confirmed. **Less** remains money the payee received, and
   the app shows it as such. If the rest arrives at the same address, the sum is
   confirmed then.
@@ -132,7 +136,7 @@ in chain order, first reaches the expected amount.
 
 This is the payee's setting. The default is 1, a transaction in the newest block of
 the current chain. A payment needs at least 1, since an unconfirmed transaction has no
-verified payment time. Check 4 counts only outputs with that many confirmations.
+verified payment time. Check 5 counts only outputs with that many confirmations.
 
 More confirmations make it less likely that a reorganization removes a payment already
 credited. They don't change the payment's time.
@@ -160,11 +164,8 @@ list version, and the payer waits for the next one (Paykit spec 8.4).
 ### Public addresses
 
 An address in an app record is the same for every payer, so no proof shows who paid it,
-and it never passes check 2. The money shows as received.
-
-**An app therefore never pays a request or a Billing Period to a public on-chain
-address.** The payee would get the money and still see the request unpaid. The app
-waits for the payee's list, or uses another endpoint.
+and it never passes check 2. The money shows as received, and a payer's app
+[doesn't pay a request or a Billing Period there](#what-a-payers-app-doesnt-pay).
 
 ### What the payee's app ensures
 
@@ -177,10 +178,11 @@ waits for the payee's list, or uses another endpoint.
 2. **An address that went out is never given out again**, also not after its request
    expired or was cancelled, its list was replaced, or the app was restored.
 3. **Every list version has a new address**, marked `single_use`.
-4. **A recurring request that names an address uses `per_period_endpoints`**, with a new
-   address in the details of each period (Paykit spec 8.2). Otherwise one address would
-   serve every period, and only the first would be credited. A recurring request can
-   also name none and be paid through the payer's list.
+4. **A recurring request that names an address uses `per_period_endpoints`.** That address
+   then serves only the first period, and the details of each later one bring a new
+   address (Paykit spec 8.2). Otherwise one address would serve every period, and only the
+   first would be credited. A recurring request can also name none: each period is then
+   paid through the payer's current list.
 5. **The wallet records whom it gave each address, and for what**, before the address
    goes out. It keeps the record for good, and its backup holds it. Without the record,
    a payment to a list's address can't be credited.
@@ -246,8 +248,9 @@ The answers are the same three as on-chain.
 |---|---|---|
 | 1 | The proof message names `btc-lightning-bolt11` or `btc-lightning-lnurl`, and both members are as above | refused |
 | 2 | The payment hash is that of an invoice the payee offered for this payment, as below | refused |
-| 3 | The payee's node answers, and it has settled a payment with that hash | can't say yet |
-| 4 | It received at least the expected amount, in millisatoshis | refused |
+| 3 | The expected amount's asset is exactly `btc` | refused |
+| 4 | The payee's node answers, and it has settled a payment with that hash | can't say yet |
+| 5 | It received at least the expected amount, in millisatoshis | refused |
 
 **Check 2** goes by the destination, as on-chain:
 
@@ -261,12 +264,45 @@ The answers are the same three as on-chain.
 If the wallet can't read its record now, it can't say yet. The payment is confirmed at
 the time the payee's node settled it, in milliseconds.
 
-An invoice in a list is `single_use`. An invoice without an amount is checked like any
-other: what counts is what the node received.
+An invoice without an amount is checked like any other: what counts is what the node
+received.
+
+### What the payee's app ensures
+
+An invoice, like an address, is for one payer and one payment, since its payment hash is
+one settlement.
+
+1. **Each request and each version of a payer's list has an invoice of its own**, with its
+   own payment hash. In a list it is `single_use`.
+2. **A recurring request names no invoice**, since it would serve more than one period and
+   only the first would be credited. Each period takes a fresh one, from the payer's
+   current list or, with `per_period_endpoints`, from that period's details. Details serve
+   only the periods after the first (Paykit spec 8.2), so the first is paid through the
+   list.
+3. **A public invoice credits no request.** An invoice in an app record is the same for
+   every payer and never passes check 2, and a payer's app
+   [doesn't pay a request or a Billing Period with it](#what-a-payers-app-doesnt-pay). An
+   app that takes such payments publicly over Lightning publishes an LNURL, whose service
+   issues an invoice for each payment.
 
 **Whose payment it is.** A node that forwarded a payment learns the preimage too. When a
 request or a list names the invoice, check 2 shows whose it is. An invoice issued for an
 LNURL names no payer, so the first proof of it that passes the checks is credited.
+
+## What a payer's app doesn't pay
+
+The payee would receive the money in each of these cases and could never credit it. So
+the app doesn't offer the endpoint for them, and no payment starts:
+
+- **A request or a Billing Period, to a public on-chain address or a public BOLT11
+  invoice.** The app waits for the payee's list, or uses another endpoint. A public LNURL
+  is one it can use.
+- **A request or a Billing Period in another asset, such as `usd`, without an agreed rate
+  for the endpoint.** The request's fixed rates agree one, and so do the rates in the
+  period's details (Paykit spec 7.2, 8.2). Without one, the payer can still work out an
+  amount in `btc` by hand, but the payee's method refuses the proof. Paykit spec 7.2 lets
+  an app decline such a payment.
+- **A request or a Billing Period, to `btc-lightning-bolt12`**, until it has a proof.
 
 ## Payments without a request
 

@@ -444,6 +444,16 @@
       "where": "request"
     },
     {
+      "invoice": "invoice of alice first list invoice",
+      "payment_hash": "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 7
+      }
+    },
+    {
       "invoice": "invoice of alice list invoice",
       "payment_hash": "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926",
       "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
@@ -474,6 +484,12 @@
       "payment_hash": "a77f48b1e2750de91c98b14911614b69a58d2a8ed7c516f1d02a8c47dab50877",
       "to": null,
       "where": "receive"
+    },
+    {
+      "invoice": "invoice of public invoice",
+      "payment_hash": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "to": null,
+      "where": "public"
     }
   ],
   "chains": {
@@ -925,6 +941,14 @@
       "a77f48b1e2750de91c98b14911614b69a58d2a8ed7c516f1d02a8c47dab50877": {
         "received_msat": 125000500,
         "settled_at_ms": 1767225905000
+      },
+      "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225901500
+      },
+      "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225906000
       }
     },
     "nothing": {},
@@ -1063,7 +1087,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the replacement isn't in a block yet"
     },
@@ -1155,7 +1179,7 @@
         "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the first of two payments is less than the amount"
     },
@@ -1224,7 +1248,7 @@
         "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "an unconfirmed payment doesn't count"
     },
@@ -1316,7 +1340,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the transaction that confirmed pays less than the amount"
     },
@@ -1385,7 +1409,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "an unconfirmed payment has no time"
     },
@@ -1408,7 +1432,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "nothing arrived at the address"
     },
@@ -1454,7 +1478,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the payee requires 6"
     },
@@ -1477,7 +1501,7 @@
         "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the payee requires 2, and the payment that completes the amount has 1"
     },
@@ -1523,7 +1547,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 4,
+      "check": 5,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "a reorganization removed its block"
     },
@@ -1546,7 +1570,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 3,
+      "check": 4,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "no answer"
     },
@@ -1569,7 +1593,7 @@
         "txid": "1111111111111111111111111111111111111111111111111111111111111111"
       },
       "result": "not_now",
-      "check": 3,
+      "check": 4,
       "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
       "why": "the source is on signet, the identifier names regtest"
     },
@@ -1641,6 +1665,75 @@
       "check": 2,
       "settlement_id": "010014070aa4e11e4c2e4124c3b6d63507be536534741b",
       "why": "the request names its own address"
+    },
+    {
+      "name": "request_another_asset",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a request in usd without a rate: the method is handed its amount in usd, and the same number in btc doesn't pay it"
+    },
+    {
+      "name": "request_asset_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "BTC",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "an asset is compared exactly"
+    },
+    {
+      "name": "period_another_asset",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+        "txid": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "0100145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+      "why": "a period in usd without a rate"
     },
     {
       "name": "period_current_list",
@@ -2191,7 +2284,7 @@
         "data": "d787920dc20f2719863324114951b3fb1d9a3a477b0c296619322bc692231cc6"
       },
       "result": "refused",
-      "check": 4,
+      "check": 5,
       "settlement_id": "73010bcb9dac056f90316e6d2abef6b0a752e58654f08c07c65872851dda3a95",
       "why": "an invoice without an amount, paid with half a satoshi less"
     },
@@ -2233,7 +2326,7 @@
         "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
       },
       "result": "not_now",
-      "check": 3,
+      "check": 4,
       "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
       "why": "the node has settled no payment with the hash"
     },
@@ -2254,7 +2347,7 @@
         "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
       },
       "result": "not_now",
-      "check": 3,
+      "check": 4,
       "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
       "why": "no answer"
     },
@@ -2299,6 +2392,153 @@
       "check": 2,
       "settlement_id": "e71226fe455fc3bcd98389d85705bf57aa5b0a34ecde0a7b2726d6e756e6b2b7",
       "why": "an invoice of another payer's list"
+    },
+    {
+      "name": "lightning_old_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "3b4138527efd90ed29ad316b4f380fe4ffe56bdb812670e025e8093019842d36"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225901500,
+      "settlement_id": "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94",
+      "why": "an invoice of a list that a newer one replaced"
+    },
+    {
+      "name": "lightning_public_invoice",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "bba4b2b2fe20a78823f025fa589e5225e599d64ee5201e8091ced636558cbba3"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "why": "nothing shows who paid a public invoice"
+    },
+    {
+      "name": "lightning_period_public_invoice",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "bba4b2b2fe20a78823f025fa589e5225e599d64ee5201e8091ced636558cbba3"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "why": "nothing shows who paid a public invoice"
+    },
+    {
+      "name": "lightning_another_asset",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "a request in usd without a rate"
+    },
+    {
+      "name": "lightning_period_another_asset",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "caa47bce71b880df88126429af562319e13d4f691728086ec0f4ed351b915619"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926",
+      "why": "a period in usd without a rate"
+    },
+    {
+      "name": "lightning_first_period_invoice_of_the_request",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900123,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "a recurring request must not name an invoice: this one did, and its first period was paid with it"
+    },
+    {
+      "name": "lightning_next_period_invoice_of_the_request",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900123,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the same invoice and preimage for the next period"
     },
     {
       "name": "lightning_lnurl",
@@ -2587,6 +2827,42 @@
         }
       ],
       "why": "one address is one settlement: a second period can't be paid with it, whatever arrives there later"
+    },
+    {
+      "name": "one_invoice_for_every_period",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_first_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_next_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": false
+        }
+      ],
+      "why": "one payment hash is one settlement, so an invoice in a recurring request pays only one period"
+    },
+    {
+      "name": "an_invoice_for_each_period",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_old_list",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_list",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "each list version has an invoice of its own"
     },
     {
       "name": "one_transaction_two_requests",
