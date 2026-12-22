@@ -649,9 +649,9 @@ pub struct FailingRecordReads {
     forgets_fail: std::sync::atomic::AtomicBool,
     /// The next listing of local keys under this prefix fails, once.
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
-    /// The next one-row listing of the held records fails, once: a restore's read of the
-    /// installation's records pages them one at a time.
-    failing_record_row: std::sync::atomic::AtomicBool,
+    /// The next listing of a collection's held records fails, once: a restore's read of the
+    /// installation's records starts with one.
+    failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the retained receipts (`rc/`) were made.
@@ -711,9 +711,9 @@ impl FailingRecordReads {
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Fail the next one-row listing of the held records, once.
-    pub fn fail_next_record_row(&self) {
-        self.failing_record_row
+    /// Fail the next listing of a collection's held records, once.
+    pub fn fail_next_record_listing(&self) {
+        self.failing_record_listing
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -808,14 +808,16 @@ impl StateStore for FailingRecordReads {
             self.retained_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        if prefix.starts_with(b"rec/") && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
+        // The client lists a collection's records by their index (`recc/`), and all of them
+        // by their own keys (`rec/`).
+        if (prefix.starts_with(b"recc/") || prefix.starts_with(b"rec/"))
+            && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
-        if prefix == b"rec/"
-            && limit == 1
+        if prefix.starts_with(b"recc/")
             && self
-                .failing_record_row
+                .failing_record_listing
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
