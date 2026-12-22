@@ -77,8 +77,8 @@ impl RelayClient {
 
 impl Relays {
     /// Refuse a sign-in `link` whose relay the client never contacts, before the user reviews
-    /// the app. The relay is checked as the link spells it, and has to parse to the same host
-    /// and port: the host's Pubky client reads the link again for the grant.
+    /// the app. The relay is checked as the link spells it, and `check_url` takes only a host
+    /// every URL parser reads alike: the host's Pubky client reads the link again for the grant.
     pub(crate) fn check(self, link: &str) -> Result<(), WalletError> {
         if self != Self::Public || names_public_relay(link) {
             return Ok(());
@@ -94,13 +94,7 @@ fn names_public_relay(link: &str) -> bool {
     let Some((_, relay)) = link.query_pairs().find(|(name, _)| name == "relay") else {
         return false;
     };
-    let (Ok(url), Ok(checked)) = (Url::parse(&relay), check_url(&relay, &UrlUse::Relay)) else {
-        return false;
-    };
-    // A URL writes an IPv6 address in brackets.
-    let host = url.host_str().unwrap_or_default();
-    host.trim_matches(['[', ']']) == checked.host
-        && url.port_or_known_default() == Some(checked.port)
+    check_url(&relay, &UrlUse::Relay).is_ok()
 }
 
 impl InboxHttp for RelayClient {
@@ -180,6 +174,7 @@ mod tests {
             "https://Relay.example:443/inbox",
             "https://1.1.1.1/inbox/",
             "https://[2606:4700::1111]/inbox/",
+            "https://[::ffff:1.1.1.1]/inbox/",
         ] {
             assert!(checked(taken).is_ok(), "{taken}");
         }

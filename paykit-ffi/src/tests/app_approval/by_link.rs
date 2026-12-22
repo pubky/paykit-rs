@@ -552,9 +552,11 @@ async fn test_app_approval_never_cancels_the_grant_it_asked_for() -> TestResult 
         (2, 0)
     );
     drop(held);
-    while grants.answered.load(Ordering::SeqCst) < 2 {
+    // Both calls are ready now and end within a few turns of this thread's runtime.
+    for _ in 0..100 {
         tokio::task::yield_now().await;
     }
+    assert_eq!(grants.answered.load(Ordering::SeqCst), 2);
     assert_eq!(ask().await, GrantOutcome::Done);
     Ok(())
 }
