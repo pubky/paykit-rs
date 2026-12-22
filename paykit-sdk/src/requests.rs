@@ -1497,18 +1497,20 @@ impl Paykit {
         ) = payment;
         // A proof naming a version of this app's own list is credited only for the payload
         // that version offered its sender, while the app keeps the offer, and the method is
-        // handed that payload. A receipt the record holds already stands, as another own app
+        // handed that payload. A receipt the record holds already stands: another own app
         // checks such a proof by its method alone (Paykit spec 8.4, "Only what it offered").
-        let payload = match self.list_offer_of(proof_stored, proof).await? {
-            OfferNamed::Payload(offered)
-                if payload.as_ref().is_none_or(|named| *named == offered) =>
-            {
-                Some(offered)
+        let payload = if bound.receipt.is_some() {
+            payload
+        } else {
+            match self.list_offer_of(proof_stored, proof).await? {
+                OfferNamed::None => payload,
+                OfferNamed::Payload(offered)
+                    if payload.as_ref().is_none_or(|named| *named == offered) =>
+                {
+                    Some(offered)
+                }
+                OfferNamed::Payload(_) | OfferNamed::NotOffered => return Ok(None),
             }
-            OfferNamed::Payload(_) | OfferNamed::NotOffered if bound.receipt.is_none() => {
-                return Ok(None)
-            }
-            OfferNamed::None | OfferNamed::Payload(_) | OfferNamed::NotOffered => payload,
         };
         let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
         // A method that can't say now which settlement the proof names hasn't named none:

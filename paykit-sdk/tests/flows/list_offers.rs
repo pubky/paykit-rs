@@ -505,35 +505,38 @@ async fn test_list_offers_restores_keep_what_each_version_offered() {
 #[tokio::test]
 async fn test_list_offers_open_record_credited_by_another_own_app_only() {
     // Bob's till doesn't know what his shop offered: it judges the proof by its method, and
-    // opens the record. The shop credits nothing by it, and takes the till's receipt.
-    let w = World::new();
-    let _wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let mut till = w
-        .join(&w.bob, "till", AppScopes::new().request().build().unwrap())
-        .await;
-    let alice = w.alice_id();
-    shop.app_mut().invite(&alice).await.unwrap();
-    shop.publish_list_to(alice, lightning("lno1first", false))
-        .await
-        .unwrap();
-    let claim = Claim::new(&shop, 1, ONCHAIN, "bc1qother");
-    let attempt = claim.send(&w, &[shop.app_id(), till.app_id()]);
-    till.receive(None).await.unwrap();
-    let record = record_of(&till, attempt).await.expect("the till opens it");
-    assert_handed(&w, attempt, None);
+    // opens the record. The shop credits nothing by it, whether the version had no such
+    // endpoint or another payload at it, and takes the till's receipt.
+    for (on, paid) in [(ONCHAIN, "bc1qother"), (LIGHTNING, "lno1other")] {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let mut till = w
+            .join(&w.bob, "till", AppScopes::new().request().build().unwrap())
+            .await;
+        let alice = w.alice_id();
+        shop.app_mut().invite(&alice).await.unwrap();
+        shop.publish_list_to(alice, lightning("lno1first", false))
+            .await
+            .unwrap();
+        let claim = Claim::new(&shop, 1, on, paid);
+        let attempt = claim.send(&w, &[shop.app_id(), till.app_id()]);
+        till.receive(None).await.unwrap();
+        let record = record_of(&till, attempt).await.expect("the till opens it");
+        assert_handed(&w, attempt, None);
 
-    shop.receive(None).await.unwrap();
-    assert_eq!(record_of(&shop, attempt).await, Some(record));
-    assert_eq!(shop.confirm_payment(&record).await.unwrap(), None);
-    assert!(shop.notices().await.unwrap().is_empty());
+        shop.receive(None).await.unwrap();
+        assert_eq!(record_of(&shop, attempt).await, Some(record));
+        assert_eq!(shop.confirm_payment(&record).await.unwrap(), None);
+        assert!(shop.notices().await.unwrap().is_empty());
 
-    till.receive(None).await.unwrap();
-    let receipt = till.confirm_payment(&record).await.unwrap();
-    assert!(receipt.is_some());
-    shop.receive(None).await.unwrap();
-    assert_eq!(shop.confirm_payment(&record).await.unwrap(), receipt);
-    assert!(shop.verify_payment(&record).await.unwrap().is_some());
+        till.receive(None).await.unwrap();
+        let receipt = till.confirm_payment(&record).await.unwrap();
+        assert!(receipt.is_some());
+        shop.receive(None).await.unwrap();
+        assert_eq!(shop.confirm_payment(&record).await.unwrap(), receipt);
+        assert!(shop.verify_payment(&record).await.unwrap().is_some());
+    }
 }
 
 #[tokio::test]
