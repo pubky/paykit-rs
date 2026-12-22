@@ -1026,6 +1026,15 @@ pub(crate) fn restore_paykit_layer(
             .map_err(|_| "the installation holds an invalid queued stop")?;
         previous_stops.insert(k, stop);
     }
+    // With the marks of its cancelled requests, by which those reports aren't shown.
+    for (key, value) in restoring
+        .previous_local_scan(key::CANCELLED_REQUESTS.as_bytes())
+        .map_err(|_| "the installation's cancelled request marks cannot be read")?
+    {
+        state::restored::<bool>(&key, &value, &binder)
+            .map_err(|_| "the installation holds an invalid cancelled request mark")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
     // Each sender's latest notice time of requests not recorded: an in-place restore keeps
     // the later of the installation's and the backup's, a sender the backup lacks included,
     // so no notice raised after the backup is raised again at its time and ID, which an

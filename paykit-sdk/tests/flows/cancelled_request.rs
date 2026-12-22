@@ -383,6 +383,15 @@ async fn test_cancelled_request_ends_its_waiting_period_details() {
     assert!(held.periods.is_empty(), "{:?}", held.periods);
 }
 
+/// Whether `events` tell of the end of the delivery of `sent`.
+fn ends(events: &[AppEvent], sent: &SentRequest) -> bool {
+    events.iter().any(|event| {
+        matches!(event,
+            AppEvent::MessageUndelivered { msg_id, .. } | AppEvent::DeliveryUnknown { msg_id, .. }
+                if *msg_id == sent.msg_id)
+    })
+}
+
 /// `backup` restored on `store`, with nothing read yet.
 async fn restored(
     w: &World,
@@ -419,23 +428,16 @@ async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
         }
         drop(shop);
         let mut shop = restored(&w, if in_place { kept } else { store() }, &backup).await;
-        let about = |events: &[AppEvent]| {
-            events.iter().any(|event| {
-                matches!(event,
-                    AppEvent::MessageUndelivered { msg_id, .. }
-                    | AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == sent.msg_id)
-            })
-        };
         let summary = shop.receive(None).await.unwrap();
-        assert!(!about(&summary.report.events), "{:?}", summary.report);
+        assert!(!ends(&summary.report.events, &sent), "{:?}", summary.report);
         shop.reconcile().await.unwrap();
         shop.end_reconcile(UserConfirmed::new()).await.unwrap();
         wallet.app_mut().invite(&w.bob_id()).await.unwrap();
         shop.flush().await.unwrap();
         let summary = shop.receive(None).await.unwrap();
-        assert!(!about(&summary.report.events), "{:?}", summary.report);
+        assert!(!ends(&summary.report.events, &sent), "{:?}", summary.report);
         let duties = shop.unacknowledged_events().await.unwrap();
-        assert!(!about(&duties), "{duties:?}");
+        assert!(!ends(&duties, &sent), "{duties:?}");
         wallet.receive(None).await.unwrap();
         assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
         assert!(wallet.requests().await.unwrap().is_empty());
@@ -483,28 +485,40 @@ async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_messag
 #[tokio::test]
 async fn test_cancelled_request_restored_with_its_end_not_acknowledged_tells_nothing() {
     // The shop reads the till's cancellation and ends its waiting request; the report of that
-    // end is acknowledged only at its next receive. A backup taken before carries the report:
-    // the restored shop tells its host nothing of it, before it lists the records again and
-    // after.
-    let w = World::new();
-    let _wallet = uninviting_wallet(&w).await;
-    let mut shop = seller(&w, "shop", store()).await;
-    let mut till = seller(&w, "till", store()).await;
-    waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
-    till.receive(None).await.unwrap();
-    let (record, _) = only(&till).await;
-    till.cancel_sent_request(&record, None).await.unwrap();
-    shop.receive(None).await.unwrap();
-    assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
-    let backup = shop.backup().await.unwrap();
-    drop(shop);
-    let mut shop = restored(&w, store(), &backup).await;
-    let duties = shop.unacknowledged_events().await.unwrap();
-    assert!(untold(&duties), "{duties:?}");
-    let summary = shop.receive(None).await.unwrap();
-    assert!(untold(&summary.report.events), "{:?}", summary.report);
-    let duties = shop.unacknowledged_events().await.unwrap();
-    assert!(untold(&duties), "{duties:?}");
-    let notices = shop.notices().await.unwrap();
-    assert!(notices.is_empty(), "{notices:?}");
+    // end is acknowledged only at its next receive. A backup taken before that carries the
+    // report, and a restore over the same store, also from a backup older than the
+    // cancellation, keeps the store's: the restored shop tells its host nothing of it, before
+    // it lists the records again and after.
+    for (in_place, older) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let _wallet = uninviting_wallet(&w).await;
+        let kept = store();
+        let mut shop = seller(&w, "shop", Arc::clone(&kept)).await;
+        let mut till = seller(&w, "till", store()).await;
+        let sent = waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+        let mut backup = shop.backup().await.unwrap();
+        till.receive(None).await.unwrap();
+        let (record, _) = only(&till).await;
+        till.cancel_sent_request(&record, None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        assert!(owed(&shop).await.is_empty(), "{:?}", owed(&shop).await);
+        if !older {
+            backup = shop.backup().await.unwrap();
+        }
+        drop(shop);
+        let mut shop = restored(&w, if in_place { kept } else { store() }, &backup).await;
+        let duties = shop.unacknowledged_events().await.unwrap();
+        assert!(!ends(&duties, &sent), "{duties:?}");
+        let summary = shop.receive(None).await.unwrap();
+        assert!(!ends(&summary.report.events, &sent), "{:?}", summary.report);
+        let duties = shop.unacknowledged_events().await.unwrap();
+        assert!(!ends(&duties, &sent), "{duties:?}");
+        let notices = shop.notices().await.unwrap();
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.msg_id.as_deref() != Some(sent.msg_id.as_str())),
+            "{notices:?}"
+        );
+    }
 }
