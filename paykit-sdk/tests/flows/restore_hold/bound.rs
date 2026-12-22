@@ -4,6 +4,7 @@
 //! unseen is held, whenever it comes.
 
 use paykit_lib::allowances::TermsTime;
+use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
 use paykit_sdk::RequestView;
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -83,6 +84,31 @@ fn signed_at(w: &World, reference: &str, created_ms: u64) -> MessagePlaintext {
     let now = w.clock.now_ms();
     w.clock.set_ms(created_ms);
     let request = signed_request(w, reference);
+    w.clock.set_ms(now);
+    request
+}
+
+/// Bob's hourly request of `reference`, signed at `created_ms`, whatever the time is now.
+fn recurring_at(w: &World, reference: &str, created_ms: u64) -> MessagePlaintext {
+    let start = created_ms / 1_000 * 1_000;
+    let rule = AnchoredRule::new(start, 1, Unit::Hour).unwrap();
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": reference,
+        "proposal_expires_at": null,
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": Recurrence::new(rule, start, None).unwrap().to_json(),
+    });
+    let now = w.clock.now_ms();
+    w.clock.set_ms(created_ms);
+    let request = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        "paykit.payment_request",
+        vec![],
+        body.as_object().cloned().unwrap(),
+    );
     w.clock.set_ms(now);
     request
 }
@@ -631,6 +657,13 @@ async fn test_restore_hold_bound_not_lowered_by_a_missed_item_that_ended_earlier
     w.clock.advance_ms(HOUR_MS);
     delivered(&w, &mut app, &request).await;
     assert_eq!(status_of(&w, &app, &request).await, RequestStatus::Held);
+    // The same for a recurring one, to which the block floor never applies: the restore's hold
+    // covers it, so its date doesn't also leave it to the user past the item's.
+    let recurring = recurring_at(&w, "order-9", restore_ms - HOUR_MS / 2);
+    delivered(&w, &mut app, &recurring).await;
+    let view = view_of(&w, &app, &recurring).await;
+    assert_eq!(view.status, RequestStatus::Held, "{view:?}");
+    assert!(view.held.is_some() && !view.manual_only, "{view:?}");
     let new = signed_request(&w, "order-8");
     delivered(&w, &mut app, &new).await;
     assert_eq!(status_of(&w, &app, &new).await, RequestStatus::Open);
