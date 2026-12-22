@@ -2828,9 +2828,10 @@ impl Paykit {
     /// [`Refusal::AllowanceEnded`] (ended, or its terms expired), [`Refusal::AllowanceConflicted`],
     /// [`Refusal::Rejected`], [`Refusal::Usage`] (this app isn't its executor, or the request
     /// is another counterparty's) and [`Refusal::NotAutomatic`] (outside its terms, its
-    /// lifetime limit used up with nothing reserved that could come back, or set up before a
-    /// provider loss and never granted here) stop
-    /// automatic payment for good; [`Refusal::ScopeMissing`] stops it
+    /// lifetime limit used up with nothing reserved that could come back, set up before a
+    /// provider loss and never granted here, or a request that may be an old one sent again
+    /// after a restore or a `missed` item) stop automatic payment for good;
+    /// [`Refusal::ScopeMissing`] stops it
     /// until the signer renews this app's certificate with the scope;
     /// [`Refusal::AllowanceConfirmationNeeded`] waits for the
     /// user ([`Paykit::confirm_allowance_executor`]); [`Refusal::NotNow`] waits for a later
@@ -3083,9 +3084,9 @@ impl Paykit {
         }
         // No automatic one-time payment while the block floor needs rewriting (Paykit wire
         // 5.6, Rewriting the floor), nor of one an own write of the floor settled as dated
-        // before it, which the floor holds for good ([`Paykit::floor_settled`]). Refused after
-        // the terminal refusals, which answer first as in `wait_ended` and `requests()`, and
-        // before any journal entry, claim or reservation.
+        // before it, which the floor holds for good ([`Paykit::floor_settled`]). Refused
+        // after the terminal refusals, which answer first as in `wait_ended` and
+        // `requests()`, and before any journal entry, claim or reservation.
         if by == Initiator::Automatic {
             if self.floor_settled(&stored).await? {
                 return Err(
@@ -3159,13 +3160,19 @@ impl Paykit {
                 Reads::Writing => self.past_deadline(&target, None).await?,
             });
         }
+        // An occurrence marked manual-only is never paid automatically, whatever else holds
+        // (Paykit spec 8.3, "Manual only").
+        if allowance.is_some() && record.manual_only {
+            return Err(Refusal::ManualOnly.into());
+        }
+        // Nor is a request past a restore's or a `missed` item's hold that may be an old one
+        // sent again (Paykit spec 7.2, "What a restore loses"). Judged once nothing else
+        // about the request stops it, so the refusal names what does.
+        if by == Initiator::Automatic && self.left_to_the_user(&record).await? {
+            return Err(crate::hold::may_be_sent_again().into());
+        }
         let allowance_key = allowance;
         let allowance = if let Some(key) = allowance {
-            // An occurrence marked manual-only is never paid automatically, whatever else
-            // holds (Paykit spec 8.3, "Manual only").
-            if record.manual_only {
-                return Err(Refusal::ManualOnly.into());
-            }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
             reservation.refuse_pending_at_method(&obligation, None)?;
@@ -7290,7 +7297,8 @@ impl Paykit {
     /// The own `identity.json` read afresh now, and confirmed by this read: unlike
     /// [`Self::own_identity_confirmed`], an earlier confirmation, however recent, doesn't
     /// stand in for a read that confirms nothing, so a Homeserver that can't be read now
-    /// refuses, to be tried again (Paykit spec 8.3, Resuming on confirmation: "read fresh").
+    /// refuses, to be tried again (Paykit spec 8.3, Resuming on confirmation: "read fresh";
+    /// also before a hold's bound is set, [`Paykit::bound_holds`]).
     pub(crate) async fn own_identity_read_now(
         &mut self,
     ) -> Result<std::result::Result<(), Refusal>> {
@@ -8602,7 +8610,6 @@ impl Paykit {
                     None,
                     &key,
                     |target| self.app.record_key(target).ok(),
-                    &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
                 );
                 if !bound
                     .as_ref()
@@ -10264,9 +10271,10 @@ impl Paykit {
     /// ([`Paykit::fresh_request`]), withholds an automatic payment of it, at a repeat's
     /// withheld check and at the last check before any automatic call
     /// ([`Paykit::automatic_handoff_held`]): the record shows the request paid, cancelled
-    /// or rejected, or holds `manual_only` for an attempt the user did not start; the request
-    /// is held after a restore or a `missed` item until the user confirms it (Paykit
-    /// spec 7.2); or the record, or the list's
+    /// or rejected, or, for an attempt the user did not start, holds `manual_only` or may be
+    /// an old request come again after a restore or a `missed` item
+    /// ([`Paykit::left_to_the_user`]); the request is held after either until the user
+    /// confirms it (Paykit spec 7.2); or the record, or the list's
     /// record, is divergent or paused since it was seen so, the view read after the record
     /// (Paykit spec 6, 8.1, 8.3).
     async fn fresh_record_withholds(
@@ -10275,11 +10283,14 @@ impl Paykit {
         target: &ActivityTarget,
         fresh: &ActivityRecord,
     ) -> Result<bool> {
+        let mut reads = crate::hold::HoldReads::default();
+        let key = self.activity_key(target)?;
         Ok(fresh.shows_paid()
             || cancelled(fresh)
             || rejected(fresh)
-            || (fresh.manual_only && !entry.user_started)
-            || self.held(&self.activity_key(target)?, fresh).await?
+            || (!entry.user_started
+                && (fresh.manual_only || self.left_to_the_user_with(&mut reads, fresh).await?))
+            || self.held_with(&mut reads, &key, fresh).await?
             || on_heap(|| self.divergent_withholds(entry)).await?)
     }
 
@@ -10669,6 +10680,7 @@ impl Paykit {
             ))))
         };
         let mut held = None;
+        let mut reads = crate::hold::HoldReads::default();
         for target in &records {
             // A cancellation the app keeps stops the request whatever the read gives.
             if request.as_ref() == Some(&target.natural_key) && self.kept_stop(target).await? {
@@ -10724,10 +10736,13 @@ impl Paykit {
                 return held_from_automatic();
             }
             let key = self.activity_key(target)?;
-            if held.is_none() && self.held(&key, &record).await? {
+            if held.is_none() && self.held_with(&mut reads, &key, &record).await? {
                 held = Some(Refusal::HeldAfterRestore {
-                    held: Box::new(self.held_request(&key).await?),
+                    held: Box::new(self.held_request_with(&mut reads, &key).await?),
                 });
+            } else if !entry.user_started && self.left_to_the_user_with(&mut reads, &record).await?
+            {
+                return ended(crate::hold::may_be_sent_again());
             }
         }
         if let (Some(view), true) = (claim.view, claim.ask_method) {

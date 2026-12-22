@@ -841,12 +841,9 @@ async fn test_protected_unrequested_record_without_its_key_member_refused() {
     )
     .to_json()
     .unwrap();
-    let payee_bare = paykit_lib::records::ActivityRecord::new(
-        paykit_lib::records::ActivitySide::Payee,
-        w.alice_id(),
-    )
-    .to_json()
-    .unwrap();
+    let mut payee_bare: serde_json::Value = serde_json::from_slice(&payee_value).unwrap();
+    payee_bare["proof"] = serde_json::Value::Null;
+    let payee_bare = serde_json::to_vec(&payee_bare).unwrap();
     let mut payer_writer = w.wallet("writer").await;
     let mut payee_writer = w
         .join(

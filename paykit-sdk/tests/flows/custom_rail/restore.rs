@@ -146,7 +146,7 @@ async fn restore(
 }
 
 #[tokio::test]
-async fn test_payee_receipt_offline_custom_receipt_waits_for_its_method() {
+async fn test_payee_receipt_custom_receipt_listed_without_its_method() {
     let Payment {
         world: w,
         shop,
@@ -177,11 +177,11 @@ async fn test_payee_receipt_offline_custom_receipt_waits_for_its_method() {
     let mut unavailable = Box::pin(restore(&w, &device, &earlier, w.rail.clone()))
         .await
         .unwrap();
-    assert!(unavailable
-        .retained_payee_receipts()
-        .await
-        .unwrap()
-        .is_empty());
+    // The method isn't installed: the settlement the record named gives the receipt its
+    // record all the same (Paykit wire 5.3, Settlement credited).
+    let kept = unavailable.retained_payee_receipts().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].record, key);
     unavailable.receive(None).await.unwrap();
     let backup = unavailable.backup().await.unwrap();
     drop(unavailable);
@@ -247,7 +247,7 @@ async fn test_payee_receipt_unknown_method_observed_then_recovers_on_same_store(
     );
     assert_eq!(held.content.value(), Some(signed.as_slice()));
     let initial = receipt_row(&observer).await;
-    assert_eq!(initial["source"]["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["record"], pubky_dispatch_core::enc::b64(&key));
     // Without the method, a write that drops the receipt it saw is refused all the same.
     inject_raw_value(&w.bob, "shop", &mut shop, &target, &proof_only).await;
     observer.receive(None).await.unwrap();
@@ -275,7 +275,7 @@ async fn test_payee_receipt_unknown_method_observed_then_recovers_on_same_store(
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].record, key);
     assert_eq!(kept[0].receipt.message().msg_id, receipt);
-    assert!(receipt_row(&installed).await["source"]["bound"].is_object());
+    assert_eq!(receipt_row(&installed).await, initial);
     assert_eq!(w.record_writes(&w.bob, &key), writes);
 
     // With the method, the same is refused again.
@@ -341,103 +341,6 @@ async fn receipt_row(shop: &Paykit) -> serde_json::Value {
     assert_eq!(rows.len(), 1);
     let row: serde_json::Value = serde_json::from_slice(&rows[0].1).unwrap();
     row["d"].clone()
-}
-
-#[tokio::test]
-async fn test_payee_receipt_unresolved_source_limit_preserves_the_installation() {
-    let Payment {
-        world: w,
-        mut shop,
-        rail,
-        key,
-        receipt,
-        signed,
-        ..
-    } = Box::pin(issue()).await;
-    // A second payee installation without the custom method installed observes the receipt
-    // and its misplaced copies while the method is unavailable, keeping their keys pending
-    // (Paykit spec 6, "Verified receipts").
-    let observer_device = store();
-    let mut observer = Paykit::join(
-        w.env(&w.bob, observer_device.clone()),
-        Default::default(),
-        w.approve(
-            &w.bob,
-            "observer",
-            &AppScopes::new().request().build().unwrap(),
-        ),
-        w.rail.clone(),
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    let app_id = observer.app_id();
-    let observer_earlier = observer.backup().await.unwrap();
-    for i in 1..8 {
-        inject_raw_value(&w.bob, "shop", &mut shop, &target(&[i]), &signed).await;
-    }
-    observer.receive(None).await.unwrap();
-    drop(observer);
-    let mut pending = Box::pin(restore(
-        &w,
-        &observer_device,
-        &observer_earlier,
-        w.rail.clone(),
-    ))
-    .await
-    .unwrap();
-    let initial = receipt_row(&pending).await;
-    assert_eq!(initial["source"]["pending"].as_array().unwrap().len(), 8);
-    let weak = pending.backup().await.unwrap();
-    drop(pending);
-    let mut pending = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone()))
-        .await
-        .unwrap();
-    assert_eq!(receipt_row(&pending).await, initial);
-    let extra = target(&[8]);
-    let extra_key = pending.app().record_key(&extra).unwrap();
-    inject_raw_value(&w.bob, "observer", &mut pending, &extra, &signed).await;
-    pending.receive(None).await.unwrap();
-    drop(pending);
-    let overflow = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone())).await;
-    // The restore carries the refusal as the protocol's failure, by its text (Paykit spec 6).
-    let overflow = overflow.err().unwrap().to_string();
-    assert!(
-        overflow.contains(&paykit_sdk::Refusal::CreditHistoryLost.to_string()),
-        "{overflow}"
-    );
-    let mut installed = Paykit::load(
-        w.env(&w.bob, observer_device.clone()),
-        Default::default(),
-        app_id,
-        rail,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(receipt_row(&installed).await, initial);
-    assert_eq!(
-        installed
-            .app()
-            .shared_record(&extra_key)
-            .await
-            .unwrap()
-            .unwrap()
-            .content
-            .value(),
-        Some(signed.as_slice())
-    );
-    let kept = installed.retained_payee_receipts().await.unwrap();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].record, key);
-    assert_eq!(kept[0].receipt.message().msg_id, receipt);
-    let bound = receipt_row(&installed).await;
-    assert!(bound["source"]["bound"].is_object());
-    drop(installed);
-    let imported = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone()))
-        .await
-        .unwrap();
-    assert_eq!(receipt_row(&imported).await, bound);
 }
 
 #[tokio::test]

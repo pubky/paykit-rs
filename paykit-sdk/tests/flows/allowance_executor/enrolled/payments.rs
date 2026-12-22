@@ -276,22 +276,9 @@ pub(super) async fn payment_after_restore(
         .await;
         Box::pin(finish_listing(&mut payer)).await;
         if index != 0 {
-            let held = payer
-                .request(&request)
-                .await?
-                .held
-                .expect("request is inside the restored wallet's uncertain interval");
-            let refused = Box::pin(payer.pay_under_allowance(&request, &key))
-                .await
-                .outcome
-                .unwrap_err();
-            assert!(
-                matches!(refused.refusal(), Some(paykit_sdk::Refusal::HeldAfterRestore { held: shown }) if **shown == held),
-                "{refused}"
-            );
-            assert_eq!(rail.all_executions().len(), 1);
-            Box::pin(payer.confirm_possibly_cancelled(&request, &held, UserConfirmed::new()))
-                .await?;
+            // Made after the bound of the restore's hold, it needs no confirmation.
+            let view = payer.request(&request).await?;
+            assert!(view.held.is_none() && !view.manual_only, "{view:?}");
         }
         if index == 2 {
             rail.set_history_payer(seller.identity());

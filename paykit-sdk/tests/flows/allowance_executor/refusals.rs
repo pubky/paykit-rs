@@ -16,6 +16,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde_json::json;
 
 use super::{first_grant_as, first_grant_in, terms};
@@ -1859,4 +1860,213 @@ async fn finished_over_unresolved_allowance_payments(case: crate::finish_reconci
     for (_, attempt) in claims {
         assert_eq!(w.rail.pay_calls(&attempt), 1, "{case:?}");
     }
+}
+
+/// What makes the Allowances alice's wallet has wait for her again.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// A restore that isn't clean.
+    Restore,
+    /// A `missed` item.
+    MissedItem,
+}
+
+/// An Allowance alice's wallet has when `lost` happens waits for the user's confirmation.
+/// One proposed and accepted afterwards doesn't, and a request made after the hold's bound
+/// is paid automatically under it with no confirmation.
+async fn allowance_accepted_after(lost: Lost) {
+    let (w, mut payer, mut shop, earlier) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    match lost {
+        Lost::Restore => {
+            let backup = payer.backup().await.unwrap();
+            drop(payer);
+            payer = Box::pin(Paykit::restore(
+                w.env(&w.alice, store()),
+                PaykitConfig::default(),
+                &backup,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            ))
+            .await
+            .unwrap();
+            crate::common::restore_with_unknown_cursor(&mut payer).await;
+            Box::pin(payer.reconcile()).await.unwrap();
+            Box::pin(payer.end_reconcile(UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        Lost::MissedItem => {
+            let now = w.clock.now_ms();
+            w.alice.dispatch().push_missed(1, now - 1_000, now);
+        }
+    }
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    let held = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    w.clock.advance_ms(HOUR_MS);
+    let proposal = Box::pin(payer.propose_executable_allowance(
+        shop.identity(),
+        terms(),
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offers = shop.allowances().await.unwrap();
+    let offer = offers
+        .iter()
+        .find(|offer| offer.allowance_id == proposal.allowance_id)
+        .unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.resume_allowance_executor(&proposal.record))
+        .await
+        .unwrap();
+    let view = payer.allowance(&proposal.record).await.unwrap();
+    assert!(
+        view.consented && !view.confirmation_needed,
+        "{lost:?}: {view:?}"
+    );
+
+    let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    let view = payer.request(&request).await.unwrap();
+    assert!(view.held.is_none(), "{lost:?}: {view:?}");
+    assert_eq!(
+        refused(Box::pin(payer.pay_under_allowance(&request, &earlier)).await),
+        Refusal::AllowanceConfirmationNeeded {
+            hold: payer.allowance(&earlier).await.unwrap().hold
+        },
+        "{lost:?}"
+    );
+    // The new Allowance releases no request the hold covers.
+    let withheld = refused(Box::pin(payer.pay_under_allowance(&held, &proposal.record)).await);
+    assert!(
+        matches!(withheld, Refusal::HeldAfterRestore { .. }),
+        "{lost:?}: {withheld:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let paid = Box::pin(payer.pay_under_allowance(&request, &proposal.record))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(paid, PayOutcome::Paid { .. }),
+        "{lost:?}: {paid:?}"
+    );
+    let key = &proposal.record;
+    Box::pin(accepts_a_request_close_to_its_date(&w, &mut payer, key)).await;
+    Box::pin(leaves_a_request_dated_ahead(&w, &mut payer, key)).await;
+}
+
+/// Bob's request, one-time or recurring, created `ahead_ms` after now and accepted by alice's
+/// inbox now, read by `payer`.
+async fn dated(w: &World, payer: &mut Paykit, ahead_ms: i64, recurring: bool) -> RequestRef {
+    let now = w.clock.now_ms();
+    let mut body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "order-1",
+        "proposal_expires_at": null,
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+    });
+    if recurring {
+        let start = now / 1_000 * 1_000;
+        let rule = AnchoredRule::new(start, 1, Unit::Hour).unwrap();
+        body["recurrence"] = Recurrence::new(rule, start, None).unwrap().to_json();
+    }
+    let body = body.as_object().cloned().unwrap();
+    w.clock.set_ms(now.checked_add_signed(ahead_ms).unwrap());
+    let signed = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        "paykit.payment_request",
+        vec![],
+        body,
+    );
+    w.clock.set_ms(now);
+    w.deliver(&w.bob, "shop", &w.alice, &[payer.app_id()], &signed);
+    Box::pin(payer.receive(None)).await.unwrap();
+    w.clock.set_ms(now);
+    RequestRef {
+        payee: w.bob_id(),
+        request_hash: signed.hash(),
+    }
+}
+
+/// Bob's requests dated a day ahead come now, one-time and recurring: each may be an old one
+/// sent again without its cancellation. The Allowance at `key` pays and accepts neither, and
+/// alice accepts the recurring one by hand with no confirmation.
+async fn leaves_a_request_dated_ahead(w: &World, payer: &mut Paykit, key: &[u8; 32]) {
+    let day = 24 * HOUR_MS as i64;
+    let once = Box::pin(dated(w, payer, day, false)).await;
+    let recurring = Box::pin(dated(w, payer, day, true)).await;
+    for request in [&once, &recurring] {
+        let view = payer.request(request).await.unwrap();
+        assert!(view.held.is_none() && view.manual_only, "{view:?}");
+    }
+    let paid = w.rail.all_executions().len();
+    let left = [
+        refused(Box::pin(payer.pay_under_allowance(&once, key)).await),
+        refusal_of(Box::pin(payer.accept_subscription_under_allowance(&recurring, key)).await),
+    ];
+    assert!(
+        left.iter().all(crate::common::may_be_sent_again),
+        "{left:?}"
+    );
+    assert_eq!(w.rail.all_executions().len(), paid);
+    Box::pin(payer.accept_subscription(&recurring))
+        .await
+        .unwrap();
+    // Her acceptance answered it: its Billing Periods are paid as any other's.
+    let view = payer.request(&recurring).await.unwrap();
+    assert!(view.held.is_none() && !view.manual_only, "{view:?}");
+    // Tried by hand and failed, the one-time request is marked manual only: the refusal
+    // names the mark.
+    w.rail.next(Behaviour::Fail);
+    let by_hand = Box::pin(payer.pay_request(&once, PayOptions::default()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(by_hand, PayOutcome::Failed { .. }), "{by_hand:?}");
+    assert_eq!(
+        refused(Box::pin(payer.pay_under_allowance(&once, key)).await),
+        Refusal::ManualOnly
+    );
+    // Nor is the date named where the Allowance itself accepts nothing any more.
+    let recurring = Box::pin(dated(w, payer, day, true)).await;
+    Box::pin(payer.end_allowance(key)).await.unwrap();
+    assert_eq!(
+        refusal_of(Box::pin(payer.accept_subscription_under_allowance(&recurring, key)).await),
+        Refusal::AllowanceEnded
+    );
+}
+
+/// The Allowance at `key` accepts a recurring request the inbox accepted 5 minutes before or
+/// after its date, and not one accepted a millisecond further from it.
+async fn accepts_a_request_close_to_its_date(w: &World, payer: &mut Paykit, key: &[u8; 32]) {
+    let tolerance = CLOCK_TOLERANCE_MS as i64;
+    for ahead_ms in [tolerance, -tolerance] {
+        let close = Box::pin(dated(w, payer, ahead_ms, true)).await;
+        let far = Box::pin(dated(w, payer, ahead_ms + ahead_ms.signum(), true)).await;
+        let left = refusal_of(Box::pin(payer.accept_subscription_under_allowance(&far, key)).await);
+        assert!(
+            crate::common::may_be_sent_again(&left),
+            "{ahead_ms}: {left:?}"
+        );
+        Box::pin(payer.accept_subscription_under_allowance(&close, key))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_refusals_none_for_one_accepted_after_a_restore() {
+    Box::pin(allowance_accepted_after(Lost::Restore)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_refusals_none_for_one_accepted_after_a_missed_item() {
+    Box::pin(allowance_accepted_after(Lost::MissedItem)).await;
 }

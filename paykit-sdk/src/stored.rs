@@ -900,21 +900,18 @@ impl Paykit {
                     &proof.payment_endpoint_identifier,
                     &proof.proof,
                 ) {
-                    crate::rail::SettlementAnswer::Named(id) => id,
+                    crate::rail::Settled::Named(id) => id,
                     // The method can't say now: kept, asked again after each later receive,
                     // and given up at its 30 days (Paykit spec 8.4, "Opened once verified").
-                    crate::rail::SettlementAnswer::NotNow => return Ok(Some(Place::AwaitsWrite)),
+                    crate::rail::Settled::NotNow => return Ok(Some(Place::AwaitsWrite)),
                     // A proof that names no settlement keeps nothing: taken with no effect, so
                     // its entry goes with no notice (Paykit spec 8.4, "Opened once verified").
-                    _ => return Ok(Some(Place::Taken)),
+                    crate::rail::Settled::NoSettlement => return Ok(Some(Place::Taken)),
                 };
                 record(
-                    ActivityTarget::payee(
-                        natural_key::payee_payment_record(
-                            &proof.payment_endpoint_identifier,
-                            &settlement,
-                        ),
-                        None,
+                    ActivityTarget::payment_received(
+                        &proof.payment_endpoint_identifier,
+                        settlement,
                     ),
                     Role::Proof,
                     true,

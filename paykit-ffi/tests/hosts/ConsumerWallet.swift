@@ -27,7 +27,7 @@ func driveConsumers() async throws {
     try await checkPayee(fixture: fixture, wallet: wallet)
     try await checkLists(fixture: fixture, wallet: wallet)
     try await checkPublic(fixture: fixture, wallet: wallet)
-    try await checkPeriods(fixture: fixture, wallet: wallet)
+    try await checkPeriods(fixture: fixture, wallet: wallet, method: method)
     try await checkAllowances(fixture: fixture, wallet: wallet)
     try await checkExecutor(fixture: fixture, wallet: wallet)
     try await checkPush(wallet: wallet)
