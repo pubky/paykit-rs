@@ -2680,6 +2680,15 @@ mod tests {
     }
 
     #[test]
+    fn test_bodies_check_size_bounds_only_the_recorded_kinds() {
+        check_size("paykit.payment_request", MAX_RECORDED_KIND_LEN).unwrap();
+        let refused = check_size("paykit.payment_request", MAX_RECORDED_KIND_LEN + 1).unwrap_err();
+        assert!(refused.to_string().contains("Paykit wire 4.1"), "{refused}");
+        check_size("paykit.private_payment_list", MAX_RECORDED_KIND_LEN + 1).unwrap();
+        check_size("paykit-cap.offer", MAX_RECORDED_KIND_LEN + 1).unwrap();
+    }
+
+    #[test]
     fn test_body_parse_checks_refs_and_kind() {
         assert!(Body::parse(&message("paykit.payment_request", request(), 0)).is_ok());
         assert!(Body::parse(&message("paykit.payment_request", request(), 1)).is_err());

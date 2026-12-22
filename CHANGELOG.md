@@ -213,8 +213,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   written or queued: a request, acceptance, rejection, cancellation, period
   details or receipt over 16,384 bytes of JSON (Paykit wire 4.1) fails with
   `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
-  `NotSent` with code `message_too_large`. Before, `send_request` reported such
-  a request as sent, and the payer never saw it. A payment proof is still signed
+  `NotSent` with code `message_too_large`. A Swift or Kotlin host that matches
+  every `RefusalKind` adds the case. Before, `send_request` reported such a
+  request as sent, and the payer never saw it. A payment proof is still signed
   whatever its size, since the money has moved. A payment without a request
   spells its amount without needless zeros, so a long spelling can't make its
   proof too large.
