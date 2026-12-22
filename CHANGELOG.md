@@ -29,6 +29,51 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   at every way in, as before. Discard such a store and start from an empty one,
   or restore a backup this version made into an empty store; the host guide's
   section on stores and backups of another version has the details.
+- Payment methods are handed the payer's and the payee's identity (Paykit spec
+  7.2). `RailPayment` and `ProofCheck` gain `payer` and `payee`, and so do the
+  bindings' `MethodPayment` and `MethodProof`, as 32 bytes each. For a payment,
+  the payer is the app's own identity and the payee comes from the attempt's
+  journal entry, so a resumed or repeated call names the same one. For a proof,
+  the payer is the verified sender of the proof message, never an identity the
+  proof states. A method can use both to bind a signed proof to one payer and one
+  payee.
+- The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
+  and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
+  `BillingPeriod` or `Unrequested`, as the proof message says.
+- Breaking: a payment method says for each endpoint whether it can state who
+  paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
+  and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
+  implements `Rail::states_payer(endpoint_id)` instead, `false` by default.
+  `Rail::paid_by` answers "not now" by default instead of `false`, so a rail that
+  states the payer of an endpoint without implementing it drops no proof. A rail
+  that wraps another passes both on.
+  Through the bindings a method can state who paid now: `EndpointSupport` gains
+  the required `states_payer`, and every host implements
+  `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
+  payment without a request to an endpoint declared so. `true` lets the wallet
+  credit it, `false` drops the proof for good, and a failure or an answer after
+  10 seconds means not now, so the proof waits. A host whose method can't state
+  who paid declares `false` everywhere and is never asked.
+- New: `Paykit::period_destination_preview(request, period, options)`, and the
+  call of the same name on `NativeWallet`, list the destinations a payment of one
+  Billing Period can be made to, as `request_destination_preview` does for a
+  one-time request: those of the request, or of the period's latest signed
+  details the method can pay, each with its amount and what it needs confirmed
+  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
+  `expected_amount` for a period's signed details, the request's own endpoints
+  and a Private Payment List, no longer only the hash for a public endpoint: it
+  pays only the destination named and only that amount, or is refused with
+  `HeldForUserReason::DestinationChanged` before any write.
+- A Billing Period whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
+  automatically and under an Allowance, as a one-time request is.
+- A preview for a contact leaves out a destination that turned out unusable
+  while the method chose, as a preview for a request does.
+
+## [0.2.0-rc4] - 2026-12-22
+
+Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 - The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
   can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
   shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
@@ -105,8 +150,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
   In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
-  holds objects. A preview for a contact leaves out a destination that turned
-  out unusable while the method chose, as a preview for a request does.
+  holds objects.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
@@ -191,45 +235,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   kept for as long as the attempt isn't paid. A failure the wallet decided for
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
-- Payment methods are handed the payer's and the payee's identity (Paykit spec
-  7.2). `RailPayment` and `ProofCheck` gain `payer` and `payee`, and so do the
-  bindings' `MethodPayment` and `MethodProof`, as 32 bytes each. For a payment,
-  the payer is the app's own identity and the payee comes from the attempt's
-  journal entry, so a resumed or repeated call names the same one. For a proof,
-  the payer is the verified sender of the proof message, never an identity the
-  proof states. A method can use both to bind a signed proof to one payer and one
-  payee.
-- The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
-  and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
-  `BillingPeriod` or `Unrequested`, as the proof message says.
-- Breaking: a payment method says for each endpoint whether it can state who
-  paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
-  and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
-  implements `Rail::states_payer(endpoint_id)` instead, `false` by default.
-  `Rail::paid_by` answers "not now" by default instead of `false`, so a rail that
-  states the payer of an endpoint without implementing it drops no proof. A rail
-  that wraps another passes both on.
-  Through the bindings a method can state who paid now: `EndpointSupport` gains
-  the required `states_payer`, and every host implements
-  `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
-  payment without a request to an endpoint declared so. `true` lets the wallet
-  credit it, `false` drops the proof for good, and a failure or an answer after
-  10 seconds means not now, so the proof waits. A host whose method can't state
-  who paid declares `false` everywhere and is never asked.
-
-- New: `Paykit::period_destination_preview(request, period, options)`, and the
-  call of the same name on `NativeWallet`, list the destinations a payment of one
-  Billing Period can be made to, as `request_destination_preview` does for a
-  one-time request: those of the request, or of the period's latest signed
-  details the method can pay, each with its amount and what it needs confirmed
-  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
-  `expected_amount` for a period's signed details, the request's own endpoints
-  and a Private Payment List, no longer only the hash for a public endpoint: it
-  pays only the destination named and only that amount, or is refused with
-  `HeldForUserReason::DestinationChanged` before any write.
-- A Billing Period whose payment deadline has passed by the device's clock is
-  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
-  automatically and under an Allowance, as a one-time request is.
 
 ## [0.2.0-rc3] - 2026-12-22
 
