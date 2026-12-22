@@ -21,6 +21,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   refused with the new `Refusal::EndpointReused` (bindings
   `RefusalKind::EndpointReused`, code `endpoint_reused`), naming its
   identifier. The host guide's section "Single-use endpoints" has the rules.
+- A Private Payment List is renewed before it expires (Paykit wire 4.13,
+  Renewal). Once less than half of its 30 days is left by the service's time,
+  a receive sends the counterparty a newer version with the endpoints the
+  host set, at most 20 renewals in one receive, the oldest lists first. A
+  blocked counterparty's renewal goes after the unblock, and a list whose
+  delivery is unknown still waits for the user. A list's `expires_at` is now
+  30 days after the service's time instead of the device clock's. No call
+  changes.
+- Paykit's local state is at schema version 6: the stored state of a Private
+  Payment List says which endpoints are single-use. A store or backup holding
+  Paykit state of another version, such as one release candidate 3 wrote, is
+  refused at every way in, as before. Discard such a store and start from an
+  empty one, or restore a backup this version made into an empty store; the
+  host guide's section on stores and backups of another version has the
+  details.
 - Wallet bindings: Paykit never cancels an async call into the host. Past its
   limit, or when nobody waits for it any more, Paykit stops waiting and the
   host's call runs to its end; a late answer other than `pay`'s is thrown away.
@@ -30,7 +45,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   so a late write never lands over a newer one. Hosts answer a callback only
   when its request is really over, and give every request a limit of its own: a
   write that never ends blocks later writes of that file until the app restarts.
- Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
+- Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was
   paid. The obligation's SETTLED mark is kept in the same commit as the
@@ -256,8 +271,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   endpoints and shares them; it changes no other counterparty's list, and an
   unchanged set sends nothing new. `Paykit::set_list_endpoints`, the one
   shared list it set, and `NativeWallet::set_list_endpoints` are removed;
-  `NativeWallet::publish_list_to` takes `endpoints: Vec<PrivateListEndpoint>`
-  after `recipient`. An empty set is refused (`Refusal::Usage`; `InvalidInput`
+  `NativeWallet::publish_list_to` takes `endpoints: Vec<ListEndpoint>` after
+  `recipient`. An empty set is refused (`Refusal::Usage`; `InvalidInput`
   naming `endpoints` in the bindings): `withdraw_list_from`, unchanged,
   withdraws and erases the counterparty's endpoints. After a restore, a list
   request from a counterparty the restored state holds nothing of causes a
@@ -265,14 +280,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   spec 8.4). These changes alter stored list state: a store or backup that
   release candidate 2 or an earlier build wrote is refused by its schema
   version, as the entry on version 5 says.
-- A Private Payment List is renewed before it expires (Paykit wire 4.13,
-  Renewal). Once less than half of its 30 days is left by the service's time,
-  a receive sends the counterparty a newer version with the endpoints the
-  host set, at most 20 renewals in one receive, the oldest lists first. A
-  blocked counterparty's renewal goes after the unblock, and a list whose
-  delivery is unknown still waits for the user. A list's `expires_at` is now
-  30 days after the service's time instead of the device clock's. No call
-  changes.
 - Paykit's local state is at schema version 5. A store or backup holding
   Paykit state of another version, such as one release candidate 2 wrote, is
   refused at every way in, as before. Discard such a store and start from an
