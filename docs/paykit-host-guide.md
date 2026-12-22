@@ -867,11 +867,16 @@ The method adapter supplies `Rail::allowance_history` for the payer's entire
 wallet account, including other installations and previous certificate lifetimes.
 Return `None` when that history is incomplete. While it answers `None`, Paykit
 can still pay automatically from the method's lookup (`Rail::payment_by`) of each
-attempt the Allowance ledger lists that isn't `done`, reading an attempt the
-lookup doesn't know as never handed off (Paykit spec 8.3, Own lookups outside a
-restore), but only when all of these hold:
+attempt the Allowance ledger lists that isn't `done`. An attempt this
+installation made that the lookup doesn't know counts as never handed off, and
+its reservation is released. Any other attempt the lookup doesn't know, such as
+another installation's, stays reserved until it is `done` or the lookup says it
+failed, and the user can pay its request by hand (Paykit spec 8.3, Own lookups outside a restore). The
+lookups are used only when all of these hold:
 
-- the executor's state for the Allowance was never restored from a backup;
+- the executor's state for the Allowance was never restored from a backup, or its
+  user confirmed a resume since the last restore: then the lookups answer only for
+  attempts this installation journaled after it;
 - its app has held every grant of the Allowance and has written no repair;
 - the method keeps its history for good (it declares no history retention);
 - the lookup answers for every installation that uses the App ID: a wallet that
@@ -1473,7 +1478,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::Subscribed` | Show that the recurring request is already accepted. |
 | `Refusal::NotSubscribed` | Wait until the payer accepts the recurring request. |
 | `Refusal::ManualOnly` | Not this automatic payer's to pay. An occurrence marked to be paid by hand only: no wallet's policy and no Allowance's executor pays it; leave it for the user. From `pay_period_automatically`, a Billing Period funded under an Allowance: leave it for that Allowance's executor (`pay_period_under_allowance`). From `pay_period_under_allowance`, a Billing Period funded under no Allowance: leave it for the wallet's own policy or the user. |
-| `Refusal::NotAutomatic` | Show why this payment can't be made automatically: the window or dated subscription, or, under an Allowance, a request outside its terms, a lifetime limit used up with nothing reserved that could come back, or an Allowance that expired after the payment was reserved and before its first handoff. An Allowance set up before a provider loss and never granted here gets its own reason: it can't be granted now, so the user ends it and sets up a new one. It is final for automatic payment; the user may still pay by hand. |
+| `Refusal::NotAutomatic` | Show why this payment can't be made automatically: the window or dated subscription, or, under an Allowance, a request outside its terms, a lifetime limit used up with nothing reserved that could come back, or an Allowance that expired after the payment was reserved and before its first handoff. An Allowance set up before a provider loss and never granted here gets its own reason: it can't be granted now, so the user ends it and sets up a new one. An obligation with an earlier attempt that isn't settled, and that a confirmed resume counted spent or that may be another installation's, is held from automatic payment too. It is final for automatic payment, except that the last case can lift once the executor's own payment method says that attempt failed; the user may still pay by hand. |
 | `Refusal::PeriodNotStarted` | Show when this Billing Period starts. If the payer chooses to pay early, call `pay_period` for that period with `PayOptions::with_early_payment_confirmed`. After a payer-provider loss, an older subscription may already have paid this period early. Keep it pending while that history is incomplete. |
 | `Refusal::AttemptedPeriodsFull` | Wait for an existing period attempt to finish or reconcile its outcome before starting another. |
 | `Refusal::Destination` | Show the failed destination check and refresh when the payee has a usable endpoint. When its text says the device clock is behind, the destination expired by the service's time: tell the user the device clock is behind. |

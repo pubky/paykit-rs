@@ -128,6 +128,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `swap_take` refuses `Refusal`, as it does `Status`;
   `Paykit::counterparty_blocked` and `Paykit::counterparty_blocked_now` are
   new. `swap-protocol` moves to `cb40261`.
+- An Allowance's reservation is no longer released on the payment method's
+  silence about an attempt this installation didn't make (Paykit spec 8.3, Own
+  lookups outside a restore). When the wallet supplies no complete history, an
+  attempt the Allowance ledger lists that the method's lookup doesn't know, such
+  as another installation's of the same App ID, stays reserved until it is
+  `done`, its request isn't paid automatically, and the user can pay it by hand.
+  Before, its room came back while the payment might still be made, so the
+  Allowance could be overspent. A failed answer still releases it, and so does
+  silence about an attempt this installation made, whose journal entry is now
+  kept for as long as the attempt isn't paid. A failure the wallet decided for
+  an attempt the method doesn't know is still recorded in the ledger, so it
+  outlives the attempt's claim.
 
 - New: `Paykit::period_destination_preview(request, period, options)`, and the
   call of the same name on `NativeWallet`, list the destinations a payment of one
