@@ -118,6 +118,11 @@ pub struct PeriodView {
     pub credited: bool,
     /// The receipt shown for the credit.
     pub receipt: Option<ReceivedReceipt>,
+    /// The payer's: the record key of the Allowance the period was paid under
+    /// ([`crate::AllowanceView::record`]), as the proof the record holds names it, as
+    /// [`crate::RequestView::allowance`] is for a one-time request. Never set on the payee's
+    /// side.
+    pub allowance: Option<[u8; 32]>,
 }
 
 impl PeriodView {
@@ -131,6 +136,7 @@ impl PeriodView {
             may_be_paid: false,
             credited: false,
             receipt: None,
+            allowance: None,
         }
     }
 }
@@ -349,6 +355,7 @@ fn period_view(
         may_be_paid: false,
         credited: receipt.is_some(),
         receipt,
+        allowance: None,
     })
 }
 

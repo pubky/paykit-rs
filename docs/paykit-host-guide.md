@@ -999,6 +999,25 @@ comparing them chooses its own clock tolerance. A
 payee can always date its own request later, so the comparison keeps older
 requests out of automatic payment and is not a proof.
 
+To label a payment as automatic, read the Allowance it was made under. Keep no
+list of your own. The value is the Allowance's `record`, as every Allowance
+call takes it, and it is absent for a payment by hand:
+
+- `PaymentView::allowance` (bindings `PaymentEntry.allowance`), for each
+  payment in the journal;
+- `RequestView::allowance` (bindings `OneTimeRequest.allowance`), for a paid
+  one-time request, and `PeriodView::allowance` for a paid Billing Period at
+  the payer. Both come from the stored payment proof, so they show after a
+  restore too. A payment settled since the backup isn't in `payments()` then:
+  show it from its request.
+
+`AllowanceView::totals` holds what the Allowance has paid, in the asset of its
+terms and without fees: `paid`, and apart from it `reserved`, the payments whose
+outcome the ledger doesn't hold yet. It is absent where the amount isn't known,
+such as on the Allowee's side, before the acceptance or while the ledger can't be
+read or believed: show no amount then, not zero. It is for display;
+`Paykit::reconcile_allowance` gives the usage the limits are checked against.
+
 | Case | What to show or do |
 |---|---|
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
@@ -1412,7 +1431,7 @@ After the identity's provider is lost, a one-time request that was payable befor
 - Don't ask the user to say whether the request was paid before the loss. `confirm_not_paid_before_loss` records the user's statement, through this wallet, that the request was not paid before that loss. Before calling it, account for what Paykit can't see: every original app of the identity, through a verified report or a signed removal (`recovery_members`, which needs the recovery scope, lists the original and removed apps and the reports it could verify; an original can have neither), and every funding account and submission that could have paid it. A report from one installation, an empty claim at the new provider, or a reminder from the payee is not that accounting.
 - Nothing the user states releases an automatic payment, or a repeat of an earlier payment on resume. A Billing Period of a subscription accepted before the loss stays held while its payment history is incomplete.
 
-After the loss, each wallet holding `paykit_pay` that followed it rewrites the identity's block floor at its next receive while the floor is below its loss bound, the end of the loss's window plus the 5-minute clock tolerance, or below a higher floor it saw before the loss, whoever wrote it. Once one wallet has, another writes nothing if the floor already reaches both its own loss bound and the highest floor it saw before the loss; otherwise it rewrites the floor up to them. No one acts. A one-time request created before that floor plus the 5-minute clock tolerance is paid only by hand; one created later may be paid automatically again, under the same checks as any automatic payment, an Allowance's included. Until the floor is rewritten, an automatic payment of a one-time request answers `NotNow` (`read_again`): call `receive`, then try again. A wallet added after the loss can't tell when the loss was declared: it keeps, in its backup too, the service time of the first answer it verified, plus 120 seconds and five times the tolerance, as the end of the loss's window. A request or subscription from before that time is in doubt there as above, whatever floor it reads; until it has that time, every payment is in doubt. It never rewrites the floor for that loss. A wallet keeps one such time, the latest of its join-time one and those of the losses it follows, and never moves it earlier.
+After the loss, each wallet holding `paykit_pay` that followed it rewrites the identity's block floor at its next receive while the floor is below its loss bound, the end of the loss's window plus the 5-minute clock tolerance, or below a higher floor it saw before the loss, whoever wrote it. Once one wallet has, another writes nothing if the floor already reaches both its own loss bound and the highest floor it saw before the loss; otherwise it rewrites the floor up to them. No one acts. A one-time request created before that floor plus the 5-minute clock tolerance is paid only by hand; one created later may be paid automatically again, under the same checks as any automatic payment, an Allowance's included. Until the floor is rewritten, an automatic payment of a one-time request answers `NotNow` (`read_again`): call `receive`, then try again. A wallet added after the loss can't tell when the loss was declared: it keeps, in its backup too, the service time of the first answer it verified, plus 35 minutes, as the end of the loss's window. A request or subscription from before that time is in doubt there as above, whatever floor it reads; until it has that time, every payment is in doubt. It never rewrites the floor for that loss. A wallet keeps one such time, the latest of its join-time one and those of the losses it follows, and never moves it earlier.
 
 ### Records shown divergent
 

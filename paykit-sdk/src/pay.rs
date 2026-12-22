@@ -4042,8 +4042,11 @@ impl Paykit {
     }
 
     /// The payments in the journal, each with the payee's receipt of it, if the payer's
-    /// record holds one. A `Finished` or `Abandoned` payment leaves the journal once past its
-    /// claim's window ([`Paykit::resume_payments`], "Journal pruning").
+    /// record holds one, and the Allowance it was made under, if any. A `Finished` or
+    /// `Abandoned` payment leaves the journal once past its claim's window
+    /// ([`Paykit::resume_payments`], "Journal pruning"). A payment settled since the backup a
+    /// restore came from isn't brought back here: its request shows it paid, and under which
+    /// Allowance ([`crate::RequestView::allowance`], [`crate::PeriodView::allowance`]).
     ///
     /// # Errors
     ///
@@ -4052,6 +4055,9 @@ impl Paykit {
         let mut out = Vec::new();
         for entry in self.journal().await? {
             let mut view = entry.view()?;
+            if let Some(under) = &entry.allowance {
+                view.allowance = Some(self.allowance_key(&entry.payee, &under.id()?)?);
+            }
             let target = ActivityTarget::payer(entry.natural_key.clone());
             if let Some(record) = self.held_activity(&target).await? {
                 view.receipt = self

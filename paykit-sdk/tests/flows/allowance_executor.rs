@@ -1,11 +1,13 @@
 //! The approving app's first grant from its retained original acceptance.
 
+mod ending;
 mod enrolled;
 mod own_lookups;
 mod pending;
 mod refusals;
 mod regrant;
 mod resume;
+mod shown;
 mod sightings;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
