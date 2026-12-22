@@ -483,9 +483,9 @@ async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_messag
 #[tokio::test]
 async fn test_cancelled_request_restored_with_its_end_not_acknowledged_tells_nothing() {
     // The shop reads the till's cancellation and ends its waiting request; the report of that
-    // end is acknowledged only at its next receive. A backup taken before carries the report,
-    // and its cursor is past the cancelled record: the restored shop still tells its host
-    // nothing, at its first read, before it lists the records again.
+    // end is acknowledged only at its next receive. A backup taken before carries the report:
+    // the restored shop tells its host nothing of it, before it lists the records again and
+    // after.
     let w = World::new();
     let _wallet = uninviting_wallet(&w).await;
     let mut shop = seller(&w, "shop", store()).await;
@@ -499,6 +499,8 @@ async fn test_cancelled_request_restored_with_its_end_not_acknowledged_tells_not
     let backup = shop.backup().await.unwrap();
     drop(shop);
     let mut shop = restored(&w, store(), &backup).await;
+    let duties = shop.unacknowledged_events().await.unwrap();
+    assert!(untold(&duties), "{duties:?}");
     let summary = shop.receive(None).await.unwrap();
     assert!(untold(&summary.report.events), "{:?}", summary.report);
     let duties = shop.unacknowledged_events().await.unwrap();
