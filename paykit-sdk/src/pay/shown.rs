@@ -347,14 +347,16 @@ fn refuse_decided_preview(options: &PayOptions) -> Result<()> {
 /// Whether the payment method would move another amount than `shown` to the destination a
 /// payment names, or one it can't say, whatever the user confirmed (Paykit spec 7.2 step 1,
 /// 8.1): judged on the one chosen, or on the transfer that refused it. An endpoint whose rate
-/// isn't authorized yet is refused for that first ([`Refusal::PricedByRate`]); with one
-/// authorized, the quote shown is no longer the one that prices it.
+/// isn't authorized yet is refused for that first ([`Refusal::PricedByRate`]), and so is one
+/// for which another was authorized, while its own still gives `shown`.
 fn amount_changed(options: &PayOptions, looked: &Result<Found>, shown: &PaymentAmount) -> bool {
     match looked {
         Ok(found) => found.first.paid.as_ref() != Some(shown),
         Err(error) => match error.refusal() {
             Some(Refusal::Transfer { quote, .. }) => quote.transfer.amount.as_ref() != Some(shown),
-            Some(Refusal::PricedByRate { .. }) => options.rate_authorized.is_some(),
+            Some(Refusal::PricedByRate { payment }) => {
+                options.rate_authorized.is_some() && payment.amount != *shown
+            }
             _ => false,
         },
     }

@@ -1293,6 +1293,31 @@ async fn test_request_destination_preview_shows_a_transfer_to_confirm() {
 }
 
 #[tokio::test]
+async fn test_request_destination_preview_drops_a_transfer_the_method_took_back() {
+    // The method first gives 3 for the 1 btc asked, then 1: the preview shows the 1 with no
+    // transfer to confirm, and the payment naming it moves the 1 (Paykit spec 7.2 step 1, 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail
+        .next_transfer_amounts(vec![Some(btc("3")), Some(btc("1"))]);
+    let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+    assert_eq!(shown.amount, btc("1"));
+    assert_eq!(shown.confirmations, []);
+    let outcome = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap();
+    assert_eq!(
+        w.rail.paid_amount(&outcome.attempt_id()),
+        Some(shown.amount)
+    );
+}
+
+#[tokio::test]
 async fn test_request_destination_unknown_transfer_never_shown() {
     // The method can't say what the invoice transfers: there is no amount to show, so the
     // preview is refused as the payment is, and a payment naming any amount is held as
@@ -2053,6 +2078,42 @@ async fn test_request_destination_rate_changed_since_shown_held() {
         w.rail.paid_amount(&outcome.attempt_id()),
         Some(again.amount)
     );
+}
+
+#[tokio::test]
+async fn test_request_destination_with_another_ones_rate_asks_for_its_own() {
+    // A rate prices both endpoints. The payment names one with the rate confirmed for the
+    // other: nothing about the one named changed, so it is refused with its own rate, still
+    // to confirm, and paid with that (Paykit spec 7.2 step 1, 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    let offered = [(LIGHTNING, "lno1shop"), (ONCHAIN, "bc1qshop")];
+    list_with(&w, &mut shop, &wallets, list_version(1, 1), &offered).await;
+    let request = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let listed = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    let [named, other] = listed.as_slice() else {
+        panic!("{listed:?}");
+    };
+    let others = crate::conversion::priced_of(&confirmation_of(other));
+    let applied = w.alice.dispatch().applied().len();
+    let refused = wallet
+        .pay_request(&request, naming(named).with_rate_authorized(others))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&named.confirmations[0]));
+    unpaid(&w, &wallet, applied).await;
+    let outcome = wallet
+        .pay_request(&request, confirming(named))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
 
 #[tokio::test]
