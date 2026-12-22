@@ -17,9 +17,9 @@ use pubky_dispatch_core::records::DAY_MS;
 
 use crate::common::{btc, endpoint, list_version, single_use_payload, store, World, HOUR_MS};
 use crate::request_destination::{
-    blocked_payment, changed, confirmation_of, confirming, contacts_wallet, hash, held_changed, kept,
-    kept_by_preview, lightning_list, list_of, list_with, naming, paid_payload, payloads, public,
-    publish_endpoints, quote_of, unpaid, LIGHTNING, ONCHAIN,
+    blocked_payment, changed, confirmation_of, confirming, contacts_wallet, hash, held_changed,
+    kept, kept_by_preview, lightning_list, list_of, list_with, naming, paid_payload, payloads,
+    public, publish_endpoints, quote_of, unpaid, LIGHTNING, ONCHAIN,
 };
 
 /// A payment of 1 btc to bob without a request, with `options`.

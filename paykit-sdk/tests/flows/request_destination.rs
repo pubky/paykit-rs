@@ -840,7 +840,11 @@ async fn test_request_destination_resume_pays_the_journaled_one() {
     w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
         .await;
     let request = any_list_request(&w, &mut shop, &mut wallet).await;
-    let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!(shown.endpoint_id.as_str(), LIGHTNING);
     w.rail.next(Behaviour::LoseAnswer);
     let first = wallet.pay_request(&request, naming(&shown)).await.outcome;
