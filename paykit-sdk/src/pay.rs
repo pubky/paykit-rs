@@ -6128,6 +6128,10 @@ impl Paykit {
             if options.previewing && paid.is_none() {
                 continue;
             }
+            // The method now moves exactly the amount asked: there is no transfer to confirm.
+            if matches!(bound, TransferBound::Asked {}) {
+                confirmations.retain(|needed| !matches!(needed, Refusal::Transfer { .. }));
+            }
             let previewing = options.previewing;
             let chosen = Chosen {
                 destination: choice.destination,
