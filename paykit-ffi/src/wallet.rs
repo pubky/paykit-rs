@@ -65,7 +65,9 @@ impl NativeWallet {
     }
 
     /// Run `call` on the wallet's worker and wait for its answer. The call runs to its end
-    /// whether or not the caller still waits.
+    /// whether or not the caller still waits. A call the Dispatch or its client refused because
+    /// it no longer takes this app answers `app_removed` where the signer removed it
+    /// (`Paykit::confirm_removed`), also a call made on the client itself.
     pub(crate) async fn with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
@@ -75,7 +77,13 @@ impl NativeWallet {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |app| {
             Box::pin(async move {
-                let _ = answer.send(call(app).await);
+                let mut told = call(app).await;
+                if told.as_ref().is_err_and(WalletError::refuses_app)
+                    && matches!(app.confirm_removed().await, Ok(true))
+                {
+                    told = Err(PaykitError::Refused(paykit_sdk::Refusal::AppRemoved).into());
+                }
+                let _ = answer.send(told);
             })
         });
         self.commands

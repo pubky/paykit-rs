@@ -210,6 +210,17 @@ impl WalletError {
         Self::InvalidInput { field: s.into() }
     }
 
+    /// Whether the failure says that the Dispatch or its client no longer takes this app, as
+    /// after a removal, but also for other reasons (Dispatch wire 7.2).
+    pub(crate) fn refuses_app(&self) -> bool {
+        self.failure().is_some_and(|failure| {
+            matches!(
+                failure.code.as_str(),
+                "gone" | "not_current" | "dispatch_not_current" | "dispatch_cert_expired"
+            )
+        })
+    }
+
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
@@ -471,6 +482,8 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::NotAutomatic => (Permanent, "not_automatic"),
         K::Unknown => (Permanent, "unknown"),
         K::NotCurrent => (Recovery, "not_current"),
+        // The user connects again; no recovery step of this wallet brings it back.
+        K::AppRemoved => (NeedsUser, "app_removed"),
         // One record is held, not the wallet: shown for that request, with nothing to retry.
         // It reads again or is written again, or, with its payment history lost to a delete,
         // holds that obligation for good; the refusal doesn't say which yet.

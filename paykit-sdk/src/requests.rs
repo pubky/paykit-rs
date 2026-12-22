@@ -992,7 +992,10 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
-        on_heap(|| self.send_request_inner(to, draft)).await
+        match on_heap(|| self.send_request_inner(to, draft)).await {
+            Ok(sent) => Ok(sent),
+            Err(error) => Err(self.told_if_removed(error).await),
+        }
     }
 
     async fn send_request_inner(

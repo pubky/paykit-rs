@@ -1408,6 +1408,7 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
             | StateKey::PayerPassOwed
+            | StateKey::AppRemoved
             | StateKey::OwnResendOwed
             | StateKey::ListedCert
             | StateKey::Flagged

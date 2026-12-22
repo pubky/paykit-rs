@@ -70,6 +70,7 @@
 //! | `ha/<payee>/<msg_id>` | the wallet's held answer and request. A backup marks it restored so it cannot authorize delivery | |
 //! | `hm` | carried lists or held messages still need attention after restore (Paykit spec 7.2, Dispatch spec 12.4) |  |
 //! | `pp` | set by a restore: a payer pass is owed, so no new attempt is made and nothing is handed off; cleared only after a reconcile under `paykit_pay` ran that pass (`hold.rs`); never restored | |
+//! | `rm` | the identity's signer removed this app, shown by an `identity.json` the client no longer reads; never restored (Dispatch spec 12.2) | |
 //! | `lq/<payee>[/<app_id>]` | a `private_payment_list_request` asked of a payee's app, or of none: the version it named and when (Paykit spec 8.4) | |
 //! | `nt/outgoing/<recipient>/<msg_id>/<hash>` | the disposition of an exact original delivery is unknown: after restore, or a counterparty's current list given up with an unknown outcome. Acknowledgment is retained for repeated imports; a list's notice goes once a newer version supersedes it | |
 //! | `nt/<attempt_id>/<kind>`, `nt/<sender>/<msg_id>`, `nt/<tag>` | a notice for the host about a payment, a message given up, or the identity as a whole, until acknowledged (`notices.rs`); an identity-wide one is never restored and is told again at each load while what it tells stands | |
@@ -1119,6 +1120,7 @@ impl Stored for bool {
             StateKey::ListDiscovery
             | StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
+            | StateKey::AppRemoved
             | StateKey::MissedEndUnknown
             | StateKey::MissedConsents
             | StateKey::HoldConfirmed { .. }
@@ -2700,6 +2702,7 @@ pub(crate) mod key {
     pub(crate) const MISSED_CONSENTS: &str = "mc";
     pub(crate) const HELD_MESSAGES_OWED: &str = "hm";
     pub(crate) const PAYER_PASS_OWED: &str = "pp";
+    pub(crate) const APP_REMOVED: &str = "rm";
     pub(crate) const OWN_RESEND_OWED: &str = "ro";
     pub(crate) const HELD_ANSWERS: &str = "ha/";
     /// `qs/<msg_id>`: the rejections and payer's cancellations this app queued.
@@ -3397,6 +3400,8 @@ pub(crate) enum StateKey {
     HeldMessagesOwed,
     /// `pp`: no reconcile ran the payer pass since a restore.
     PayerPassOwed,
+    /// `rm`: the identity's signer removed this app.
+    AppRemoved,
     /// `ro` marks a pending scan for this app's outgoing messages after restore.
     OwnResendOwed,
     /// `lc`: the certificate the shared records were last listed under.
@@ -3729,6 +3734,7 @@ impl StateKey {
             "mc" => Self::MissedConsents,
             "hm" => Self::HeldMessagesOwed,
             "pp" => Self::PayerPassOwed,
+            "rm" => Self::AppRemoved,
             "ro" => Self::OwnResendOwed,
             "lc" => Self::ListedCert,
             "lr" => Self::ListsRead,
@@ -5207,6 +5213,7 @@ mod tests {
             (key::MISSED_CONSENTS.into(), StateKey::MissedConsents),
             (key::HELD_MESSAGES_OWED.into(), StateKey::HeldMessagesOwed),
             (key::PAYER_PASS_OWED.into(), StateKey::PayerPassOwed),
+            (key::APP_REMOVED.into(), StateKey::AppRemoved),
             (key::OWN_RESEND_OWED.into(), StateKey::OwnResendOwed),
             (key::LISTED_CERT.into(), StateKey::ListedCert),
             (

@@ -24,6 +24,7 @@ mod push;
 mod reconcile;
 mod refusal;
 mod reject;
+mod removed_app;
 mod self_enroll;
 use crate::fixture_signer as signer;
 mod statement;

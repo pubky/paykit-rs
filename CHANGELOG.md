@@ -7,6 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A wallet whose app the identity's signer removed says so with one answer,
+  `Refusal::AppRemoved` (bindings `RefusalKind::AppRemoved`, code `app_removed`,
+  case `NeedsUser`). `receive` gives it from the first read that finds the
+  removal in the identity's published `identity.json`, and so does every other
+  call that needs the approval, also after a restart and with no network.
+  Breaking: such a wallet answered with `dispatch_not_current`, a report with
+  `stopped` set or `gone`. Those stay for a Dispatch that refuses the app
+  without that proof, and never mean a removal. `Paykit::app_removed` and
+  `Paykit::confirm_removed` are new. When the session is refused for a path under
+  `/pub/`, a host's `WalletHomeserver::get` has to read it publicly, the user's
+  own identity included: a session revoked with the app would hide the removal.
+  The host guide's section "After the signer removed this app" has the way back.
+
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.

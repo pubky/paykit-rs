@@ -49,11 +49,20 @@ fn fields() -> Vec<Vec<u8>> {
 }
 
 fn refused_as<T>(result: Result<T, WalletError>, code: &str) -> TestResult {
+    refused_in("recovery", result, code)
+}
+
+/// A wallet whose app the signer removed says so.
+fn refused_as_removed<T>(result: Result<T, WalletError>) -> TestResult {
+    refused_in("needs_user", result, "app_removed")
+}
+
+fn refused_in<T>(expected: &str, result: Result<T, WalletError>, code: &str) -> TestResult {
     let (case, failure) = result
         .err()
         .and_then(categorized)
         .ok_or("expected a categorized wallet refusal")?;
-    assert_eq!((case, failure.code().as_str()), ("recovery", code));
+    assert_eq!((case, failure.code().as_str()), (expected, code));
     Ok(())
 }
 
@@ -186,21 +195,8 @@ async fn removed(world: &World) -> TestResult {
     wallet.sign_statement(LABEL.into(), fields()).await?;
     let id: [u8; 16] = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
-    // The read that learns of the removal can fail as `not_current`: it keeps the
-    // `identity.json` that removes the app, then its fetch of that version's keys is refused.
-    // The next one stops on the document kept.
-    let mut stopped = false;
-    for _ in 0..8 {
-        match Box::pin(wallet.receive()).await {
-            Ok(report) => stopped = report.stopped,
-            refused => refused_as(refused, "dispatch_not_current")?,
-        }
-        if stopped {
-            break;
-        }
-    }
-    assert!(stopped, "the removed wallet did not stop");
-    refused_as(wallet.sign_statement(LABEL.into(), fields()).await, "gone")?;
+    refused_as_removed(Box::pin(wallet.receive()).await)?;
+    refused_as_removed(wallet.sign_statement(LABEL.into(), fields()).await)?;
     wallet.shutdown().await?;
     Ok(())
 }
@@ -310,11 +306,11 @@ async fn unknown_removal(world: &World) -> TestResult {
     let (wallet, store) = reopen_faulty(&host, wallet, Fault::None).await?;
     let id: [u8; 16] = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
-    // The commit that keeps the removal.
-    store.apply_put_once_as_unknown(b"gone");
+    // The commit that keeps the document that removes the app.
+    store.apply_put_once_as_unknown(b"ident/");
     drop(store);
     receive_until_unknown(&wallet).await?;
-    refused_as(wallet.sign_statement(LABEL.into(), fields()).await, "gone")?;
+    refused_as_removed(wallet.sign_statement(LABEL.into(), fields()).await)?;
     wallet.shutdown().await?;
     Ok(())
 }

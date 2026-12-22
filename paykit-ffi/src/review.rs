@@ -277,6 +277,10 @@ pub enum RefusalKind {
     PaymentInProgress,
     /// The current identity does not authorize this installation or attempt.
     NotCurrent,
+    /// The identity's signer removed this app: the newest `identity.json` no longer lists it
+    /// (Dispatch spec 12.2). It is final, also after a restart: the user connects again, with a
+    /// new enrollment. The call paid nothing and sends nothing.
+    AppRemoved,
     /// The call waits: a later call, a read or a wait clears it, as `reason` names.
     NotNow {
         /// What clears it.
@@ -427,6 +431,7 @@ impl PaymentRefusal {
             Refusal::IdentityUnconfirmed => D::IdentityUnconfirmed,
             Refusal::PaymentInProgress => D::PaymentInProgress,
             Refusal::NotCurrent(_) => D::NotCurrent,
+            Refusal::AppRemoved => D::AppRemoved,
             Refusal::NotNow(reason) => D::NotNow {
                 reason: reason.into(),
             },

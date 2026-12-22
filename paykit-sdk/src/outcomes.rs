@@ -485,7 +485,7 @@ impl Paykit {
                 }
                 Err(PaykitError::Refused(Refusal::NoDestination(text)))
             }
-            Err(error) => Err(error),
+            Err(error) => Err(self.told_if_removed(error).await),
         };
         PayResult {
             outcome,

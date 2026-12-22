@@ -1675,12 +1675,12 @@ async fn test_own_record_receive_of_an_app_stopped_on_an_alarm_while_untold_retu
 }
 
 #[tokio::test]
-async fn test_own_record_receive_of_a_removed_app_while_untold_reports_it_stopped() {
+async fn test_own_record_receive_of_a_removed_app_while_untold_tells_the_removal() {
     // The shop is removed from bob's identity while it is closed with a held change, and
     // the client learns it through a read the host makes on the client itself. A removed
     // app can't tell the change: the client refuses its local calls as gone. Its receive
-    // goes on to the client's read, which reports the app stopped without asking the
-    // service, never a wait for the telling the host would retry (Dispatch spec 12.2).
+    // tells the removal, never a wait for the telling the host would retry (Dispatch spec
+    // 12.2).
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();
     let kept = store();
@@ -1706,8 +1706,12 @@ async fn test_own_record_receive_of_a_removed_app_while_untold_reports_it_stoppe
         shop.app_mut().held_record_edit("paykit").await,
         Err(AppError::Refused(Refusal::Gone))
     ));
-    let summary = shop.receive(None).await.unwrap();
-    assert!(summary.report.stopped, "{summary:?}");
+    let told = shop.receive(None).await.unwrap_err();
+    assert_eq!(
+        told.refusal(),
+        Some(&paykit_sdk::Refusal::AppRemoved),
+        "{told:?}"
+    );
 }
 
 #[tokio::test]
@@ -2411,9 +2415,8 @@ async fn test_own_record_receive_after_a_reload_runs_the_upkeep_while_a_listing_
 #[tokio::test]
 async fn test_own_record_edit_after_a_reload_of_a_removed_app_is_refused_as_removed() {
     // The shop is removed from bob's identity while it is closed. Reloaded, the host's
-    // receive stops on the removal, and so does the first edit's read: the edit returns the
-    // client's refusal of an app gone, as it does without that read, never a wait the host
-    // would retry (Dispatch spec 12.2, 12.3).
+    // receive tells the removal, and so does the first edit, never a wait the host would
+    // retry (Dispatch spec 12.2, 12.3).
     let w = World::new();
     let kept = store();
     let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
@@ -2435,30 +2438,24 @@ async fn test_own_record_edit_after_a_reload_of_a_removed_app_is_refused_as_remo
         .unwrap();
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let mut shop = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
-    let summary = shop.receive(None).await.unwrap();
-    assert!(summary.report.stopped, "{summary:?}");
+    let told = shop.receive(None).await.unwrap_err();
+    let removed = Some(&paykit_sdk::Refusal::AppRemoved);
+    assert_eq!(told.refusal(), removed, "{told:?}");
     for _ in 0..2 {
         let error = shop
             .set_public_endpoint(a(), payload("lno1new"))
             .await
             .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Gone))
-            ),
-            "{error:?}"
-        );
+        assert_eq!(error.refusal(), removed, "{error:?}");
     }
     assert!(!recorded.sent("lno1new"));
 }
 
 #[tokio::test]
 async fn test_saved_edits_setter_refused_before_save_leaves_no_unpublished_notice() {
-    // When a setter fails definitely before the client saves (here on a removed app, `Gone`)
-    // and the follow-up `desired_record` read also fails with `Gone`, the unsaved ask must be
-    // dropped so a reload does not raise a spurious `PublicEndpointChangeNotPublished` notice
-    // (Paykit spec 4, "Changes saved and not yet signed").
+    // When a setter is refused before the client saves, here on a removed app, no ask is kept,
+    // so a reload does not raise a spurious `PublicEndpointChangeNotPublished` notice (Paykit
+    // spec 4, "Changes saved and not yet signed").
     let w = World::new();
     let kept = store();
     let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
@@ -2477,21 +2474,14 @@ async fn test_saved_edits_setter_refused_before_save_leaves_no_unpublished_notic
             });
         })
         .unwrap();
-    let summary = shop.receive(None).await.unwrap();
-    assert!(summary.report.stopped, "{summary:?}");
+    let told = shop.receive(None).await.unwrap_err();
+    let removed = Some(&paykit_sdk::Refusal::AppRemoved);
+    assert_eq!(told.refusal(), removed, "{told:?}");
     let err = shop
         .set_public_endpoint(a(), payload("lno1refused"))
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                pubky_dispatch_client::app::Refusal::Gone
-            ))
-        ),
-        "{err:?}"
-    );
+    assert_eq!(err.refusal(), removed, "{err:?}");
     drop(shop);
     let reloaded = w
         .load_with(&w.bob, kept, app_id, Arc::clone(&w.clock), publishing())

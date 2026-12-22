@@ -388,7 +388,7 @@ async fn stopped_while_paying(
 /// Automatic payments the method made while the wallet as a whole stopped, told through the
 /// bindings: paid and unreported once the method's answer is journaled, pending before that,
 /// never the stop's error. A resume then reports the payment paid, unless the app was removed:
-/// then the next receive returns the removal as a recovery.
+/// then the next receive tells the removal.
 async fn stopped_after_paying(world: &World) -> TestResult {
     let mut p = Box::pin(Parties::open(world)).await?;
     let app_id = crate::fixed(p.payer.app_id().await?, "app_id")?;
@@ -440,7 +440,11 @@ async fn stopped_after_paying(world: &World) -> TestResult {
         );
         if matches!(stop, WalletStop::AppRemoved) {
             let failure = p.payer.receive().await.err().and_then(categorized);
-            assert_eq!(failure.ok_or("the removal is not told")?.0, "recovery");
+            let (case, failure) = failure.ok_or("the removal is not told")?;
+            assert_eq!(
+                (case, failure.code().as_str()),
+                ("needs_user", "app_removed")
+            );
         } else {
             let resumed = p.payer.resume_payments().await?;
             assert!(
