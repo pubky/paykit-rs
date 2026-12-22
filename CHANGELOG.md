@@ -31,6 +31,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   since release candidate 2 that holds a payment in flight over a confirmed
   doubt reads that doubt as unconfirmed, and holds the payment's repeat until
   the method answers. The local state version stays 5.
+- `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
+  gives the request's signed `created_at`, and
+  `AllowanceView::acceptance_created_at_ms` (bindings
+  `AllowanceView.acceptance_created_at_ms`) the signed `created_at` of the
+  Allowance's acceptance, `None` while the record holds none. A host can apply
+  its own rule on them, such as paying automatically only requests created
+  after the acceptance; the SDK compares neither.
 - A restore finishes by itself: the new `Paykit::finish_reconcile` reconciles
   and ends Paykit's part of reconcile mode with no confirmation, answering
   `ReconcileFinish::Done(report)`, `Later` (only this app's next reads are
@@ -56,13 +63,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `ReconciliationNeeds`, whose `cause` says why. New public types:
   `ReconcileFinish`, `ReconcileNeeds`, `ReconcileWait`, `ReconcileAnswer`,
   `ReconciliationFinish`, `ReconciliationNeeds`, `ReconciliationCause`.
-- `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
-  gives the request's signed `created_at`, and
-  `AllowanceView::acceptance_created_at_ms` (bindings
-  `AllowanceView.acceptance_created_at_ms`) the signed `created_at` of the
-  Allowance's acceptance, `None` while the record holds none. A host can apply
-  its own rule on them, such as paying automatically only requests created
-  after the acceptance; the SDK compares neither.
 - The payment method is told who started an attempt (Paykit spec 7.2).
   `RailPayment` gains `user_started` and `allowance_record_key`, and the
   bindings' `MethodPayment` gains `userStarted` and `allowanceRecordKey`: whether
