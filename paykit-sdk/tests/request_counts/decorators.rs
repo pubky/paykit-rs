@@ -636,6 +636,14 @@ impl Rail for RecordingRail {
         self.inner.states_payer(endpoint_id)
     }
 
+    fn paid_by(
+        &self,
+        check: ProofCheck,
+        sender: [u8; 32],
+    ) -> BoxFuture<'_, Result<bool, RailError>> {
+        Box::pin(self.timed("paid_by", self.inner.paid_by(check, sender)))
+    }
+
     fn settlement_id(
         &self,
         endpoint_id: &PaymentEndpointIdentifier,

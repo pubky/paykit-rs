@@ -174,8 +174,8 @@ The app supplies three host interfaces, implemented as TypeScript objects:
 - `WalletHomeserver`: reads and writes on the user's Pubky Homeserver through
   the user's authenticated session. Its methods are async and return
   Promises.
-- `PaymentMethod`: the payment method. `pay`, `payment`, `allowanceHistory`
-  and `verify` are async and return Promises; `selectEndpoints`, `transfer`
+- `PaymentMethod`: the payment method. `pay`, `payment`, `allowanceHistory`,
+  `verify` and `paidBy` are async and return Promises; `selectEndpoints`, `transfer`
   and `settlementId` are synchronous.
 
 The [`paykit-ffi` README](../paykit-ffi/README.md) and the

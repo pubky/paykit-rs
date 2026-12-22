@@ -170,7 +170,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl FakeRail {
     /// State that `payer` paid the payment of `key` ([`Rail::paid_by`]), which the rail
-    /// answers only once its declaration says it states who paid.
+    /// answers only for an endpoint where it can state who paid ([`Rail::states_payer`]).
     pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_payers.insert(*key, payer);
     }

@@ -1371,6 +1371,15 @@ impl paykit_sdk::Rail for ShiftingRail {
         self.fake.states_payer(endpoint_id)
     }
 
+    fn paid_by(
+        &self,
+        check: paykit_sdk::rail::ProofCheck,
+        sender: [u8; 32],
+    ) -> pubky_dispatch_client::transport::BoxFuture<'_, Result<bool, paykit_sdk::rail::RailError>>
+    {
+        self.fake.paid_by(check, sender)
+    }
+
     fn settlement_id(
         &self,
         endpoint_id: &paykit_lib::PaymentEndpointIdentifier,

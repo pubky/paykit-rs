@@ -134,7 +134,8 @@ async fn test_host_calls_lookup_past_its_limit_is_not_now() {
         within(rail.allowance_history([4; 32])).await,
         Err(RailError::Unavailable(_))
     ));
-    // `verify` goes through the same bound in the wallet journey, where a payee checks a proof.
+    // `verify` and `paid_by` go through the same bound in the wallet journeys, where a payee
+    // checks a proof.
 }
 
 #[tokio::test(start_paused = true)]

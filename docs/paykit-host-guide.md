@@ -39,8 +39,10 @@ an identity the proof itself states. In the bindings they are `payer` and `payee
 `MethodPayment` and `MethodProof`, 32 bytes each.
 
 `ProofCheck::paid_for` (`paidFor` of `MethodProof`) says what the payment is for: a
-request, a Billing Period or no request. Without a request, `amount` is what the payer
-stated, so check that the payment is exactly that amount (Paykit wire 4.10).
+request, a Billing Period or no request. For a request or a Billing Period, `amount` is
+the amount asked for, so a method can accept a payment of more. Without a request, it is
+what the payer stated and the payee records as paid, so check that the payment is exactly
+that amount (Paykit wire 4.10).
 
 ## Open a wallet and pay a one-time request
 
@@ -1130,7 +1132,9 @@ A payment without a request is credited only to a sender its payment method stat
 Set it only for an endpoint whose payments show who made them, such as a transfer signed with a key that the proof ties to the payer's identity. Paykit then asks `Rail::paid_by` (`PaymentMethod.paidBy` in the bindings) whether the proof's sender paid, once `verify` has confirmed the payment:
 - `true`: the sender paid. The payment can be credited.
 - `false`: the sender didn't pay. The wallet drops the proof for good, with no notice, and doesn't ask again. Never answer `false` for a payment the method can't judge yet.
-- An error, a thrown callback or no answer within 10 seconds: not now. The proof waits, and the wallet asks again after a later `receive`.
+- An error, a thrown callback or no answer within 10 seconds: not now. The proof waits, and the wallet asks again after a later `receive`, for at most 30 days. This is the answer when the method can't tell now, for example because its source can't be reached.
+
+A method that hands payments on to other methods, such as a router, answers both questions for the method that owns the endpoint: it returns that method's `states_payer`, and passes `paid_by` on with the same check and sender. Where a Rust `Rail` states the payer of an endpoint but doesn't implement `paid_by`, the answer is "not now" and the proof waits.
 
 On an endpoint whose payer the method states, a proof opens its `payee_activity` record only once it is verified (Paykit spec 8.4, "Opened once verified"). Until then the wallet keeps it, within the same bounds as other replies kept before their record, and judges it again after each `receive`. `Paykit::waiting_proofs` lists the proofs that wait, in the order the inbox accepted them, with why each waits (`ProofWait`):
 - `NotConfirmed` or `MethodUnavailable`: the payment method doesn't confirm the payment yet, or can't answer now, whether the payment or who paid.

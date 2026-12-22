@@ -807,7 +807,9 @@ pub trait Rail: Send + Sync {
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
     /// "What a payment method declares"; 8.4, "Who paid"). Asked only for an endpoint for
     /// which [`Rail::states_payer`] is `true`. `false` states that `sender` didn't pay it: the
-    /// app keeps nothing of the proof. The default states nothing.
+    /// app keeps nothing of the proof. The default can't say now, so the proof of a rail that
+    /// declares an endpoint and doesn't answer here waits instead of being dropped. A rail that
+    /// wraps another hands on both, this one and [`Rail::states_payer`].
     ///
     /// # Errors
     ///
@@ -818,7 +820,11 @@ pub trait Rail: Send + Sync {
         sender: [u8; 32],
     ) -> BoxFuture<'_, Result<bool, RailError>> {
         let _ = (check, sender);
-        Box::pin(async { Ok(false) })
+        Box::pin(async {
+            Err(RailError::Unavailable(
+                "the payment method doesn't answer who paid".into(),
+            ))
+        })
     }
 }
 
@@ -869,5 +875,74 @@ mod tests {
             text.contains("btc-lightning-bolt11") && text.contains('3'),
             "{text}"
         );
+    }
+
+    /// A rail that says it can state who paid, and answers nothing more than a rail must.
+    struct Unanswering;
+
+    impl Rail for Unanswering {
+        fn declaration(&self) -> RailDeclaration {
+            RailDeclaration::new(1, 0)
+        }
+        fn select_endpoints(
+            &self,
+            _: &[PaymentEndpointCandidate],
+            _: Option<&PaymentAmount>,
+        ) -> Result<EndpointSelection, RailError> {
+            Ok(EndpointSelection::new(Vec::new()))
+        }
+        fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+            Vec::new()
+        }
+        fn transfer(
+            &self,
+            _: &PaymentEndpointIdentifier,
+            _: &PaymentEndpointPayload,
+            amount: &PaymentAmount,
+        ) -> Transfer {
+            Transfer::new(Some(amount.clone()))
+        }
+        fn fraction_digits(&self, _: &PaymentEndpointIdentifier) -> Option<u32> {
+            None
+        }
+        fn pay(&self, _: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+            Box::pin(async { Ok(RailOutcome::Pending) })
+        }
+        fn payment(&self, _: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn verify(&self, _: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+            Box::pin(async { Ok(Some(1)) })
+        }
+        fn settlement_id(
+            &self,
+            _: &PaymentEndpointIdentifier,
+            _: &Map<String, Value>,
+        ) -> Option<Vec<u8>> {
+            None
+        }
+        fn states_payer(&self, _: &PaymentEndpointIdentifier) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rail_who_paid_is_not_now_unless_the_rail_answers() {
+        // `false` would drop the proof for good (Paykit spec 8.4, "Who paid").
+        let check = ProofCheck {
+            payer: [1; 32],
+            payee: [2; 32],
+            endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            payload: None,
+            amount: PaymentAmount {
+                value: paykit_lib::Decimal::new("1").unwrap(),
+                asset: paykit_lib::Asset::new("btc").unwrap(),
+            },
+            paid_for: PaidFor::Unrequested,
+            attempt_id: AttemptId::from_bytes([1; 16]),
+            proof: Map::new(),
+        };
+        let answer = Unanswering.paid_by(check, [1; 32]).await;
+        assert!(matches!(answer, Err(RailError::Unavailable(_))));
     }
 }

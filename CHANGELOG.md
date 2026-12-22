@@ -165,8 +165,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Breaking: a payment method says for each endpoint whether it can state who
   paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
   and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
-  implements `Rail::states_payer(endpoint_id)` instead, `false` by default, and a
-  rail that wraps another passes the question on; `Rail::paid_by` is unchanged.
+  implements `Rail::states_payer(endpoint_id)` instead, `false` by default.
+  `Rail::paid_by` answers "not now" by default instead of `false`, so a rail that
+  states the payer of an endpoint without implementing it drops no proof. A rail
+  that wraps another passes both on.
   Through the bindings a method can state who paid now: `EndpointSupport` gains
   the required `states_payer`, and every host implements
   `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
