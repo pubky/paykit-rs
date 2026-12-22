@@ -5,6 +5,7 @@
 //! and refunds; these calls sign, record, queue and keep.
 
 use crate::swap_payment::fundable;
+use crate::swap_requests::deleted;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -152,8 +153,9 @@ pub struct SwapRecords {
     /// write may still land, or its record was lost with its provider. One rebuilt from the
     /// provider's listing names no attempt. After a provider loss it names each attempt opened
     /// for a swap that a restore brought back too, since a commit made after the backup can't
-    /// be ruled out. Each may be a funded swap's whatever `complete` says, so its payment isn't
-    /// known now; no other attempt is held up by it.
+    /// be ruled out, but none that had ended before the backup with nothing started. Each may be
+    /// a funded swap's whatever `complete` says, so its payment isn't known now; no other
+    /// attempt is held up by it.
     pub unrecorded_attempts: Vec<String>,
 }
 
@@ -299,7 +301,7 @@ impl NativeWallet {
                 // means one was made already.
                 if fresh(app, &target)
                     .await?
-                    .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
+                    .is_some_and(|held| !deleted(&held))
                 {
                     return Err(not_now("a record for this quote exists"));
                 }
@@ -543,7 +545,7 @@ impl NativeWallet {
                 let mut out = Vec::new();
                 for record in &records {
                     let read = record_read_of(app, record).await?;
-                    complete &= read.is_some() || matches!(record.content, RecordContent::Deleted);
+                    complete &= read.is_some() || deleted(record);
                     out.extend(read);
                 }
                 let parsed: Vec<_> = out
@@ -579,7 +581,9 @@ impl NativeWallet {
                 let (held, at_ms) = fresh_at(app, &target).await?;
                 match held {
                     Some(held) => {
-                        stored_record(&held)?;
+                        if stored_record(&held)?.is_none() && !deleted(&held) {
+                            return Err(later("the record's deletion can't be relied on now"));
+                        }
                         let read = record_read_of(app, &held).await?;
                         Ok(read.map(|mut read| {
                             read.service_time_ms = at_ms;
@@ -1280,7 +1284,8 @@ fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
         doubtful: record.doubtful,
         not_taken: record.not_taken,
         flagged: record.flagged,
-        divergent: record.divergent,
+        // Another write at its version is a conflicting copy too (Dispatch spec 12.6).
+        divergent: record.divergent || record.different_write_at_held_version,
         upload_current: false,
         service_time_ms: None,
     })

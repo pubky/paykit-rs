@@ -22,14 +22,14 @@ use paykit_lib::{
     PaymentReference,
 };
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
-use pubky_dispatch_client::app::{LocalWrite, RecordTarget};
+use pubky_dispatch_client::app::{LocalWrite, RecordContent, RecordTarget, SharedRecord};
 use pubky_dispatch_core::enc::{b64, pubky_id};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
@@ -1176,6 +1176,56 @@ fn test_swap_record_read_across_a_deadline_is_read_again() {
     });
 }
 
+/// Funding goes by the latest time verified: once the record is read again, a deadline or an
+/// invoice's life that ran out during those reads starts no payment.
+#[test]
+fn test_swap_payment_is_not_funded_when_its_time_runs_out_while_the_record_is_read() {
+    // The first record read from here on takes `ms`.
+    fn slow_read(world: &World, ms: u64) {
+        let (clock, slow) = (world.clock().clone(), AtomicBool::new(true));
+        world.distort(move |request, _| {
+            if request.method == "GET"
+                && request.url().contains("/records")
+                && slow.swap(false, Ordering::SeqCst)
+            {
+                clock.advance_ms(ms);
+            }
+        });
+    }
+    run(Backend::Scripted, async |world: &World| {
+        // Funding evidence is written already, so no fenced write stands before the handoff.
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        world.unreachable("GET", "/claims");
+        assert!(buyer.fund(world, &attempt).await.is_err());
+        assert!(buyer.read().await?.funding_started);
+        world.advance_ms(VALID_MS + 1000);
+        slow_read(world, FUND_MS - VALID_MS);
+        assert_eq!(
+            ended(buyer.fund(world, &attempt).await)?,
+            ("unfunded", "failed")
+        );
+        buyer.assert_never_paid(&attempt).await
+    });
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        let attempt = buyer.contracted(world).await?;
+        world.advance_ms(VALID_MS + 1000);
+        let lockup = SwapLockup {
+            txid: TXID.into(),
+            invoice_expires_at_s: world.now_ms() / 1000 + 600 + 600 * 7 + 50,
+        };
+        slow_read(world, 100_000);
+        let funding = Box::pin(
+            buyer
+                .wallet
+                .swap_fund_payment(attempt.clone(), Some(lockup)),
+        );
+        assert_eq!(ended(funding.await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
 /// Whatever the copy that is read shows, conflicting copies fund and end no attempt: each of
 /// those calls reads the record through `settled` first.
 #[test]
@@ -1194,7 +1244,69 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         assert!(settled(&held)?.is_some());
         held.divergent = true;
         assert!(waits(settled(&held)));
+        held.divergent = false;
+        // A deleted record is none only while nothing about it is in doubt.
+        held.content = RecordContent::Deleted;
+        assert!(settled(&held)?.is_none());
+        let doubts: [fn(&mut SharedRecord); 6] = [
+            |held| held.divergent = true,
+            |held| held.doubtful = true,
+            |held| held.flagged = true,
+            |held| held.not_taken = true,
+            |held| held.different_write_at_held_version = true,
+            |held| held.authenticated = false,
+        ];
+        for doubt in doubts {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(waits(settled(&held)));
+        }
         Ok(())
+    });
+}
+
+/// While its quote's record names another attempt, one with a commit of its own waits, and one
+/// that made none ends.
+#[test]
+fn test_swap_payment_waits_for_its_own_commit_beside_a_record_of_another_attempt() {
+    beside_another_attempt(false, "failed");
+}
+
+#[test]
+fn test_swap_payment_ended_waits_for_its_own_commit_beside_a_record_of_another_attempt() {
+    beside_another_attempt(true, "resolved");
+}
+
+fn beside_another_attempt(cancelled: bool, outcome: &'static str) {
+    run(Backend::Scripted, async move |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer
+            .put(|record| record["paykit"]["attempt_id"] = json!("0".repeat(32)))
+            .await?;
+        if cancelled {
+            buyer.cancelled().await?;
+        }
+        assert!(waits(buyer.fund(world, &attempt).await));
+        assert!(waits(buyer.fail(&attempt).await));
+        assert_eq!(buyer.payment(&attempt).await?.commit_pending, !cancelled);
+        let key = format!("committed/{attempt}").into_bytes();
+        assert!(local(&buyer.wallet, key.clone()).await?.is_some());
+        buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let forget = LocalWrite::Delete { key };
+                    app.app_mut().protocol_commit(PROTOCOL, &[forget]).await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        if !cancelled {
+            assert!(invalid(buyer.fund(world, &attempt).await));
+        }
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", outcome));
+        buyer.assert_never_paid(&attempt).await
     });
 }
 

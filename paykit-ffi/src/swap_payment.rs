@@ -7,7 +7,7 @@ use crate::swap::{
     fresh, fresh_at, funding_deadline_ms, funding_evidence, later, not_now, other_identity,
     quote_of, refuse_blocked, refused_now, runs_swap, target, write_record,
 };
-use crate::swap_requests::{pair_doubted, trusted_record};
+use crate::swap_requests::{deleted, pair_doubted, trusted_record};
 use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
@@ -215,7 +215,7 @@ impl NativeWallet {
                 // The read also verifies the service's time the horizon counts from.
                 if fresh(app, &target(&provider, &quote.body.quote_id)?)
                     .await?
-                    .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
+                    .is_some_and(|held| !deleted(&held))
                 {
                     return Err(not_now("a record for this quote exists"));
                 }
@@ -332,6 +332,10 @@ impl NativeWallet {
                     .ok_or_else(|| later("the swap has no record yet"))?;
                 let record = &read.record;
                 if !pays(app, record, &attempt).await? {
+                    // Its own record is lost with its provider until it is rebuilt.
+                    if committed(app, &attempt).await?.is_some() {
+                        return Err(later(AWAITS_RECOVERY));
+                    }
                     return Err(WalletError::invalid("attempt_id"));
                 }
                 if record.compacted.is_some() {
@@ -345,7 +349,9 @@ impl NativeWallet {
                 }
                 let deadline =
                     funding_deadline_ms(record).ok_or_else(|| WalletError::invalid("record"))?;
-                let now_ms = verified(read.at_ms)?;
+                // Whether funding may still start goes by the latest time verified, not by the
+                // earlier one that a record's missing members are judged at.
+                let now_ms = service_time(app)?;
                 if now_ms >= deadline {
                     return stop(app, &attempt, &read, PAST_DEADLINE).await;
                 }
@@ -485,12 +491,8 @@ impl NativeWallet {
                 };
                 let read = match read {
                     Some(read) if ours => read,
-                    // One commit goes to a quote: a record naming another attempt is not this
-                    // one's.
-                    Some(read) if named(&read.record).is_some() => {
-                        return fail_for_good(app, &attempt, NO_COMMIT).await
-                    }
-                    // The attempt's own record is lost with its provider until it is rebuilt.
+                    // The attempt's own record is lost with its provider until it is rebuilt,
+                    // also while the record there names another attempt.
                     _ if committed(app, &attempt).await?.is_some() => {
                         return Err(later(AWAITS_RECOVERY))
                     }
@@ -764,15 +766,15 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
 
 /// The record that `held` shows, by the rules of [`read_swap`].
 pub(crate) fn settled(held: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
-    if matches!(held.content, RecordContent::Deleted) {
-        return Ok(None);
-    }
     if matches!(&held.content, RecordContent::Value(json) if crate::swap::known_record(json).is_none())
     {
         return Err(not_now("this version can't read the stored record"));
     }
     if held.divergent {
         return Err(later(AWAITS_RECOVERY));
+    }
+    if deleted(held) {
+        return Ok(None);
     }
     trusted_record(held)
         .map(Some)
@@ -1096,11 +1098,6 @@ async fn ended(
                 }
                 false
             }
-        }
-        // One commit goes to a quote: a record naming another attempt is not this one's.
-        Some(read) if named(&read.record).is_some() => {
-            forget_commit(app, attempt).await?;
-            false
         }
         _ => true,
     };

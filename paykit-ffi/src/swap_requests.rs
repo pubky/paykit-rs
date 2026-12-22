@@ -770,11 +770,27 @@ async fn served(
     })
 }
 
+/// Whether what `held` shows is the current write as the wallet trusts it: nothing about it is
+/// doubted or refused, and no other write stands at its version after a provider loss (Dispatch
+/// spec 8.2, 12.2 step 3, 12.6).
+fn relied_on(held: &SharedRecord) -> bool {
+    !(held.doubtful || held.flagged || held.not_taken || held.different_write_at_held_version)
+}
+
+/// Whether the record is deleted for certain: a proven delete, with no conflicting copy beside
+/// it.
+pub(crate) fn deleted(held: &SharedRecord) -> bool {
+    matches!(held.content, RecordContent::Deleted)
+        && held.authenticated
+        && relied_on(held)
+        && !held.divergent
+}
+
 /// The swap record `held` carries, when an automatic step may rely on it: something dates its
 /// write where a removed app made it (Dispatch spec 12.2 step 3), the wallet took the Dispatch's
 /// current write (Dispatch spec 8.2), and it reads.
 pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
-    if held.doubtful || held.flagged || held.not_taken {
+    if !relied_on(held) {
         return None;
     }
     let RecordContent::Value(json) = &held.content else {
