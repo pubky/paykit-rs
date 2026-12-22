@@ -5,13 +5,15 @@
 //! outbox writes no grant of its own for it, since it would skip one its copy of the lists
 //! shows, and wouldn't look at the deny list.
 
-use crate::swap::{quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX};
+use crate::swap::{
+    closed_while_read, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
+};
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
     AppError, ClaimLookup, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
-    QueuedMessage, RecordContent, RecordRead, Refusal, ReplyGrantOnRelease, SharedRecord,
-    DEFAULT_CALL_BUDGET_MS,
+    QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease,
+    SharedRecord, DEFAULT_CALL_BUDGET_MS,
 };
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -589,7 +591,7 @@ async fn still_open(
     let Some(request) = kept_status_request(app, hash).await? else {
         return Ok(true);
     };
-    let Some(read) = read_now(app, provider, &request.quote_id).await? else {
+    let Some((read, now_ms)) = read_now(app, provider, &request.quote_id).await? else {
         return Ok(true);
     };
     let after_final = made_after(app, &read, hash).await?;
@@ -612,7 +614,6 @@ async fn still_open(
             newest &= !unanswered(app, provider, &of).await?;
         }
     }
-    let now_ms = app.app().highest_service_time().unwrap_or(0);
     Ok(keeps_open(&read, after_final, newest, now_ms))
 }
 
@@ -632,7 +633,7 @@ async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wa
             .await?
             .iter()
             .filter_map(|record| match &record.content {
-                RecordContent::Value(json) => serde_json::from_slice::<SwapRecord>(json).ok(),
+                RecordContent::Value(json) => crate::swap::known_record(json),
                 _ => None,
             })
             .filter(|record| {
@@ -642,10 +643,9 @@ async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wa
             .collect::<Vec<_>>()
     };
     for quote_id in quotes {
-        let Some(read) = read_now(app, provider, &quote_id).await? else {
+        let Some((read, now_ms)) = read_now(app, provider, &quote_id).await? else {
             continue;
         };
-        let now_ms = app.app().highest_service_time().unwrap_or(0);
         // The claim is read only where it decides.
         let [quiet, spent, done] = [Claim::Quiet, Claim::MaybeSpent, Claim::Done]
             .map(|claim| needs_provider(&read, claim, now_ms));
@@ -718,19 +718,41 @@ struct ReadNow {
 
 /// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
 /// Dispatch's current write isn't one the wallet can read and trust, which is no evidence.
+/// With it comes the service time to judge it at, as [`crate::swap::fresh_at`] answers.
 async fn read_now(
     app: &mut Paykit,
     provider: &[u8; 32],
     quote_id: &str,
-) -> Result<Option<ReadNow>, WalletError> {
+) -> Result<Option<(ReadNow, u64)>, WalletError> {
     let target = target(provider, quote_id)?;
-    let held = match app.app_mut().read_record_fresh(&target).await? {
-        RecordRead::Fresh(held) => held,
+    let before = app.app().highest_service_time();
+    let mut held = served(app, &target).await?;
+    let at_ms = app.app().highest_service_time();
+    if closed_while_read(held.as_ref(), before, at_ms) {
+        held = served(app, &target).await?;
+    }
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let Some(record) = trusted_record(&held) else {
+        return Ok(None);
+    };
+    let upload = held.divergent || upload_current(app, &held).await?;
+    Ok(Some((ReadNow { record, upload }, at_ms.unwrap_or(0))))
+}
+
+/// One read of the record at `target`, for [`read_now`].
+async fn served(
+    app: &mut Paykit,
+    target: &RecordTarget,
+) -> Result<Option<SharedRecord>, WalletError> {
+    Ok(match app.app_mut().read_record_fresh(target).await? {
+        RecordRead::Fresh(held) => Some(held),
         // Before its upload after a provider loss, the wallet's own copy is what there is.
         RecordRead::Kept {
             reason: KeptReason::NotFound,
             record: Some(held),
-        } => held,
+        } => Some(held),
         RecordRead::Kept {
             reason: reason @ (KeptReason::Unreachable(_) | KeptReason::DispatchRefused { .. }),
             ..
@@ -744,26 +766,43 @@ async fn read_now(
                 "the Dispatch's answer is older than the record held".into(),
             )))
         }
-        _ => return Ok(None),
-    };
-    let Some(record) = trusted_record(&held) else {
-        return Ok(None);
-    };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    Ok(Some(ReadNow { record, upload }))
+        _ => None,
+    })
+}
+
+/// Whether what `held` shows is the current write as the wallet trusts it: nothing about it is
+/// doubted or refused, and no other write stands at its version after a provider loss (Dispatch
+/// spec 8.2, 12.2 step 3, 12.6).
+fn relied_on(held: &SharedRecord) -> bool {
+    !(held.doubtful || held.flagged || held.not_taken || held.different_write_at_held_version)
+}
+
+/// Whether the record is deleted for certain: a proven delete, with no conflicting copy beside
+/// it.
+pub(crate) fn deleted(held: &SharedRecord) -> bool {
+    matches!(held.content, RecordContent::Deleted)
+        && held.authenticated
+        && relied_on(held)
+        && !held.divergent
+}
+
+/// Whether a write over `held` may replace a copy that shows what this one lacks: conflicting
+/// uploads are kept only until a newer write (Dispatch spec 12.6 step 3).
+pub(crate) fn may_lack(held: &SharedRecord) -> bool {
+    held.divergent || held.different_write_at_held_version
 }
 
 /// The swap record `held` carries, when an automatic step may rely on it: something dates its
 /// write where a removed app made it (Dispatch spec 12.2 step 3), the wallet took the Dispatch's
 /// current write (Dispatch spec 8.2), and it reads.
 pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
-    if held.doubtful || held.flagged || held.not_taken {
+    if !relied_on(held) {
         return None;
     }
     let RecordContent::Value(json) = &held.content else {
         return None;
     };
-    serde_json::from_slice(json).ok()
+    crate::swap::known_record(json)
 }
 
 impl ReadNow {
