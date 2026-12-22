@@ -298,9 +298,9 @@ fn call_error(error: SignerError) -> WalletError {
     match error {
         SignerError::NotNamed { .. }
         | SignerError::HandedOver { .. }
-        | SignerError::Refused(Refusal::NotSetUp | Refusal::FirstAccountPresent) => {
-            WalletError::NotSigner
-        }
+        | SignerError::Refused(
+            Refusal::NotSetUp | Refusal::FirstAccountPresent | Refusal::FirstEnrollmentHeld,
+        ) => WalletError::NotSigner,
         other => map_signer_error(other),
     }
 }
@@ -658,16 +658,13 @@ mod signer_state_tests {
         for status in [
             SignerStatus::ManagedBy { install },
             SignerStatus::FirstAccountPresent,
+            SignerStatus::FirstEnrollmentHeld,
         ] {
             assert!(matches!(answer(status), Some(WalletError::NotSigner)));
         }
         assert!(matches!(
             answer(SignerStatus::RecordsBehind { version: 3 }),
             Some(WalletError::SignerRestoreRequired)
-        ));
-        assert!(matches!(
-            answer(SignerStatus::FirstEnrollmentHeld),
-            Some(WalletError::EnrollmentConflict)
         ));
         for status in [SignerStatus::Enrolling, SignerStatus::Erasing] {
             assert!(matches!(

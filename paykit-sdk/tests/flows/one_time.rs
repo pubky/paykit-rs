@@ -789,20 +789,24 @@ async fn test_one_time_payee_activity_store_failure_is_an_error() {
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
-    // The list reads each record once, from its listing: a record that couldn't be read
-    // again is still listed.
-    failing.arm();
+    // The list reads each record once: a second read of the one record would fail.
+    failing.fail_nth(2);
     assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
-    // A listing that fails is the answer, never a list that silently leaves records out.
-    failing.arm_scans();
-    let error = shop.payee_activity().await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(_))
-        ),
-        "{error:?}"
-    );
+    failing.heal();
+    // A record or a listing that can't be read is the answer, never a list that silently
+    // leaves records out.
+    for fail in [FailingRecordReads::arm, FailingRecordReads::arm_scans] {
+        fail(&failing);
+        let error = shop.payee_activity().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(_))
+            ),
+            "{error:?}"
+        );
+        failing.heal();
+    }
 }
 
 /// A one-time request from bob's `shop` to alice, signed and not delivered, with its hash.

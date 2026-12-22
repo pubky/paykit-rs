@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/b1d14c5bc62c066ba5224987d02a530a1da4eac8/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1378,10 +1378,12 @@ read and retain committed duties from `wallet.app_mut().unacknowledged_events()`
 Wait for a later successful `receive` so the SDK can process its duties, then
 acknowledge for `"paykit"` with `App::ack_events_for` up to the last duty in
 that successful report. The SDK acknowledges each duty it takes by itself, so a duty left to the host
-never holds back one the SDK took. Show the host's duties, such as
-`AppEvent::ListsUnverified` after a restore or a provider loss (kept peers or
-reply grants not verified yet, or lists the backup left out), and acknowledge
-each once the user has seen it. Use the app-wide `App::ack_events` only after the
+never holds back one the SDK took. Show the host's duties, and acknowledge each
+once the user has seen it. Two are only logged, with their counts, and
+acknowledged, since the user can't answer them: `AppEvent::ListsUnverified` after
+a restore or a provider loss (kept peers or reply grants not verified yet, or
+lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6).
+Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
 No app can delete an activity record or a Private Payment List in v0.2 (Paykit
@@ -1660,7 +1662,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `transport_no_answer` | `TransportError::Timeout` or another transport failure | `OutcomeUnknown` | The request may have reached the service and taken effect, and no answer came: reconcile before trying again. |
 | `transport_first_send_unavailable` | `TransportError::FirstSendUnavailable` | `NotSent` | A guarded first send couldn't be timed: the device clock is too far from the service's, or went back. Nothing was sent: correct the device clock, then call again. |
 | `transport_first_send_expired` | `TransportError::FirstSendExpired` | `NotSent` | A guarded first send passed its deadline and was never released: make the call again. |
-| `transport_refused` | `TransportError::Refused` | `NotSent` | Nothing was sent: the transport may not connect to the Dispatch origin (Dispatch spec 6.1; Dispatch wire 7.1, 8.2). The wallet bindings use a built-in HTTPS transport the host can't configure: a Dispatch origin must be `https` on port 443, and every address of its host must be public. It checks the addresses the current network's DNS returns, so the same call may pass on another network. A counterparty's origin comes from its `identity.json`, which the host can't change: show that the counterparty can't be reached. For `approveOwnEnrollment`, check `dispatchOrigin` against this rule before the first call. After this refusal, a later `approveOwnEnrollment` on the same store may return `EnrollmentConflict`; these bindings have no call that clears it. A Rust host's own transport may allow another port where the operator permits (Dispatch wire 7.1), but must still refuse a host with an address that isn't public (Dispatch wire 8.2). |
+| `transport_refused` | `TransportError::Refused` | `NotSent` | Nothing was sent: the transport may not connect to the Dispatch origin (Dispatch spec 6.1; Dispatch wire 7.1, 8.2). The wallet bindings use a built-in HTTPS transport the host can't configure: a Dispatch origin must be `https` on port 443, and every address of its host must be public. It checks the addresses the current network's DNS returns, so the same call may pass on another network. A counterparty's origin comes from its `identity.json`, which the host can't change: show that the counterparty can't be reached. For `approveOwnEnrollment`, check `dispatchOrigin` against this rule before the first call. After this refusal, `approveOwnEnrollment` with the same origin goes on once it can connect; with another origin it returns `EnrollmentConflict`, and these bindings have no call that clears it. A Rust host's own transport may allow another port where the operator permits (Dispatch wire 7.1), but must still refuse a host with an address that isn't public (Dispatch wire 8.2). |
 | `transport_answer_too_large` | `TransportError::TooLarge`, `PushRelayError::Transport(TransportError::TooLarge)` | `OutcomeUnknown` | The answer is larger than the endpoint's cap or the wallet's transport takes, neither of which the host sets. The request went out, so it may have taken effect: reconcile before trying again. The same call gets the same answer; report it. For a push call the answer came from the push relay: the push setting is kept and reconcile doesn't apply. The relay keeps answering too large: register with another relay, with a `WalletPushRelay` for its origin and then `registerPush` with its relay URL, or ask the relay's operator. |
 | `transport_invalid_request` | `TransportError::InvalidRequest` | `NotSent` | The host's transport couldn't build the request: fix the transport. |
 | `push_relay_refused` | `PushRelayError::Refused`, `PushRelayError::Transport(TransportError::Refused)` or `PushRelayError::Transport(TransportError::InvalidRequest)` | `NeedsUser` | Show nothing. The host corrects the device token, relay origin or relay URL and calls `registerPush` again. The relay refused registration after the service started it, so the previous registration may no longer be active. The saved setting holds the refused inputs and `reregisterPush` would repeat them. In `registerPush`, and in `rotatePushKey` for a registration that is set, the wallet bindings refuse a relay URL off the relay origin, and a token the Dispatch client's relay refuses for every platform, as `InvalidInput` before the service is reached; this answer is then the relay's own refusal, such as of a token by platform, or the transport's. In the wallet bindings the relay is reached through the wallet's built-in HTTPS transport, which the host can't configure: the relay origin must be `https` on port 443 with a host whose every address is public, and the relay URL must be on that origin. Whether every address is public can depend on the current network, such as a captive portal or filtering DNS: the same inputs (`reregisterPush`) may pass on another network. A Rust host with its own transport may instead allow the relay origin in that transport or fix the transport. |
