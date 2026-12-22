@@ -213,7 +213,7 @@ async fn test_cancelled_request_ends_no_message_another_apps_cancellation_names(
     let second = waiting(&w, &mut shop, draft("2", now)).await;
     till.receive(None).await.unwrap();
     let target = crate::periods::payee_request_at(first.request.as_ref().unwrap());
-    let record = <[u8; 32]>::from(till.app().record_key(&target).unwrap());
+    let record = till.app().record_key(&target).unwrap();
     till.cancel_sent_request(&record, None).await.unwrap();
     let held = till.app_mut().read_record(&target).await.unwrap().unwrap();
     let mut value: Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
