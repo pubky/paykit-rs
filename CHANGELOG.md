@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Wallet bindings: Paykit never cancels an async call into the host. Past its
+  limit, or when nobody waits for it any more, Paykit stops waiting and the
+  host's call runs to its end; a late answer other than `pay`'s is thrown away.
+  Cancelling one on Paykit's own thread could abort an Android app whose
+  callback was waiting inside another native library. A Homeserver `put` or
+  `delete` now starts only once the earlier ones of the same file have ended,
+  so a late write never lands over a newer one. Hosts answer a callback only
+  when its request is really over, and give every request a limit of its own: a
+  write that never ends blocks later writes of that file until the app restarts.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was

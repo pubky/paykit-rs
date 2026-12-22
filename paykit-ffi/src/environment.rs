@@ -6,11 +6,17 @@ use paykit_sdk::{PaykitConfig, PaymentEndpointIdentifier, Timer};
 use pubky_dispatch_client::app::{HomeserverReader, HomeserverWriter};
 use pubky_dispatch_client::clock::{Clock, SystemClock};
 
-use crate::runtime::HOST_CALL_LIMIT;
+use crate::runtime::{host_call, HOST_CALL_LIMIT};
 use pubky_dispatch_client::transport::{
     BoxFuture, HttpConfig, HttpTransport, Transport, TransportError,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
+};
+use tokio::time::{timeout_at, Instant};
 
 /// Failure reading or writing a Pubky Homeserver path.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -47,6 +53,13 @@ impl From<HomeserverError> for TransportError {
 /// (`/pub/...`) may be read publicly. Return null only for a confirmed absent file; an
 /// authentication or authorization refusal must return [`HomeserverError::Refused`], never
 /// null. A successful write or deletion is already durable.
+///
+/// Paykit waits at most 10 seconds for a call and never cancels one: a call goes on after
+/// Paykit stopped waiting for it, and after the wallet closed. A write or deletion of a path
+/// starts only once the earlier ones of that path have ended, so answer only when the request
+/// is really over: limit the request itself, never only the waiting for it. It may take longer
+/// than Paykit waits, but give each one some limit: one that never ends blocks later writes of
+/// its path until the app restarts.
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait WalletHomeserver: Send + Sync {
@@ -70,14 +83,44 @@ pub trait WalletHomeserver: Send + Sync {
 }
 struct Home(Arc<dyn WalletHomeserver>);
 
-/// Wait for a host Homeserver call at most [`HOST_CALL_LIMIT`]. Past it the call counts as
-/// timed out, which leaves a write's outcome unknown, as for any transport timeout.
-async fn bounded<T>(
-    call: impl std::future::Future<Output = Result<T, HomeserverError>>,
-) -> Result<T, TransportError> {
-    Ok(tokio::time::timeout(HOST_CALL_LIMIT, call)
+/// A path of one identity's Homeserver.
+type File = ([u8; 32], String);
+
+/// The turn to write `file`, shared by every `WalletHost` in this process. A write the wallet
+/// stopped waiting for still runs, and one that landed after a later write or deletion of the
+/// same file would undo it: each waits here for the earlier ones to end.
+fn turn(file: File) -> Arc<tokio::sync::Mutex<()>> {
+    type Turns = Mutex<HashMap<File, Weak<tokio::sync::Mutex<()>>>>;
+    static TURNS: LazyLock<Turns> = LazyLock::new(Turns::default);
+    let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    turns.retain(|_, turn| turn.strong_count() > 0);
+    if let Some(turn) = turns.get(&file).and_then(Weak::upgrade) {
+        return turn;
+    }
+    let turn = Arc::default();
+    turns.insert(file, Arc::downgrade(&turn));
+    turn
+}
+
+/// Write or delete `file` with `call`, waiting at most [`HOST_CALL_LIMIT`] for its turn and its
+/// answer. Past it the outcome is unknown, as for any transport timeout: the call may still
+/// land, or an earlier one still runs and this one was never made.
+async fn write(
+    file: File,
+    call: impl Future<Output = Result<(), HomeserverError>> + Send + 'static,
+) -> Result<(), TransportError> {
+    let until = Instant::now() + HOST_CALL_LIMIT;
+    let turn = timeout_at(until, turn(file).lock_owned())
         .await
-        .map_err(|_| TransportError::Timeout)??)
+        .map_err(|_| TransportError::Timeout)?;
+    let call = async move {
+        let answer = call.await;
+        drop(turn);
+        answer
+    };
+    Ok(host_call(until, call)
+        .await
+        .ok_or(TransportError::Timeout)??)
 }
 impl HomeserverReader for Home {
     fn get(
@@ -85,7 +128,13 @@ impl HomeserverReader for Home {
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        Box::pin(bounded(self.0.get(identity.to_vec(), path)))
+        let home = self.0.clone();
+        Box::pin(async move {
+            let call = async move { home.get(identity.to_vec(), path).await };
+            Ok(host_call(Instant::now() + HOST_CALL_LIMIT, call)
+                .await
+                .ok_or(TransportError::Timeout)??)
+        })
     }
 }
 impl HomeserverWriter for Home {
@@ -95,14 +144,22 @@ impl HomeserverWriter for Home {
         path: String,
         bytes: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), TransportError>> {
-        Box::pin(bounded(self.0.put(identity.to_vec(), path, bytes)))
+        let home = self.0.clone();
+        let file = (identity, path.clone());
+        Box::pin(write(file, async move {
+            home.put(identity.to_vec(), path, bytes).await
+        }))
     }
     fn delete(
         &self,
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<(), TransportError>> {
-        Box::pin(bounded(self.0.delete(identity.to_vec(), path)))
+        let home = self.0.clone();
+        let file = (identity, path.clone());
+        Box::pin(write(file, async move {
+            home.delete(identity.to_vec(), path).await
+        }))
     }
 }
 pub(crate) struct RuntimeTimer;
