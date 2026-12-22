@@ -61,6 +61,32 @@ a pending enrollment (Paykit spec 3.1, 3.2).
 A host that holds the identity key approves its own request with
 `approveOwnEnrollment`. The `paykit-ffi` README gives the steps.
 
+An app that also edits or reads other files on the user's Homeserver, such as the
+user's public profile, asks for them in that same request, so the user approves
+once. Add each file or folder to the `capabilities` you pass to
+`prepareEnrollment`, after the app's record, joined by `,`: `path:rw` to read and
+write it, `path:r` to read it. A path that ends in `/` is a folder with
+everything in it. For example:
+
+- `/pub/pubky.app/profile.json:rw`
+- `/pub/pubky.app/blobs/:rw`
+- `/pub/pubky.app/files/:rw`
+- `/pub/social/v1/profile.json:rw`
+- `/pub/social/v1/files/:rw`
+- `/priv/social/v1/_migrated.json:r`
+- `/pub/paykit/:rw`
+
+The sign-in link must carry the same `capabilities` as the signed request. Ask
+only for what the app uses: the user sees each path, and each one makes the link
+and its QR code longer. `prepareEnrollment` refuses a path in the Dispatch's own
+folders, one that covers another and more than 32 in all as `InvalidInput`, field
+`capabilities` (Dispatch spec 3.4, Dispatch wire 3.9 step 3). A signer may let the
+user decline a path and approve the rest. So read what was granted from the
+capabilities of the Pubky session the sign-in returns, never from what the app
+asked for: a path missing there was declined. Then switch off what needs it, and
+keep the wallet. To ask again, start a new sign-in when the user next wants that
+feature.
+
 Pass an optional `WalletConfig` to `WalletHost` for join, load and restore.
 Each omitted setting keeps the SDK default. Use `sellingLabel` for the label on
 outgoing requests, `orphanAfterS` for the attempt's orphan age in seconds, and
@@ -1240,7 +1266,7 @@ A push only wakes the app: it can arrive twice or not at all. Read the feed with
 
 A wallet that approved itself with `approveOwnEnrollment`, restored its signer with `restoreOwnSigner` or took over signing with `takeOverSigning` is the identity's signer, so other apps ask it to join the identity: a shop connecting its server, for example. `WalletHost` has the calls for them. Each takes the identity secret, opens the signer records this device already holds and closes them again. None creates a signer, and the wallet can stay open.
 
-- `reviewApp(identitySecret, link)` checks the request in a sign-in link and returns a `ReviewedApp`. Its `summary()` holds what to show: the App ID, the scopes and Dispatch permissions as typed values, the Homeserver capabilities, the identity's own Dispatch origin, and whether the app is listed already (`renews`). `clientId` is text the app chose and nobody verified: show it only as what the app calls itself. Which apps the user may approve is the wallet's choice. Nothing is signed or sent. A link whose relay isn't public HTTPS is refused here, with `InvalidInput`, since `approve` would never contact it. Keep the link out of logs: it holds the sign-in secret.
+- `reviewApp(identitySecret, link)` checks the request in a sign-in link and returns a `ReviewedApp`. Its `summary()` holds what to show: the App ID, the scopes and Dispatch permissions as typed values, the Homeserver capabilities, the identity's own Dispatch origin, and whether the app is listed already (`renews`). `grantPaths` lists the files and folders the app asks for beside its own record and backup folder, each with its `access`. Show every one as it is written, and whether the app may only read it or also change it. `purpose` says what a path is for when a protocol added it. Where it is missing, say that the app asks for the path itself. The one yes covers them all: ask nothing extra. `clientId` is text the app chose and nobody verified: show it only as what the app calls itself. Which apps the user may approve is the wallet's choice. Nothing is signed or sent. A link whose relay isn't public HTTPS is refused here, with `InvalidInput`, since `approve` would never contact it. Keep the link out of logs: it holds the sign-in secret.
 - `approve(identitySecret, grants)` on that `ReviewedApp` is the user's yes, and the only thing they are asked. "Approve an app" below says what it does and what its answers mean.
 - `resumeAppApprovals(identitySecret, grants)` finishes what `approve` left and does the signer's periodic work. Call it at every start of the app and when it comes to the front; "Approve an app" recommends how often.
 - `apps(identitySecret)` lists the identity's apps, the wallet's own included, with their scopes, their certificates' expiry and their standing. The signer keeps no names: store the name the user knows an app by.
@@ -1296,6 +1322,17 @@ After any error but `Storage` this yes isn't kept, and the user reviews the link
 - The secret is another identity's, or the signer is in a recovery or an erasure: finish that first.
 
 `resumeAppApprovals` asks the user nothing and needs no screen. Start it in the background, and don't hold the app's start for it. It answers each approval it found unfinished, by App ID, with the same outcomes; an `Unconfirmed` one is answered at each call until its hour is over, so tell the user once. Then it does the signer's periodic work: it finishes a step that stopped, renews the certificates of the identity's apps, the wallet's own included, answers the apps' key requests, and publishes `identity.json` again where the Homeserver lost it (Dispatch spec 3.2). `periodicWorkError` says why that work stopped, if it did; the approvals' answers stand, and the next call tries again. On a device that isn't the identity's signer the call answers `NotSigner` from the device's own records, with no network request: there is nothing to do or to show. An error of the call itself, such as `Storage` or `NotSigner`, ends all of it: it gives no outcome of the approvals it had already finished, and does no periodic work. On the signer's device every call reads the network, also with nothing due: about a dozen small requests one after another, up to four at the identity's Dispatch and nine through the host's `WalletHomeserver`. We recommend one call at every start, and on a return to the front only when the last one was an hour ago or left a `Pending` approval or a `periodicWorkError`: the periodic work is rarely due, so more calls mostly cost battery and data.
+
+### When the user signs out
+
+This is for the wallet bindings. When the user signs out of the identity, or disconnects the wallet from it, call `leaveDispatch(limitMs)` on the open wallet, once, before the host drops its Homeserver session. The Dispatch stops serving the app, and Paykit deletes the app's keys and its state in the store, its payment records included (Dispatch spec 12.3). The user's tap on sign-out is the confirmation, so ask nothing more.
+
+The call answers within `limitMs`, and never takes longer than 5 seconds, also while the wallet is busy or the network is down:
+
+- `Left`: the app is gone from the Dispatch. Call `shutdown` and delete the wallet's store. The identity's signer removes the app from `identity.json` at its next run. Until then, and for up to ten minutes after, other people's wallets can still act on a public endpoint they read before.
+- `Pending`: it isn't known to have left. Go on with the sign-out all the same and show no error. A leave that has started goes on by itself while the process runs, so don't wait for `shutdown`: let go of the wallet instead (`close` in Kotlin). If the host can keep the store and the App ID, it calls `load` and `leaveDispatch` again at the next start, in the background, until the answer is `Left`, or `load` fails with `Recovery` and the code `left`. Then it deletes the store.
+
+When it never went through, for example because the store was deleted while the device was offline, the app stays listed as one of the identity's apps until the user removes it in the app that manages their pubky. Signing in again never brings the old app back: it is a new enrollment with a new App ID.
 
 ### Thread stack for a Rust host
 

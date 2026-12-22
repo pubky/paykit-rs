@@ -13,6 +13,7 @@ mod executor;
 mod extensions;
 mod first_setup;
 mod host_calls;
+mod leave;
 mod lists;
 mod method;
 mod opaque;
@@ -32,6 +33,12 @@ mod swap;
 mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+/// Further paths a wallet asks for beside its own record: files and folders it edits, and one
+/// file it only reads (Dispatch wire 3.9 step 3).
+const FURTHER_PATHS: &str = "/pub/pubky.app/profile.json:rw,/pub/pubky.app/blobs/:rw,\
+    /pub/pubky.app/files/:rw,/pub/social/v1/profile.json:rw,/pub/social/v1/files/:rw,\
+    /priv/social/v1/_migrated.json:r,/pub/paykit/:rw";
 
 async fn approval(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
@@ -64,21 +71,25 @@ async fn approval(world: &World) -> TestResult {
         .await
     };
     let mut invalid = auth.clone();
-    invalid.caps = "/pub/another-app.json:rw".into();
-    assert!(
-        matches!(prepare(&host,reference.clone(),&invalid).await, Err(WalletError::InvalidInput{field}) if field == "capabilities")
-    );
-    invalid.caps = format!("{},{}", auth.caps, auth.caps);
-    assert!(matches!(
-        prepare(&host, reference.clone(), &invalid).await,
-        Err(WalletError::InvalidInput { .. })
-    ));
+    for caps in [
+        // Without the app's own record.
+        "/pub/another-app.json:rw".to_owned(),
+        // A path named twice, and one that covers the Dispatch's own folder.
+        format!("{},{}", auth.caps, auth.caps),
+        format!("{},/pub/:rw", auth.caps),
+    ] {
+        invalid.caps = caps;
+        assert!(matches!(
+            prepare(&host, reference.clone(), &invalid).await,
+            Err(WalletError::InvalidInput { field }) if field == "capabilities"
+        ));
+    }
     let backup =
         pubky_dispatch_core::records::app_backup_path(&first.app_id.clone().try_into().unwrap());
-    auth.caps = format!("{backup}:rw,{}", auth.caps);
+    auth.caps = format!("{backup}:rw,{},{FURTHER_PATHS}", auth.caps);
     let original = prepare(&host, reference.clone(), &auth).await?;
     let mut reordered = auth.clone();
-    reordered.caps = format!("{}:rw,{backup}:rw", first.app_record_path);
+    reordered.caps = format!("{}:rw,{backup}:rw,{FURTHER_PATHS}", first.app_record_path);
     assert!(matches!(
         prepare(&host, reference.clone(), &reordered).await,
         Err(WalletError::EnrollmentConflict)
@@ -91,6 +102,7 @@ async fn approval(world: &World) -> TestResult {
     let document: SignedDoc = serde_json::from_slice(&original.signed_request)?;
     let restored = buyer.review(&document, &auth)?;
     let accepted = buyer.approve(restored).await?;
+    assert_eq!(accepted.caps, auth.caps);
     let other_ref = vec![2; 16];
     let other_info = host.begin_enrollment(other_ref.clone()).await?;
     let mut other_auth = auth.clone();

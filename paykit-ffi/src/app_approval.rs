@@ -16,12 +16,12 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::{
     http::Retry,
-    records::{app_record_path, AppCert, IdentityDoc, IDENTITY_PATH},
+    records::{app_record_path, AppCert, IdentityDoc, PathAccess, IDENTITY_PATH},
     scopes::Permission,
     sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
-    AppReview, AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError,
+    AppReview, AppStanding, AppSummary, AskedPath, IdentityKeyring, Refusal, Signer, SignerError,
     SignerStatus, UserConfirmed,
 };
 use std::sync::{Arc, Mutex};
@@ -176,6 +176,41 @@ fn parse_link(link: &str) -> Result<ApprovalLink, WalletError> {
     ApprovalLink::parse(link).map_err(|_| WalletError::invalid("sign-in link"))
 }
 
+/// What an app may do at a path of its Homeserver grant (Dispatch spec 3.4, Dispatch wire 3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PathAccessKind {
+    /// Read only.
+    Read,
+    /// Read and write.
+    ReadWrite,
+}
+
+/// One Homeserver path an app asks for beside its own record and backup folder (Dispatch spec
+/// 3.4, Dispatch wire 3.9). Show it as it is, with its access.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GrantPathView {
+    /// The path: a folder and everything in it when it ends in `/`, one file otherwise.
+    pub path: String,
+    /// What the app may do there.
+    pub access: PathAccessKind,
+    /// What the path is for, in the words of the protocol that added it; `None` for a path the
+    /// app asks for itself, which no protocol explains.
+    pub purpose: Option<String>,
+}
+
+impl From<&AskedPath> for GrantPathView {
+    fn from(asked: &AskedPath) -> Self {
+        Self {
+            path: asked.path.clone(),
+            access: match asked.access {
+                PathAccess::Read => PathAccessKind::Read,
+                PathAccess::ReadWrite => PathAccessKind::ReadWrite,
+            },
+            purpose: asked.purpose.clone(),
+        }
+    }
+}
+
 /// What to show the user about an app that asks to join the identity (Dispatch spec 12.1 step
 /// 1, Dispatch wire 3.9).
 #[derive(Clone, uniffi::Record)]
@@ -190,9 +225,12 @@ pub struct AppReviewView {
     pub scopes: Vec<AppScope>,
     /// The Dispatch permissions those scopes bring (Paykit spec 3.2).
     pub permissions: Vec<AppPermission>,
-    /// The Homeserver capabilities asked for, as `path:rw` joined by `,` (Dispatch wire 3.9
-    /// step 3).
+    /// The Homeserver capabilities asked for, each `path:rw` or `path:r`, joined by `,`
+    /// (Dispatch wire 3.9 step 3).
     pub capabilities: String,
+    /// The paths among `capabilities` beside the app's own record and backup folder, in the
+    /// order the app names them. The user's one yes approves them with the app.
+    pub grant_paths: Vec<GrantPathView>,
     /// The origin of the Dispatch the app would join: the identity's own, whatever the link
     /// proposes (Dispatch wire 3.10.1).
     pub dispatch_origin: String,
@@ -538,6 +576,7 @@ impl WalletHost {
                         scopes: review.scopes.iter().map(AppScope::from).collect(),
                         permissions: review.permissions.iter().map(AppPermission::from).collect(),
                         capabilities: review.asked_caps.clone(),
+                        grant_paths: review.grant_paths.iter().map(GrantPathView::from).collect(),
                         dispatch_origin,
                         renews: review.renews,
                     },

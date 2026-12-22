@@ -8,8 +8,9 @@ use super::{
 };
 use crate::{
     fixture_relay::sign_in_url, read_app_request, self_enroll::map_signer_error, AppPermission,
-    AppReviewView, AppScope, AppStandingView, NativeWallet, SelfEnrollmentApproval, StorageError,
-    StoreEntry, StoreWrite, WalletEnrollment, WalletError, WalletHost, WalletScopes, WalletStore,
+    AppReviewView, AppScope, AppStandingView, GrantPathView, NativeWallet, PathAccessKind,
+    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, WalletEnrollment, WalletError,
+    WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -18,10 +19,12 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{
-    enc::{b64, zbase32_encode},
+    enc::b64,
     keys::{AppKeys, IdentityKey},
-    labels,
-    records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
+    records::{
+        app_record_path, AppRequest, AppRequestBody, ApprovalClaim, AuthRequest, IdentityDoc,
+        IDENTITY_PATH,
+    },
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError, UserConfirmed};
@@ -238,6 +241,7 @@ async fn review_shows_the_request(world: &World) -> TestResult {
         [AppPermission::ListsRead, AppPermission::ReplyAdd]
     );
     assert_eq!(review.capabilities, books.auth.caps);
+    assert!(review.grant_paths.is_empty());
     // The identity's own Dispatch, not the one the link proposes.
     assert_eq!(review.dispatch_origin, ORIGIN);
     assert!(!review.renews);
@@ -270,7 +274,35 @@ async fn review_shows_the_request(world: &World) -> TestResult {
         ]
     );
 
-    // Nothing was sent, and neither app is listed.
+    // An app that asks for further paths: each is shown with its access, in its order. No
+    // protocol here explains one.
+    let keys = world.app_keys(&own.id, "wallet")?;
+    let record = app_record_path(&keys.app_id_bytes());
+    let mut auth = books.auth.clone();
+    auth.caps = format!("{record}:rw,{}", super::FURTHER_PATHS);
+    let scopes = vec!["paykit_contacts".to_owned()];
+    let request = AppRequest::sign(&keys, AppRequestBody::new(&keys, scopes, &auth))?;
+    let signed = serde_json::to_vec(request.signed())?;
+    let review = own.review(&link(&auth, &signed, None, None)?).await?;
+    assert_eq!(review.capabilities, auth.caps);
+    let (edited, read) = (PathAccessKind::ReadWrite, PathAccessKind::Read);
+    let shown = [
+        ("/pub/pubky.app/profile.json", edited),
+        ("/pub/pubky.app/blobs/", edited),
+        ("/pub/pubky.app/files/", edited),
+        ("/pub/social/v1/profile.json", edited),
+        ("/pub/social/v1/files/", edited),
+        ("/priv/social/v1/_migrated.json", read),
+        ("/pub/paykit/", edited),
+    ]
+    .map(|(path, access)| GrantPathView {
+        path: path.into(),
+        access,
+        purpose: None,
+    });
+    assert!(review.grant_paths == shown);
+
+    // Nothing was sent, and no app is listed but the wallet's own.
     assert_eq!(world.requests_sent(), sent);
     let apps = own.host.apps(own.secret()).await?;
     assert_eq!(apps.len(), 1);
@@ -885,21 +917,12 @@ fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult
     let keys = AppKeys::from_secrets([3; 32], [4; 32]);
     let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
     let whole = asking_link(&asking)?;
-    let request = b64(&serde_json::to_vec(asking.request.signed())?);
-    // The app's own key signs its request again, with the App ID given.
-    let signed_as = |app_id: [u8; 16]| -> TestResult<String> {
-        let mut body: serde_json::Value =
-            serde_json::from_slice(&asking.request.signed().body_bytes()?)?;
-        body["app_id"] = zbase32_encode(&app_id).into();
-        let body = serde_json::to_vec(&body)?;
-        let signed = asking.keys.sign_doc(labels::sig::APP_REQUEST, &[], body);
-        Ok(whole.replace(&request, &b64(&serde_json::to_vec(&signed)?)))
-    };
-    read_app_request(signed_as(asking.keys.app_id_bytes())?)?;
-
+    read_app_request(whole.clone())?;
     let foreign = AppKeys::from_secrets([6; 32], [7; 32]).app_id_bytes();
+    let own_record = app_record_path(&asking.keys.app_id_bytes());
+    let foreign_app = whole.replace(&own_record, &app_record_path(&foreign));
     let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
-    for link in [signed_as(foreign)?, other_sign_in] {
+    for link in [foreign_app, other_sign_in] {
         assert_ne!(link, whole);
         assert!(matches!(
             read_app_request(link),

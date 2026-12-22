@@ -2,7 +2,9 @@ use crate::flights::{AppId, Flights, Wake};
 use crate::{fixed, runtime, WalletError, WalletHost};
 use paykit_sdk::Stage;
 use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol};
-use pubky_dispatch_client::app::{AppError, Protocol, ProtocolSet, Refusal};
+use pubky_dispatch_client::app::{
+    AppError, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
+};
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::sync::{
@@ -100,6 +102,15 @@ impl NativeWallet {
         give_back.send(app).map_err(|_| WalletError::Closed)?;
         Ok(result)
     }
+}
+
+/// How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LeaveOutcome {
+    /// The app left: the Dispatch serves it no more, and its keys and state are deleted.
+    Left,
+    /// Not known to have left yet. The next call tries again.
+    Pending,
 }
 
 tokio::task_local! {
@@ -259,6 +270,45 @@ impl NativeWallet {
             return Ok(());
         }
         stopped.await.unwrap_or(Ok(()))
+    }
+    /// Leave the identity, when the user signs out: the Dispatch stops serving this app, and
+    /// its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
+    /// sign-out is the confirmation: ask nothing more.
+    ///
+    /// Call it while the Homeserver session still works, since an app that publishes its record
+    /// deletes it first. It answers within `limit_ms`, 5 seconds at most, whatever the wallet
+    /// is doing. On `Pending`, go on with the sign-out: a leave that was started runs on by
+    /// itself. It is also the answer when the Dispatch couldn't be reached, or the leave failed
+    /// otherwise. While the store is kept, call this again, after a restart on the wallet that
+    /// `WalletHost::load` opens, until it answers `Left`. An app that never left stays listed
+    /// until the user removes it in the app that manages the identity.
+    ///
+    /// After `Left`, call `NativeWallet::shutdown` and delete the store. The App ID is never
+    /// approved again: signing in again is a new enrollment.
+    pub async fn leave_dispatch(
+        self: Arc<Self>,
+        limit_ms: u64,
+    ) -> Result<LeaveOutcome, WalletError> {
+        let limit = Duration::from_millis(limit_ms).min(runtime::LEAVE_LIMIT);
+        runtime::run(move || async move {
+            let leave = self.with_wallet(|app| {
+                Box::pin(async move {
+                    let confirmed = LeaveMode::Immediate(UserConfirmed::new());
+                    Ok(app.app_mut().leave(confirmed).await.is_ok())
+                })
+            });
+            // Past the limit only this wait ends: the wallet's worker finishes the leave.
+            let left = match tokio::time::timeout(limit, leave).await {
+                Ok(answered) => answered?,
+                Err(_) => false,
+            };
+            Ok(if left {
+                LeaveOutcome::Left
+            } else {
+                LeaveOutcome::Pending
+            })
+        })
+        .await
     }
     /// Read this installation's App ID.
     pub async fn app_id(&self) -> Result<Vec<u8>, WalletError> {

@@ -12,7 +12,9 @@ private class Grants : GrantApprover {
 }
 
 // Approve another app of the identity, as the wallet that holds its key, and finish the
-// approval at the next start (Dispatch spec 12.1; Dispatch wire 3.10.1).
+// approval at the next start (Dispatch spec 12.1; Dispatch wire 3.10.1). Both apps ask for
+// further paths on the Homeserver (Dispatch wire 3.9 step 3). The wallet's own app then leaves
+// (Dispatch spec 12.3).
 internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
     val store = EnrollmentStore()
     fixture.appApproval(store).use { owned ->
@@ -22,11 +24,13 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
             val clientKey = ByteArray(32) { 8 }
             val signIn = ByteArray(32) { 9 }
             WalletEnrollment(store).use { owner ->
-                val paths = owner.beginEnrollment(reference).appRecordPath + ":rw"
+                val paths = owner.beginEnrollment(reference).appRecordPath + ":rw," +
+                    "/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
                 val request = owner.prepareEnrollment(reference, "wallet.example", clientKey, paths, signIn,
                     WalletScopes(pay = true))
                 val own = host.approveOwnEnrollment(identity, owned.dispatchOrigin(), request.signedRequest,
                     "wallet.example", clientKey, paths, signIn)
+                check(own.caps == paths)
                 owner.acceptApproval(reference, own.identity, own.claim)
             }
             host.completeEnrollment(reference).use { wallet ->
@@ -35,6 +39,8 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                 host.reviewApp(identity, link).use { app ->
                     val shown = app.summary()
                     check(shown.scopes == listOf(AppScope.Contacts) && !shown.renews)
+                    check(shown.grantPaths ==
+                        listOf(GrantPathView("/pub/pubky.app/profile.json", PathAccessKind.READ_WRITE, null)))
                     check(app.approve(identity, grants) == AppApprovalOutcome.PENDING)
                     val resumed = host.resumeAppApprovals(identity, grants)
                     val approval = resumed.approvals.single()
@@ -45,6 +51,7 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                     val listed = host.apps(identity).single { it.appId.contentEquals(shown.appId) }
                     check(listed.standing == AppStandingView.Listed)
                 }
+                check(wallet.leaveDispatch(5_000uL) == LeaveOutcome.LEFT)
                 wallet.shutdown()
             }
         }

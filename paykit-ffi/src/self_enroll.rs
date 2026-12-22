@@ -10,7 +10,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{
-    records::{check_caps, is_origin, AppRequest, AuthRequest},
+    records::{check_caps, is_origin, AppRequest, AuthRequest, PathAccess},
     sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
@@ -296,15 +296,13 @@ impl WalletHost {
         // identity.json / signer-backup.json (Dispatch wire 3.9 steps 1-3).
         let body = verified_request.body();
         protocols.terms(&body.scopes).map_err(map_signer_error)?;
-        let grant_paths = protocols
-            .grant_paths(&body.app_id, &body.scopes)
-            .map_err(map_signer_error)?;
-        let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
-        check_caps(&body.caps, &body.app_id, &extra).map_err(|_| WalletError::ApprovalRefused)?;
-        let asked: Vec<&str> = body
-            .caps
-            .split(',')
-            .filter_map(|cap| cap.strip_suffix(":rw"))
+        let further =
+            check_caps(&body.caps, &body.app_id).map_err(|_| WalletError::ApprovalRefused)?;
+        // A protocol adds its paths for reading and writing, and its rule judges only those: a
+        // path asked for read only is the app's own choice.
+        let asked: Vec<&str> = further
+            .into_iter()
+            .filter_map(|(path, access)| (access == PathAccess::ReadWrite).then_some(path))
             .collect();
         protocols
             .check_grant_paths(&body.app_id, &body.scopes, &asked)
