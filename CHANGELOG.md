@@ -213,12 +213,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
   `NotSent` with code `message_too_large`: a request, acceptance, rejection,
   cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
-  wire 4.1). Such a call already failed with nothing written or sent, as a
-  library or client error that a host now gets no more for this (`Permanent` in
-  the bindings for the library's). A Swift or Kotlin host that matches every
-  `RefusalKind` adds the case. A payment without a request now spells its amount
-  without needless zeros: before, one spelled long enough to take its proof over
-  the limit was paid, and its outcome then couldn't be written.
+  wire 4.1). Such a call already failed with nothing written or sent, but as a
+  library or client error (the library's is `Permanent` in the bindings), so a
+  host that handled that error for an over-long input now handles the refusal. A
+  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
+  without a request now spells its amount without needless zeros: before, one
+  spelled long enough to take its proof over the limit was paid, and its outcome
+  then couldn't be written.
 
 ## [0.2.0-rc2] - 2026-12-21
 
