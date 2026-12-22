@@ -103,7 +103,8 @@ contains secrets, payloads, proofs or store bytes.
 | Step | What it proves |
 | --- | --- |
 | `checkout` | The steps of the Kotlin on-device test: the wallet enrolls through the test checkout, installs, receives, pays the shop's request through the JavaScript store and payment method, reads its receipt and shuts down. |
-| `callbacks` | Every store, Homeserver and payment method callback that throws an `Error`, `null`, a string or `undefined`, or rejects with one, reads to Paykit as unknown, never as success, and a failed `pay` as possibly sent: the answers the Kotlin host test asserts. |
+| `approve_app` | A wallet that holds its identity's key enrolls itself, reviews another app from its sign-in link and approves it. The grant isn't sent at first, and the next start finishes the approval through the JavaScript `GrantApprover`: the steps of the Kotlin and Swift host tests. |
+| `callbacks` | Every store, Homeserver, payment method and grant callback that throws an `Error`, `null`, a string or `undefined`, or rejects with one, reads to Paykit as unknown, never as success, and a failed `pay` as possibly sent: the answers the Kotlin host test asserts. |
 | `method_answers` | Paykit reads the synchronous method callbacks' answers, including the `MethodTransfer` object that `transfer` returns, and reads no answer from a callback that throws, whether its declared error or anything else. |
 | `outside_text` | Text that came from outside the wallet, here from the Dispatch, never appears in a `WalletError`'s message, description, code, context or refusal reason. |
 | `redaction` | A record the wallet returns describes itself as redacted to `String()`, JSON and `util.inspect`, and has no enumerable field, yet every field reads by name. |

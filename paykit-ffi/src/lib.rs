@@ -17,6 +17,9 @@ mod error;
 mod events;
 mod executor;
 mod extensions;
+#[cfg(any(test, feature = "test-wallet"))]
+#[path = "../tests/hosts/relay.rs"]
+mod fixture_relay;
 #[cfg(feature = "test-wallet")]
 #[path = "../tests/hosts/service.rs"]
 mod fixture_service;
@@ -54,7 +57,7 @@ pub use allowances::*;
 pub use app_approval::*;
 pub use approval::*;
 #[cfg(feature = "test-wallet")]
-pub use checkout::{enrolled_test_checkout, CheckoutFixture};
+pub use checkout::{enrolled_test_checkout, AppApprovalFixture, CheckoutFixture};
 pub use config::*;
 pub use contacts::*;
 pub use enrollment::*;

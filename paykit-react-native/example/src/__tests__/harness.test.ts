@@ -11,6 +11,7 @@ jest.mock(
 const { StoreWrite } = require('@synonymdev/react-native-paykit');
 const { InMemoryWalletStore, compareBytes } = require('../mocks/walletStore');
 const {
+  ThrowingGrants,
   ThrowingHomeserver,
   ThrowingMethod,
   ThrowingStore,
@@ -166,6 +167,7 @@ describe('example throwing host', () => {
       new ThrowingStore(),
       new ThrowingHomeserver(),
       new ThrowingMethod(),
+      new ThrowingGrants(),
     ];
     const kinds = new Set<string>();
     for (const host of hosts) {
@@ -205,6 +207,7 @@ describe('example smoke steps', () => {
     // The README refers to the steps by these names.
     expect(STEPS.map((step: { name: string }) => step.name)).toEqual([
       'checkout',
+      'approve_app',
       'callbacks',
       'method_answers',
       'outside_text',

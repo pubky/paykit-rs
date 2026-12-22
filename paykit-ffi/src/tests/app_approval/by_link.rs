@@ -3,112 +3,18 @@
 
 use super::*;
 use crate::{
-    link_approval::ask_for_grant,
-    relay::{RelayClient, Relays},
-    AppApprovalOutcome, GrantApprover, GrantError, ResumedAppApprovals, ReviewedApp, RuntimeTimer,
-    StoreEntry, StoreWrite, WalletStore,
+    fixture_relay::Relay, link_approval::ask_for_grant, relay::Relays, AppApprovalOutcome,
+    GrantApprover, GrantError, ResumedAppApprovals, ReviewedApp,
 };
-use paykit_sdk::Paykit;
-use pubky_dispatch_client::{app::HomeserverReader, store::MemoryStore};
-use pubky_dispatch_signer::{ApprovedRequest, GrantOutcome};
+use pubky_dispatch_client::app::HomeserverReader;
+use pubky_dispatch_signer::GrantOutcome;
 use std::{
-    collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex,
-    },
+    sync::{atomic::AtomicUsize, Mutex},
     time::Duration,
 };
 use tokio::sync::Semaphore;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
-
-/// A Pubky Auth relay inbox on loopback: it keeps one message for each channel.
-pub(in crate::tests) struct Relay {
-    url: String,
-    messages: Mutex<HashMap<String, Vec<u8>>>,
-    posts: AtomicUsize,
-    /// Closes each connection without storing or answering.
-    away: AtomicBool,
-}
-
-impl Relay {
-    pub(in crate::tests) fn start() -> TestResult<Arc<Self>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let relay = Arc::new(Self {
-            url: format!("http://{}/inbox/", listener.local_addr()?),
-            messages: Mutex::default(),
-            posts: AtomicUsize::new(0),
-            away: AtomicBool::new(false),
-        });
-        let serving = relay.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                // A caller that gave up closes the connection.
-                let _ = serving.serve(stream);
-            }
-        });
-        Ok(relay)
-    }
-
-    fn serve(&self, mut stream: TcpStream) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let (mut line, mut length) = (String::new(), 0);
-        reader.read_line(&mut line)?;
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header)?;
-            if header.trim().is_empty() {
-                break;
-            }
-            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body)?;
-        let mut words = line.split(' ');
-        let (method, channel) = (words.next(), words.next().unwrap_or_default().to_owned());
-        if method == Some("POST") {
-            self.posts.fetch_add(1, Ordering::SeqCst);
-        }
-        if self.away.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let mut messages = self.messages.lock().unwrap();
-        let (status, found) = match method {
-            Some("POST") => {
-                messages.insert(channel, body);
-                (200, Vec::new())
-            }
-            Some("GET") => match messages.get(&channel) {
-                Some(message) => (200, message.clone()),
-                None => (408, Vec::new()),
-            },
-            _ => {
-                messages.remove(&channel);
-                (200, Vec::new())
-            }
-        };
-        let head = format!(
-            "HTTP/1.1 {status} answer\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            found.len()
-        );
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&found)
-    }
-
-    fn posts(&self) -> usize {
-        self.posts.load(Ordering::SeqCst)
-    }
-
-    /// The sign-in link of `asking` over this relay.
-    pub(in crate::tests) fn link(&self, asking: &Asking) -> TestResult<String> {
-        Ok(asking_link(asking)?.replace("https://relay.example/inbox/", &self.url))
-    }
-}
 
 type Answer = fn() -> Result<(), GrantError>;
 
@@ -212,27 +118,11 @@ impl Rig {
     }
 }
 
-/// The app reads its approval from the relay and joins the identity with it.
 async fn joins(world: &World, rig: &Rig, asking: &Asking) -> TestResult {
-    let link = ApprovalLink::parse(&rig.relay.link(asking)?).map_err(|_| "the link")?;
-    let relay = RelayClient::new(Relays::Loopback)?;
-    let read = link.inbox().read(&relay, Duration::from_secs(5)).await;
-    let delivery = read.map_err(|_| "the relay")?.ok_or("no approval")?;
-    let approved = ApprovedRequest {
-        request: link.request().hash(),
-        app_id: asking.keys.app_id_bytes(),
-        caps: asking.auth.caps.clone(),
-        claim: delivery.claim,
-    };
-    Box::pin(Paykit::join(
-        world.app_env(Arc::new(MemoryStore::new())),
-        Default::default(),
-        asking.join_request(rig.own.id.public(), &approved)?,
-        rig.own.host.rail.clone(),
-        Arc::new(RuntimeTimer),
-    ))
-    .await?;
-    Ok(())
+    let rail = rig.own.host.rail.clone();
+    rig.relay
+        .joins(world, asking, rig.own.id.public(), rail)
+        .await
 }
 
 async fn approves_once(world: &World) -> TestResult {
@@ -382,11 +272,7 @@ async fn finished_later(world: &World) -> TestResult {
             |world, _| world.unreachable("PUT", "/identity"),
             1,
         ),
-        (
-            "relay",
-            |_, rig| rig.relay.away.store(true, Ordering::SeqCst),
-            1,
-        ),
+        ("relay", |_, rig| rig.relay.stay_away(true), 1),
         (
             "grant",
             |_, rig| rig.grants.answer(|| Err(GrantError::NotSent)),
@@ -402,7 +288,7 @@ async fn finished_later(world: &World) -> TestResult {
         arrange(world, &rig);
         let outcome = rig.approve(&reviewed).await?;
         assert_eq!(outcome, AppApprovalOutcome::Pending, "{name}");
-        rig.relay.away.store(false, Ordering::SeqCst);
+        rig.relay.stay_away(false);
         rig.grants.answer(|| Ok(()));
         let done = [AppApprovalOutcome::Completed];
         assert_eq!(rig.resumed(app_id).await?, done, "{name}");
@@ -441,7 +327,7 @@ async fn unknown_grant(world: &World) -> TestResult {
     assert_eq!(rig.grants.count(), 1);
     joins(world, &rig, &books).await?;
 
-    // An app revoked since the review is refused, and nothing of it is kept.
+    // An approval of an app revoked since the review ends at once, and nothing of it is kept.
     let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
     let film_id = films.keys.app_id_bytes();
     let first = rig.reviewed(&rig.relay.link(&films)?).await?;
@@ -450,10 +336,7 @@ async fn unknown_grant(world: &World) -> TestResult {
     let later = rig.reviewed(&rig.relay.link(&later)?).await?;
     let (secret, posts) = (rig.own.secret(), rig.relay.posts());
     rig.own.host.revoke_app(secret, film_id.into()).await?;
-    assert!(matches!(
-        rig.approve(&later).await,
-        Err(WalletError::ApprovalRefused)
-    ));
+    assert_eq!(rig.approve(&later).await?, AppApprovalOutcome::Dropped);
     assert_eq!(rig.resumed(film_id).await?, []);
     assert_eq!((rig.relay.posts(), rig.grants.count()), (posts, 2));
     Ok(())
@@ -492,9 +375,9 @@ async fn only_the_signer_resumes(world: &World) -> TestResult {
     let rig = Rig::start(world).await?;
     let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
     let app = rig.reviewed(&rig.relay.link(&books)?).await?;
-    rig.relay.away.store(true, Ordering::SeqCst);
+    rig.relay.stay_away(true);
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Pending);
-    rig.relay.away.store(false, Ordering::SeqCst);
+    rig.relay.stay_away(false);
 
     let other_root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(other_root.path(), world.clock().clone()));

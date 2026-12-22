@@ -9,14 +9,10 @@
 //! needs far less, and passes them with room to spare.
 
 use super::{
-    app_approval::by_link::{Grants, Relay},
-    method::Account,
-    signer,
-    storage::DeviceStore,
-    wallet::host,
+    app_approval::by_link::Grants, method::Account, signer, storage::DeviceStore, wallet::host,
     TestResult,
 };
-use crate::{PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
+use crate::{fixture_relay::Relay, PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::future::Future;

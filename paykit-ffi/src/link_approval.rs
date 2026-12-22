@@ -168,8 +168,8 @@ impl ReviewedApp {
     /// or answered `Pending`. The same request approved again, from this review or a new one of
     /// the same link, goes on with its one approval: at most one grant is made for it.
     ///
-    /// `ApprovalRefused` means that the app was revoked, or what the user was shown changed
-    /// since the review. `NotSigner` answers a device that isn't the identity's signer, where
+    /// `ApprovalRefused` means that what the user was shown changed since the review; an app
+    /// revoked since then is answered `Dropped`. `NotSigner` answers a device that isn't the identity's signer, where
     /// nothing is sent or changed. After any error but `Storage` the approval isn't kept. After
     /// a `Storage` error it may be: call this again, or leave it to the next resume.
     ///
