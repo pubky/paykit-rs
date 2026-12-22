@@ -240,6 +240,7 @@ pub enum HeldForUserReason {
     PublicEndpointChanged,
     /// A payment, of a request or without one, named the destination its user was shown
     /// ([`crate::Paykit::request_destination_preview`],
+    /// [`crate::Paykit::period_destination_preview`],
     /// [`crate::Paykit::contact_destination_preview`]), and that can't be paid as shown any
     /// more: the payee replaced its list, a single-use endpoint was used, a list expired, the
     /// method would transfer another amount than the one shown, or the name was never one the

@@ -488,7 +488,7 @@ impl Opening {
         };
         Ok(match payment {
             SwapPayment::Request { id, options } => {
-                Self::Request(id.try_into()?, delivered(options)?.naming_shown()?)
+                Self::Request(id.try_into()?, delivered(options)?.try_into()?)
             }
             SwapPayment::Period {
                 id,
@@ -509,7 +509,7 @@ impl Opening {
                     PaymentAmount::try_from(amount).map_err(|_| WalletError::invalid("amount"))?;
                 Self::WithoutRequest(
                     UnrequestedPayment::new(payee, amount)
-                        .with_options(delivered(options)?.naming_shown()?),
+                        .with_options(delivered(options)?.try_into()?),
                 )
             }
         })

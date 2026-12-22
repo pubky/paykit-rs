@@ -197,6 +197,20 @@ async fn pay_what_was_shown(
 }
 ```
 
+A Billing Period the user pays by hand is shown the same way (Paykit spec 8.2).
+Call `receive`, then `period_destination_preview` with the request and the
+period, and pay with `pay_period` for the same period, its options built as
+above. When the request has `per_period_endpoints`, a later period shows the
+endpoints of its latest signed details the method can pay. The payment is made
+to the destination shown while the details carrying it are valid, and is refused
+with `DestinationChanged` once later ones the method can pay give another payload
+under that app and identifier. A rate from the period's details comes as
+`Refusal::PricedByRate` in `confirmations`, and the payment is made at the rate
+shown, to the details that carry it, also after later ones. A period that hasn't
+started is refused with `PeriodNotStarted`, as its payment is. With 16 periods of
+the subscription under way, only the payment is refused
+(`AttemptedPeriodsFull`), before any write.
+
 Paying a contact without a request takes one review and one Pay too (Paykit
 spec 8.4). Call `contact_destination_preview` in private mode. If there is no
 private destination, call it again in `PaymentMode::Public` (bindings:
@@ -953,7 +967,7 @@ requests out of automatic payment and is not a proof.
 | `RequestStatus::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the request shows `RequestStatus::MayBePaid` instead, and paying is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`). Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
 | `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. |
 | `RequestStatus::Paid` | Show it as paid based on the settlement or held payment proof. |
-| `RequestStatus::Rejected` | Show that the identity rejected the request. |
+| `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
 | `RequestStatus::Cancelled` | Show that the request was cancelled. |
 | `RequestStatus::Expired` | Show that the unpaid proposal expired. |
 | `RequestStatus::Held` | Show the current restore or missed-item hold and ask for confirmation. |
@@ -964,7 +978,7 @@ requests out of automatic payment and is not a proof.
 | `RequestStatus::Ended` | Show that no new Billing Periods remain. Earlier periods can still have outcomes. |
 | `PayeeStatus::Requested` | The request was sent and awaits an answer. It stays so after its proposal expiry, since a payment started before then can still be credited ("Selling with a request"). |
 | `PayeeStatus::Accepted` | The payer is paying or has subscribed. |
-| `PayeeStatus::Rejected` | The payer rejected the request. |
+| `PayeeStatus::Rejected` | The payer rejected the request, which is how a payer dismisses one. `stop_reason` is the reason it gave, if any. |
 | `PayeeStatus::Cancelled` | Either side cancelled it. The view doesn't say which side, or which of the identity's apps, cancelled. |
 | `PayeeStatus::ProofReceived` | Use the payee's verification and credit path. Show the proof as awaiting credit. |
 | `PayeeStatus::Receipted` | Show the payment as credited and retain the receipt. |
@@ -1112,9 +1126,9 @@ For `maybe_credited` and `settlement_bucket_full`, a wallet shows the payment as
 
 Give each order a Payment Reference of its own, used by no other order of the identity's selling apps: it is how the host finds a request again. After a crash between the call and the host's write of the request hash, reopen the wallet and call `receive` before deciding anything. A batch the client kept survives a restart, and a read sends the kept batches again before it reads the feed; a read that can't send one reports `AppEvent::KeptBatchesWaiting` (`DeliveryEvent::KeptBatchesWaiting` in the bindings), and the request may still land later. A read that stops (`report.stopped` set, `stopped` on the bindings' `WalletReceiveReport`) may have sent none and may report nothing about them, and one that leaves some for the next read sets `report.more` (`more`). After a store failure from `send_request`, the client may also still hold the batch and send it with the next write or read. Then look in `payee_activity` for a record with the order's `payment_reference`. If there is one, the request is recorded: store its `request_hash` on the order, and don't send the request again. A replacement for a cancelled request needs a fresh reference: save it on the order before sending the replacement, and keep the first request's hash, since a proof for it can still arrive. With the reference reused, the cancelled request is the only match after a crash, and the host would take the replacement for sent. `payee_activity` also lists payments without a request the identity received, which have neither.
 
-- Send the request again only once a `receive` since reopening has succeeded, read to the end of the feed (`report.more` and `report.stopped` both unset, `more` and `stopped` false in the bindings) and reported no kept batch waiting, and `payee_activity` still shows no record with the order's reference. Sent sooner, the second request can reach the payer beside the first, and both can be paid.
+- Send the request again only once a `receive` since reopening has succeeded, read to the end of the feed (`report.more` and `report.stopped` both unset, `more` and `stopped` false in the bindings) and reported no kept batch waiting, and `payee_activity` still shows no record with the order's reference and `payee_activity_left_out` (`payeeActivityLeftOut` in the bindings) is zero. Sent sooner, the second request can reach the payer beside the first, and both can be paid.
 - A record doesn't always mean the payer gets the request. This concerns only a batch whose first send is recorded and whose answer isn't. When the host reopens the wallet about 30 days or more after that first send, the client can no longer tell whether the batch was applied: it drops it, with the message it would have queued, and reports `AppEvent::KeptBatchDropped` (`DeliveryEvent::KeptBatchDropped` in the bindings). The record can still show, at `PayeeStatus::Requested`, for a request that never went out. Cancel it with `cancel_sent_request` before sending another in its place. A batch saved but never sent has no such limit: it can still be delivered later.
-- This check has a limit: `payee_activity` leaves out, without saying so, a record this app holds but can't open or bind, so the first request's record can be missing from it and a request sent again can still be a duplicate. The Dispatch client reports some such records with `AppEvent::WriteFlagged` (`RecordEvent::WriteFlagged` in the bindings), but not all.
+- `payee_activity` leaves out a record this app holds but can't open or bind, and the first request's record can be one of those. `payee_activity_left_out` counts them: while it isn't zero, don't send the request again. The count doesn't tell what a record holds: a request, a Billing Period or a payment without a request. A later `receive` can open a record that waits for its key, but some never open. The count covers the records this app holds: a write the Dispatch client didn't take and keeps no record of is in neither the list nor the count. The client reports some such writes with `AppEvent::WriteFlagged` (`RecordEvent::WriteFlagged` in the bindings), but not all.
 
 ### Crediting a payment exactly once
 
@@ -1590,7 +1604,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

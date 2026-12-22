@@ -157,8 +157,9 @@ pub struct PaymentOptions {
     /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
     /// `list_app` or `endpoint`.
     ///
-    /// For `pay_request` or `pay_without_request` to a Private Payment List, or to the request's
-    /// own endpoints, without `public_endpoints_confirmed`, the `payload_hash` of the
+    /// For `pay_request`, `pay_period` or `pay_without_request` to a Private Payment List, or
+    /// to the request's own endpoints or a period's signed details', without
+    /// `public_endpoints_confirmed`, the `payload_hash` of the
     /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
     /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
     /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
@@ -168,15 +169,13 @@ pub struct PaymentOptions {
     /// with `usage` for a request that requires another app than `list_app`.
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
-    /// The `amount` of the `ShownDestination` the user was shown, as `request_destination_preview`
-    /// or `contact_destination_preview` gave it: the amount and asset the payment method
-    /// transfers, excluding its fee. For `pay_request` and `pay_without_request` with
-    /// `expected_payload_hash`: when the method would now transfer another
-    /// amount, or one it can't say, the payment is refused before any write as `NeedsUser`
-    /// with `destination_changed` (Paykit spec 7.2, 8.1). An endpoint a rate prices asks for
-    /// its rate first; with a rate confirmed that no longer gives this amount, the payment is
-    /// refused as changed. Refused as invalid input when it is missing beside a hash without
-    /// `public_endpoints_confirmed`, without a hash, and for any other payment. With
+    /// The `amount` of the `ShownDestination` the user was shown, as the preview gave it: the
+    /// amount and asset the payment method transfers, excluding its fee. When the method would
+    /// now transfer another amount, or one it can't say, the payment is refused before any write
+    /// as `NeedsUser` with `destination_changed` (Paykit spec 7.2, 8.1). An endpoint a rate
+    /// prices asks for its rate first; with a rate confirmed that no longer gives this amount,
+    /// the payment is refused as changed. Refused as invalid input when it is missing beside a
+    /// hash without `public_endpoints_confirmed`, and without a hash. With
     /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
     /// without a preview. When it is set there and the method no longer pays that endpoint but
     /// would pay another public one, the payment is refused with `destination_changed` too.
@@ -186,15 +185,10 @@ pub struct PaymentOptions {
 impl TryFrom<PaymentOptions> for PayOptions {
     type Error = WalletError;
     fn try_from(o: PaymentOptions) -> Result<Self, Self::Error> {
-        pay_options(o, false)
+        pay_options(o)
     }
 }
 impl PaymentOptions {
-    /// The options of a payment of a one-time request or without a request, which may name the
-    /// destination its user was shown in either mode (Paykit spec 8.1, 8.4).
-    pub(crate) fn naming_shown(self) -> Result<PayOptions, WalletError> {
-        pay_options(self, true)
-    }
     /// The options of a preview, which lists every destination the payment can be made to with
     /// what each needs confirmed: it takes none that names one, nor a rate, a transfer or a
     /// blocked payee confirmed (Paykit spec 8.1, "Showing the destination").
@@ -206,7 +200,7 @@ impl PaymentOptions {
         {
             return Err(WalletError::invalid("preview options"));
         }
-        let options = self.naming_shown()?;
+        let options = pay_options(self)?;
         if options.rate_authorized.is_some()
             || options.transfer_confirmed.is_some()
             || options.blocked_confirmed.is_some()
@@ -216,7 +210,7 @@ impl PaymentOptions {
         Ok(options)
     }
 }
-fn pay_options(o: PaymentOptions, names_shown: bool) -> Result<PayOptions, WalletError> {
+fn pay_options(o: PaymentOptions) -> Result<PayOptions, WalletError> {
     let mut p = PayOptions::default();
     p.endpoint = o
         .endpoint
@@ -226,19 +220,15 @@ fn pay_options(o: PaymentOptions, names_shown: bool) -> Result<PayOptions, Walle
         .map_err(|_| WalletError::invalid("endpoint identifier"))?;
     p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
     if let Some(hash) = o.expected_payload_hash {
-        // A reviewed payload is one app's under one identifier (Paykit spec 8.4); of a
-        // Billing Period's payment, only a public endpoint's.
-        if !(o.public_endpoints_confirmed || names_shown)
-            || p.list_app.is_none()
-            || p.endpoint.is_none()
-        {
+        // A reviewed payload is one app's under one identifier (Paykit spec 8.4).
+        if p.list_app.is_none() || p.endpoint.is_none() {
             return Err(WalletError::invalid("expected payload hash"));
         }
         p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
     }
-    // The amount shown goes with the hash it was shown with, never for a Billing Period; only a
-    // public endpoint may be named without one, chosen without a preview (Paykit spec 8.1).
-    let named = names_shown && p.expected_payload_hash.is_some();
+    // The amount shown goes with the hash it was shown with; only a public endpoint may be
+    // named without one, chosen without a preview (Paykit spec 8.1).
+    let named = p.expected_payload_hash.is_some();
     let fits = match &o.expected_amount {
         Some(_) => named,
         None => !named || o.public_endpoints_confirmed,
@@ -275,7 +265,8 @@ fn pay_options(o: PaymentOptions, names_shown: bool) -> Result<PayOptions, Walle
 }
 
 /// A destination a payment can be made to now (Paykit spec 8.1, "Showing the destination"), one
-/// of those `request_destination_preview` or `contact_destination_preview` lists. To pay the one
+/// of those `request_destination_preview`, `period_destination_preview` or
+/// `contact_destination_preview` lists. To pay the one
 /// the user chose, pass `PaymentOptions` with `list_app` set to `app_id`, `endpoint` to
 /// `identifier`, `expected_payload_hash` to `payload_hash` and `expected_amount` to `amount`,
 /// and its `confirmations` in `confirmed_refusals` (Paykit spec 8.4).
@@ -467,8 +458,36 @@ impl NativeWallet {
         })
         .await
     }
+    /// The user dismisses a request to pay: record the rejection on the original request and
+    /// return the signed message ID (Paykit spec 8.1, Paykit wire 4.7). The request then shows
+    /// `Rejected`, after a restore too, and the payee's request does once the rejection
+    /// reaches it. A rejection held because sends to the payee are held stays with the SDK
+    /// for delivery, for at most 30 days (Paykit spec 8.1).
+    ///
+    /// A subscription is rejected only before it is accepted and up to its proposal expiry:
+    /// later the call fails with `subscribed` or `deadline_passed`. A one-time request that
+    /// is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+    /// `rejected`, `cancelled` or `already_paid` once the request is so, with
+    /// `payment_in_progress` while a payment of it is being made, and with
+    /// `may_be_paid_reconcile` while one's outcome is unknown.
+    pub async fn reject_request(
+        &self,
+        id: RequestId,
+        reason: Option<String>,
+    ) -> Result<String, WalletError> {
+        let request = id.try_into()?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.reject_request(&request, reason).await?) })
+        })
+        .await
+    }
     /// Record the user's cancellation on the original request and return the signed message ID.
     /// A held outgoing cancellation stays with the SDK for delivery (Paykit spec 8.1).
+    /// It ends a subscription, or a request already accepted, which `reject_request` refuses.
+    /// A request not yet answered isn't refused either, but it then shows `Cancelled`: to
+    /// dismiss one, call `reject_request`. It fails with `rejected`, `cancelled` or
+    /// `already_paid` once the request is so, and with `payment_in_progress` or
+    /// `may_be_paid_reconcile` while a payment of it is being made or its outcome is unknown.
     pub async fn cancel_request(
         &self,
         id: RequestId,
@@ -530,7 +549,7 @@ impl NativeWallet {
         options: PaymentOptions,
     ) -> Result<PaymentResult, WalletError> {
         let request = id.try_into()?;
-        let options = options.naming_shown()?;
+        let options = options.try_into()?;
         let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {
