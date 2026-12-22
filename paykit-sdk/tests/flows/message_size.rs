@@ -423,6 +423,14 @@ async fn test_message_size_unrequested_payment_refused_for_its_asset() {
             .outcome
             .unwrap_err();
         assert_refused_untouched(&w, &wallet, from, &error, "paykit.payment_proof");
+        let preview = wallet.paykit.contact_destination_preview(&payment).await;
+        assert_refused_untouched(
+            &w,
+            &wallet,
+            from,
+            &preview.unwrap_err(),
+            "paykit.payment_proof",
+        );
         assert!(w.rail.all_pay_calls().is_empty());
     }
 }

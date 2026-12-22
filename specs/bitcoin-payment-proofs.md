@@ -102,10 +102,10 @@ or the method **can't say yet**, and is asked again later.
 
 - **The request, or the period details that serve the period, name the address.** The
   method is handed that payload, and its script is the proof's.
-- **They name none.** The method is handed no payload, and the wallet's own record
-  shows that it gave this address to this payer in a Private Payment List. The payer is
-  the identity the SDK hands over, the verified sender of the proof message, never one
-  the proof states.
+- **They name none.** The wallet's own record shows that it gave this address to this
+  payer in a Private Payment List. If the SDK hands over the payload that list offered,
+  its script is the proof's too. The payer is the identity the SDK hands over, the
+  verified sender of the proof message, never one the proof states.
 
 If the wallet can't read its record now, it can't say yet. Only the app that gave out
 an address has that record. Another app of the payee refuses such a proof, which
@@ -213,7 +213,9 @@ and it never passes check 2. The money shows as received, and a payer's app
 4. A payment through a swap is made only under the conditions of
    [capabilities and routing](v0.2/capabilities-and-routing.md), Section 4.2.
 
-Sending the proof again never pays again, and is never credited twice.
+Sending the proof again never pays again. It is credited once: only a payee's credit by
+hand can be a second one, where the settlement's mark couldn't be written or a provider
+loss hides the earlier credit (Paykit spec 8.1 step 4).
 
 ### Limits
 

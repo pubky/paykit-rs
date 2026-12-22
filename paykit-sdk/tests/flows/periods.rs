@@ -110,6 +110,102 @@ fn received(summary: &paykit_sdk::ReceiveSummary, kind: &str) -> bool {
 }
 
 #[tokio::test]
+async fn test_periods_view_reads_the_per_period_endpoints_flag() {
+    // The payer's view carries the request's destination and whether it serves only the first
+    // Billing Period: set, absent or `false` on the wire (Paykit wire 4.5).
+    let w = World::new();
+    let _shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let draft = monthly(w.clock.now_ms(), None);
+    let body = paykit_lib::bodies::PaymentRequest {
+        amount: draft.amount,
+        payment_reference: draft.payment_reference,
+        proposal_expires_at: draft.proposal_expires_at_ms,
+        payment_deadline: None,
+        recurrence: draft.recurrence,
+        destination: draft.destination.clone(),
+        per_period_endpoints: false,
+        label: None,
+        accepted_payment_endpoint_identifiers: None,
+        conversion: None,
+        metadata: None,
+    }
+    .to_body()
+    .unwrap();
+    assert!(!body.contains_key("per_period_endpoints"));
+    wallet.receive(None).await.unwrap();
+    for flag in [Some(true), None, Some(false)] {
+        let mut body = body.clone();
+        if let Some(flag) = flag {
+            body.insert("per_period_endpoints".into(), flag.into());
+        }
+        w.inject(
+            &w.bob,
+            "shop",
+            &w.alice,
+            &[wallet.app_id()],
+            "paykit.payment_request",
+            Vec::new(),
+            body,
+        );
+        let seen: Vec<_> = wallet
+            .requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|view| view.request)
+            .collect();
+        wallet.receive(None).await.unwrap();
+        let views = wallet.requests().await.unwrap();
+        let view = views
+            .iter()
+            .find(|view| !seen.contains(&view.request))
+            .unwrap();
+        assert_eq!(view.per_period_endpoints, flag == Some(true));
+        assert_eq!(view.destination, draft.destination);
+    }
+}
+
+#[tokio::test]
+async fn test_periods_views_carry_the_signed_acceptance_time() {
+    // Both sides' views carry the acceptance's signed `created_at`, not the time the payee
+    // received it, and none before the acceptance or for a rejection.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet).await;
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.acceptance_created_at_ms, None);
+    let sale = &shop.payee_activity().await.unwrap()[0];
+    assert_eq!(sale.acceptance_created_at_ms, None);
+
+    w.clock.advance_ms(60_000);
+    let accepted_at = w.clock.now_ms();
+    wallet.accept_subscription(&request).await.unwrap();
+    w.clock.advance_ms(60_000);
+    shop.receive(None).await.unwrap();
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.acceptance_created_at_ms, Some(accepted_at));
+    assert_ne!(view.acceptance_created_at_ms, Some(view.created_at_ms));
+    let sale = &shop.payee_activity().await.unwrap()[0];
+    assert_eq!(sale.acceptance_created_at_ms, Some(accepted_at));
+
+    let rejected = requested(&w, &mut shop, &mut wallet).await;
+    wallet.reject_request(&rejected, None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let view = wallet.request(&rejected).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Rejected);
+    assert_eq!(view.acceptance_created_at_ms, None);
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(rejected.request_hash))
+        .unwrap();
+    assert_eq!(sale.status, PayeeStatus::Rejected);
+    assert_eq!(sale.acceptance_created_at_ms, None);
+}
+
+#[tokio::test]
 async fn test_periods_subscription_accepted_then_details_reach_the_payer() {
     let w = World::new();
     let mut shop = w.shop().await;
