@@ -183,7 +183,9 @@ already relies on payer and payee agreeing on the smallest unit
 (`Rail::fraction_digits` and `paykit_lib::amount_for_endpoint`; Paykit spec 7.2
 step 1, Paykit wire 1.2). The `settling_proofs` column and Section 7.4 record
 the intended proof-profile mapping **informatively** until those proof profiles
-and `paykit-features/1` are specified under `specs/v0.2/`.
+and `paykit-features/1` are specified under `specs/v0.2/`. Two of the direct
+profiles, `bitcoin-onchain-script` and `bitcoin-bolt11-preimage`, are specified in
+[Bitcoin payment proofs](bitcoin-payment-proofs.md).
 
 ### 7.1 Versioning and Automatic-Routing Eligibility
 
@@ -230,22 +232,22 @@ Current `table_version`: `1`
 | `btc-lightning-bolt11` | `1` | `btc` | `11` | `-` | `bitcoin-bolt11-preimage`, `routed-fill-v1` *(if advertised)* |
 | `btc-lightning-bolt12` | `1` | `btc` | `11` | `-` | `bitcoin-bolt12-preimage`, `routed-fill-v1` *(if advertised)* |
 | `btc-lightning-lnurl` | `1` | `btc` | `11` | `-` | `bitcoin-bolt11-preimage`, `routed-fill-v1` *(if advertised)* |
-| `btc-bitcoin-p2tr` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-bitcoin-p2wpkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-bitcoin-p2sh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-bitcoin-p2pkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-testnet-p2tr` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-testnet-p2wpkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-testnet-p2sh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-testnet-p2pkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-signet-p2tr` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-signet-p2wpkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-signet-p2sh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-signet-p2pkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-regtest-p2tr` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-regtest-p2wpkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-regtest-p2sh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
-| `btc-regtest-p2pkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2tr` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2wpkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2sh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2pkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2tr` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2wpkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2sh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2pkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2tr` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2wpkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2sh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2pkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2tr` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2wpkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2sh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2pkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-script`, `routed-fill-v1` *(if advertised)* |
 
 Notes on version 1 entries:
 
@@ -271,8 +273,8 @@ When those proof profiles and `paykit-features/1` are specified:
 
 1. **Delivered-leg binding:** a route proof such as `routed-fill-v1` is
    expected to carry the settlement ID of the underlying rail leg that paid the
-   payee, taken from that leg's delivery reference (for example, the confirmed
-   transaction output for an on-chain delivery or the payment hash/preimage for
+   payee, taken from that leg's delivery reference (for example, the output
+   script paid for an on-chain delivery or the payment hash/preimage for
    a Lightning delivery), rather than inventing a route-only identifier. When
    the payee's payment method credits the proof, its `Rail::settlement_id`
    derives the same settlement ID bytes as its direct proof of that underlying
@@ -334,9 +336,9 @@ accepts; the request describes a specific transfer.
 
 ### 8.4 Examples
 
-```json
-// btc-bitcoin-p2tr
-{ "value": "bc1p..." }
+```text
+// btc-bitcoin-p2tr, whose payload is the address alone (bitcoin-payment-proofs.md)
+bc1p...
 ```
 
 ```json
