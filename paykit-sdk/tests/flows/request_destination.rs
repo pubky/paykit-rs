@@ -1920,6 +1920,53 @@ async fn test_request_destination_unnamed_payment_takes_the_first_without_confir
 }
 
 #[tokio::test]
+async fn test_request_destination_priced_with_another_transfer_never_listed() {
+    // The Lightning invoice fixes a transfer the rate doesn't give, which no confirmation lets
+    // the payment make: the preview lists the account alone, and with no other endpoint it is
+    // refused as the payment is (Paykit spec 7.2 step 1, 8.1).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ACCOUNT)]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    let fixed = (LIGHTNING, "lno1shop?amount=3");
+    let offered = [fixed, (ACCOUNT, "acct-1")];
+    list_with(&w, &mut shop, &wallets, list_version(1, 1), &offered).await;
+    let request = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+    assert_eq!(shown.payload.as_str(), "acct-1");
+
+    list_with(&w, &mut shop, &wallets, list_version(1, 2), &[fixed]).await;
+    wallet.receive(None).await.unwrap();
+    let previewed = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let rate = crate::conversion::priced_of(&previewed);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(crate::conversion::priced_of(&refused), rate);
+    let authorized = PayOptions::default().with_rate_authorized(rate);
+    let refused = wallet
+        .pay_request(&request, authorized.clone())
+        .await
+        .outcome
+        .unwrap_err();
+    let confirmed = authorized.with_transfer_confirmed(quote_of(&refused));
+    let refused = wallet
+        .pay_request(&request, confirmed)
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(quote_of(&refused).transfer.amount, Some(btc("3")));
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
 async fn test_request_destination_paid_only_with_every_listed_confirmation() {
     // Bob is blocked and his Lightning endpoint is priced by a rate; his account fixes another
     // transfer than the 10 usd asked. Each is listed with its rate or transfer and its own
