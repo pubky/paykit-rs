@@ -718,7 +718,7 @@ fn payer_period(request: &RequestRef) -> RecordTarget {
 }
 
 /// `app` writes the value it reads at `target` back, at the data epoch it holds now.
-async fn rewrites(app: &mut Paykit, target: &RecordTarget) {
+pub(crate) async fn rewrites(app: &mut Paykit, target: &RecordTarget) {
     let held = app.app_mut().read_record(target).await.unwrap().unwrap();
     let value = held.content.value().unwrap().to_vec();
     let op = app
@@ -1659,7 +1659,11 @@ async fn test_periods_proof_naming_earlier_details_credited_at_the_payee() {
 
 /// The signer stores bob's app `app`'s key bundle for `cert`, every data epoch up to the
 /// current.
-fn store_bob_bundle(w: &World, app: [u8; 16], cert: &pubky_dispatch_core::records::AppCert) {
+pub(crate) fn store_bob_bundle(
+    w: &World,
+    app: [u8; 16],
+    cert: &pubky_dispatch_core::records::AppCert,
+) {
     store_bob_bundle_from(w, app, cert, 1);
 }
 
