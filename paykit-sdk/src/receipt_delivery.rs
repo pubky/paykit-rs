@@ -257,7 +257,6 @@ impl Paykit {
             target.label().as_ref(),
             &put.key,
             |t| self.app.record_key(t).ok(),
-            &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
         ) else {
             return Ok(None);
         };

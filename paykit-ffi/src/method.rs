@@ -380,13 +380,14 @@ pub trait PaymentMethod: Send + Sync {
     /// such as those of several endpoints whose proofs can carry the same inner value. A
     /// method for which one transaction is one settlement returns the same ID for every proof
     /// of it, whatever the endpoint (Paykit wire 1.5): naming it apart would give one
-    /// settlement two marks. Null for a proof that names none. Fail when the method can't
-    /// say now, as when its own source can't be reached: a requested proof is then credited
-    /// by nothing until the method answers, and a proof of a payment without a request waits.
-    /// Failing never fails a receive, even for a proof the method fails on every time. It isn't
-    /// asked about a payment without a request to an endpoint declared without
-    /// `EndpointSupport::states_payer`: nothing is kept of its proof (Paykit spec 8.4, "Who
-    /// paid").
+    /// settlement two marks. The ID is 1 to 1,024 bytes: an empty or longer one is taken as a
+    /// failure, so a method whose own names are longer returns their hash. Null for a proof
+    /// that names none. Fail when the method can't say now, as when its own source can't be
+    /// reached: a requested proof is then credited by nothing until the method answers, and a
+    /// proof of a payment without a request waits. Failing never fails a receive, even for a
+    /// proof the method fails on every time. It isn't asked about a payment without a request
+    /// to an endpoint declared without `EndpointSupport::states_payer`: nothing is kept of its
+    /// proof (Paykit spec 8.4, "Who paid").
     fn settlement_id(
         &self,
         endpoint: String,

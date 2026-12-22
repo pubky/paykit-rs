@@ -1918,9 +1918,7 @@ impl Paykit {
                 {
                     return Ok(None);
                 }
-                let natural = activity.natural_key_with(&self.identity(), &|endpoint, proof| {
-                    self.rail.settlement_id(endpoint, proof)
-                })?;
+                let natural = activity.natural_key(&self.identity())?;
                 let target = crate::activity::ActivityTarget::payer(natural);
                 let expected = self.activity_key(&target)?;
                 let record = target.record_target();

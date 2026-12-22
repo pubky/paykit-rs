@@ -15,6 +15,7 @@ mod common;
 mod contact_destination;
 mod conversion;
 mod crash;
+mod credit_once;
 mod custom_rail;
 mod destinations;
 mod discovery_state;
