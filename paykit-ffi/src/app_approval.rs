@@ -9,6 +9,7 @@ use crate::{
 };
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use pubky_dispatch_client::{
+    app::{AppError, Refusal as AppRefusal},
     approval::ApprovalLink,
     error::{ClientError, TransportError},
     store::{client_namespace, StoreHandle},
@@ -318,7 +319,9 @@ fn held_back(status: SignerStatus) -> Option<SignerError> {
 }
 
 /// Refuse a call where this device doesn't sign for the identity, by the signer's own records:
-/// nothing was sent, and no step an earlier call left unfinished went on.
+/// nothing was sent, and no step an earlier call left unfinished went on. A signer restored in
+/// place from its own backup still signs, also before the version it owes is delivered: the
+/// records are its own, and a revocation goes out meanwhile (Dispatch wire 3.13).
 fn check_signing(signer: &Signer) -> Result<(), WalletError> {
     if let Some(refused) = held_back(signer.status()) {
         return Err(call_error(refused));
@@ -422,37 +425,49 @@ impl WalletHost {
             .is_some_and(|doc| doc.body().removed.iter().any(|r| r.app_id == *app_id)))
     }
 
-    /// Revoke the app, which stood at `asked`, and publish its removal (Dispatch spec 12.2
-    /// steps 1 to 4). Answers whether the removal is published.
+    /// Revoke the app, which stands at `standing`, and publish its removal (Dispatch spec 12.2
+    /// steps 1 to 4). It succeeds only once the removal is published.
     ///
-    /// An unfinished step goes on only where a revocation of this app was under way before this
-    /// call, or its removal isn't published. The signer doesn't say which step it is.
+    /// The signer takes one step at a time, and publishes nothing before the step in progress
+    /// ends. So one the user confirmed earlier and that stopped, such as another app's approval
+    /// or a restore of this signer's own records, is finished first.
     async fn remove_app(
         &self,
         signer: &mut Signer,
         app_id: [u8; 16],
-        asked: AppStanding,
-    ) -> Result<bool, SignerError> {
+        standing: AppStanding,
+    ) -> Result<(), SignerError> {
         let confirmed = UserConfirmed::shown_and_confirmed;
-        if asked != AppStanding::Removed {
+        if standing != AppStanding::Removed {
             match signer.revoke(app_id, None, confirmed()).await {
-                Ok(_) => {}
-                Err(SignerError::Refused(Refusal::FlowInProgress))
-                    if matches!(asked, AppStanding::Revoking { .. }) =>
-                {
+                Err(SignerError::Refused(Refusal::FlowInProgress)) => {
                     signer.resume().await?;
+                    // The step in progress can have been this app's removal.
                     if standing_of(signer, &app_id)? != Some(AppStanding::Removed) {
                         signer.revoke(app_id, None, confirmed()).await?;
                     }
                 }
+                Ok(_) => {}
                 Err(error) => return Err(error),
             }
         }
         if self.removal_published(signer.identity(), &app_id).await? {
-            return Ok(true);
+            return Ok(());
         }
-        signer.resume().await?;
-        self.removal_published(signer.identity(), &app_id).await
+        // The signer's periodic work publishes a version that isn't published yet, and publishes
+        // it again where the Homeserver lost it or went back to an older one. It answers a held
+        // alarm, where `resume` alone leaves the publication waiting and says nothing.
+        let ran = signer.run_due().await;
+        let published = self.removal_published(signer.identity(), &app_id).await;
+        if let Ok(true) = published {
+            return Ok(());
+        }
+        ran?;
+        published?;
+        // The signer keeps to itself that the Homeserver didn't take this write.
+        Err(SignerError::Homeserver(TransportError::Refused(
+            "the removal isn't published".into(),
+        )))
     }
 }
 
@@ -468,9 +483,10 @@ impl WalletHost {
     /// another identity, the wallet's own app, scopes that are unknown or break their
     /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
-    /// behind; an unfinished signer step, such as a restore, is refused too. This reads the
-    /// device's own records, so a take-over by another signer it hasn't seen yet passes here,
-    /// and the signer refuses it at the approval, before it signs.
+    /// behind. An unfinished enrollment, a restore that takes over from another installation, a
+    /// recovery, a hand-over and an erasure are refused too. This reads the device's own
+    /// records, so a take-over by another signer it hasn't seen yet passes here, and the signer
+    /// refuses it at the approval, before it signs.
     ///
     /// The link holds the sign-in secret: keep it out of logs. The wallet can stay open. The
     /// identity secret is handled as in `WalletHost::approve_own_enrollment`.
@@ -541,11 +557,18 @@ impl WalletHost {
     /// An answer means the revocation is kept, and `RevokedApp` says what is left: revoke the
     /// app's Homeserver grants at once, and call this again while the standing is `Revoking`,
     /// which it stays until the new `identity.json` is published. `Revoking` is answered only
-    /// where the Dispatch or the Homeserver wasn't reached or the publication still waits, so a
-    /// later call can finish it. Any other failure is an error, also where the revocation is
-    /// kept already: `WalletHost::apps` then no longer shows the app as `Listed`, and this call
-    /// goes on with it once the cause is fixed. Calling it for an app whose removal is
-    /// published changes nothing and answers the same.
+    /// where the Dispatch or the Homeserver wasn't reached, so a later call can finish it. Any
+    /// other failure is an error, also where the revocation is kept already: `WalletHost::apps`
+    /// then no longer shows the app as `Listed`, and this call goes on with it once the cause is
+    /// fixed. `Recovery` means that an alarm holds the publication back until it is dealt with,
+    /// and `RetryLater` with the code `homeserver` that the Homeserver doesn't take the new
+    /// `identity.json`: check the session's capabilities. Calling it for an app whose removal is
+    /// published changes nothing and answers the same, and publishes the removal again where
+    /// the Homeserver lost it.
+    ///
+    /// The signer takes one step at a time. One the user confirmed earlier and that stopped,
+    /// such as another app's approval or a restore of this signer's own records, is finished
+    /// first.
     ///
     /// The wallet's own app is `ApprovalRefused` once `WalletHost::complete_enrollment`
     /// installed it: revoking it would cut the wallet off. Before that, never pass the App ID
@@ -569,23 +592,24 @@ impl WalletHost {
                     .map_err(call_error)?
                     .ok_or_else(|| WalletError::invalid("app id"))?;
                 let standing = match this.remove_app(signer, app_id, asked).await {
-                    Ok(true) => AppStandingView::Removed,
-                    Err(error) if !unreached(&error) => return Err(call_error(error)),
-                    unfinished => {
-                        match (
-                            standing_of(signer, &app_id).map_err(call_error)?,
-                            unfinished,
-                        ) {
-                            (Some(kept @ AppStanding::Revoking { .. }), _) => kept.into(),
+                    Ok(()) => AppStandingView::Removed,
+                    Err(error) if unreached(&error) => {
+                        match standing_of(signer, &app_id).map_err(call_error)? {
+                            Some(kept @ AppStanding::Revoking { .. }) => kept.into(),
                             // The Dispatch took the removal, which isn't published yet.
-                            (Some(AppStanding::Removed), _) => {
+                            Some(AppStanding::Removed) => {
                                 AppStandingView::Revoking { at_dispatch: true }
                             }
                             // No revocation is kept, so no later call would finish one.
-                            (_, Err(error)) => return Err(call_error(error)),
-                            (_, Ok(_)) => return Err(WalletError::ApprovalRefused),
+                            _ => return Err(call_error(error)),
                         }
                     }
+                    // An alarm also holds back a step in progress, which is then what the signer
+                    // names. The alarm is what the user must see.
+                    Err(SignerError::Refused(_)) if signer.status() == SignerStatus::Alarm => {
+                        return Err(AppError::Refused(AppRefusal::Stopped).into());
+                    }
+                    Err(error) => return Err(call_error(error)),
                 };
                 Ok(RevokedApp {
                     standing,

@@ -20,7 +20,7 @@ use pubky_dispatch_core::{
     enc::{b64, pubky_id, zbase32_encode},
     keys::{AppKeys, IdentityKey},
     labels,
-    records::{app_record_path, AuthRequest, IDENTITY_PATH},
+    records::{app_record_path, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{error::Error, path::Path, sync::Arc};
@@ -452,7 +452,73 @@ async fn removed_once_published(world: &World) -> TestResult {
     Ok(())
 }
 
-async fn revocation_leaves_another_step(world: &World) -> TestResult {
+/// A removal the Homeserver lost after it was published is published again.
+async fn removal_published_again(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+    let (files, identity) = (world.files(), own.id.public());
+    let listing = files.file(identity, IDENTITY_PATH).ok_or("no identity")?;
+    let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    let removing = files.file(identity, IDENTITY_PATH);
+    assert_ne!(removing.as_ref(), Some(&listing));
+
+    // The Homeserver goes back to the version that lists the app. While it takes no write, the
+    // host learns where the failure is instead of being told to call again.
+    files.put(identity, IDENTITY_PATH, listing);
+    let refusing = unpublished(&own.host, TransportError::Refused("refused".into()));
+    assert!(matches!(
+        refusing.revoke_app(own.secret(), app_id.into()).await,
+        Err(WalletError::RetryLater { failure }) if failure.code == "homeserver"
+    ));
+    let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    assert_eq!(files.file(identity, IDENTITY_PATH), removing);
+    Ok(())
+}
+
+/// An alarm that holds the publication of a removal back is answered at every call.
+async fn alarm_over_an_unpublished_removal(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+    let away = unpublished(&own.host, TransportError::Connect("away".into()));
+    let kept = away.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(
+        kept.standing,
+        AppStandingView::Revoking { at_dispatch: true }
+    );
+
+    // The Homeserver shows another document at the version that removes the app.
+    let (files, identity) = (world.files(), own.id.public());
+    let published = files.identity_doc(&identity).ok_or("no identity")?;
+    let mut body = published.body().clone();
+    body.version += 1;
+    files.publish(&IdentityDoc::sign(own.id.key(), body)?)?;
+    let alarmed = async || {
+        matches!(
+            own.host.revoke_app(own.secret(), app_id.into()).await,
+            Err(WalletError::Recovery { failure }) if failure.code == "stopped"
+        )
+    };
+    assert!(alarmed().await);
+    // The other document is gone, and the alarm is still held.
+    files.publish(&published)?;
+    for _ in 0..2 {
+        assert!(alarmed().await);
+    }
+    // A restore keeps the alarm, and its own unfinished step doesn't hide it.
+    assert!(own.host.restore_own_signer(own.secret()).await.is_err());
+    assert!(alarmed().await);
+    Ok(())
+}
+
+async fn revocation_finishes_a_step_in_its_way(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let own = OwnSigner::start(world, root.path()).await?;
     let books = asking(world, &own.id, "books", LABELLED, 21)?;
@@ -463,24 +529,22 @@ async fn revocation_leaves_another_step(world: &World) -> TestResult {
     world.unreachable("PUT", "/identity");
     assert!(approve(world, &own.host, &own.id, &films).await.is_err());
 
-    // The revocation reaches the Dispatch and answers what is in its way, and the approval
-    // doesn't go on with it.
-    assert!(matches!(
-        own.host.revoke_app(own.secret(), app_id.into()).await,
-        Err(WalletError::ApprovalRefused)
-    ));
-    assert_eq!(
-        own.standing(&app_id).await?,
-        Some(AppStandingView::Revoking { at_dispatch: true })
-    );
-    assert_eq!(own.standing(&films.keys.app_id_bytes()).await?, None);
-    // The user isn't stuck with it: asking again finishes the revocation.
+    // The signer finishes what the user confirmed before, then removes the app.
     let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    let films = films.keys.app_id_bytes();
+    assert_eq!(own.standing(&films).await?, Some(AppStandingView::Listed));
+
+    // So it does with a restore of its own records, which still sign for the identity.
+    world.unreachable("PUT", "/identity");
+    assert!(own.host.restore_own_signer(own.secret()).await.is_err());
+    assert_eq!(own.standing(&films).await?, Some(AppStandingView::Listed));
+    let done = own.host.revoke_app(own.secret(), films.into()).await?;
     assert_eq!(done.standing, AppStandingView::Removed);
     Ok(())
 }
 
-async fn unfinished_restore_goes_no_further(world: &World) -> TestResult {
+async fn unfinished_take_over_goes_no_further(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let own = OwnSigner::start(world, root.path()).await?;
     let books = asking(world, &own.id, "books", LABELLED, 21)?;
@@ -628,13 +692,23 @@ fn test_app_revocation_is_done_once_its_removal_is_published() {
 }
 
 #[test]
-fn test_app_revocation_leaves_another_step_unfinished() {
-    run(Backend::Scripted, revocation_leaves_another_step);
+fn test_app_revocation_publishes_a_lost_removal_again() {
+    run(Backend::Scripted, removal_published_again);
 }
 
 #[test]
-fn test_app_approval_refuses_during_an_unfinished_restore() {
-    run(Backend::Scripted, unfinished_restore_goes_no_further);
+fn test_app_revocation_answers_an_alarm_over_its_publication() {
+    run(Backend::Scripted, alarm_over_an_unpublished_removal);
+}
+
+#[test]
+fn test_app_revocation_finishes_a_step_in_its_way() {
+    run(Backend::Scripted, revocation_finishes_a_step_in_its_way);
+}
+
+#[test]
+fn test_app_approval_refuses_during_an_unfinished_take_over() {
+    run(Backend::Scripted, unfinished_take_over_goes_no_further);
 }
 
 #[test]
