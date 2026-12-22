@@ -50,6 +50,7 @@ struct HookedStore {
     stop_after_facts_asked: std::sync::atomic::AtomicBool,
     stop_after_proof_learned: std::sync::atomic::AtomicBool,
     stop_at_proof: std::sync::atomic::AtomicBool,
+    stop_at_failure: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
     acceptances: Mutex<Vec<String>>,
     history_hook: Mutex<Option<Hook>>,
@@ -108,6 +109,13 @@ impl HookedStore {
     /// an attempt's facts: that commit applies, and every later one fails, applying nothing.
     fn stop_after_proof_learned(&self) {
         self.stop_after_proof_learned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`HookedStore::stop_at_proof`] for the commit that keeps the method's failure or
+    /// refusal.
+    fn stop_at_failure(&self) {
+        self.stop_at_failure
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -385,11 +393,15 @@ impl HookedStore {
             .writes()
             .iter()
             .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"out/")));
-        if proof_learned
+        let stops = (proof_learned
             && self
                 .stop_at_proof
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+                .swap(false, std::sync::atomic::Ordering::SeqCst))
+            || (journals(b"\"stage\":\"rail_failed\"")
+                && self
+                    .stop_at_failure
+                    .swap(false, std::sync::atomic::Ordering::SeqCst));
+        if stops {
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(StoreError::Unavailable);
@@ -3467,10 +3479,11 @@ enum Payable {
 }
 
 const REQUEST: usize = 0;
+const UNREQUESTED: usize = 1;
 const OFFLINE: usize = 4;
 
-/// Alice's wallet on a hooked store, ready to pay: `REQUEST`, a payment without a request, a
-/// Billing Period by hand, one by her policy, or `OFFLINE`.
+/// Alice's wallet on a hooked store, ready to pay: `REQUEST`, `UNREQUESTED`, a Billing Period
+/// by hand, one by her policy, or `OFFLINE`.
 async fn ready_to_pay(w: &World, which: usize) -> (Arc<HookedStore>, Paykit, Payable) {
     let store = Arc::new(HookedStore::default());
     let mut wallet = w
@@ -3484,7 +3497,7 @@ async fn ready_to_pay(w: &World, which: usize) -> (Arc<HookedStore>, Paykit, Pay
         return (store, wallet, Payable::Offline);
     }
     let mut shop = w.shop().await;
-    if which == 1 {
+    if which == UNREQUESTED {
         shop.app_mut().invite(&w.alice_id()).await.unwrap();
         let endpoint = crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop");
         crate::public::publish(w, endpoint, Some(now + 86_400_000));
@@ -3667,6 +3680,38 @@ async fn test_pay_whose_paid_answer_cant_be_journaled_is_pending() {
         assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
         store.restart();
         still_open_then_paid_once(&w, &mut wallet, payable).await;
+    }
+}
+
+#[tokio::test]
+async fn test_pay_whose_failed_answer_cant_be_journaled_is_pending() {
+    // The method refuses the call or reports it failed, and the commit that journals that
+    // fails, as every later one does. The journal shows the payment as handed off, and a
+    // resume goes by it: a method that can't tell is asked to pay again. So the call tells the
+    // payment pending. An error would read as "not paid", and paying anew beside the resume's
+    // call would pay twice.
+    for behaviour in [Behaviour::Fail, Behaviour::Refuse] {
+        for which in [REQUEST, UNREQUESTED, OFFLINE] {
+            let w = World::new();
+            let (store, mut wallet, payable) = ready_to_pay(&w, which).await;
+            w.rail.next(behaviour);
+            store.stop_at_failure();
+            let outcome = pay(&w, &mut wallet, payable).await.unwrap();
+            let payment = wallet.payments().await.unwrap().remove(0);
+            let told = PayOutcome::pending(payment.attempt_id);
+            assert_eq!(outcome, told, "{payable:?} {behaviour:?}");
+            assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
+            store.restart();
+            if which == OFFLINE {
+                w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+                wallet.resume_payments().await.unwrap();
+            }
+            wallet.resume_payments().await.unwrap();
+            let payments = wallet.payments().await.unwrap();
+            assert_eq!(payments.len(), 1);
+            assert_eq!(payments[0].stage, paykit_sdk::Stage::Finished);
+            assert!(w.rail.all_executions().len() <= 1, "{payable:?}");
+        }
     }
 }
 

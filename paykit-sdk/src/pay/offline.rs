@@ -71,20 +71,10 @@ impl Paykit {
             // As a first online call refused: nothing was and nothing will be submitted, so
             // no payment started, never the method's failure, whose history the recheck
             // would ask again for nothing (Paykit spec 7.2).
-            Err(RailError::Refused(why)) => {
-                entry.failed_before_call = true;
-                self.set_stage(&mut entry, Stage::RailFailed).await?;
-                self.report(&mut entry).await.map(|outcome| match outcome {
-                    PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
-                        attempt_id,
-                        reason: format!("the payment method refused the call: {why}"),
-                    },
-                    other => other,
-                })
-            }
+            Err(RailError::Refused(why)) => self.report_refused(&mut entry, &why).await,
             Err(_) => Ok(PayOutcome::Uncertain { attempt_id }),
         };
-        told_after_the_call(&entry, told)
+        self.told_after_the_call(&entry, told).await
     }
 
     async fn offline_handoff_check(

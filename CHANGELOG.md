@@ -15,12 +15,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `RestoreQuestionOpen` or `OutcomeUnknown` with `protocol_store`, which reads as
   "not paid". It now returns `PayOutcome::PaidUnreported` (bindings
   `PaymentOutcome.PaidUnreported`) once the journal holds the method's proof, and
-  `Pending` where the method's answer couldn't be journaled. Show the first as
-  paid, still being recorded. The stop comes with the next call that meets it,
+  `Pending` where the method's answer, a refusal or failure included, couldn't be
+  journaled: a resume goes by the journal, so paying anew could pay twice. Show the
+  first as paid, still being recorded. The stop comes with the next call that meets it,
   such as `receive`, and a resume after it records the payment. This covers every
   payment call: by hand and automatic, with and without a request, Billing
-  Periods, under an Allowance, and staged. `resume_payments` and `reconcile`
-  return a stop as before. No API or stored shape changes.
+  Periods, under an Allowance, and staged. `payment_outcomes` now keeps the outcome
+  of `fund_staged_attempt` too. `resume_payments` and `reconcile` return a stop as
+  before. No API or stored shape changes.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was
