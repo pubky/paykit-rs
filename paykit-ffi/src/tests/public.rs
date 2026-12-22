@@ -1057,10 +1057,11 @@ fn test_bindings_expose_no_hold_of_one_message() {
     }
 }
 
-/// The installed wallet finished a list recovery the backup doesn't know (Dispatch spec
+/// A backup that doesn't read is refused as one, and one the installed wallet is ahead of as
+/// that. The installed wallet finished a list recovery the backup doesn't know (Dispatch spec
 /// 12.6): no wait makes that backup newer, so the user opens the installed wallet, or uses a
 /// later backup.
-async fn restore_from_an_outdated_backup(world: &World) -> TestResult {
+async fn restore_from_a_refused_backup(world: &World) -> TestResult {
     use pubky_dispatch_client::store::client_namespace;
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -1077,6 +1078,17 @@ async fn restore_from_an_outdated_backup(world: &World) -> TestResult {
     .await?;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
+    // A backup whose Paykit layer doesn't read can't be used, and says so: no store failure.
+    let mut unusable: serde_json::Value = serde_json::from_slice(&backup)?;
+    unusable["layers"][0]["data"] = pubky_dispatch_core::enc::b64(b"no state").into();
+    refused(
+        host.restore(app_id.clone(), serde_json::to_vec(&unusable)?)
+            .await,
+        "needs_user",
+        "backup_unusable",
+    )?;
+    let kept = host.load(app_id.clone()).await?;
+    kept.shutdown().await?;
     // The generation of the list recovery finished last, as the client keeps it, in the form
     // of its other values: past every generation the backup names.
     let id = crate::fixed(app_id.clone(), "app_id")?;
@@ -1103,7 +1115,7 @@ async fn restore_from_an_outdated_backup(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_restore_refuses_a_backup_older_than_the_installed_list_recovery() {
-    run(Backend::Scripted, restore_from_an_outdated_backup);
-    run(Backend::Service, restore_from_an_outdated_backup);
+fn test_restore_refuses_a_backup_unusable_or_older_than_the_installed_wallet() {
+    run(Backend::Scripted, restore_from_a_refused_backup);
+    run(Backend::Service, restore_from_a_refused_backup);
 }

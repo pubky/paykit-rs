@@ -99,6 +99,10 @@ impl WalletHost {
     /// Over an installed wallet, a backup from before the answers and list recovery that
     /// wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
     /// open the installed wallet (`load`), or restore a later backup (Dispatch spec 12.6).
+    ///
+    /// Bytes that aren't a backup are `InvalidInput`. A backup that doesn't verify or is of
+    /// another version is refused as `backup_unusable`, before anything is written; so is one
+    /// restored in place over an installation with such state.
     pub async fn restore(
         &self,
         app_id: Vec<u8>,
@@ -118,9 +122,6 @@ impl WalletHost {
                 .map_err(|_| WalletError::invalid("backup"))?
                 .iter()
                 .any(|name| name == swap_protocol::PROTOCOL);
-            // The client refuses a backup for now only when the installed wallet keeps later
-            // answers or a later list recovery of a provider loss, which no wait changes.
-            let outdated = |error| crate::error::not_now_as(error, crate::error::BACKUP_OUTDATED);
             this.open_wallet(id, async |env| {
                 Ok(if swap {
                     let mut app = Paykit::restore_with_protocols(
@@ -132,7 +133,7 @@ impl WalletHost {
                         crate::wallet::with_swap,
                     )
                     .await
-                    .map_err(outdated)?;
+                    .map_err(crate::error::backup_refused)?;
                     // Before anything can send them, at a restore in place too, where the
                     // restore holds no message both stores still owe.
                     crate::swap_requests::ready_queue(&mut app).await?;
@@ -146,7 +147,7 @@ impl WalletHost {
                         this.timer.clone(),
                     )
                     .await
-                    .map_err(outdated)?
+                    .map_err(crate::error::backup_refused)?
                 })
             })
             .await

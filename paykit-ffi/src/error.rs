@@ -254,16 +254,20 @@ pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
 /// A backup older than what the installed wallet keeps of a provider loss.
 pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "backup_outdated");
+/// A backup, or the installed state a restore in place builds on, that doesn't verify, doesn't
+/// read or is of another version: nothing was written, and the user chooses another.
+pub(crate) const BACKUP_UNUSABLE: (Category, &str) = (Category::NeedsUser, "backup_unusable");
 /// A swap quote the wallet committed to before: one commit per quote.
 pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
 
 /// The answers one call gives of its own ([`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 5] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 6] = [
     PUSH_NOT_REGISTERED,
     RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
+    BACKUP_UNUSABLE,
     SWAP_QUOTE_USED,
 ];
 
@@ -344,12 +348,29 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
 pub(crate) fn not_now_as(error: PaykitError, own: (Category, &str)) -> WalletError {
     match &error {
         PaykitError::Client(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
-            let (_, mut failure) = client_failure(refused);
-            failure.code = own.1.into();
-            into_error((own.0, failure))
+            client_failure_as(refused, own)
         }
         _ => error.into(),
     }
+}
+
+/// A restore's refusal of the backup it was given. The client refuses one for now only when the
+/// installed wallet keeps later answers or a later list recovery of a provider loss, which no
+/// wait changes; one that can't be used at all it calls invalid, before anything is written.
+pub(crate) fn backup_refused(error: PaykitError) -> WalletError {
+    match &error {
+        PaykitError::Client(unusable @ AppError::InvalidData(_)) => {
+            client_failure_as(unusable, BACKUP_UNUSABLE)
+        }
+        _ => not_now_as(error, BACKUP_OUTDATED),
+    }
+}
+
+/// `error` with the case and the code a call gives of its own.
+fn client_failure_as(error: &AppError, own: (Category, &str)) -> WalletError {
+    let (_, mut failure) = client_failure(error);
+    failure.code = own.1.into();
+    into_error((own.0, failure))
 }
 
 /// The action and stable code of each payment refusal, the table of the host guide's
