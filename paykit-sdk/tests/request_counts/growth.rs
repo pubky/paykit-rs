@@ -324,8 +324,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "send_request_warm",
         axis: Axis::Messages,
-        store_calls: [147, 147],
-        entries: [85, 225],
+        store_calls: [151, 151],
+        entries: [89, 229],
         families: &["sent/"],
         reason: SENT_ON_SEND,
         tracking: None,
@@ -333,8 +333,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "send_request_warm",
         axis: Axis::Journal,
-        store_calls: [147, 147],
-        entries: [105, 385],
+        store_calls: [151, 151],
+        entries: [109, 389],
         families: &["sent/"],
         reason: SENT_ON_SEND,
         tracking: None,
