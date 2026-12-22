@@ -255,9 +255,9 @@ one address at separate services, one transfer can be credited by both.
 ### Transfers counted outside Paykit v0.2
 
 An app can also count transfers to this address outside Paykit v0.2, such as for a
-checkout of its own, or for Paykit v0.1 before it was updated. It has given something for
-such a transfer, and no settlement mark shows that. The account that sent it can still
-sign a proof of it, for a request that is open now. So such an app:
+checkout of its own. It has given something for such a transfer, and no settlement mark
+shows that. The account that sent it can still sign a proof of it, for a request that is
+open now. So such an app:
 
 - **keeps the settlement ID of each transfer it counted there**, before it gives anything
   for it. It keeps the record for good, and its backup holds it. Its method refuses a
@@ -267,8 +267,11 @@ sign a proof of it, for a request that is open now. So such an app:
 - **offers v0.2 payers a different address** if another system counts transfers to this
   one and the app can't read that system's record.
 
-An app that has never counted a transfer to this address outside Paykit v0.2 has nothing
-to do here.
+An app that counts no transfer to this address outside Paykit v0.2 has nothing to do here.
+That includes an app that did so before, such as one updated from Paykit v0.1. It needs no
+record of what it counted then: a request takes no transfer dated more than the tolerance
+before it, so only one counted in the last 2 hours before the app stopped could count for
+a request again. Without a request, an app gives nothing in return for the transfer.
 
 ### What an address in use before allows
 
