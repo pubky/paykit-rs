@@ -599,6 +599,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::PublicEndpointChanged,
         },
         RefusalKind::Usage,
+        RefusalKind::MessageTooLarge,
         RefusalKind::RecordHeld,
         RefusalKind::CertificateRefused,
         RefusalKind::DispatchUnavailable,
@@ -661,6 +662,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::HeldForUser { .. }
             | K::RecoveryNeeded { .. }
             | K::Usage
+            | K::MessageTooLarge
             | K::RecordHeld
             | K::CertificateRefused
             | K::DispatchUnavailable

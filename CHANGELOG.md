@@ -129,6 +129,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- A message its recipient would drop for its size is refused before anything is
+  written or queued: a request, acceptance, rejection, cancellation, period
+  details or receipt over 16,384 bytes of JSON (Paykit wire 4.1) fails with
+  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
+  `NotSent` with code `message_too_large`. Before, `send_request` reported such
+  a request as sent, and the payer never saw it. A payment proof is still signed
+  whatever its size, since the money has moved. A payment without a request
+  spells its amount without needless zeros, so a long spelling can't make its
+  proof too large.
 
 ## [0.2.0-rc2] - 2026-12-21
 

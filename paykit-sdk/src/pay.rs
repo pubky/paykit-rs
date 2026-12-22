@@ -43,7 +43,7 @@ use paykit_lib::records::{
     ActivityRecord, ActivitySide, DestinationSource, PaymentListRecord, StoredMessage, UsedEndpoint,
 };
 use paykit_lib::{
-    AllowanceId, AttemptId, Body, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
+    AllowanceId, AttemptId, Body, Decimal, ListVersion, PaymentAmount, PaymentEndpointIdentifier,
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
@@ -1342,6 +1342,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
         | Refusal::Usage(_)
+        | Refusal::MessageTooLarge { .. }
         | Refusal::RecordHeld(_)
         | Refusal::CertificateRefused(_)
         | Refusal::Blocked { .. }
@@ -3426,7 +3427,7 @@ impl Paykit {
 
     async fn pay_without_request_inner(
         &mut self,
-        payment: UnrequestedPayment,
+        mut payment: UnrequestedPayment,
         commit: Option<StagedCommit<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<PayOutcome> {
@@ -3438,6 +3439,10 @@ impl Paykit {
         self.require_pay()?;
         self.app.may_attempt(false).map_err(held_back)?;
         self.refuse_while_payer_pass_owed().await?;
+        // Its proof carries this amount, and is signed once the money has moved, when it can't
+        // be refused for its size any more: any number of leading zeros goes here
+        // (Paykit wire 1.2, 4.1, 4.10).
+        payment.amount.value = Decimal::from_scaled(payment.amount.value.scaled());
         let options = payment.options;
         // A payment to a blocked payee is made only once the user confirms it (Paykit spec
         // 8.1; v0.1 refused any payment to a blocked peer).

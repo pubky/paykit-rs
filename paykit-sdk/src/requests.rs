@@ -730,8 +730,9 @@ impl Paykit {
     /// its copy isn't known, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
-    /// as a payment deadline of the other kind of request, or both kinds; the
-    /// client's errors. A failure that leaves the request's batch kept (the network, `429`,
+    /// as a payment deadline of the other kind of request, or both kinds;
+    /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
+    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
     /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
     /// and queued by the app's next write or read, so the host doesn't send a second one.
     /// After any other error but a store failure nothing of the request was kept, and the
@@ -789,7 +790,7 @@ impl Paykit {
         let body = request.to_body()?;
         let mut message = OutgoingMessage::new(to, Kind::PaymentRequest.as_str(), body);
         message.invite_code = draft.invite_code;
-        let signed = self.app.sign_message(message)?;
+        let signed = self.sign_message(message)?;
         let msg_id = signed.msg_id().to_owned();
         let hash = signed.hash();
         // The payee's request record, from the signed request, in the batch that queues it
@@ -3695,6 +3696,73 @@ mod stop_order_tests {
             Some(accepted_at),
         )
         .unwrap()
+    }
+
+    /// The JSON bytes of the request `shop` recorded as `hash`.
+    async fn recorded_size(shop: &Paykit, hash: &[u8; 32]) -> usize {
+        let own = shop.identity();
+        let target = ActivityTarget::payee(natural_key::request_record(&own, hash), None);
+        let key = shop.activity_key(&target).unwrap();
+        let held = shop.app.shared_record(&key).await.unwrap().unwrap();
+        let record = activity::read(held.content.value(), &own, ActivitySide::Payee).unwrap();
+        record.request.unwrap().plaintext().json().len()
+    }
+
+    /// The payer drops a request message over 16384 bytes of JSON without an answer (Paykit
+    /// wire 4.1): the payee sends one just at the limit, and one byte more is refused with
+    /// nothing recorded or queued, as is one too large for any envelope.
+    #[tokio::test]
+    async fn test_requests_send_refuses_a_message_over_the_recorded_size() {
+        let w = Dispatches::new();
+        let alice = w.alice.identity().public();
+        let scopes = crate::AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+        let bob = w.bob.identity().public();
+        wallet.app_mut().invite(&bob).await.unwrap();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let mut shop = w.join(&w.bob, "shop", scopes).await;
+        let padded = |padding: usize| {
+            let endpoint = (
+                PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+                PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+            );
+            let mut draft = RequestDraft::new(
+                PaymentAmount {
+                    value: Decimal::new("1").unwrap(),
+                    asset: Asset::new("btc").unwrap(),
+                },
+                PaymentReference::new("order-1").unwrap(),
+                RequestDestination::Endpoints([endpoint].into_iter().collect()),
+            );
+            draft.metadata = Some(crate::testkit::object(
+                serde_json::json!({ "note": "x".repeat(padding) }),
+            ));
+            draft
+        };
+        let short = shop.send_request(alice, padded(1)).await.unwrap();
+        let hash = short.request.unwrap().request_hash;
+        let limit = paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
+        let fill = limit - recorded_size(&shop, &hash).await + 1;
+
+        for padding in [fill + 1, 100_000] {
+            let refused = shop.send_request(alice, padded(padding)).await.unwrap_err();
+            assert!(matches!(
+                refused.refusal(),
+                Some(Refusal::MessageTooLarge { kind, rule })
+                    if kind == "paykit.payment_request" && rule.contains("Paykit wire 4.1")
+            ));
+        }
+        assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
+        shop.flush().await.unwrap();
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.requests().await.unwrap().len(), 1);
+
+        let full = shop.send_request(alice, padded(fill)).await.unwrap();
+        let hash = full.request.unwrap().request_hash;
+        assert_eq!(recorded_size(&shop, &hash).await, limit);
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.requests().await.unwrap().len(), 2);
+        assert_eq!(shop.payee_activity().await.unwrap().len(), 2);
     }
 
     /// Two valid stops of one request, from two of the payee's apps, accepted in the same
