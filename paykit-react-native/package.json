@@ -1,6 +1,6 @@
 {
   "name": "@synonymdev/react-native-paykit",
-  "version": "0.2.0-rc3",
+  "version": "0.2.0-rc4",
   "description": "React Native bindings for the Paykit SDK, generated with uniffi-bindgen-react-native",
   "source": "./src/index.tsx",
   "main": "./lib/module/index.js",

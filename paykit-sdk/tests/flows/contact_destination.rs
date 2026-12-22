@@ -20,7 +20,7 @@ use crate::request_destination::{
     blocked_payment, changed, confirmation_of, confirming, contacts_wallet,
     contacts_wallet_unlisted, hash, held_blocked, held_changed, kept, kept_by_preview,
     lightning_list, list_of, list_reads, list_with, naming, paid_payload, payloads, public,
-    publish_endpoints, quote_of, unpaid, LIGHTNING, ONCHAIN,
+    publish_endpoints, quote_of, shop_removed_while_selecting, unpaid, LIGHTNING, ONCHAIN,
 };
 
 /// A payment of 1 btc to bob without a request, with `options`.
@@ -769,6 +769,19 @@ async fn test_contact_destination_incomplete_name_or_named_preview_refused() {
             pays(&w, &mut wallet, chosen, "lno1tips").await;
         }
     }
+}
+
+#[tokio::test]
+async fn test_contact_destination_preview_leaves_out_a_refused_destination() {
+    // The shop turns out removed once its endpoint was selected: the preview shows only the
+    // other app's, which the payment naming it pays (Paykit spec 7.2, 8.1).
+    let w = World::new();
+    let (mut wallet, _request) = shop_removed_while_selecting(&w, 0).await;
+    let shown = preview(&w, &mut wallet, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.payload.as_str(), "bc1qwallet");
+    pays(&w, &mut wallet, naming(&shown), "bc1qwallet").await;
 }
 
 #[tokio::test]
