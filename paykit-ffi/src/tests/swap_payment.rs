@@ -1558,7 +1558,7 @@ fn upload(read: &SwapRecordRead) -> SwapRecordRead {
     read
 }
 
-fn divergent(read: &SwapRecordRead) -> SwapRecordRead {
+fn conflicting(read: &SwapRecordRead) -> SwapRecordRead {
     let mut read = read.clone();
     read.divergent = true;
     read
@@ -1572,8 +1572,7 @@ fn test_swap_outcome_without_a_contract() {
         let expired = after(&open, VALID_MS + 1_000)?;
         let mut untimed = expired.clone();
         untimed.service_time_ms = None;
-        let mut divergent = expired.clone();
-        divergent.divergent = true;
+        let forked = conflicting(&expired);
         let none = SwapFacts::default();
         let ruled_out = SwapFacts {
             earlier_funding_ruled_out: true,
@@ -1587,7 +1586,22 @@ fn test_swap_outcome_without_a_contract() {
             (&expired, json!({}), &none, Failed),
             // A provider loss may have cut the contract.
             (&upload(&expired), json!({}), &none, Unavailable),
-            (&divergent, json!({}), &none, Unavailable),
+            // Nor do conflicting copies, whatever this one says; the user ends it.
+            (&forked, json!({}), &none, Unavailable),
+            (
+                &forked,
+                compacted_with(false, PAYMENT_HASH),
+                &none,
+                Unavailable,
+            ),
+            (
+                &forked,
+                json!({"paykit": {"attempt_id": null}}),
+                &none,
+                Unavailable,
+            ),
+            (&forked, resolved.clone(), &none, Unavailable),
+            (&forked, resolved.clone(), &ruled_out, Failed),
             (&expired, json!({"uploaded": true}), &none, Unavailable),
             // The user's word alone is no evidence, nor is the history without it.
             (&expired, resolved.clone(), &none, Unavailable),
@@ -1623,13 +1637,6 @@ fn test_swap_outcome_without_a_contract() {
         ] {
             assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
         }
-        // Conflicting uploads of a compacted record prove nothing.
-        let conflicting = divergent(&open);
-        let change = compacted_with(false, PAYMENT_HASH);
-        assert_eq!(
-            answers(&attempt, &conflicting, &change, &none)?,
-            Unavailable
-        );
         for doubt in [
             |read: &mut SwapRecordRead| read.doubtful = true,
             |read: &mut SwapRecordRead| read.not_taken = true,
@@ -1668,6 +1675,9 @@ fn test_swap_outcome_of_a_refused_commit() {
             let refused = json!({"refusal": {"message": message, "request": null}});
             let none = SwapFacts::default();
             assert_eq!(answers(&attempt, &read, &refused, &none)?, answer, "{code}");
+            // Conflicting copies may hold a contract instead.
+            let forked = answers(&attempt, &conflicting(&read), &refused, &none)?;
+            assert_eq!(forked, SwapPaymentOutcome::Unavailable, "{code}");
         }
         Ok(())
     });
@@ -1744,16 +1754,27 @@ fn test_swap_outcome_of_a_reverse_contract() {
             ),
             (&late, started.clone(), &quiet, Pending),
             // Of conflicting copies, none ends it: only the chain does.
-            (&divergent(&late), json!({"unfunded": true}), &none, Pending),
             (
-                &divergent(&late),
+                &conflicting(&late),
+                json!({"unfunded": true}),
+                &none,
+                Pending,
+            ),
+            (
+                &conflicting(&late),
                 with(back.clone(), compacted_with(true, PAYMENT_HASH)),
                 &quiet,
                 Pending,
             ),
-            (&divergent(&late), started.clone(), &refunded, Failed),
-            (&divergent(&late), started.clone(), &other, Pending),
-            (&divergent(&late), json!({"unfunded": true}), &paid, Paid),
+            (&conflicting(&late), started.clone(), &refunded, Failed),
+            (&conflicting(&late), started.clone(), &other, Pending),
+            (
+                &conflicting(&late),
+                with(started.clone(), json!({"user_resolved": true})),
+                &other,
+                Failed,
+            ),
+            (&conflicting(&late), json!({"unfunded": true}), &paid, Paid),
             // Recorded unfunded by its funder, or past the timeout on a live record only.
             (&open, json!({"unfunded": true}), &none, Failed),
             (&open, json!({"unfunded": true}), &other, Pending),
@@ -1925,6 +1946,20 @@ fn test_swap_outcome_of_a_submarine_contract() {
             ),
             (&open, with(hashed.clone(), pair.clone()), &none, Failed),
             (&open, with(hashed.clone(), pair), &refunded, Pending),
+            (
+                &open,
+                with(hashed.clone(), json!({"unfunded": true})),
+                &refunded,
+                Pending,
+            ),
+            // Conflicting copies end nothing, an owner's refund included.
+            (
+                &conflicting(&late),
+                with(hashed.clone(), json!({"unfunded": true})),
+                &none,
+                Pending,
+            ),
+            (&conflicting(&late), started.clone(), &refunded, Pending),
             // The provider may have paid before the owner's refund, and a spend is no preimage.
             (&late, started.clone(), &refunded, Pending),
             (&late, started, &claimed, Pending),

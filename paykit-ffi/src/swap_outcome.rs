@@ -108,6 +108,8 @@ pub fn swap_payment_outcome(
         // Rebuilt after a provider loss, it may be the swap of any attempt until the user marks
         // it as paying none.
         None if upload || record.recovered == Some(true) => return Ok(Unavailable),
+        // Marked so on one of conflicting copies, another may name the attempt.
+        Some(link) if link.attempt_id.is_none() && read.divergent => return Ok(Unavailable),
         _ => return Ok(NotThisPayment),
     }
 
