@@ -235,6 +235,10 @@ pub(crate) type NotNamedNow<'a> = &'a dyn Fn(
     &serde_json::Map<String, serde_json::Value>,
 ) -> bool;
 
+/// Whether the payment method states who paid a payment to an endpoint
+/// ([`crate::rail::Rail::states_payer`]).
+pub(crate) type StatesPayer<'a> = &'a dyn Fn(&paykit_lib::PaymentEndpointIdentifier) -> bool;
+
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
@@ -242,7 +246,7 @@ pub(crate) fn effect(
     continuity: crate::loss::Continuity,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
-    states_payer: bool,
+    states_payer: StatesPayer<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -1896,7 +1900,7 @@ fn payer_reply(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
-    states_payer: bool,
+    states_payer: StatesPayer<'_>,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -2011,7 +2015,7 @@ fn payer_reply(
             // is asked, and no notice is raised. It shows which list version its sender held
             // only while the lists copy is known and its sender neither blocked nor flagged
             // (Paykit spec 8.4, "Who paid"; 9).
-            if !states_payer {
+            if !states_payer(&proof.payment_endpoint_identifier) {
                 if sender_admitted(cx, &sender, scopes)? == Some(true) {
                     crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
@@ -5310,6 +5314,38 @@ impl Paykit {
     /// A store failure.
     pub async fn counterparty_blocked(&self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
         self.denied_as_last_read(pubky).await
+    }
+
+    /// Every identity for which [`Paykit::counterparty_blocked`] answers `true`, sorted, from this
+    /// app's own copy of the deny list as last read: nothing is read from the Dispatch. A
+    /// `receive` reads the list again once it is due; for a fresh answer use
+    /// [`Paykit::allow_list`].
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn blocked_counterparties(&self) -> crate::error::Result<Vec<[u8; 32]>> {
+        // The copy and this app's own marks name everyone `denied_with` can answer `true` for.
+        let mut named: std::collections::BTreeSet<[u8; 32]> = self
+            .local_get::<Vec<[u8; 32]>>(key::DENIED)
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut denied = Some(named.iter().copied().collect());
+        for (rest, _) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
+            named.insert(
+                pubky_dispatch_core::enc::unb64_array::<32>(&rest)
+                    .map_err(|_| crate::error::PaykitError::corrupt())?,
+            );
+        }
+        let mut blocked = Vec::new();
+        for pubky in named {
+            if self.denied_with(&mut denied, &pubky).await? {
+                blocked.push(pubky);
+            }
+        }
+        Ok(blocked)
     }
 
     /// As [`Paykit::counterparty_blocked`], on a copy of the deny list read again first when it

@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc4] - 2026-12-22
+
+Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 - The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
   can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
   shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
@@ -139,13 +143,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   send again too. Accepting or rejecting an Allowance that already ended or is
   conflicted returns `AllowanceEnded` or `AllowanceConflicted` while the check is
   pending, not `HeldForUser`.
-- A swap can pay a Paykit payment from the wallet bindings: `swap_open_payment`
-  opens the attempt, `swap_fund_payment` funds it on the swap's record and
-  `swap_fail_payment` ends it on proof that nothing was funded. **Breaking:**
-  `swap_write_record` takes no `fence_end_ms`; it sets the deadlines of the
-  first contract and the first funding evidence itself. `PaymentView` gains
-  `never_started`, `StagedAttempt` `paid`, and the bindings' `PaymentEntry`
-  `commit_pending`.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits
   until the next `NativeWallet::flush` has written the grant, also when the
