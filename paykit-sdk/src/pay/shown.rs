@@ -206,7 +206,8 @@ impl Named {
     /// confirmed, ends with `current`. Another destination offered holds it as changed,
     /// also one that needs a confirmation or that the method couldn't judge: the user was
     /// shown neither. With no destination to pay at all, it is refused for that; and with the
-    /// one named itself offered, also where its transfer needs confirming, for what the lookup found (Paykit spec 8.4).
+    /// one named itself offered, also where its transfer needs confirming, for what the
+    /// lookup found (Paykit spec 8.4).
     pub(crate) fn refusal_over(&self, lookup: PaykitError, current: Result<Chosen>) -> PaykitError {
         match current {
             Ok(chosen) if self.refuse_other(&chosen).is_ok() => lookup,

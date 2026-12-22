@@ -822,7 +822,8 @@ async fn test_request_destination_resume_pays_the_journaled_one() {
     let other = PayOptions::default()
         .with_list_app(shop.app_id())
         .with_endpoint(endpoint(ONCHAIN))
-        .with_expected_payload_hash(hash(&single_use_payload(list_version(1, 1))));
+        .with_expected_payload_hash(hash(&single_use_payload(list_version(1, 1))))
+        .with_expected_amount(shown.amount.clone());
     let refused = wallet
         .pay_request(&request, other)
         .await
