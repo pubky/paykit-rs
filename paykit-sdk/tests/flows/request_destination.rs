@@ -2162,7 +2162,14 @@ async fn test_request_destination_preview_refuses_a_decided_choice() {
 
 /// Bob's app `app` sends alice's `wallet` a list offering `payload` under `id` until
 /// `expires_at`.
-fn list_until(w: &World, app: &str, wallet: [u8; 16], id: &str, payload: &str, expires_at: u64) {
+pub(crate) fn list_until(
+    w: &World,
+    app: &str,
+    wallet: [u8; 16],
+    id: &str,
+    payload: &str,
+    expires_at: u64,
+) {
     let offered = ListEndpoint {
         payload: PaymentEndpointPayload::new(payload).unwrap(),
         single_use: false,
@@ -2186,7 +2193,7 @@ fn list_until(w: &World, app: &str, wallet: [u8; 16], id: &str, payload: &str, e
 }
 
 /// Bob's shop and his other app, `seller-wallet`.
-async fn two_apps(w: &World) -> (Paykit, Paykit) {
+pub(crate) async fn two_apps(w: &World) -> (Paykit, Paykit) {
     let shop = w.shop().await;
     let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
     (shop, w.join(&w.bob, "seller-wallet", scopes).await)
@@ -2196,7 +2203,10 @@ async fn two_apps(w: &World) -> (Paykit, Paykit) {
 /// the method prefers, and the other's, which expires in a minute. Bob's Dispatch alone
 /// knows that he removed the shop, and its answer comes while the method selects, which
 /// takes `select_ms`.
-async fn shop_removed_while_selecting(w: &World, select_ms: u64) -> (Paykit, RequestRef) {
+pub(crate) async fn shop_removed_while_selecting(
+    w: &World,
+    select_ms: u64,
+) -> (Paykit, RequestRef) {
     let base = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
     let app_id = wallet.app_id();

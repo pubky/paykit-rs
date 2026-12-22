@@ -170,7 +170,7 @@ async fn test_divergent_request_paid_by_hand_only_after_confirmation() {
 }
 
 /// Whether `wallet` shows `record` paused ([`Paykit::divergent_records`]).
-async fn shown_paused(wallet: &Paykit, record: &[u8; 32]) -> bool {
+pub async fn shown_paused(wallet: &Paykit, record: &[u8; 32]) -> bool {
     wallet
         .divergent_records()
         .await
