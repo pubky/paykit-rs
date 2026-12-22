@@ -126,7 +126,7 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         | SignerError::InvalidData(_)
         | SignerError::Protocol(_) => WalletError::ApprovalRefused,
         SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
-            AppError::Refused(AppRefusal::NotNow("device clock off dispatch time".into())).into()
+            crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
         }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent

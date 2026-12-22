@@ -158,6 +158,7 @@ pub(super) async fn print_wallet(seller_only: bool) -> Result<()> {
     let activity = seller
         .payee_activity()
         .await?
+        .entries
         .into_iter()
         .find(|a| a.request_hash == Some(request.request_hash))
         .ok_or("missing payer proof")?;

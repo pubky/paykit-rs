@@ -247,6 +247,47 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
+/// `rotate_push_key` without a finished registration at the current service: `register_push`
+/// first, which also finishes one that was interrupted.
+pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
+/// A change of the app's own record that the Dispatch client doesn't sign now: a read may
+/// clear it, or the user or the signer first, and the client doesn't say which.
+pub(crate) const OWN_RECORD_HELD: (Category, &str) = (Category::NeedsUser, "own_record_held");
+/// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
+pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
+    (Category::NeedsUser, "record_report_outdated");
+/// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
+pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
+/// A backup older than what the installed wallet keeps of a provider loss.
+pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "backup_outdated");
+/// A backup, or the installed state a restore in place builds on, that doesn't verify, doesn't
+/// read or is of another version: nothing was written, and the user chooses another.
+pub(crate) const BACKUP_UNUSABLE: (Category, &str) = (Category::NeedsUser, "backup_unusable");
+/// A swap quote the wallet committed to before: one commit per quote.
+pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
+/// A swap's record nobody funds on any more, such as one from before a provider loss.
+pub(crate) const SWAP_NOT_FUNDABLE: (Category, &str) = (Category::NeedsUser, "swap_not_fundable");
+/// A swap with no contract that the user resolved: the attempt that waits on it stays open.
+pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_resolved");
+/// A swap's record this build can't read, such as one a newer app wrote.
+pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
+    (Category::NeedsUser, "swap_record_unreadable");
+
+/// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
+#[cfg(test)]
+pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
+    PUSH_NOT_REGISTERED,
+    OWN_RECORD_HELD,
+    RECORD_REPORT_OUTDATED,
+    DEVICE_CLOCK_OFF,
+    BACKUP_OUTDATED,
+    BACKUP_UNUSABLE,
+    SWAP_QUOTE_USED,
+    SWAP_NOT_FUNDABLE,
+    SWAP_RESOLVED,
+    SWAP_RECORD_UNREADABLE,
+];
+
 /// The action a failure calls for: the `WalletError` case it comes as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -319,6 +360,41 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
     }
 }
 
+/// A failure one call finds itself, with the case and the code it gives of its own.
+pub(crate) fn own_failure((category, code): (Category, &str)) -> WalletError {
+    into_error(failure(category, code))
+}
+
+/// `error` as the host gets it, with `own` for the Dispatch client's refusal for now
+/// (`NotNow`): for a call where the client gives it for something no wait clears.
+pub(crate) fn not_now_as(error: PaykitError, own: (Category, &str)) -> WalletError {
+    match &error {
+        PaykitError::Client(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
+            client_failure_as(refused, own)
+        }
+        _ => error.into(),
+    }
+}
+
+/// A restore's refusal of the backup it was given. The client refuses one for now only when the
+/// installed wallet keeps later answers or a later list recovery of a provider loss, which no
+/// wait changes; one that can't be used at all it calls invalid, before anything is written.
+pub(crate) fn backup_refused(error: PaykitError) -> WalletError {
+    match &error {
+        PaykitError::Client(unusable @ AppError::InvalidData(_)) => {
+            client_failure_as(unusable, BACKUP_UNUSABLE)
+        }
+        _ => not_now_as(error, BACKUP_OUTDATED),
+    }
+}
+
+/// `error` with the case and the code a call gives of its own.
+fn client_failure_as(error: &AppError, own: (Category, &str)) -> WalletError {
+    let (_, mut failure) = client_failure(error);
+    failure.code = own.1.into();
+    into_error((own.0, failure))
+}
+
 /// The action and stable code of each payment refusal, the table of the host guide's
 /// "Wallet errors" section. Every kind the bindings show has a case. `Unknown`, a refusal the
 /// bindings don't recognize, is final: never retried and never confirmed.
@@ -375,6 +451,8 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::Recurring => (NotSent, "recurring"),
         K::Usage => (NotSent, "usage"),
         K::MessageTooLarge => (NotSent, "message_too_large"),
+        // The answer wasn't recorded or sent: a cancellation or an end is what is left.
+        K::AlreadyAccepted => (NotSent, "already_accepted"),
         // The attempt was written and then failed before money moved: it is closed. A
         // failure with its cause comes as the cause's case.
         K::AttemptFailed => (Permanent, "attempt_failed"),
@@ -643,8 +721,10 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
         AppRefusal::Certificate { .. } => (Recovery, "certificate_refused"),
         AppRefusal::Approval(_) => (Permanent, "approval_refused"),
         AppRefusal::BackupNamingKey => (Recovery, "backup_naming_key"),
-        // Text only, from reconcile mode to the clocks: shown, never retried by itself.
-        AppRefusal::NotNow(_) => (NeedsUser, "client_not_now"),
+        // A read or an answer still owed: it clears with no one acting. What doesn't is told
+        // apart where it is known: an attempt this app may not make comes as `HeldForUser`,
+        // and the answers of `OF_ONE_CALL` from their own calls.
+        AppRefusal::NotNow(_) => (RetryLater, "client_not_now"),
         AppRefusal::KeptBatchesAhead(_) => KEPT_BATCHES_AHEAD,
         AppRefusal::Usage(_) => (NotSent, "client_usage"),
         AppRefusal::CarriedTooLarge { .. } => (NotSent, "carried_too_large"),
@@ -802,19 +882,27 @@ impl From<PaykitError> for WalletError {
             },
             // The edit is saved and published once what stopped its signing clears. The SDK
             // builds this from a refusal of the Dispatch client: a recovery stays one, kept
-            // batches ahead keep their doubt, and anything else needs the user or a sibling
-            // app to act, since the saved edit means "not sent" or "final" is untrue.
+            // batches ahead keep their doubt, a wait stays one, and anything else needs the
+            // user or a sibling app to act, since the saved edit means "not sent" or "final"
+            // is untrue.
             PaykitError::PublicEndpointChangePending(error) => {
                 let (category, mut failure) = client_failure(error);
                 failure.code = "public_endpoint_change_pending".into();
                 let category = match category {
                     Recovery => Recovery,
                     OutcomeUnknown => OutcomeUnknown,
+                    // As `OWN_RECORD_HELD`: the client's refusal for now of its own record may
+                    // last until someone acts.
+                    RetryLater if matches!(error, AppError::Refused(AppRefusal::NotNow(_))) => {
+                        NeedsUser
+                    }
                     RetryLater => RetryLater,
                     NeedsUser | NotSent | Permanent => NeedsUser,
                 };
                 (category, failure)
             }
+            // The request may be recorded and may still go out: the host looks for it first.
+            PaykitError::MaybeSent(_) => failure(OutcomeUnknown, "maybe_sent"),
             PaykitError::Rail(error) => match error {
                 paykit_sdk::RailError::Unavailable(_) => failure(RetryLater, "method_unknown"),
                 paykit_sdk::RailError::Refused(_) => failure(NotSent, "method_not_submitted"),

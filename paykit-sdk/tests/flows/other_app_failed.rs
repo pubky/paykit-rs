@@ -412,7 +412,7 @@ async fn test_other_app_failed_attempt_held_until_its_claim_settles_alone() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.view.status, ClaimStatus::Settled);
-    let view = second.requests().await.unwrap().remove(0);
+    let view = second.requests().await.unwrap().entries.remove(0);
     let held = second
         .app()
         .shared_record(&view.record)

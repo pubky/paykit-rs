@@ -3,8 +3,9 @@
 //! fail the attempt only on proof that nothing was funded. The host names the attempt; which
 //! swap it is, and every deadline, comes from what these calls keep and the swap's record.
 
+use crate::error::{own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RESOLVED};
 use crate::swap::{
-    fresh, funding_deadline_ms, funding_evidence, later, not_now, other_identity, quote_of,
+    fresh, funding_deadline_ms, funding_evidence, later, other_identity, quote_of, reconciling,
     refuse_blocked, refused_now, runs_swap, target, write_record,
 };
 use crate::swap_requests::{pair_doubted, trusted_record};
@@ -179,8 +180,8 @@ impl NativeWallet {
     /// commit was made for is ended with `swap_fail_payment`.
     ///
     /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-    /// expired; with `NeedsUser` (`client_not_now`) while the wallet reconciles or when a
-    /// record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
+    /// expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
+    /// when a record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
     pub async fn swap_open_payment(
         &self,
         quote: String,
@@ -197,7 +198,7 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 if app.app().reconcile_mode() {
-                    return Err(not_now("a wallet that reconciles opens no new swap"));
+                    return Err(reconciling());
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &pubky_id(&quote.from))?;
@@ -210,7 +211,7 @@ impl NativeWallet {
                     .await?
                     .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
                 {
-                    return Err(not_now("a record for this quote exists"));
+                    return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
                 if now_ms >= quote.body.valid_until.saturating_mul(1000) {
@@ -300,8 +301,8 @@ impl NativeWallet {
     /// `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
-    /// handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser`
-    /// for a record that can't be funded on any more, such as one from before a provider loss:
+    /// handoff, or the attempt ended and its swap's record waits for its recovery;
+    /// `swap_not_fundable` for a record that can't be funded on any more, such as one from before a provider loss:
     /// `swap_fail_payment` ends its attempt past the funding deadline.
     pub async fn swap_fund_payment(
         &self,
@@ -343,7 +344,7 @@ impl NativeWallet {
                 // Another app's swap, or one a provider loss may have overtaken, is never
                 // funded here (swap spec Section 6, "One funder").
                 if read.upload || !fundable(record) {
-                    return Err(not_now(NOT_FUNDABLE));
+                    return Err(own_failure(SWAP_NOT_FUNDABLE));
                 }
                 let quote = contract_quote(app, record)?;
                 let mut mine = record.clone();
@@ -387,7 +388,7 @@ impl NativeWallet {
                                 return stop(app, &attempt, &read, "recorded unfunded").await;
                             }
                             if !fundable(&read.record) {
-                                return Err(not_now(NOT_FUNDABLE));
+                                return Err(own_failure(SWAP_NOT_FUNDABLE));
                             }
                         }
                         SwapWrite::FenceClosed => {
@@ -447,8 +448,8 @@ impl NativeWallet {
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record waits for its recovery after a provider loss, also once the
-    /// attempt ended. `NeedsUser` for a
-    /// swap with no contract that the user resolved. An attempt handed off, or one a restore
+    /// attempt ended. `swap_resolved` for
+    /// a swap with no contract that the user resolved. An attempt handed off, or one a restore
     /// brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
@@ -504,7 +505,7 @@ impl NativeWallet {
                 }
                 // Missing members prove nothing on a record a provider loss may have overtaken.
                 if record.user_resolved {
-                    return Err(not_now("the user resolved the swap"));
+                    return Err(own_failure(SWAP_RESOLVED));
                 }
                 if read.upload || record.uploaded {
                     return Err(later(AWAITS_RECOVERY));
@@ -520,7 +521,6 @@ impl NativeWallet {
     }
 }
 
-const NOT_FUNDABLE: &str = "the swap's record can't be funded on";
 const PAST_DEADLINE: &str = "the time to fund the contract has passed";
 /// A swap is compacted only 30 days after its end, past every deadline, and is final for good
 /// (swap spec Section 6, "Final, then compacted").

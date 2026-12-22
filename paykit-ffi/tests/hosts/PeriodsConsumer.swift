@@ -5,7 +5,7 @@ import Paykit
 func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: CheckoutMethod) async throws {
     // Payer reads wait for the wallet's first full read (Paykit spec 6).
     try await wallet.finishReceive()
-    let requests = try await wallet.recurringRequests()
+    let requests = try await wallet.recurringRequests().entries
     precondition(requests.isEmpty)
     let key = Data(repeating: 0, count: 32)
     let missing = RequestId(payee: fixture.payee(), requestHash: key)
@@ -56,7 +56,7 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: Checko
         precondition(failure.code() == "records_not_listed")
     }
     try await restored.shutdown()
-    let remaining = try await wallet.recurringRequests()
+    let remaining = try await wallet.recurringRequests().entries
     precondition(remaining.isEmpty)
 
     // The shop's recurring checkout is listed, accepted once, its first period paid, and cancelled
@@ -64,7 +64,7 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet, method: Checko
     let id = try await fixture.sendRecurringCheckout()
     try await wallet.finishReceive()
     func listed() async throws -> RecurringRequest {
-        guard let found = try await wallet.recurringRequests().first(where: { $0.id.requestHash == id.requestHash }) else {
+        guard let found = try await wallet.recurringRequests().entries.first(where: { $0.id.requestHash == id.requestHash }) else {
             preconditionFailure("missing recurring request")
         }
         return found

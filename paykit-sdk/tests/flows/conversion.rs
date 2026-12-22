@@ -1168,7 +1168,7 @@ async fn test_conversion_cross_asset_payment_without_terms_needs_the_confirmed_q
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
-    let [sale] = sales.as_slice() else {
+    let [sale] = sales.entries.as_slice() else {
         panic!("expected the paid request");
     };
     assert!(shop.verify_payment(&sale.record).await.unwrap().is_some());

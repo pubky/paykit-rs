@@ -4,7 +4,7 @@ use super::{
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
-    swap::{hash_of, local, record_with, refused_not_now, Res, KEY, PAYMENT_HASH, QID},
+    swap::{self, hash_of, local, record_with, Res, KEY, PAYMENT_HASH, QID},
     wallet::{enrolled_wallet, run},
     TestResult,
 };
@@ -362,7 +362,7 @@ impl Buyer {
     /// The payee cancels the request, and the waiting attempt ends with nothing started.
     async fn cancelled(&mut self) -> TestResult {
         let sale = self.shop.payee_activity().await?;
-        let sale = sale.first().ok_or("no sale")?.record;
+        let sale = sale.entries.first().ok_or("no sale")?.record;
         Box::pin(self.shop.cancel_sent_request(&sale, None)).await?;
         receive(&self.wallet, 0).await?;
         self.wallet.resume_payments().await?;
@@ -407,9 +407,9 @@ fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
 }
 
-/// A refusal no repeat clears.
-fn needs_user<T>(result: Result<T, WalletError>) -> bool {
-    matches!(result, Err(error) if refused_not_now(&error))
+/// A refusal no repeat clears, with `code`.
+fn needs_user<T>(result: Result<T, WalletError>, code: &str) -> bool {
+    matches!(result, Err(error) if swap::needs_user(&error, code))
 }
 
 fn invalid<T>(result: Result<T, WalletError>) -> bool {
@@ -564,7 +564,7 @@ fn test_swap_payment_of_a_cancelled_request_is_recorded_unfunded() {
         let mut buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.contracted(world).await?;
         let sale = buyer.shop.payee_activity().await?;
-        let sale = sale.first().ok_or("no sale")?.record;
+        let sale = sale.entries.first().ok_or("no sale")?.record;
         Box::pin(buyer.shop.cancel_sent_request(&sale, None)).await?;
         receive(&buyer.wallet, 0).await?;
         let funding = buyer.fund(world, &attempt).await?;
@@ -605,7 +605,10 @@ fn test_swap_payment_is_not_funded_on_an_upload_after_a_provider_loss() {
         let mut buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.contracted(world).await?;
         buyer.lose_provider(world).await?;
-        assert!(needs_user(buyer.fund(world, &attempt).await));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
         assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
         assert!(!buyer.read().await?.funding_started);
         Ok(())
@@ -792,7 +795,10 @@ fn test_swap_payment_evidence_is_never_written_on_a_record_resolved_meanwhile() 
         buyer
             .write(|record| record["user_resolved"] = json!(true))
             .await?;
-        assert!(needs_user(buyer.fund(world, &attempt).await));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
         // The same, for a write built on the record from before it was resolved.
         let mut before = buyer.read().await?;
         before.user_resolved = false;
@@ -806,7 +812,7 @@ fn test_swap_payment_evidence_is_never_written_on_a_record_resolved_meanwhile() 
                 )
             })
             .await;
-        assert!(needs_user(written));
+        assert!(needs_user(written, "swap_not_fundable"));
         assert!(!buyer.read().await?.funding_started);
         assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
         Ok(())
@@ -822,7 +828,7 @@ fn test_swap_payment_ended_before_its_claim_shows_it_is_told_pending() {
         world.unreachable("GET", "/claims");
         assert!(buyer.fund(world, &attempt).await.is_err());
         let sale = buyer.shop.payee_activity().await?;
-        let sale = sale.first().ok_or("no sale")?.record;
+        let sale = sale.entries.first().ok_or("no sale")?.record;
         Box::pin(buyer.shop.cancel_sent_request(&sale, None)).await?;
         receive(&buyer.wallet, 0).await?;
         // The claim's `failed` gets no answer.
@@ -856,7 +862,10 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
                 .await?;
             assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
         }
-        assert!(needs_user(buyer.fund(world, &attempt).await));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
         world.advance_ms(FUND_MS);
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         assert!(buyer.read().await?.unfunded);
@@ -947,7 +956,7 @@ fn test_swap_payment_ended_while_its_commit_may_land_waits() {
         let mut buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.open().await?;
         let sale = buyer.shop.payee_activity().await?;
-        let sale = sale.first().ok_or("no sale")?.record;
+        let sale = sale.entries.first().ok_or("no sale")?.record;
         Box::pin(buyer.shop.cancel_sent_request(&sale, None)).await?;
         receive(&buyer.wallet, 0).await?;
         world.unreachable("POST", "/ops");
@@ -980,7 +989,7 @@ fn test_swap_payment_the_user_resolved_with_no_contract_is_no_wait() {
         buyer
             .put(|record| record["user_resolved"] = json!(true))
             .await?;
-        assert!(needs_user(buyer.fail(&attempt).await));
+        assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
         assert!(buyer.payment(&attempt).await?.commit_pending);
         Ok(())
     });
@@ -1028,7 +1037,10 @@ fn undone_pair(rewritten: bool) {
             buyer.put(|record| record["uploaded"] = json!(true)).await?;
             assert!(waits(buyer.fail(&attempt).await));
         }
-        assert!(needs_user(buyer.fund(world, &attempt).await));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
         world.advance_ms(FUND_MS);
         let (how, _) = ended(buyer.fail(&attempt).await)?;
         assert_eq!(how, "unfunded");

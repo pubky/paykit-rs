@@ -95,6 +95,14 @@ impl WalletHost {
     /// Restore the wallet from a protected backup (Dispatch spec 12.4).
     /// Supply the App ID saved alongside the protected backup. The exclusive store
     /// rejects reads and writes to any other app before an installation can change.
+    ///
+    /// Over an installed wallet, a backup from before the answers and list recovery that
+    /// wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
+    /// open the installed wallet (`load`), or restore a later backup (Dispatch spec 12.6).
+    ///
+    /// Bytes that aren't a backup are `InvalidInput`. A backup that doesn't verify or is of
+    /// another version is refused as `backup_unusable`, before anything is written; so is one
+    /// restored in place over an installation with such state.
     pub async fn restore(
         &self,
         app_id: Vec<u8>,
@@ -124,7 +132,8 @@ impl WalletHost {
                         this.timer.clone(),
                         crate::wallet::with_swap,
                     )
-                    .await?;
+                    .await
+                    .map_err(crate::error::backup_refused)?;
                     // Before anything can send them, at a restore in place too, where the
                     // restore holds no message both stores still owe.
                     crate::swap_requests::ready_queue(&mut app).await?;
@@ -137,7 +146,8 @@ impl WalletHost {
                         this.rail.clone(),
                         this.timer.clone(),
                     )
-                    .await?
+                    .await
+                    .map_err(crate::error::backup_refused)?
                 })
             })
             .await
@@ -219,7 +229,7 @@ impl NativeWallet {
     /// opening the wallet again does (Dispatch spec 4.2, 12.4).
     ///
     /// Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
-    /// first, even when no base is unread. Refused as `client_not_now` before a restore's
+    /// first, even when no base is unread. Refused as `record_report_outdated` before a restore's
     /// first read, before a receive has reported the entry (a store written by an earlier
     /// build), and for an ID that is not of the newest report of the entry: in each case
     /// receive, show the newest report and, for `EntryUnverified`, ask the user again.
@@ -228,7 +238,15 @@ impl NativeWallet {
     pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
         let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.app_mut().build_on_held_record(told).await?) })
+            Box::pin(async move {
+                app.app_mut()
+                    .build_on_held_record(told)
+                    .await
+                    .map_err(|error| {
+                        // Refused for now, the client waits for the answer to a newer report.
+                        crate::error::not_now_as(error.into(), crate::error::RECORD_REPORT_OUTDATED)
+                    })
+            })
         })
         .await
     }

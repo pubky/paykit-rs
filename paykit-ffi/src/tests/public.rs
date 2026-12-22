@@ -212,7 +212,7 @@ async fn build_on_held_record(world: &World) -> TestResult {
     refused(
         restored.build_on_held_record(told()).await,
         "needs_user",
-        "client_not_now",
+        "record_report_outdated",
     )?;
     // The read takes the record the Dispatch holds as the base: none is left unread, the
     // call changes nothing, and the record changes as before.
@@ -454,7 +454,7 @@ async fn reported_event_id(world: &World) -> TestResult {
     refused(
         change_endpoint(&restored).await,
         "needs_user",
-        "client_not_now",
+        "own_record_held",
     )?;
 
     restored.build_on_held_record(told).await?;
@@ -498,17 +498,17 @@ async fn another_event_id(world: &World) -> TestResult {
     refused(
         change_endpoint(&restored).await,
         "needs_user",
-        "client_not_now",
+        "own_record_held",
     )?;
     refused(
         restored.build_on_held_record(first).await,
         "needs_user",
-        "client_not_now",
+        "record_report_outdated",
     )?;
     refused(
         change_endpoint(&restored).await,
         "needs_user",
-        "client_not_now",
+        "own_record_held",
     )?;
 
     restored.build_on_held_record(second).await?;
@@ -1055,4 +1055,67 @@ fn test_bindings_expose_no_hold_of_one_message() {
             );
         }
     }
+}
+
+/// A backup that doesn't read is refused as one, and one the installed wallet is ahead of as
+/// that. The installed wallet finished a list recovery the backup doesn't know (Dispatch spec
+/// 12.6): no wait makes that backup newer, so the user opens the installed wallet, or uses a
+/// later backup.
+async fn restore_from_a_refused_backup(world: &World) -> TestResult {
+    use pubky_dispatch_client::store::client_namespace;
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, app_id, _) = Box::pin(super::wallet::enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        crate::WalletScopes {
+            request: true,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    // A backup whose Paykit layer doesn't read can't be used, and says so: no store failure.
+    let mut unusable: serde_json::Value = serde_json::from_slice(&backup)?;
+    unusable["layers"][0]["data"] = pubky_dispatch_core::enc::b64(b"no state").into();
+    refused(
+        host.restore(app_id.clone(), serde_json::to_vec(&unusable)?)
+            .await,
+        "needs_user",
+        "backup_unusable",
+    )?;
+    let kept = host.load(app_id.clone()).await?;
+    kept.shutdown().await?;
+    // The generation of the list recovery finished last, as the client keeps it, in the form
+    // of its other values: past every generation the backup names.
+    let id = crate::fixed(app_id.clone(), "app_id")?;
+    let session =
+        crate::WalletStoreSession::open(host.store.clone(), client_namespace(&id)).await?;
+    let meta = session.get(b"meta").await?.ok_or("no installed wallet")?;
+    let mut value: serde_json::Value = serde_json::from_slice(&meta)?;
+    value["d"] = 1_000_000.into();
+    session
+        .put(b"loss-lists-finished", serde_json::to_vec(&value)?)
+        .await?;
+    let owner = session.ownership.clone();
+    drop(session);
+    owner.finish().await?;
+
+    refused(
+        host.restore(app_id.clone(), backup).await,
+        "needs_user",
+        "backup_outdated",
+    )?;
+    // Nothing changed: the installed wallet opens as it was.
+    host.load(app_id).await?.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_restore_refuses_a_backup_unusable_or_older_than_the_installed_wallet() {
+    run(Backend::Scripted, restore_from_a_refused_backup);
+    run(Backend::Service, restore_from_a_refused_backup);
 }

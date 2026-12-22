@@ -5175,3 +5175,45 @@ async fn test_publication_spreads_many_due_renewals_over_receives() {
         assert_eq!(renewed(), (1..RENEWALS_PER_RECEIVE + 3).collect::<Vec<_>>());
     }
 }
+
+#[tokio::test]
+async fn test_publishing_a_queued_list_is_no_failure_when_its_delivery_fails() {
+    // The list and then its withdrawal are recorded and queued, and the try to deliver each
+    // fails: the call succeeds, and the message goes at the next flush.
+    let w = World::new();
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "publisher",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            std::sync::Arc::clone(&store) as _,
+        )
+        .await;
+    let mut wallet = w.wallet("wallet").await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let list = || {
+        [(endpoint("btc-lightning-bolt12"), reusable("lno1queued"))]
+            .into_iter()
+            .collect()
+    };
+    for withdraw in [false, true] {
+        store.fail_next_outbox_read_after_queue();
+        if withdraw {
+            shop.withdraw_list_from(w.alice_id()).await.unwrap();
+        } else {
+            shop.publish_list_to(w.alice_id(), list()).await.unwrap();
+        }
+        let queued = shop.app().queued_messages("paykit").await.unwrap();
+        assert_eq!(queued.len(), 1, "withdraw {withdraw}");
+        shop.flush().await.unwrap();
+        assert!(shop
+            .app()
+            .queued_messages("paykit")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}

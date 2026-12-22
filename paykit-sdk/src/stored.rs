@@ -501,6 +501,7 @@ impl Paykit {
                 per_period_endpoints: request.per_period_endpoints,
                 acceptance_created_at_ms: None,
                 stop_reason: None,
+                stopped_by: None,
                 payment_deadline: request.payment_deadline,
                 accepted_endpoint_identifiers: request
                     .accepted_payment_endpoint_identifiers

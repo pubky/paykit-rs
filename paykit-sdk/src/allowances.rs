@@ -2340,7 +2340,7 @@ impl Paykit {
                     };
                     Box::pin(self.keep_original_create(&record_key, proof)).await?;
                 }
-                Box::pin(self.delivered(&msg_id)).await?
+                Box::pin(self.delivered(&msg_id)).await
             }
             Err(error) => match error.kept_batch() {
                 Some(batch_id) => MessageDelivery::Kept { batch_id },
@@ -2417,7 +2417,7 @@ impl Paykit {
                 if origin.is_some_and(|o| {
                     o.cause == EndCause::ProviderLoss && o.message_hash == queued.hash
                 }) {
-                    Box::pin(self.delivered(&queued.msg_id)).await?;
+                    Box::pin(self.delivered(&queued.msg_id)).await;
                 }
             }
         }
@@ -2500,6 +2500,8 @@ impl Paykit {
     ///
     /// A stale, stopped or conflicted proposal or an uncertain current record cannot be
     /// accepted. A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
+    /// [`Refusal::AlreadyAccepted`] or [`Refusal::Rejected`] for one answered already, by this
+    /// app or another own app.
     /// Both approval and contacts scopes are required to send the signed reply.
     pub async fn accept_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
@@ -2545,7 +2547,9 @@ impl Paykit {
     /// [`Refusal::AllowanceConflicted`] for a conflicted one, for good; [`Refusal::NotNow`]
     /// while the shared records aren't listed, the record waits for its scope key, or sends
     /// to the counterparty are held, as [`Paykit::propose_allowance`] says, with nothing
-    /// changed; [`Refusal::Usage`] for a proposal this identity sent or one answered already;
+    /// changed; [`Refusal::AlreadyAccepted`] for one accepted already, by this app or another
+    /// own app, which is ended instead, [`Refusal::Rejected`] for one rejected already, and
+    /// [`Refusal::Usage`] for a proposal this identity sent;
     /// as [`Paykit::propose_allowance`]. Never [`Refusal::Divergent`].
     pub async fn reject_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
@@ -2635,7 +2639,16 @@ impl Paykit {
                     ))
                     .into());
                 }
-                return Err(Refusal::Usage("there is no pending proposal to answer".into()).into());
+                // Answered already, by this app or another own app: the record says how
+                // (Paykit spec 8.3, one response).
+                return Err(if acceptance(&held).is_some() {
+                    Refusal::AlreadyAccepted
+                } else if rejected(&held) {
+                    Refusal::Rejected
+                } else {
+                    Refusal::Usage("there is no pending proposal to answer".into())
+                }
+                .into());
             }
             let accepted = acceptance(&held).ok_or_else(|| {
                 if rejected(&held) {
@@ -2681,7 +2694,7 @@ impl Paykit {
                 .collect();
             match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
                 Ok(()) => {
-                    on_heap(|| self.delivered(&msg_id)).await?;
+                    on_heap(|| self.delivered(&msg_id)).await;
                     // A notice not delivered now goes with the next flush.
                     for notice in notices {
                         let _ = on_heap(|| self.send_message(&notice)).await;

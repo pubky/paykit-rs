@@ -159,6 +159,12 @@ pub enum Refusal {
     /// spec 8.2): it is neither accepted nor rejected again, only cancelled.
     #[error("Paykit spec 8.2: the subscription is accepted already")]
     Subscribed,
+    /// The one-time request or the Allowance proposal is accepted already, by this app or
+    /// another own app (Paykit spec 8.1, 8.3): it is neither accepted nor rejected again. The
+    /// request is cancelled instead ([`crate::Paykit::cancel_request`]), the Allowance ended
+    /// ([`crate::Paykit::end_allowance`]).
+    #[error("Paykit spec 8.1, 8.3: accepted already; only a cancellation or an end is left")]
+    AlreadyAccepted,
     /// The payer hasn't accepted the recurring request: as the payee's record shows it, its
     /// period details wait for the acceptance, as v0.1's quotes did; as the payer's request
     /// record shows it, no Billing Period is paid before it (Paykit spec 8.2).
@@ -430,6 +436,12 @@ pub enum PaykitError {
     /// The reported signing refusal must be resolved before the client can publish it.
     #[error("public endpoint change pending: {0}")]
     PublicEndpointChangePending(#[source] AppError),
+    /// The store failed around the write that records and queues a request, and a read of it
+    /// then couldn't say whether it was recorded: the request may be recorded and may still go
+    /// out with the next write or read. The caller looks before it sends another
+    /// ([`crate::Paykit::send_request`]).
+    #[error("the request may have been recorded and may still be sent: {0}")]
+    MaybeSent(#[source] StoreError),
     /// A Paykit rule of `paykit-lib`: caller input that fails a structural check
     /// (`Validation`), or network or shared data that breaks a rule (`Invalid`).
     #[error(transparent)]
@@ -453,9 +465,13 @@ pub enum PaykitError {
 impl PaykitError {
     /// Whether this failure is a wait: the same call, made again later, may pass with no one
     /// acting, neither the user, the host nor the counterparty. Any other failure comes again
-    /// until someone acts. It is the table [`crate::Paykit::resume_payments`] applies to each
-    /// entry: a failure that stops the wallet as a whole is never a wait, and the failure in a
-    /// kept batch is judged as the same failure bare (Paykit spec 7.2).
+    /// until someone acts. The Dispatch client's refusal for now counts as a wait, though it
+    /// carries its reason as text only and a few of its causes last: one that keeps coming
+    /// after a [`crate::Paykit::receive`] is shown. It is the table
+    /// [`crate::Paykit::resume_payments`] applies to each entry, which leaves a wait to the
+    /// next resume and returns the client's refusal for now with every other failure: a failure
+    /// that stops the wallet as a whole is never a wait, and the failure in a kept batch is
+    /// judged as the same failure bare (Paykit spec 7.2).
     pub fn is_wait(&self) -> bool {
         crate::pay::entry_waits(self)
     }

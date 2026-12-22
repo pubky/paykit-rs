@@ -730,7 +730,7 @@ async fn test_restore_held_proof_of_a_finished_payment_is_released_and_credited_
     Box::pin(released(&mut wallet, &proof)).await;
     receive_message(&mut shop, &proof).await;
     let sales = shop.payee_activity().await.unwrap();
-    let [sale] = sales.as_slice() else {
+    let [sale] = sales.entries.as_slice() else {
         panic!("expected one sale")
     };
     shop.confirm_payment(&sale.record).await.unwrap().unwrap();
@@ -869,7 +869,7 @@ async fn test_restore_held_paid_proof_withdrawn_then_credited_once() {
     assert_ne!(replacement, &id);
     receive_message(&mut shop, replacement).await;
     let sales = shop.payee_activity().await.unwrap();
-    let [sale] = sales.as_slice() else {
+    let [sale] = sales.entries.as_slice() else {
         panic!("expected one sale")
     };
     assert_eq!(sale.attempt_id, Some(attempt_id));

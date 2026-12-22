@@ -1823,6 +1823,13 @@ pub struct FailNextKeep {
     after: std::sync::atomic::AtomicBool,
     unread: std::sync::atomic::AtomicBool,
     read: std::sync::atomic::AtomicBool,
+    settled: std::sync::atomic::AtomicBool,
+    outbox_unread: std::sync::atomic::AtomicBool,
+    outbox_down: std::sync::atomic::AtomicBool,
+    outbox_once: std::sync::atomic::AtomicBool,
+    outbox_read: std::sync::atomic::AtomicBool,
+    pending_unread: std::sync::atomic::AtomicBool,
+    pending_down: std::sync::atomic::AtomicBool,
 }
 
 impl pubky_dispatch_client::store::StateStore for FailNextKeep {
@@ -1892,11 +1899,61 @@ impl FailNextKeep {
     pub fn fail_next_pending_read(&self) {
         self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    /// Lose the answer of the client's next commit that removes a kept batch, once: the
+    /// commit applied, and the client can't tell.
+    pub fn lose_settle_answer(&self) {
+        self.settled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// With the lost answer, fail every read of a kept batch after it, until
+    /// [`FailNextKeep::heal_pending`]: nothing can say whether the batch is kept.
+    pub fn fail_pending_reads(&self) {
+        self.pending_unread
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn heal_pending(&self) {
+        self.pending_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Once the client's next commit that queues a message applied, fail its next read of
+    /// the outbox, once.
+    pub fn fail_next_outbox_read_after_queue(&self) {
+        self.outbox_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Fail the client's next read of the outbox, once.
+    pub fn fail_next_outbox_read(&self) {
+        self.outbox_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Once the client's next commit that queues a message applied, fail every read of
+    /// its outbox until [`FailNextKeep::heal_outbox`].
+    pub fn fail_outbox_after_queue(&self) {
+        self.outbox_unread
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn heal_outbox(&self) {
+        self.outbox_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     fn fail_pending_read(
         &self,
         key: &[u8],
     ) -> Result<(), pubky_dispatch_client::error::StoreError> {
-        if key.starts_with(b"opq/") && self.read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if key.starts_with(b"opq/")
+            && (self.read.swap(false, std::sync::atomic::Ordering::SeqCst)
+                || self.pending_down.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        if key.starts_with(b"out/")
+            && self
+                .outbox_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        if key.starts_with(b"out/") && self.outbox_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
         Ok(())
@@ -1914,10 +1971,18 @@ impl FailNextKeep {
     {
         use pubky_dispatch_client::store::Write;
         use std::sync::atomic::Ordering;
+        let settles = batch
+            .writes()
+            .iter()
+            .any(|write| matches!(write, Write::Delete { key, .. } if key.starts_with(b"opq/")));
         let keeps = batch
             .writes()
             .iter()
             .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"opq/")));
+        let queues = batch
+            .writes()
+            .iter()
+            .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"out/")));
         if keeps && self.before.swap(false, Ordering::SeqCst) {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
@@ -1926,6 +1991,18 @@ impl FailNextKeep {
             if self.unread.swap(false, Ordering::SeqCst) {
                 self.read.store(true, Ordering::SeqCst);
             }
+            if self.pending_unread.swap(false, Ordering::SeqCst) {
+                self.pending_down.store(true, Ordering::SeqCst);
+            }
+            return Err(pubky_dispatch_client::error::StoreError::Unknown);
+        }
+        if queues && self.outbox_unread.swap(false, Ordering::SeqCst) {
+            self.outbox_down.store(true, Ordering::SeqCst);
+        }
+        if queues && self.outbox_once.swap(false, Ordering::SeqCst) {
+            self.outbox_read.store(true, Ordering::SeqCst);
+        }
+        if settles && self.settled.swap(false, Ordering::SeqCst) {
             return Err(pubky_dispatch_client::error::StoreError::Unknown);
         }
         Ok(outcome)

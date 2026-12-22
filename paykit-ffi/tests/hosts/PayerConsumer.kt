@@ -13,7 +13,7 @@ internal suspend fun checkPayer(fixture: CheckoutFixture, wallet: NativeWallet) 
 internal suspend fun checkRejectRequest(fixture: CheckoutFixture, wallet: NativeWallet) {
     val id = fixture.sendCheckout()
     wallet.finishReceive()
-    suspend fun status() = wallet.requests().single { it.id.requestHash.contentEquals(id.requestHash) }.status
+    suspend fun status() = wallet.requests().entries.single { it.id.requestHash.contentEquals(id.requestHash) }.status
     check(java.util.UUID.fromString(wallet.rejectRequest(id, "not ordered")).version() == 4)
     check(status() == OneTimeRequestStatus.REJECTED)
     try {

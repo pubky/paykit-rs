@@ -107,6 +107,7 @@ pub fn sdk_kind(error: &PaykitError) -> String {
         PaykitError::PublicEndpointChangePending(error) => {
             format!("PublicEndpointChangePending::{}", app_kind(error))
         }
+        PaykitError::MaybeSent(_) => "MaybeSent".to_owned(),
         PaykitError::Lib(_) => "Lib".to_owned(),
         PaykitError::Rail(_) => "Rail".to_owned(),
         PaykitError::Homeserver(error) => format!("Homeserver::{}", transport_kind(error)),
