@@ -166,6 +166,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- The bindings can receive the approval of a separate signer app over the
+  wallet's own Pubky sign-in (Dispatch wire 3.10.1). `dispatchAuthUrl` attaches
+  the signed enrollment request to the sign-in link, `dispatchAwaitApproval`
+  waits for the approval, also one sent in pieces, and `dispatchAckApproval`
+  deletes it from the relay once it is accepted. New types: `DispatchApproval`,
+  `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
+  `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
+  The host guide says when to save, accept and acknowledge.
 
 ## [0.2.0-rc2] - 2026-12-21
 
