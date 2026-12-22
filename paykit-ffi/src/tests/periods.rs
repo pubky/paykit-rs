@@ -10,7 +10,7 @@ use crate::{
     billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
     NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
     PeriodPriceChoice, RecurrenceUnit, RecurringRequest, RecurringRequestStatus, RefusalKind,
-    RequestId, RuntimeTimer, WalletError, WalletFailure, WalletScopes,
+    RequestConversion, RequestId, RuntimeTimer, WalletError, WalletFailure, WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms,
@@ -914,6 +914,192 @@ fn test_billing_period_at_rejects_invalid_input() {
     invalid(hourly.clone(), MAX_TIME_MS + 1, "at_ms");
     // The period at the latest wire time would end past it (Paykit wire 4.4).
     invalid(hourly, MAX_TIME_MS, "at_ms");
+}
+
+async fn listed_request_terms(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let expiry = w.schedule.first()?.ends_at;
+    let rate = || ConversionRate {
+        asset: "btc-lightning".into(),
+        value: "0.25".into(),
+    };
+    for (recurring, full) in [(false, true), (true, true), (false, false), (true, false)] {
+        let invite = w
+            .payer
+            .lend(async |app| app.app_mut().register_invite_code(expiry, 1).await)
+            .await??;
+        let sent = w
+            .seller
+            .send_request(
+                w.buyer.into(),
+                crate::RequestDraft {
+                    amount: crate::Amount {
+                        asset: if full { "usd" } else { "btc" }.into(),
+                        value: "7".into(),
+                    },
+                    destination: crate::RequestDestination::Endpoints {
+                        endpoints: vec![ListEndpoint {
+                            identifier: ENDPOINT.into(),
+                            payload: "lnbc1order".into(),
+                        }],
+                    },
+                    payment_reference: "order-7".into(),
+                    proposal_expires_at_ms: full.then_some(expiry),
+                    payment_deadline_ms: (full && !recurring).then_some(expiry),
+                    accepted_endpoint_identifiers: full.then(|| vec![ENDPOINT.into()]),
+                    conversion: full.then(|| {
+                        if recurring {
+                            RequestConversion::PerPeriod
+                        } else {
+                            RequestConversion::Fixed {
+                                rates: vec![rate()],
+                            }
+                        }
+                    }),
+                    recurrence: recurring.then(|| w.schedule.into()),
+                    period_deadline_s: (full && recurring).then_some(600),
+                    per_period_endpoints: full && recurring,
+                    metadata_json: full.then(|| br#"{"order":[7,"tea"]}"#.to_vec()),
+                    invite_code: Some(invite.code),
+                },
+            )
+            .await?;
+        let hash = sent.request.ok_or("missing signed request")?.request_hash;
+        receive(&w.payer).await?;
+        let created_at_ms = world.now_ms();
+        let paid_to = |destination: &crate::RequestDestination| {
+            matches!(destination, crate::RequestDestination::Endpoints { endpoints }
+                if matches!(endpoints.as_slice(), [only]
+                    if only.identifier == ENDPOINT && only.payload == "lnbc1order"))
+        };
+        let accepted = full.then(|| vec![ENDPOINT.to_owned()]);
+        let metadata = full.then(|| br#"{"order":[7,"tea"]}"#.to_vec());
+        let priced = |conversion: Option<RequestConversion>| match conversion {
+            None => !full,
+            Some(RequestConversion::PerPeriod) => full && recurring,
+            Some(RequestConversion::Fixed { rates }) => {
+                full && !recurring
+                    && matches!(rates.as_slice(), [only]
+                        if only.asset == rate().asset && only.value == rate().value)
+            }
+        };
+
+        if recurring {
+            let mut views = w.payer.recurring_requests().await?;
+            views.retain(|view| view.id.request_hash == hash);
+            let view = views.pop().ok_or("missing recurring request")?;
+            assert_eq!(view.created_at_ms, created_at_ms);
+            assert_eq!(view.acceptance_created_at_ms, None);
+            assert_eq!(view.period_deadline_s, full.then_some(600));
+            assert!(paid_to(&view.destination));
+            assert_eq!(view.per_period_endpoints, full);
+            assert_eq!(view.accepted_endpoint_identifiers, accepted);
+            assert_eq!(view.metadata_json, metadata);
+            assert!(priced(view.conversion));
+        } else {
+            let mut views = w.payer.requests().await?;
+            views.retain(|view| view.id.request_hash == hash);
+            let view = views.pop().ok_or("missing one-time request")?;
+            assert_eq!(view.created_at_ms, created_at_ms);
+            assert_eq!(view.payment_deadline_ms, full.then_some(expiry));
+            assert_eq!(view.accepted_endpoint_identifiers, accepted);
+            assert_eq!(view.metadata_json, metadata);
+            assert!(priced(view.conversion));
+        }
+
+        let mut sales = w.seller.payee_activity().await?;
+        sales.retain(|sale| sale.request_hash.as_ref() == Some(&hash));
+        let sale = sales.pop().ok_or("missing payee activity")?;
+        assert_eq!(sale.created_at_ms, Some(created_at_ms));
+        assert_eq!(sale.acceptance_created_at_ms, None);
+        assert_eq!(sale.proposal_expires_at_ms, full.then_some(expiry));
+        assert_eq!(
+            sale.payment_deadline_ms,
+            (full && !recurring).then_some(expiry)
+        );
+        assert_eq!(sale.period_deadline_s, (full && recurring).then_some(600));
+        assert!(sale.destination.as_ref().is_some_and(paid_to));
+        assert_eq!(sale.per_period_endpoints, full && recurring);
+        assert_eq!(sale.recurrence, recurring.then(|| w.schedule.into()));
+        assert_eq!(sale.accepted_endpoint_identifiers, accepted);
+        assert_eq!(sale.metadata_json, metadata);
+        assert!(priced(sale.conversion));
+    }
+    w.close().await
+}
+
+async fn listed_acceptance_time(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    w.payer.accept_subscription(id.clone(), None).await?;
+    // The binding carries the acceptance's signed `created_at` as the SDK view gives it.
+    let signed = w.sale(&id).await?.acceptance_created_at_ms;
+    assert!(signed.is_some());
+    assert_eq!(w.request(&id).await?.acceptance_created_at_ms, signed);
+    let mut sales = w.seller.payee_activity().await?;
+    sales.retain(|sale| sale.request_hash.as_ref() == Some(&id.request_hash));
+    let sale = sales.pop().ok_or("missing payee activity")?;
+    assert_eq!(sale.acceptance_created_at_ms, signed);
+    w.close().await
+}
+
+async fn listed_stop_reason(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    for recurring in [false, true] {
+        for payee_stops in [true, false] {
+            for reason in [Some("sold out".to_owned()), None] {
+                let id = w.send_request("btc", recurring).await?;
+                if payee_stops {
+                    let record = w.sale(&id).await?.record;
+                    w.seller
+                        .cancel_sent_request(record.into(), reason.clone())
+                        .await?;
+                    receive(&w.payer).await?;
+                } else {
+                    w.payer.cancel_request(id.clone(), reason.clone()).await?;
+                    receive(&w.seller).await?;
+                }
+                let shown = if recurring {
+                    let mut views = w.payer.recurring_requests().await?;
+                    views.retain(|view| view.id.request_hash == id.request_hash);
+                    views.pop().map(|view| view.stop_reason)
+                } else {
+                    let mut views = w.payer.requests().await?;
+                    views.retain(|view| view.id.request_hash == id.request_hash);
+                    views.pop().map(|view| view.stop_reason)
+                };
+                let mut sales = w.seller.payee_activity().await?;
+                sales.retain(|sale| sale.request_hash.as_ref() == Some(&id.request_hash));
+                let sold = sales.pop().ok_or("missing payee activity")?.stop_reason;
+                let (to_payer, to_payee) = if payee_stops {
+                    (reason, None)
+                } else {
+                    (None, reason)
+                };
+                assert_eq!(shown, Some(to_payer));
+                assert_eq!(sold, to_payee);
+            }
+        }
+    }
+    w.close().await
+}
+
+#[test]
+fn test_requests_list_the_other_sides_stop_reason() {
+    run(Backend::Scripted, listed_stop_reason);
+    run(Backend::Service, listed_stop_reason);
+}
+
+#[test]
+fn test_requests_list_the_acceptance_time_on_both_sides() {
+    run(Backend::Scripted, listed_acceptance_time);
+    run(Backend::Service, listed_acceptance_time);
+}
+
+#[test]
+fn test_requests_list_the_signed_terms_on_both_sides() {
+    run(Backend::Scripted, listed_request_terms);
+    run(Backend::Service, listed_request_terms);
 }
 
 async fn first_period_of_a_listed_request(world: &World) -> TestResult {

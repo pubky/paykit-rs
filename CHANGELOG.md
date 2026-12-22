@@ -21,11 +21,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Show the first as paid, still being recorded. A stop that still stands comes with
   the next call that meets it, such as `receive`, and a resume after it records the
   payment. An outcome the store couldn't keep is told once too: acknowledging it
-  keeps it. This covers every
-  payment call: by hand and automatic, with and without a request, Billing
-  Periods, under an Allowance, and staged. `payment_outcomes` now keeps the outcome
-  of `fund_staged_attempt` too. `resume_payments` and `reconcile` return a stop as
-  before. No API or stored shape changes.
+  keeps it. This covers every payment call: by hand and automatic, with and without
+  a request, Billing Periods, under an Allowance, and staged. `payment_outcomes` now
+  keeps the outcome of `fund_staged_attempt` too. `resume_payments` and `reconcile`
+  return a stop as before. No API or stored shape changes.
+- Wallet bindings: Paykit never cancels an async call into the host. Past its
+  limit, or when nobody waits for it any more, Paykit stops waiting and the
+  host's call runs to its end; a late answer other than `pay`'s is thrown away.
+  Cancelling one on Paykit's own thread could abort an Android app whose
+  callback was waiting inside another native library. A Homeserver `put` or
+  `delete` now starts only once the earlier ones of the same file have ended,
+  so a late write never lands over a newer one. Hosts answer a callback only
+  when its request is really over, and give every request a limit of its own: a
+  write that never ends blocks later writes of that file until the app restarts.
 - Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
   7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
   about the obligation's earlier attempts, and is not made when one of them was
@@ -69,6 +77,24 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   only for the destination shown. A request payment to public endpoints keeps
   its own rule for a replaced payload, and may set `expected_amount` too. In the bindings, `expected_payload_hash` on `pay_request` no
   longer needs `public_endpoints_confirmed`.
+- A payer app can show where a payment to a contact goes before the user
+  approves it, and pay only that (Paykit spec 8.1, 8.4).
+  `Paykit::contact_destination_preview(payment)` and
+  `NativeWallet::contact_destination_preview(payee, amount, options)` return
+  the `ShownDestination` a payment without a request would use, in private or
+  in public mode, and write no payment state. A private preview never shows a
+  public endpoint. `pay_without_request` to a Private Payment List may now
+  set `expected_payload_hash` with `list_app`, `endpoint` and
+  `expected_amount`, as a request payment may, which was refused as a usage
+  error until now: it is made only to that payload and for that amount. It is
+  refused with `HeldForUserReason::DestinationChanged` before any write when
+  it would now use another destination or transfer another amount, and as a
+  payment naming nothing is when nothing can be paid any more. A change found
+  after the attempt is recorded refuses it with `Refusal::AttemptFailed`,
+  nothing paid. A payment to a public endpoint may set `expected_amount` too,
+  and is then refused with `DestinationChanged` when the method no longer pays
+  that endpoint but would pay another. The host pays in the mode it previewed:
+  a `ShownDestination` doesn't say which.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
@@ -84,7 +110,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the user's decision ends; reconcile mode goes on). Payments in doubt don't
   hold the end: they stay held on their own obligations, and a one-time request
   whose own attempt a restore left in doubt now shows
-  `RequestStatus::MayBePaid` instead of `BeingPaidHere`, `Open` or `Expired`.
+  `RequestStatus::MayBePaid` instead of `BeingPaidHere`,
+  `BeingHandledByOtherWallet`, `Open` or `Expired`.
   A Billing Period shows its doubt in the new `PeriodView::may_be_paid`
   (bindings `mayBePaid`), and the payer's view lists one that has no period
   record yet while it may be paid.
@@ -147,6 +174,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `destination`, both from the signed request and `None` for a payment without
   one. A selling host that stopped during `send_request` finds the request by
   its reference: the host guide's section on selling with a request says how.
+- The request views carry more of the request's signed terms, for display.
+  `RequestView` and `PayeeActivity` gain `payment_deadline`,
+  `accepted_endpoint_identifiers`, `conversion` and `metadata`, and
+  `PayeeActivity` also `recurrence`, `created_at_ms` and
+  `proposal_expires_at_ms`, so a selling app can rebuild its list of sent
+  requests after a restore. In the bindings, `OneTimeRequest`,
+  `RecurringRequest` and `PayeeRequest` gain `metadata_json`,
+  `accepted_endpoint_identifiers`, `conversion` and the payment deadline
+  (`payment_deadline_ms` for a one-time request, `period_deadline_s` for a
+  recurring one); `RecurringRequest` also gains `created_at_ms`, and
+  `PayeeRequest` the three that `PayeeActivity` gains. Metadata is untrusted
+  text and never shows in `Debug`.
+  `acceptance_created_at_ms` on `RequestView`, `PayeeActivity`,
+  `RecurringRequest` and `PayeeRequest` is the signed `created_at` of the
+  request's acceptance, `None` while the record holds none.
+  `stop_reason` on `RequestView`, `PayeeActivity` and the three binding types
+  is the reason the other side gave when it rejected or cancelled the request:
+  free text, never proof of a payment.
+  `RequestView` and `RecurringRequest` also gain `destination`, and with
+  `PayeeActivity` and `PayeeRequest` `per_period_endpoints`: without that flag
+  the destination serves every Billing Period, which a payer's host checks
+  before the user accepts.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
@@ -175,6 +224,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   returns `None` while its credit can't be made with its mark, and while a
   record of the same payer is divergent, whatever the user confirmed of it.
   Requested payments are unchanged.
+- The bindings gain `NativeWallet::sign_statement` (`signStatement`): it signs a
+  statement of the host's own protocol, a label and fields, with the wallet
+  app's key, and returns a `SignedStatement` with the signature and the app's
+  certificate, so a service can check the wallet against its identity's
+  `identity.json` (Dispatch spec 13.2). It refuses labels under
+  `pubky-dispatch/`, `paykit/` and `swap/`. The README of `paykit-ffi` gives
+  the signed bytes and the verifier's checks.
 - Removed, breaking for callers of release candidate 2: the user's pick of
   who paid. Gone from the Rust SDK: `Paykit::pick_payer`,
   `NoticeKind::PayerToPick` and `NoticeKind::PayerPickEnded`,
@@ -188,6 +244,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
   `payer_to_pick`). The local state key family `wp/` is gone; a store or
   backup that release candidate 2 wrote is refused by its schema version.
+- `paykit-router`, breaking: `PROOF_BITCOIN_ONCHAIN_TXOUT` is now
+  `PROOF_BITCOIN_ONCHAIN_SCRIPT`, with the value `bitcoin-onchain-script`, as
+  `specs/bitcoin-payment-proofs.md` names the proof. `IdentifierTable` accepts
+  that name for the on-chain identifiers and no longer the old one.
 - Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
   on-chain and over Lightning: the endpoint payload, the payment proofs, their
   settlement IDs, the payee's checks and what the payee's app ensures, with vectors
