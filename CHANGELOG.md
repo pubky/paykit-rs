@@ -7,40 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A request made after a restore isn't held for it any more (Paykit spec 7.2,
-  "What a restore loses"). After a restore that isn't clean, the hold reaches up
-  to the service time verified at the restore's first completed read: the
-  requests accepted by then stay held whatever their date, and so does one that
-  comes later but was created less than 5 minutes after that time. One created
-  at least 5 minutes after it shows no `RequestView::held` and is paid by hand
-  without the confirmation. It is paid or accepted automatically only if the
-  inbox accepted it within 5 minutes of its `created_at`. Any other may be an
-  old request dated ahead and sent again: it shows `RequestView::manual_only`,
-  and an automatic payment or acceptance of it is refused with
-  `Refusal::NotAutomatic`. That now applies after a `missed` item too.
-- The bound of a hold is set only from a feed page of the service the own
-  `identity.json` names, read again for it. While that can't be read, or names
-  another service, every open request stays held. A feed gap with an unknown end
-  takes its bound the same way.
-- Paykit's local state is at schema version 7: the stored hold of a restore has
-  two more required members. A store or backup of another version is refused at
-  every way in, as before.
-- New: `Paykit::period_destination_preview(request, period, options)`, and the
-  call of the same name on `NativeWallet`, list the destinations a payment of one
-  Billing Period can be made to, as `request_destination_preview` does for a
-  one-time request: those of the request, or of the period's latest signed
-  details the method can pay, each with its amount and what it needs confirmed
-  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
-  `expected_amount` for a period's signed details, the request's own endpoints
-  and a Private Payment List, no longer only the hash for a public endpoint: it
-  pays only the destination named and only that amount, or is refused with
-  `HeldForUserReason::DestinationChanged` before any write.
-- A Billing Period whose payment deadline has passed by the device's clock is
-  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
-  automatically and under an Allowance, as a one-time request is.
-- A preview for a contact leaves out a destination that turned out unusable
-  while the method chose, as a preview for a request does.
-
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.
@@ -121,7 +87,8 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
   In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
-  holds objects.
+  holds objects. A preview for a contact leaves out a destination that turned
+  out unusable while the method chose, as a preview for a request does.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
@@ -206,6 +173,20 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   kept for as long as the attempt isn't paid. A failure the wallet decided for
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
+
+- New: `Paykit::period_destination_preview(request, period, options)`, and the
+  call of the same name on `NativeWallet`, list the destinations a payment of one
+  Billing Period can be made to, as `request_destination_preview` does for a
+  one-time request: those of the request, or of the period's latest signed
+  details the method can pay, each with its amount and what it needs confirmed
+  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
+  `expected_amount` for a period's signed details, the request's own endpoints
+  and a Private Payment List, no longer only the hash for a public endpoint: it
+  pays only the destination named and only that amount, or is refused with
+  `HeldForUserReason::DestinationChanged` before any write.
+- A Billing Period whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
+  automatically and under an Allowance, as a one-time request is.
 
 ## [0.2.0-rc3] - 2026-12-22
 
