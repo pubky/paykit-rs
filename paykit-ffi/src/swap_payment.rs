@@ -893,11 +893,8 @@ pub(crate) async fn commit_marker(
         return Err(invalid());
     }
     let named = record.paykit.as_ref().ok_or_else(invalid)?;
-    if named
-        .claim_key
-        .as_ref()
-        .is_some_and(|key| *key != b64(&view.obligation))
-    {
+    // The user's other apps find the payment's claim by it (Section 6).
+    if named.claim_key.as_deref() != Some(b64(&view.obligation).as_str()) {
         return Err(invalid());
     }
     if !delivered(quote.body.dir, quote.body.amount_sat, view.paid.as_ref()) {

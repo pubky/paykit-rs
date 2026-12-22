@@ -160,7 +160,9 @@ impl Buyer {
             Dir::Reverse => json!({"address": "payee-destination", "amount_sat": "20000"}),
             Dir::Submarine => Value::Null,
         };
-        self.commit_with(json!({"attempt_id": attempt, "pay_to": pay_to}))
+        let payment = self.payment(attempt).await.ok();
+        let claim_key = payment.map(|payment| b64(&payment.obligation));
+        self.commit_with(json!({"attempt_id": attempt, "claim_key": claim_key, "pay_to": pay_to}))
             .await
     }
 
@@ -713,20 +715,21 @@ fn test_swap_payment_fails_once_the_quote_expired_with_no_contract() {
 }
 
 #[test]
-fn test_swap_payment_commit_pays_the_payee_its_exact_amount() {
+fn test_swap_payment_commit_names_its_claim_and_the_payees_exact_amount() {
     run(Backend::Scripted, async |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.open().await?;
         let pay_to = |sats: &str| json!({"address": "payee-destination", "amount_sat": sats});
+        let claim_key = b64(&buyer.payment(&attempt).await?.obligation);
         let other_claim = b64(&[9; 32]);
         for paykit in [
-            json!({"attempt_id": attempt}),
-            json!({"attempt_id": attempt, "pay_to": pay_to("20600")}),
+            json!({"attempt_id": attempt, "claim_key": claim_key}),
+            json!({"attempt_id": attempt, "pay_to": pay_to("20600"), "claim_key": claim_key}),
+            json!({"attempt_id": attempt, "pay_to": pay_to("20000")}),
             json!({"attempt_id": attempt, "pay_to": pay_to("20000"), "claim_key": other_claim}),
         ] {
             assert!(invalid(buyer.commit_with(paykit).await));
         }
-        let claim_key = b64(&buyer.payment(&attempt).await?.obligation);
         let paykit =
             json!({"attempt_id": attempt, "pay_to": pay_to("20000"), "claim_key": claim_key});
         buyer.commit_with(paykit).await?;

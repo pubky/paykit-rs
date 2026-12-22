@@ -175,7 +175,8 @@ impl NativeWallet {
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
-    /// it still waits, and, on a reverse swap, `paykit.pay_to` pays the payee its exact amount.
+    /// it still waits, `paykit.claim_key` is that attempt's, and, on a reverse swap,
+    /// `paykit.pay_to` pays the payee its exact amount.
     pub async fn swap_commit(
         &self,
         provider: String,
