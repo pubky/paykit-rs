@@ -5301,6 +5301,43 @@ impl Paykit {
         self.denied_with(&mut None, pubky).await
     }
 
+    /// Whether this app's own copy of the deny list names `pubky`: the user blocked it. Nothing
+    /// is read from the Dispatch, and an app that doesn't read the lists knows of no block. For
+    /// another protocol the app runs, which gives a blocked counterparty no reply grant.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn counterparty_blocked(&self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
+        self.denied_as_last_read(pubky).await
+    }
+
+    /// As [`Paykit::counterparty_blocked`], on a copy of the deny list read again first when it
+    /// is due: `None` while the copy can't tell, as after a read that failed, when nothing that
+    /// admits `pubky` may be written (Paykit spec 8.1, "Blocked counterparties"). An app that
+    /// doesn't read the lists knows of no block.
+    ///
+    /// # Errors
+    ///
+    /// A store failure or an alarm.
+    pub async fn counterparty_blocked_now(
+        &mut self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<Option<bool>> {
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(Some(false));
+        }
+        // An unblock that counts no more needs a read of the lists too.
+        self.drop_unblocks_not_kept().await?;
+        self.refresh_lists_when_due().await?;
+        match self.deny_decides(pubky).await? {
+            // The refresh can leave the copy as it is, as while a batch it waits for is kept:
+            // one no longer fresh, or that a deny change told since overtook, admits no one.
+            Some(false) if self.delivery_held(pubky).await? => Ok(None),
+            decided => Ok(decided),
+        }
+    }
+
     /// [`Paykit::denied_as_last_read`], with the copy of the deny list taken from `denied`,
     /// read into it once when first needed: a list read shares it across its records.
     pub(crate) async fn denied_with(
