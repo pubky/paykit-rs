@@ -246,6 +246,35 @@ async fn test_allowance_own_lookups_release_an_own_attempt_past_its_claim() {
     assert_eq!(used(&mut payer, &key).await, ("0".into(), 1));
 }
 
+/// The journal entry a backup brings back of a payment that ended unpaid under an Allowance
+/// releases nothing, whatever the method answers, so it goes with the other entries past
+/// their claim (Paykit spec 8.3, Own lookups outside a restore).
+#[tokio::test]
+async fn test_allowance_own_lookups_prune_a_restored_attempt_past_its_claim() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    world.rail.next(Behaviour::Refuse);
+    let failed = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "5"))
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    let mut restored = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    let entry = crate::local_state::journal(&attempt_id);
+    assert!(crate::local_state::held(&restored, &entry).await.is_some());
+
+    world.clock.advance_ms(32 * 24 * HOUR_MS);
+    Box::pin(restored.receive(None)).await.unwrap();
+    Box::pin(restored.resume_payments()).await.unwrap();
+    assert!(crate::local_state::held(&restored, &entry).await.is_none());
+    // The complete history, not the entry, releases it.
+    assert_eq!(used(&mut restored, &key).await, ("0".into(), 1));
+}
+
 /// A payment still waiting before its handoff when its claim was gone was never handed off,
 /// while the ledger still lists it: its journal entry stays past the time other entries are
 /// pruned, so the method's silence about it releases it (Paykit spec 8.3, Own lookups outside

@@ -540,6 +540,12 @@ pub struct RequestView {
     /// certificate that reads more, the copy may lack a receipt the Dispatch holds;
     /// [`Paykit::receipts`] is refused as not now meanwhile.
     pub receipt: Option<ReceivedReceipt>,
+    /// The record key of the Allowance the request was paid under
+    /// ([`crate::AllowanceView::record`]), as the proof its record holds names it (Paykit wire
+    /// 4.10), so it is the same at every own app and after a restore. `None` while the record
+    /// holds no proof, for a payment by hand, and for a recurring request, whose payments are
+    /// in [`RequestView::periods`].
+    pub allowance: Option<[u8; 32]>,
     /// The request is paid only by hand: its record holds `manual_only` (Paykit wire 5.3),
     /// which is never lifted (Paykit spec 8.3, "Manual only"). A one-time request that came
     /// back after the user's block is opened so (Paykit spec 8.1, "Blocked counterparties"):
@@ -587,6 +593,7 @@ impl std::fmt::Debug for RequestView {
             .field("held", &self.held)
             .field("divergent", &self.divergent)
             .field("receipt", &self.receipt)
+            .field("allowance", &self.allowance)
             .field("manual_only", &self.manual_only)
             .field("periods", &self.periods)
             .finish()
@@ -2586,7 +2593,14 @@ impl Paykit {
         };
         let payee = record.counterparty;
         let hash = stored.hash();
+        let mut paid_under = std::collections::HashMap::new();
+        for (key, period) in &periods {
+            paid_under.insert(*key, self.paid_under(period)?);
+        }
         let mut periods = crate::periods::period_views(periods, record);
+        for period in &mut periods {
+            period.allowance = paid_under.get(&period.record).copied().flatten();
+        }
         // A period paid automatically at the request's amount has no record before its proof:
         // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
         // while it may be paid.
@@ -2710,9 +2724,23 @@ impl Paykit {
             held,
             divergent,
             receipt: received_receipt(record_key, record, Some(request)),
+            allowance: self.paid_under(record)?,
             manual_only,
             periods,
         }))
+    }
+
+    /// The key of the Allowance the proof `record` holds names, `None` for no proof or one of
+    /// a payment by hand (Paykit wire 4.10).
+    fn paid_under(&self, record: &ActivityRecord) -> Result<Option<[u8; 32]>> {
+        let Some(Body::PaymentProof(proof)) = record.proof.as_ref().map(StoredMessage::body) else {
+            return Ok(None);
+        };
+        proof
+            .allowance_id
+            .as_ref()
+            .map(|id| self.allowance_key(&record.counterparty, id))
+            .transpose()
     }
 
     /// Whether the highest service time verified is at or past `deadline`.

@@ -4,8 +4,8 @@
 //! attempt that confirmation counts spent stays spent for good.
 
 use paykit_sdk::{
-    AllowanceResume, AllowanceResumeOffer, HeldForUserReason, PayOutcome, Paykit, Refusal,
-    RequestRef, ResumeOutcome, ResumeUnavailable,
+    AllowanceResume, AllowanceResumeOffer, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
+    HeldForUserReason, PayOutcome, Paykit, Refusal, RequestRef, ResumeOutcome, ResumeUnavailable,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -3246,6 +3246,83 @@ async fn test_allowance_resume_complete_history_keeps_another_installations_rese
             ("11", 1),
             "complete history: {complete}"
         );
+    }
+}
+
+/// What the payer's complete history shows of another installation's later attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaterShown {
+    Omitted,
+    Failed,
+    Running,
+}
+
+/// After a confirmed resume another installation's later attempt stays reserved whatever the
+/// complete history answers short of paid, but only an answer that shows it running leaves
+/// the doubt a running payment leaves: an attempt the history omits, or lists as failed, gave
+/// no such word (Paykit spec 7.2; 8.3, Resuming on confirmation, Pending holds a failure).
+#[tokio::test]
+async fn test_allowance_resume_complete_history_leaves_a_doubt_only_of_a_payment_it_shows_running()
+{
+    for shown in [LaterShown::Omitted, LaterShown::Failed, LaterShown::Running] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+        world.rail.set_history_payer(payer.identity());
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        world.rail.set_history_payer(shop.identity());
+        let mut restored = Box::pin(restored_from(&world, &backup)).await;
+        let offer = offered(&mut restored, &key).await;
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap();
+        world.clock.advance_ms(60_001);
+        world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let request = Box::pin(request_from(
+            &mut shop,
+            payer.identity(),
+            draft("4", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        // One still waiting before its handoff is in no history.
+        let waits = shown == LaterShown::Omitted;
+        let pending = Box::pin(payer.pay_under_allowance_staged(
+            &request,
+            &key,
+            |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+            |_staged| async move {
+                if waits {
+                    CommitOutcome::Pending
+                } else {
+                    CommitOutcome::Proceed
+                }
+            },
+        ))
+        .await
+        .outcome
+        .unwrap();
+        let PayOutcome::Pending { attempt_id, .. } = pending else {
+            panic!("{pending:?}");
+        };
+        if shown == LaterShown::Failed {
+            world.rail.settle(&attempt_id, false);
+        }
+        world.rail.set_history_payer(restored.identity());
+        Box::pin(restored.receive(None)).await.unwrap();
+        let held = Box::pin(restored.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("usage known");
+        assert_eq!(
+            (held.lifetime().as_str(), held.reserved()),
+            ("4", 1),
+            "{shown:?}"
+        );
+        let facts = format!("jf/{}", attempt_id.to_text());
+        let doubt = crate::local_state::held(&restored, &facts)
+            .await
+            .map(|facts| serde_json::from_slice::<serde_json::Value>(&facts).unwrap())
+            .is_some_and(|facts| facts["d"]["running_seen"].is_object());
+        assert_eq!(doubt, shown == LaterShown::Running, "{shown:?}");
     }
 }
 

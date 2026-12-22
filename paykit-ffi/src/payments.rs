@@ -279,6 +279,9 @@ pub struct PaymentEntry {
     pub request_hash: Option<Vec<u8>>,
     /// The named Billing Period when this payment belongs to a recurring request.
     pub period: Option<BillingPeriod>,
+    /// The record key of the Allowance this payment was made under (`AllowanceView::record`):
+    /// show such a payment as automatic. Absent for a payment made under none.
+    pub allowance: Option<Vec<u8>>,
     /// The amount.
     pub amount: Amount,
     /// The selected Payment Endpoint Identifier.
@@ -323,6 +326,7 @@ impl NativeWallet {
                             payee: p.payee.into(),
                             request_hash: p.request_hash.map(Vec::from),
                             period: p.billing_period.map(Into::into),
+                            allowance: p.allowance.map(Vec::from),
                             amount: (&p.amount).into(),
                             endpoint: p.endpoint_id.as_str().into(),
                             stage: p.stage.into(),

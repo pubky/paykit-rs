@@ -983,6 +983,25 @@ comparing them chooses its own clock tolerance. A
 payee can always date its own request later, so the comparison keeps older
 requests out of automatic payment and is not a proof.
 
+To label a payment as automatic, read the Allowance it was made under. Keep no
+list of your own. The value is the Allowance's `record`, as every Allowance
+call takes it, and it is absent for a payment by hand:
+
+- `PaymentView::allowance` (bindings `PaymentEntry.allowance`), for each
+  payment in the journal;
+- `RequestView::allowance` (bindings `OneTimeRequest.allowance`), for a paid
+  one-time request, and `PeriodView::allowance` for a paid Billing Period at
+  the payer. Both come from the stored payment proof, so they show after a
+  restore too. A payment settled since the backup isn't in `payments()` then:
+  show it from its request.
+
+`AllowanceView::totals` holds what the Allowance has paid, in the asset of its
+terms and without fees: `paid`, and apart from it `reserved`, the payments whose
+outcome the ledger doesn't hold yet. It is absent where the amount isn't known,
+such as on the Allowee's side, before the acceptance or while the ledger can't be
+read or believed: show no amount then, not zero. It is for display;
+`Paykit::reconcile_allowance` gives the usage the limits are checked against.
+
 | Case | What to show or do |
 |---|---|
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
