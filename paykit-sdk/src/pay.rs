@@ -3068,9 +3068,14 @@ impl Paykit {
         // destination check refuses it; and one requiring an app the payee removed is refused
         // for that.
         let deadline = body.attempt_deadline(None)?;
+        // Past the payment deadline by the clocks the last check before the handoff takes
+        // (Paykit spec 7.2 step 1). Judged once: the device clock can go back, and a request
+        // that skips the pause for its deadline is refused for it.
+        let late = self.payment_deadline_passed(body.payment_deadline_ms(), self.now());
         if on_heap(|| self.pause_at(&record_key))
             .await?
             .blocks_by_hand()
+            && !late
             && !self.deadline_passed(deadline)
         {
             on_heap(|| {
@@ -3116,9 +3121,13 @@ impl Paykit {
         // No attempt once the deadline is at or before the highest service time verified
         // (Paykit spec 7.1); the service refuses one from its own clock anyway. The claim is
         // read first: a payment made, or another wallet's open attempt, is what the request
-        // shows, though its deadline has passed; then the request record, read again.
-        if self.deadline_passed(deadline) {
-            return Err(self.past_deadline(&target, None).await?);
+        // shows, though its deadline has passed; then the request record, read again, which a
+        // preview answers without.
+        if late || self.deadline_passed(deadline) {
+            return Err(match reads {
+                Reads::Only => Refusal::DeadlinePassed.into(),
+                Reads::Writing => self.past_deadline(&target, None).await?,
+            });
         }
         let allowance_key = allowance;
         let allowance = if let Some(key) = allowance {
@@ -3269,97 +3278,111 @@ impl Paykit {
                 }
             })?;
         }
-        let journaled_at_ms = self.now();
-        // The attempt of a payment to a destination, with what carries and reserves it.
-        let attempt = |chosen: Chosen| -> Result<(JournalEntry, Carrier, Option<ListRead>)> {
-            let Chosen {
-                destination,
-                carrier,
-                reserve,
-                bound,
-                payment_amount,
-                price,
-                ..
-            } = chosen;
-            let entry = JournalEntry {
-                user_started: by == Initiator::User,
-                attempt_id: AttemptId::generate()?.to_text(),
-                allowance: None,
-                obligation,
-                payee: request.payee,
-                request_hash: Some(pubky_dispatch_core::enc::b64(&request.request_hash)),
-                natural_key: target.natural_key.clone(),
-                amount: KeptAmount::of(&body.amount),
-                payment_amount: KeptAmount::of(&payment_amount),
-                destination,
-                deadline,
-                stage: Stage::Recorded,
-                step: None,
-                label: body.label.as_ref().map(|l| l.as_str().to_owned()),
-                payment_reference: Some(body.payment_reference.as_str().to_owned()),
-                acceptance_owed: record.response.is_none(),
-                acceptance_msg_id: None,
-                acceptance_plaintext: None,
-                acceptance_cert: None,
-                acceptance_released: false,
-                acceptance_withdrawn: false,
-                rail_proof: None,
-                paid_at_ms: None,
-                proof_msg_id: None,
-                offline: None,
-                commit_pending: false,
-                staged_blocked_confirmed: false,
-                staged_unconfirmed_identity: None,
-                staged_doubt_confirmed: Vec::new(),
-                ended_unfunded: false,
-                history_vouched: false,
-                restored: false,
-                journaled_at_ms,
-                allowance_expires_at_ms: None,
-                carrier: None,
-                carrier_record: None,
-                read_limits: None,
-                attempt_proof: None,
-                failed_by_method: false,
-                ask_method: false,
-                never_dispatched: false,
-                user_paid: false,
-                request: Some(KeptMessage::of(&stored)),
-                record_held: false,
-                transfer_bound: Some(bound),
-                price,
-                failed_on_claim: false,
-                failed_before_call: false,
-                user_resolved: None,
-                billing_period: None,
-            };
-            Ok((entry, carrier, reserve))
-        };
-        // A preview runs the checks the payment makes of the attempt before its first write
-        // that read no claim and write nothing, and refuses as they refuse (Paykit spec 8.1,
-        // "Showing the destination").
+        // A preview makes the check the payment makes of its destination before its first write
+        // ([`Paykit::payee_checks_before_write`]), on the public records just read for it. The
+        // payee's `identity.json` is taken once, and its refusal is every destination's; one
+        // the copy no longer lets through is left out, and the first refusal is the preview's
+        // when none is left (Paykit spec 8.1, "Showing the destination").
         if reads == Reads::Only {
             crate::paykit::check_orphan_window_override(
                 options.orphan_after_s,
                 &self.config,
                 self.rail.as_ref(),
             )?;
-            let mut shown = Vec::new();
-            for chosen in found.every() {
-                shown.push(ShownDestination::of(&chosen)?);
-                let (mut entry, carrier, _) = attempt(chosen)?;
-                entry.keep_carrier(&carrier);
-                self.payee_checks_before_write(
-                    &mut entry,
-                    &carrier,
+            let payee = on_heap(|| {
+                self.payee_identity(
+                    &request.payee,
+                    Need::of(&found.first.carrier),
                     by,
-                    options.unconfirmed_identity_confirmed,
+                    options
+                        .unconfirmed_identity_confirmed
+                        .map(Confirmation::any),
                 )
-                .await?;
+            })
+            .await??;
+            let now = self.now();
+            let mut shown = Vec::new();
+            let mut refused = None;
+            for chosen in found.every() {
+                match self.destination_valid(
+                    &request.payee,
+                    &chosen.destination,
+                    &chosen.carrier,
+                    None,
+                    Some(&request.request_hash),
+                    &payee.doc,
+                    now,
+                ) {
+                    Ok(()) => shown.push(ShownDestination::of(&chosen)?),
+                    Err(refusal) => refused = refused.or(Some(refusal)),
+                }
             }
-            return Ok(Planned::Shown(shown));
+            return match refused {
+                Some(refusal) if shown.is_empty() => Err(refusal.into()),
+                _ => Ok(Planned::Shown(shown)),
+            };
         }
-        let (entry, carrier, reserve) = attempt(found.first)?;
+        let Chosen {
+            destination,
+            carrier,
+            reserve,
+            bound,
+            payment_amount,
+            price,
+            ..
+        } = found.first;
+        let entry = JournalEntry {
+            user_started: by == Initiator::User,
+            attempt_id: AttemptId::generate()?.to_text(),
+            allowance: None,
+            obligation,
+            payee: request.payee,
+            request_hash: Some(pubky_dispatch_core::enc::b64(&request.request_hash)),
+            natural_key: target.natural_key.clone(),
+            amount: KeptAmount::of(&body.amount),
+            payment_amount: KeptAmount::of(&payment_amount),
+            destination,
+            deadline,
+            stage: Stage::Recorded,
+            step: None,
+            label: body.label.as_ref().map(|l| l.as_str().to_owned()),
+            payment_reference: Some(body.payment_reference.as_str().to_owned()),
+            acceptance_owed: record.response.is_none(),
+            acceptance_msg_id: None,
+            acceptance_plaintext: None,
+            acceptance_cert: None,
+            acceptance_released: false,
+            acceptance_withdrawn: false,
+            rail_proof: None,
+            paid_at_ms: None,
+            proof_msg_id: None,
+            offline: None,
+            commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
+            ended_unfunded: false,
+            history_vouched: false,
+            restored: false,
+            journaled_at_ms: self.now(),
+            allowance_expires_at_ms: None,
+            carrier: None,
+            carrier_record: None,
+            read_limits: None,
+            attempt_proof: None,
+            failed_by_method: false,
+            ask_method: false,
+            never_dispatched: false,
+            user_paid: false,
+            request: Some(KeptMessage::of(&stored)),
+            record_held: false,
+            transfer_bound: Some(bound),
+            price,
+            failed_on_claim: false,
+            failed_before_call: false,
+            user_resolved: None,
+            billing_period: None,
+        };
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -7226,8 +7249,7 @@ impl Paykit {
     /// it needs the user's confirmation first, and an automatic one isn't made; the
     /// destination is still its current app's ([`Paykit::check_destination`]), and a rate it
     /// is priced by still that app's ([`Paykit::current_rate_details`]). A record it reads
-    /// again tightens the entry's read limits, journaled with the entry. A preview makes the
-    /// same checks of the attempt it would plan.
+    /// again tightens the entry's read limits, journaled with the entry.
     pub(crate) async fn payee_checks_before_write(
         &mut self,
         entry: &mut JournalEntry,
@@ -10553,7 +10575,7 @@ impl Paykit {
                 crate::HeldForUserReason::AttemptCheck(PAST_HANDOFF_WINDOW),
             ));
         }
-        if self.payment_deadline_passed(entry, now)? {
+        if self.payment_deadline_passed(self.payment_deadline(entry)?, now) {
             return ended(Refusal::DeadlinePassed);
         }
         // The signed destination kept with the attempt, judged with no read by both clocks,
@@ -10821,14 +10843,13 @@ impl Paykit {
         })
     }
 
-    /// Whether `entry`'s payment deadline has passed by the device clock `now` or by the
-    /// highest service time verified: no handoff, first or repeated, goes then, since the
-    /// payee would not credit the payment (Paykit spec 7.2 step 1, "Handoff window").
-    fn payment_deadline_passed(&self, entry: &JournalEntry, now: u64) -> Result<bool> {
+    /// Whether the payment `deadline` has passed by the device clock `now` or by the highest
+    /// service time verified: no attempt is made and no handoff, first or repeated, goes
+    /// then, since the payee would not credit the payment (Paykit spec 7.2 step 1, "Handoff
+    /// window").
+    pub(crate) fn payment_deadline_passed(&self, deadline: Option<u64>, now: u64) -> bool {
         let latest = now.max(self.service_time().unwrap_or(0));
-        Ok(self
-            .payment_deadline(entry)?
-            .is_some_and(|deadline| deadline < latest))
+        deadline.is_some_and(|deadline| deadline < latest)
     }
 
     /// A journal entry binds its payment to this one payer record (Paykit spec 7.2).
@@ -11296,7 +11317,7 @@ impl Paykit {
         // The payee credits no payment made past the obligation's payment deadline: no
         // handoff goes then, a repeat included, whose call may be the first to reach the
         // payment method (Paykit spec 7.2 step 1, "Handoff window").
-        let deadline_passed = self.payment_deadline_passed(entry, now)?;
+        let deadline_passed = self.payment_deadline_passed(self.payment_deadline(entry)?, now);
         match kind {
             Handoff::Repeat {
                 idempotency_retention_ms,

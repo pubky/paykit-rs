@@ -665,7 +665,7 @@ async fn wallet(
 }
 
 /// A slow Dispatch that answers nothing until released, for bob's public reads only.
-fn held_dispatch(w: &World) -> Arc<SlowDispatch> {
+pub(crate) fn held_dispatch(w: &World) -> Arc<SlowDispatch> {
     Arc::new(SlowDispatch::new(Arc::clone(&w.router), BOB_ORIGIN))
 }
 
@@ -677,14 +677,14 @@ fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
 }
 
 /// Only bob's Dispatch sees the new identity document; the Homeserver still serves its predecessor.
-fn change_shop_on_the_dispatch_only(w: &World, change: impl FnOnce(&mut IdentityBody)) {
+pub(crate) fn change_shop_on_the_dispatch_only(w: &World, change: impl FnOnce(&mut IdentityBody)) {
     let older = w.homeserver.file(w.bob_id(), IDENTITY_PATH).unwrap();
     publish_newer(w, change);
     w.homeserver.put(w.bob_id(), IDENTITY_PATH, older);
 }
 
 /// The change to bob's identity.json that removes his shop app, distrusted from now.
-fn shop_removed(w: &World) -> impl FnOnce(&mut IdentityBody) {
+pub(crate) fn shop_removed(w: &World) -> impl FnOnce(&mut IdentityBody) {
     let shop = w.bob.identity().app_keys("shop").app_id_bytes();
     let now = w.clock.now_ms();
     move |body| {

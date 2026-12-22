@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
 };
+use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 
 pub(crate) const LIGHTNING: &str = "btc-lightning-bolt12";
 pub(crate) const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
@@ -2096,4 +2097,278 @@ async fn test_request_destination_preview_refuses_a_decided_choice() {
         );
         unpaid(&w, &wallet, applied).await;
     }
+}
+
+/// Bob's app `app` sends alice's `wallet` a list offering `payload` under `id` until
+/// `expires_at`.
+fn list_until(w: &World, app: &str, wallet: [u8; 16], id: &str, payload: &str, expires_at: u64) {
+    let offered = ListEndpoint {
+        payload: PaymentEndpointPayload::new(payload).unwrap(),
+        single_use: false,
+    };
+    let body = paykit_lib::bodies::PrivatePaymentList {
+        version: list_version(1, 1),
+        payment_endpoints: BTreeMap::from([(endpoint(id), offered)]),
+        expires_at,
+    }
+    .to_body()
+    .unwrap();
+    w.inject(
+        &w.bob,
+        app,
+        &w.alice,
+        &[wallet],
+        "paykit.private_payment_list",
+        Vec::new(),
+        body,
+    );
+}
+
+/// Bob's shop and his other app, `seller-wallet`.
+async fn two_apps(w: &World) -> (Paykit, Paykit) {
+    let shop = w.shop().await;
+    let scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
+    (shop, w.join(&w.bob, "seller-wallet", scopes).await)
+}
+
+/// Alice's wallet with a request that a list of either of bob's apps pays: the shop's, which
+/// the method prefers, and the other's, which expires in a minute. Bob's Dispatch alone
+/// knows that he removed the shop, and its answer comes while the method selects, which
+/// takes `select_ms`.
+async fn shop_removed_while_selecting(w: &World, select_ms: u64) -> (Paykit, RequestRef) {
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = wallet.app_id();
+    let (mut shop, mut seller) = two_apps(w).await;
+    seller.app_mut().invite(&w.alice_id()).await.unwrap();
+    // The copy of bob's identity.json the wallet read is too old to use.
+    let later = w.clock.now_ms() + 11 * 60_000;
+    list_until(w, "shop", app_id, LIGHTNING, "lno1shop", later + 3_600_000);
+    list_until(
+        w,
+        "seller-wallet",
+        app_id,
+        ONCHAIN,
+        "bc1qwallet",
+        later + 60_000,
+    );
+    let request = any_list_request(w, &mut shop, &mut wallet).await;
+    drop(wallet);
+    w.clock.set_ms(later);
+    change_shop_on_the_dispatch_only(w, shop_removed(w));
+    let slow = held_dispatch(w);
+    let (answer, clock) = (Arc::clone(&slow), Arc::clone(&w.clock));
+    w.rail.set_selection(move |candidates, _| {
+        answer.release();
+        clock.advance_ms(select_ms);
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by_key(|candidate| candidate.endpoint_id.as_str() != LIGHTNING);
+        Ok(paykit_sdk::rail::EndpointSelection::new(
+            ordered.iter().map(|candidate| candidate.id).collect(),
+        ))
+    });
+    let wallet = w.load_with_transport(&w.alice, base, app_id, slow).await;
+    (wallet, request)
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_leaves_out_a_refused_destination() {
+    // The shop turns out removed once its endpoint was selected: the preview shows only the
+    // other app's, which the payment naming it pays (Paykit spec 7.2, 8.1).
+    let w = World::new();
+    let (mut wallet, request) = shop_removed_while_selecting(&w, 0).await;
+    let shown = only_shown(&mut wallet, &request, PayOptions::default()).await;
+    assert_eq!(shown.payload.as_str(), "bc1qwallet");
+    let outcome = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(paid_payload(&w, &wallet).await, "bc1qwallet");
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_of_only_refused_destinations_gives_the_first() {
+    // The other app's list expires while the method selects too: with nothing left to show,
+    // the preview is refused for the first destination, the removed shop's.
+    let w = World::new();
+    let (mut wallet, request) = shop_removed_while_selecting(&w, 60_000).await;
+    let applied = w.alice.dispatch().applied().len();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Destination(why)) if !why.contains("expired")),
+        "{refused:?}"
+    );
+    nothing_written(&w, &wallet, &request, applied).await;
+}
+
+/// The Homeservers, keeping the path of every read.
+struct LoggedReads {
+    inner: Arc<pubky_dispatch_client::testing::TestHomeserver>,
+    paths: std::sync::Mutex<Vec<String>>,
+}
+
+impl pubky_dispatch_client::app::HomeserverReader for LoggedReads {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, pubky_dispatch_client::error::TransportError>,
+    > {
+        self.paths.lock().unwrap().push(path.clone());
+        self.inner.get(identity, path)
+    }
+}
+
+#[tokio::test]
+async fn test_request_destination_public_preview_reads_each_record_once() {
+    // Two of bob's apps offer public endpoints, mixed in the method's order. The answer of
+    // his Dispatch, a newer identity.json, comes while the method selects: the preview lists
+    // every endpoint, each app's record read once.
+    let w = World::new();
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = wallet.app_id();
+    let (mut shop, _seller) = two_apps(&w).await;
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    drop(wallet);
+    w.clock.advance_ms(11 * 60_000);
+    publish_endpoints(&w, &[(LIGHTNING, "lno1shop"), (ONCHAIN, "bc1qshop")]);
+    crate::public::publish_app_at(
+        &w,
+        "seller-wallet",
+        crate::public::one_endpoint(LIGHTNING, "lno1wallet"),
+        w.clock.now_ms(),
+        None,
+    );
+    change_shop_on_the_dispatch_only(&w, |body| body.record_max_age = Some(86_400));
+    w.clock.advance_ms(1);
+    let slow = held_dispatch(&w);
+    let answer = Arc::clone(&slow);
+    w.rail.set_selection(move |candidates, _| {
+        answer.release();
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by_key(|candidate| candidate.endpoint_id.as_str() != LIGHTNING);
+        Ok(paykit_sdk::rail::EndpointSelection::new(
+            ordered.iter().map(|candidate| candidate.id).collect(),
+        ))
+    });
+    let reads = Arc::new(LoggedReads {
+        inner: Arc::clone(&w.homeserver),
+        paths: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut env = w.env(&w.alice, base);
+    env.homeserver = Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::app::HomeserverReader>;
+    env.transport = slow;
+    let mut wallet = Paykit::load(
+        env,
+        paykit_sdk::PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let shown = wallet
+        .request_destination_preview(
+            &request,
+            public().with_unconfirmed_identity_confirmed(UserConfirmed::new()),
+        )
+        .await
+        .unwrap();
+    let mut shown = payloads(&shown);
+    assert_eq!(shown.pop(), Some("bc1qshop"));
+    shown.sort_unstable();
+    assert_eq!(shown, ["lno1shop", "lno1wallet"]);
+    let paths = reads.paths.lock().unwrap();
+    for app in ["shop", "seller-wallet"] {
+        let record = pubky_dispatch_core::records::app_record_path(
+            &w.bob.identity().app_keys(app).app_id_bytes(),
+        );
+        assert_eq!(paths.iter().filter(|path| **path == record).count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_request_destination_past_the_payment_deadline_by_the_device_clock_refused() {
+    // The payment deadline has passed on the wallet's clock, not on the service's: the
+    // preview and the payment are both refused before any write, and the list's single-use
+    // endpoint is still there for a wallet whose clock is right (Paykit spec 7.2 step 1).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(ONCHAIN), endpoint(LIGHTNING)]);
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    let version = list_version(1, 1);
+    w.list_to_alice(&mut shop, &[app_id], version).await;
+    let now = w.clock.now_ms();
+    let mut due = draft("1", now).with_payment_deadline_ms(now + 60_000);
+    due.destination = RequestDestination::Any;
+    let request = request_from(&mut shop, w.alice_id(), due).await;
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    let ahead = w.device_clock(now + 60_001);
+    let mut early = w
+        .load_on_clock(&w.alice, Arc::clone(&base), app_id, ahead)
+        .await;
+    let applied = w.alice.dispatch().applied().len();
+    let previewed = early
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(previewed.refusal(), Some(&Refusal::DeadlinePassed));
+    let refused = early
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::DeadlinePassed));
+    nothing_written(&w, &early, &request, applied).await;
+    drop(early);
+
+    // The deadline is inclusive.
+    let mut wallet = w
+        .load_on_clock(&w.alice, base, app_id, w.device_clock(now + 60_000))
+        .await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap()
+        .remove(0);
+    let outcome = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(paid_payload(&w, &wallet).await, single_use_payload(version));
+}
+
+#[tokio::test]
+async fn test_request_destination_preview_past_the_deadline_reads_nothing() {
+    // The deadline has passed by the service's time the wallet knows: the preview says so
+    // from what it keeps, with no request to a Dispatch (Paykit spec 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let due = draft("1", now).with_payment_deadline_ms(now + 60_000);
+    let request = request_from(&mut shop, w.alice_id(), due).await;
+    w.clock.advance_ms(60_001);
+    wallet.receive(None).await.unwrap();
+    let before = w.router.log().len();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::DeadlinePassed));
+    assert_eq!(w.router.log().len(), before);
 }

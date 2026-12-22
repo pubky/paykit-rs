@@ -366,8 +366,9 @@ impl Paykit {
     /// [`PayOptions::with_endpoint`], [`PayOptions::with_expected_payload_hash`],
     /// [`PayOptions::with_expected_amount`]) with its confirmations and pays: the payment is
     /// made only to it and for that amount, and refused before any write when that changed
-    /// (Paykit spec 8.4). A payment naming none is made to the first that needs no
-    /// confirmation, which needn't be the first listed.
+    /// (Paykit spec 8.4). It pays in the mode it previewed ([`PayOptions::mode`]), which a
+    /// [`ShownDestination`] doesn't carry. A payment naming none is made to the first that
+    /// needs no confirmation, which needn't be the first listed.
     ///
     /// The list is never empty: with no destination to show, the preview is refused as that
     /// payment is.
@@ -432,8 +433,9 @@ impl Paykit {
     /// method's order, each passed by the checks [`Paykit::pay_without_request`] makes, for the
     /// host to show before the user approves the payment (Paykit spec 8.1, "Showing the
     /// destination"; 8.4). The host then pays the same payment naming the one the user chose,
-    /// with its confirmations, as for a request ([`Paykit::request_destination_preview`]); a
-    /// payment naming none is made to the first that needs no confirmation.
+    /// with its confirmations, as for a request ([`Paykit::request_destination_preview`]), in
+    /// the mode it previewed, which a [`ShownDestination`] doesn't carry; a payment naming
+    /// none is made to the first that needs no confirmation.
     ///
     /// They are of the payment's own mode ([`PayOptions::mode`]): the payee's Private Payment
     /// Lists, or its public endpoints in [`PaymentMode::Public`]. A private preview never

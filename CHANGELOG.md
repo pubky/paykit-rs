@@ -43,6 +43,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
   `Refusal::PricedByRate`.
+- A one-time request whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` (bindings: `deadline_passed`) before
+  anything is recorded, as one past it by the service's time (Paykit spec 7.2
+  step 1). The payment used to record an attempt, use up a single-use list and
+  then fail. A preview refuses it without a request to the Dispatch.
 
 ## [0.2.0-rc3] - 2026-12-22
 

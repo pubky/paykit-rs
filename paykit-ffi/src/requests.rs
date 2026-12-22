@@ -485,9 +485,10 @@ impl NativeWallet {
     /// with the payment's `options`, then set `list_app`, `endpoint`, `expected_payload_hash`
     /// and `expected_amount` from the one the user chose, add its `confirmations` to
     /// `confirmed_refusals` and pay with `pay_request`: only that destination is paid, and only
-    /// that amount. `destination_changed` asks for a new preview. A payment naming none takes
-    /// the first without confirmations. The list is never empty: with nothing to show, the
-    /// preview is refused as the payment is.
+    /// that amount. Pay with the `public_endpoints_confirmed` you previewed with: a
+    /// `ShownDestination` doesn't say whether it is public. `destination_changed` asks for a
+    /// new preview. A payment naming none takes the first without confirmations. The list is
+    /// never empty: with nothing to show, the preview is refused as the payment is.
     ///
     /// The preview never calls the payment method to pay or look a payment up, and writes no
     /// payment state; it answers from what the wallet keeps (paid, or a payment in progress)

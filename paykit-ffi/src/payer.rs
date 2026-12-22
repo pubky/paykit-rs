@@ -130,9 +130,11 @@ impl NativeWallet {
     /// "Showing the destination"; 8.4). Show them, then pay with `pay_without_request` and the
     /// same `options`, with `list_app`, `endpoint`, `expected_payload_hash` and
     /// `expected_amount` set from the one the user chose and its `confirmations` added to
-    /// `confirmed_refusals`: only that destination is paid, and only that amount. When that
-    /// payment is refused with `destination_changed`, `public_endpoint_changed` or
-    /// `no_destination`, nothing was paid: preview again and show the review again.
+    /// `confirmed_refusals`: only that destination is paid, and only that amount. Keep
+    /// `public_endpoints_confirmed` as previewed: a `ShownDestination` doesn't say whether it
+    /// is public. When that payment is refused with `destination_changed`,
+    /// `public_endpoint_changed` or `no_destination`, nothing was paid: preview again and show
+    /// the review again.
     ///
     /// The preview answers in the mode asked for. Without `public_endpoints_confirmed` it shows
     /// the payee's Private Payment Lists, never a public endpoint. With it, it shows the public
