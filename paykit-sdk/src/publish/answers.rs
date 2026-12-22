@@ -398,17 +398,21 @@ impl Answers {
             })
     }
 
+    /// What the requests held are owed. `newer` is false for a list whose newer version only
+    /// the host's change signs: a request that needs one then waits for it, and hides no
+    /// repeat owed to another.
     pub(super) fn decision(
         &mut self,
         now: u64,
         newest: ListVersion,
         missing: Option<MissingAnswers>,
+        newer: bool,
     ) -> Reply {
         self.prune(now);
         let unknown = missing
             .filter(|gap| now < gap.seen.saturating_add(DAY))
             .map_or(0, |gap| gap.possible);
-        let capacity = self.daily.len() + unknown < DAILY;
+        let capacity = newer && self.daily.len() + unknown < DAILY;
         let mut repeat = self.repeat.is_some();
         for hint in &self.hints {
             if !self.needs_newer(hint, newest) {
@@ -422,6 +426,15 @@ impl Answers {
         } else {
             Reply::Wait
         }
+    }
+
+    /// Whether sending `newest` again answers a request held.
+    pub(super) fn repeats(&self, newest: ListVersion) -> bool {
+        self.repeat.is_some()
+            || self
+                .hints
+                .iter()
+                .any(|hint| !self.needs_newer(hint, newest))
     }
 
     /// A repeat satisfies live older or already answered hints while an independent
@@ -885,7 +898,7 @@ mod tests {
             answers.clear_hints();
             answers.note(hint(named, 20), Some(newest));
             assert_eq!(
-                matches!(answers.decision(2 * DAY, newest, None), Reply::Repeat),
+                matches!(answers.decision(2 * DAY, newest, None, true), Reply::Repeat),
                 repeats
             );
         }
@@ -894,7 +907,7 @@ mod tests {
         answers.clear_hints();
         answers.note(hint(18, 21), None);
         assert!(matches!(
-            answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None),
+            answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None, true),
             Reply::Newer
         ));
     }
@@ -912,25 +925,25 @@ mod tests {
         request.version = None;
         answers.note(request, None);
         assert!(matches!(
-            answers.decision(DAY - 1, version(3), gap),
+            answers.decision(DAY - 1, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(2 * DAY - 1, version(3), gap),
+            answers.decision(2 * DAY - 1, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap),
+            answers.decision(2 * DAY, version(3), gap, true),
             Reply::Newer
         ));
         answers.clear_hints();
         answers.note(hint(2, 5), None);
         assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap),
+            answers.decision(2 * DAY, version(3), gap, true),
             Reply::Wait
         ));
         assert!(matches!(
-            answers.decision(DAY + 2 * PRIVATE_LIST_MAX_AGE_MS, version(3), gap),
+            answers.decision(DAY + 2 * PRIVATE_LIST_MAX_AGE_MS, version(3), gap, true),
             Reply::Newer
         ));
     }

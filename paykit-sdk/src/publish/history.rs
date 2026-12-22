@@ -443,6 +443,7 @@ mod tests {
             recipient: actual.recipient,
             choice: [7; 16],
             revision: None,
+            single_use: false,
             generation: actual.generation,
             counter: actual.counter,
             id: actual.msg_id.clone(),

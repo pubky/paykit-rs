@@ -27,6 +27,7 @@ mod held_back;
 mod hold_confirmation;
 mod labels;
 mod list_reads;
+mod list_renewals;
 mod local_state;
 mod local_version;
 mod mixed_protocols;

@@ -341,6 +341,42 @@ async fn test_single_use_list_goes_again_as_signed_to_a_payer_naming_an_older_ve
 }
 
 #[tokio::test]
+async fn test_single_use_list_goes_again_although_another_request_needs_a_newer_one() {
+    for unanswerable in [None, Some(version(2))] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let payer = wallet.identity();
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&payer).await.unwrap();
+        for offer in ["lno1first", "lno1second"] {
+            shop.publish_list_to(payer, reserved(offer)).await.unwrap();
+        }
+        let mut expected = published(&shop, &wallet).await;
+        w.clock.advance_ms(2 * HOUR_MS);
+        shop.receive(None).await.unwrap();
+        let requests = w.router.log().len();
+        shop.receive(None).await.unwrap();
+        let idle = w.router.log().len() - requests;
+        // Only another set from the host answers this request: until then it costs a receive
+        // nothing.
+        let publisher = shop.app_id();
+        request_list(&mut wallet, &mut shop, publisher, unanswerable).await;
+        let requests = w.router.log().len();
+        shop.receive(None).await.unwrap();
+        assert_eq!(w.router.log().len() - requests, idle, "{unanswerable:?}");
+        assert_eq!(published(&shop, &wallet).await, expected);
+        // Another of the payer's apps still holds the first list.
+        request_list(&mut wallet, &mut shop, publisher, Some(version(1))).await;
+        expected[1].repeats += 1;
+        assert_eq!(
+            published(&shop, &wallet).await,
+            expected,
+            "{unanswerable:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_single_use_list_of_unknown_delivery_asks_nothing_and_is_not_sent_again() {
     let w = World::new();
     let mut buyer = w.wallet("wallet").await;
@@ -448,6 +484,47 @@ async fn test_single_use_list_is_withdrawn_not_signed_again_after_a_restore_from
         .unwrap();
     buyer.receive(None).await.unwrap();
     assert!(pays(&w, &mut buyer).await);
+    // The restored shop's set is single-use too: one payment uses it up.
+    assert!(!pays(&w, &mut buyer).await);
+    restored.receive(None).await.unwrap();
+    buyer.receive(None).await.unwrap();
+    assert!(!pays(&w, &mut buyer).await);
+    assert_eq!(
+        payloads_signed_to(&restored, &payer).await,
+        [Vec::new(), one("lno1after")]
+    );
+}
+
+#[tokio::test]
+async fn test_single_use_list_carried_by_a_restore_asks_for_no_confirmation() {
+    for (set, notices) in [(offered("lno1offer"), 1), (reserved("lno1offer"), 0)] {
+        let w = World::new();
+        let buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&payer).await.unwrap();
+        shop.app_mut().hold_queued(&payer).await.unwrap();
+        shop.publish_list_to(payer, set).await.unwrap();
+        shop.app_mut().release_queued(&payer).await.unwrap();
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        let mut restored = Paykit::restore(
+            w.env(&w.bob, crate::common::store()),
+            PaykitConfig::default(),
+            &backup,
+            w.rail.clone(),
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        // The withdrawal the restore owes, which replaces the carried list, doesn't go yet.
+        w.bob.dispatch().fail_next(Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+        restored.receive(None).await.unwrap();
+        assert_eq!(list_notices(&restored).await.len(), notices);
+    }
 }
 
 #[tokio::test]
@@ -497,6 +574,38 @@ async fn test_single_use_payload_is_refused_in_a_changed_list_of_any_counterpart
     }
     assert_eq!(lists_signed_to(&shop, &alice).await.len(), before.len() + 1);
     assert_eq!(lists_signed_to(&shop, &carol).await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_single_use_payload_is_refused_twice_in_one_set() {
+    let w = World::new();
+    let wallet = w.wallet("wallet").await;
+    let payer = wallet.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    let twice = |first: ListEndpoint, second: ListEndpoint| -> Endpoints {
+        [
+            (endpoint("btc-lightning-bolt11"), first),
+            (endpoint("btc-lightning-bolt12"), second),
+        ]
+        .into()
+    };
+    // Paid at one identifier, the payload could be paid again at the other.
+    for (first, second) in [
+        (single_use("lno1offer"), single_use("lno1offer")),
+        (single_use("lno1offer"), reusable("lno1offer")),
+        (reusable("lno1offer"), single_use("lno1offer")),
+    ] {
+        let refused = shop.publish_list_to(payer, twice(first, second)).await;
+        assert_eq!(reused(refused), "btc-lightning-bolt11");
+    }
+    // Nothing was stored, and a payload that can be paid again may stand at both.
+    shop.receive(None).await.unwrap();
+    assert!(payloads_signed_to(&shop, &payer).await.is_empty());
+    shop.publish_list_to(payer, twice(reusable("lno1offer"), reusable("lno1offer")))
+        .await
+        .unwrap();
+    assert_eq!(payloads_signed_to(&shop, &payer).await.len(), 1);
 }
 
 #[tokio::test]

@@ -1,0 +1,697 @@
+//! A publishing app keeps its counterparties' lists fresh by itself, without putting back
+//! what another copy of the app replaced or withdrew, and without one list keeping another
+//! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
+
+use crate::common::{endpoint, inject_raw_value, store, World, BOB_ORIGIN, HOUR_MS};
+use crate::publishing::{
+    ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, published, request_list,
+    reusable, target, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
+};
+use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
+use paykit_lib::records::ListPublicationRecord;
+use paykit_lib::ListVersion;
+use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
+use pubky_dispatch_client::app::RecordApplication;
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::TransportError;
+use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_core::json::MAX_INT;
+use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::records::Inbox;
+use std::sync::{Arc, Mutex};
+
+/// Bob's account moved from `service` to its next service, in `generation`.
+fn moved(w: &World, service: &ScriptedDispatch, generation: u64) -> Arc<ScriptedDispatch> {
+    let next = service.change_key_into([70 + generation as u8; 32]);
+    w.router.add_dispatch(BOB_ORIGIN, &next);
+    let doc = w
+        .bob
+        .sign_next(|body| {
+            body.generation = generation;
+            body.inbox = Inbox::new(BOB_ORIGIN, next.service_key());
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    next
+}
+
+async fn follow(shop: &mut Paykit) {
+    shop.app_mut().refresh_identity().await.unwrap();
+    shop.app_mut().follow_provider().await.unwrap();
+}
+
+/// The payload `buyer` pays now without a request, from the list it holds, if it can pay.
+async fn paid(w: &World, buyer: &mut Paykit) -> Option<String> {
+    if !pays(w, buyer).await {
+        return None;
+    }
+    let selections = w.rail.selections();
+    let (candidates, _) = selections.last().unwrap();
+    Some(candidates[0].payload.as_str().to_owned())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Asked {
+    /// The renewal falls due.
+    Renewal,
+    /// The payer names the list the shop published as used.
+    Request,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+    /// The account moves, then the other copy withdraws the list.
+    WithdrawnAfterAMove,
+    /// The other copy withdraws the list, then the account moves.
+    WithdrawnThenMoved,
+    /// The other copy replaces the list, then the account moves.
+    ReplacedThenMoved,
+    /// The account moves, the other copy withdraws the list, then the account moves again.
+    WithdrawnBetweenMoves,
+}
+
+/// A shop shares a list, and another copy of the app ends it. The shop learns nothing of
+/// that before its own version would go again under a newer generation. With `deleted`, the
+/// other copy also deletes the counter of the first generation, as it may after the move, so
+/// nothing shows the shop that its list is the newest one there.
+async fn ended_by_another_copy(ended: Ended, asked: Asked, deleted: bool) {
+    let case = format!("{ended:?}, {asked:?}, deleted {deleted}");
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1old"))
+        .await
+        .unwrap();
+    buyer.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    let mut service = Arc::clone(w.bob.dispatch());
+    let mut generation = 1;
+    if matches!(
+        ended,
+        Ended::WithdrawnAfterAMove | Ended::WithdrawnBetweenMoves
+    ) {
+        generation = 2;
+        service = moved(&w, &service, generation);
+        follow(&mut shop).await;
+    }
+    let mut other = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    // A restored copy owes the payer a withdrawal; its host may then set a list.
+    other.receive(None).await.unwrap();
+    let mut left = None;
+    if matches!(ended, Ended::ReplacedThenMoved) {
+        other
+            .publish_list_to(payer, offered("lno1new"))
+            .await
+            .unwrap();
+        left = Some("lno1new".to_owned());
+    }
+    assert!(lists_signed_to(&other, &payer).await.last().unwrap().2);
+    if !matches!(ended, Ended::WithdrawnAfterAMove) {
+        moved(&w, &service, generation + 1);
+        follow(&mut shop).await;
+    }
+    if deleted {
+        follow(&mut other).await;
+        let first = target(&other, &payer, 1);
+        other
+            .app_mut()
+            .delete_record(&first, Vec::new())
+            .await
+            .unwrap();
+    }
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    if matches!(asked, Asked::Request) {
+        let publisher = shop.app_id();
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+    }
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            lists_signed_to(&shop, &payer).await,
+            [(version(1), vec!["lno1old".to_owned()], true)],
+            "{case}"
+        );
+    }
+    buyer.receive(None).await.unwrap();
+    assert_eq!(paid(&w, &mut buyer).await, left, "{case}");
+}
+
+async fn stays_ended(ended: Ended, asked: Asked) {
+    for deleted in [false, true] {
+        ended_by_another_copy(ended, asked, deleted).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_renewal_never_puts_back_a_list_another_copy_withdrew_after_a_move() {
+    stays_ended(Ended::WithdrawnAfterAMove, Asked::Renewal).await;
+}
+
+#[tokio::test]
+async fn test_list_renewal_never_puts_back_a_list_another_copy_withdrew_before_a_move() {
+    stays_ended(Ended::WithdrawnThenMoved, Asked::Renewal).await;
+}
+
+#[tokio::test]
+async fn test_list_renewal_never_puts_back_a_list_another_copy_replaced_before_a_move() {
+    stays_ended(Ended::ReplacedThenMoved, Asked::Renewal).await;
+}
+
+#[tokio::test]
+async fn test_list_renewal_never_puts_back_a_list_another_copy_withdrew_between_moves() {
+    stays_ended(Ended::WithdrawnBetweenMoves, Asked::Renewal).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_withdrew_after_a_move() {
+    stays_ended(Ended::WithdrawnAfterAMove, Asked::Request).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_withdrew_before_a_move() {
+    stays_ended(Ended::WithdrawnThenMoved, Asked::Request).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_replaced_before_a_move() {
+    stays_ended(Ended::ReplacedThenMoved, Asked::Request).await;
+}
+
+#[tokio::test]
+async fn test_list_answer_never_puts_back_a_list_another_copy_withdrew_between_moves() {
+    stays_ended(Ended::WithdrawnBetweenMoves, Asked::Request).await;
+}
+
+/// The only copy of the app goes on with its list after `moves`, in the new generation, and
+/// its batch applies only while the version it repeats is still the record's current one.
+async fn continued_after(moves: u64, asked: Asked) {
+    let case = format!("{moves} moves, {asked:?}");
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    buyer.receive(None).await.unwrap();
+    let mut service = Arc::clone(w.bob.dispatch());
+    for generation in 2..=1 + moves {
+        service = moved(&w, &service, generation);
+        follow(&mut shop).await;
+    }
+    let first = target(&shop, &payer, 1);
+    let RecordApplication {
+        record,
+        application,
+        ..
+    } = shop
+        .app_mut()
+        .read_record_application(&first)
+        .await
+        .unwrap()
+        .unwrap();
+    let required = Condition::RecordCurrent {
+        key: record.key,
+        revision: application,
+        deleted: false,
+    };
+    match asked {
+        Asked::Renewal => w.clock.advance_ms(HALF_LIFETIME_MS + 1),
+        Asked::Request => {
+            let publisher = shop.app_id();
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        }
+    }
+    // After several moves the first receive can still owe the listing that shows every
+    // generation between.
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+    }
+    let newest = ListVersion::new(1 + moves, 1).unwrap();
+    assert_eq!(
+        lists_signed_to(&shop, &payer).await,
+        [
+            (version(1), vec!["lno1offer".to_owned()], true),
+            (newest, vec!["lno1offer".to_owned()], true),
+        ],
+        "{case}"
+    );
+    let key = shop
+        .app()
+        .record_key(&target(&shop, &payer, 1 + moves))
+        .unwrap();
+    assert!(
+        service.applied().iter().any(|op| {
+            matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key)
+                && op.body().conditions.contains(&required)
+        }),
+        "{case}"
+    );
+    buyer.receive(None).await.unwrap();
+    assert_eq!(
+        paid(&w, &mut buyer).await.as_deref(),
+        Some("lno1offer"),
+        "{case}"
+    );
+}
+
+/// The list repeated after a move went, then its withdrawal never reached the payer. The
+/// withdrawal is due again only while a list the payer may hold can still be paid, the one of
+/// the earlier generation included (Paykit spec 8.4, "Withdrawing a list").
+async fn withdrawn_after_a_move(asked: Asked, expired: bool) {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    let service = moved(&w, w.bob.dispatch(), 2);
+    follow(&mut shop).await;
+    match asked {
+        Asked::Renewal => w.clock.advance_ms(HALF_LIFETIME_MS + 1),
+        Asked::Request => {
+            let publisher = shop.app_id();
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        }
+    }
+    shop.receive(None).await.unwrap();
+    assert_eq!(give_up_withdrawal(&mut shop, payer).await.counter, 2);
+    w.clock.advance_ms(if expired {
+        PRIVATE_LIST_MAX_AGE_MS + HOUR_MS
+    } else {
+        HOUR_MS
+    });
+    shop.receive(None).await.unwrap();
+    let key = shop.app().record_key(&target(&shop, &payer, 2)).unwrap();
+    let writes = service
+        .applied()
+        .iter()
+        .filter(|op| matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key))
+        .count();
+    assert_eq!(writes, if expired { 2 } else { 3 }, "{asked:?}");
+}
+
+#[tokio::test]
+async fn test_list_withdrawal_after_a_move_is_retried_only_while_a_list_can_be_paid() {
+    for asked in [Asked::Renewal, Asked::Request] {
+        for expired in [false, true] {
+            withdrawn_after_a_move(asked, expired).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_list_goes_on_in_the_new_generation_after_the_account_moves() {
+    for moves in [1, 2] {
+        for asked in [Asked::Renewal, Asked::Request] {
+            continued_after(moves, asked).await;
+        }
+    }
+}
+
+/// A transport that can't reach the records whose keys it is given.
+struct UnreachableRecords {
+    inner: Arc<Router>,
+    keys: Mutex<Vec<String>>,
+}
+
+impl UnreachableRecords {
+    fn set(&self, keys: &[[u8; 32]]) {
+        *self.keys.lock().unwrap() = keys
+            .iter()
+            .map(|key| pubky_dispatch_core::enc::b64(key))
+            .collect();
+    }
+}
+
+impl Transport for UnreachableRecords {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let hidden = request.method == "GET"
+            && self
+                .keys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| request.path_and_query.contains(key.as_str()));
+        if hidden {
+            return Box::pin(async { Err(TransportError::Connect("unreachable".into())) });
+        }
+        self.inner.send(request)
+    }
+}
+
+/// A contact of its own for the shop, `n`th of its name: its identity and its wallet's
+/// admission of the shop.
+async fn contact(w: &World, shop: &mut Paykit, name: &str) -> [u8; 32] {
+    let signer = w.signer(name, &format!("https://{name}.example"));
+    let to = signer.identity().public();
+    let scopes = AppScopes::new().pay().build().unwrap();
+    let mut wallet = w.join(&signer, "wallet", scopes).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut().invite(&to).await.unwrap();
+    to
+}
+
+/// Share a list with a new contact, a moment after the last one, and return its record key
+/// in `generation`.
+async fn shared_with_new_contact(
+    w: &World,
+    shop: &mut Paykit,
+    name: &str,
+    generation: u64,
+) -> [u8; 32] {
+    let to = contact(w, shop, name).await;
+    w.clock.advance_ms(1);
+    shop.publish_list_to(to, offered(&format!("lno1{name}")))
+        .await
+        .unwrap();
+    shop.app()
+        .record_key(&target(shop, &to, generation))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_list_renewals_that_fail_keep_no_other_list_from_its_turn() {
+    let w = World::new();
+    let storage = store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            scopes,
+            PaykitConfig::default(),
+            storage.clone(),
+        )
+        .await;
+    // More lists than one receive renews, all expiring before the last one.
+    let mut failing = Vec::new();
+    for n in 0..=RENEWALS_PER_RECEIVE {
+        let name = format!("failing{n}");
+        failing.push(shared_with_new_contact(&w, &mut shop, &name, 1).await);
+    }
+    let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 1).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let records = Arc::new(UnreachableRecords {
+        inner: Arc::clone(&w.router),
+        keys: Mutex::default(),
+    });
+    let mut shop = w
+        .load_with_transport(&w.bob, storage, app_id, records.clone())
+        .await;
+    records.set(&failing);
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    // The first receive spends its renewals on the lists that expire first. The next one
+    // tries the others before them.
+    for renewed in [false, true, true] {
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            w.record_writes(&w.bob, &healthy),
+            1 + usize::from(renewed),
+            "the healthy list is renewed at the second receive"
+        );
+    }
+    // Each of the failing ones still gets its own turn.
+    records.set(&[]);
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    for key in &failing {
+        assert_eq!(w.record_writes(&w.bob, key), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_list_renewals_pass_over_lists_another_copy_took_to_a_later_generation() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut ended = Vec::new();
+    for n in 0..RENEWALS_PER_RECEIVE {
+        let to = contact(&w, &mut shop, &format!("ended{n}")).await;
+        shop.publish_list_to(to, offered("lno1old")).await.unwrap();
+        ended.push(to);
+    }
+    let backup = shop.backup().await.unwrap();
+    let service = moved(&w, w.bob.dispatch(), 2);
+    let mut other = Paykit::restore(
+        w.env(&w.bob, store()),
+        PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        other.receive(None).await.unwrap();
+    }
+    follow(&mut shop).await;
+    let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 2).await;
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    // The shop already read that the older lists were withdrawn, so they take no place among
+    // the renewals of its first receive.
+    shop.receive(None).await.unwrap();
+    let writes = |key: [u8; 32]| {
+        service
+            .applied()
+            .iter()
+            .filter(|op| matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key))
+            .count()
+    };
+    assert_eq!(writes(healthy), 2);
+    for to in ended {
+        let key = shop.app().record_key(&target(&shop, &to, 2)).unwrap();
+        assert_eq!(writes(key), 1, "only the other copy's withdrawal");
+    }
+}
+
+#[tokio::test]
+async fn test_list_renewals_pass_over_counters_another_app_wrote() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut second = w.join(&w.bob, "second", scopes).await;
+    let mut taken = Vec::new();
+    for n in 0..RENEWALS_PER_RECEIVE {
+        let to = contact(&w, &mut shop, &format!("taken{n}")).await;
+        shop.publish_list_to(to, offered("lno1offer"))
+            .await
+            .unwrap();
+        let at = target(&shop, &to, 1);
+        let key = shop.app().record_key(&at).unwrap();
+        let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+        let value = held.content.value().unwrap().to_vec();
+        inject_raw_value(&w.bob, "second", &mut second, &at, &value).await;
+        taken.push(key);
+    }
+    let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 1).await;
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &healthy), 2);
+    for key in taken {
+        assert_eq!(
+            w.record_writes(&w.bob, &key),
+            2,
+            "the shop's and the second app's"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_list_renewals_pass_over_counters_with_no_version_left() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut last = Vec::new();
+    for n in 0..RENEWALS_PER_RECEIVE {
+        let to = contact(&w, &mut shop, &format!("last{n}")).await;
+        shop.publish_list_to(to, offered("lno1old")).await.unwrap();
+        // Another copy of the shop took every counter but the last.
+        let at = target(&shop, &to, 1);
+        let key = shop.app().record_key(&at).unwrap();
+        let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+        let mut taken = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
+        taken.counter = MAX_INT - 1;
+        taken.message_hash = [9; 32];
+        inject_raw_value(&w.bob, "shop", &mut shop, &at, &taken.to_json().unwrap()).await;
+        shop.receive(None).await.unwrap();
+        shop.publish_list_to(to, offered("lno1new")).await.unwrap();
+        let (version, _, accepted) = lists_signed_to(&shop, &to).await.pop().unwrap();
+        assert_eq!((version.counter(), accepted), (MAX_INT, true));
+        last.push(key);
+    }
+    let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 1).await;
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &healthy), 2);
+    for key in last {
+        assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
+}
+
+#[tokio::test]
+async fn test_list_renewal_goes_before_an_unchanged_repeat() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let payer = wallet.identity();
+    let mut shop = w.shop().await;
+    let publisher = shop.app_id();
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    // The payer names the first version as used, and gets the second.
+    w.clock.advance_ms(24 * HOUR_MS);
+    request_list(&mut wallet, &mut shop, publisher, Some(version(1))).await;
+    assert_eq!(published(&shop, &wallet).await.len(), 2);
+    // The shop is away until the second list expired and the client no longer keeps it, and
+    // the payer names the first again, which only a repeat of the second would answer.
+    w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + 24 * HOUR_MS);
+    ask_shop(&w, &shop, Some(version(1)));
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        let newest = published(&shop, &wallet).await.pop().unwrap();
+        assert_eq!((newest.version, newest.repeats), (version(3), 0));
+    }
+    // The newer version answered the request: nothing goes again for it.
+    w.clock.advance_ms(2 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    let newest = published(&shop, &wallet).await.pop().unwrap();
+    assert_eq!((newest.version, newest.repeats), (version(3), 0));
+    wallet.receive(None).await.unwrap();
+    assert!(pays(&w, &mut wallet).await);
+}
+
+/// A list queued before the device clock jumped past its expiry still goes: the service's time
+/// judges it.
+#[tokio::test]
+async fn test_list_delivery_judges_the_expiry_by_the_service_time() {
+    for withdraw in [false, true] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let payer = buyer.identity();
+        let storage = store();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut shop = w
+            .join_with(
+                &w.bob,
+                "shop",
+                scopes,
+                PaykitConfig::default(),
+                storage.clone(),
+            )
+            .await;
+        shop.app_mut().invite(&payer).await.unwrap();
+        let app_id = shop.app_id();
+        drop(shop);
+        let device = w.device_clock(w.clock.now_ms());
+        let mut shop = w
+            .load_on_clock(&w.bob, storage, app_id, Arc::clone(&device))
+            .await;
+        if withdraw {
+            shop.publish_list_to(payer, offered("lno1offer"))
+                .await
+                .unwrap();
+            buyer.receive(None).await.unwrap();
+            assert!(pays(&w, &mut buyer).await);
+        }
+        shop.app_mut().hold_queued(&payer).await.unwrap();
+        if withdraw {
+            shop.withdraw_list_from(payer).await.unwrap();
+        } else {
+            shop.publish_list_to(payer, offered("lno1offer"))
+                .await
+                .unwrap();
+        }
+        device.advance_ms(PRIVATE_LIST_MAX_AGE_MS + HOUR_MS);
+        shop.app_mut().release_queued(&payer).await.unwrap();
+        shop.flush().await.unwrap();
+        buyer.receive(None).await.unwrap();
+        assert_eq!(pays(&w, &mut buyer).await, !withdraw);
+    }
+}
+
+#[tokio::test]
+async fn test_list_withdrawal_goes_past_its_own_expiry() {
+    let w = World::new();
+    let buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1offer"))
+        .await
+        .unwrap();
+    shop.app_mut().hold_queued(&payer).await.unwrap();
+    shop.withdraw_list_from(payer).await.unwrap();
+    w.clock.advance_ms(PRIVATE_LIST_MAX_AGE_MS + HOUR_MS);
+    shop.app_mut().release_queued(&payer).await.unwrap();
+    shop.flush().await.unwrap();
+    assert_eq!(
+        lists_signed_to(&shop, &payer).await.pop().unwrap(),
+        (version(2), Vec::new(), true)
+    );
+}
+
+#[tokio::test]
+async fn test_list_expired_by_the_service_time_is_not_sent_again() {
+    let w = World::new();
+    let buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let storage = store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            scopes,
+            PaykitConfig::default(),
+            storage.clone(),
+        )
+        .await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    let app_id = shop.app_id();
+    drop(shop);
+    // The device clock stops a day ahead, so by it the list never expires.
+    let device = w.device_clock(w.clock.now_ms() + 24 * HOUR_MS);
+    let mut shop = w.load_on_clock(&w.bob, storage, app_id, device).await;
+    shop.app_mut().hold_queued(&payer).await.unwrap();
+    // One with a single-use endpoint, which no receive renews.
+    let set = [(
+        endpoint("btc-lightning-bolt12"),
+        ListEndpoint {
+            single_use: true,
+            ..reusable("lno1offer")
+        },
+    )];
+    shop.publish_list_to(payer, set.into()).await.unwrap();
+    // The client keeps a sent list for 30 days from its acceptance, here a day longer than the
+    // list lasts.
+    w.clock.advance_ms(24 * HOUR_MS);
+    shop.app_mut().release_queued(&payer).await.unwrap();
+    shop.flush().await.unwrap();
+    let id = shop.app().sent_to(&payer, 0, u64::MAX).await.unwrap()[0]
+        .msg_id
+        .clone();
+    // An hour later it goes again. Past its expiry it doesn't, though the client keeps it.
+    for later in [HOUR_MS, PRIVATE_LIST_MAX_AGE_MS - 24 * HOUR_MS] {
+        w.clock.advance_ms(later);
+        shop.receive(None).await.unwrap();
+        shop.app_mut().resend(&id).await.unwrap();
+        assert_eq!(published(&shop, &buyer).await[0].repeats, 1);
+    }
+}

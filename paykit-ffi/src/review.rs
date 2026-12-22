@@ -249,9 +249,9 @@ pub enum RefusalKind {
     NoDestination,
     /// The method cannot pay the selected endpoint.
     UnsupportedEndpoint,
-    /// A changed Private Payment List offers a payload again that is single-use. Nothing was
-    /// stored or sent: every changed list with a single-use endpoint needs a new payload for
-    /// each of them (Paykit spec 8.4, "Reusable and single-use endpoints").
+    /// A changed Private Payment List offers a payload again, or twice, that is single-use.
+    /// Nothing was stored or sent: every changed list with a single-use endpoint needs a new
+    /// payload for each of them (Paykit spec 8.4, "Reusable and single-use endpoints").
     EndpointReused {
         /// The Payment Endpoint Identifier of the payload offered again.
         identifier: String,

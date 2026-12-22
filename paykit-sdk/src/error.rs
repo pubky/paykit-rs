@@ -314,13 +314,13 @@ pub enum Refusal {
     #[error("recovery needed: {0}")]
     RecoveryNeeded(crate::RecoveryReason),
     /// A changed Private Payment List offers a payload again that is single-use: the
-    /// counterparty's current set or another counterparty's holds it, and it is marked
-    /// single-use there or in the changed list. Every changed list needs a new payload for
-    /// each single-use endpoint (Paykit spec 8.4, "Reusable and single-use endpoints").
-    /// Nothing was stored or sent.
+    /// counterparty's current set, another counterparty's or another endpoint of the changed
+    /// list holds it, and it is marked single-use there or here. Every changed list needs a
+    /// new payload for each single-use endpoint (Paykit spec 8.4, "Reusable and single-use
+    /// endpoints"). Nothing was stored or sent.
     #[error(
-        "Paykit spec 8.4: the payload under {} was offered before: a changed list needs a new \
-         payload for each single-use endpoint",
+        "Paykit spec 8.4: the payload under {} is offered more than once: a changed list needs \
+         a new payload for each single-use endpoint",
         identifier.as_str()
     )]
     EndpointReused {

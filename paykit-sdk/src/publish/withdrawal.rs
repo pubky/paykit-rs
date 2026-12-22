@@ -8,9 +8,9 @@ use crate::notices::{KeptNotice, NoticeKind};
 use crate::state::{key, StateKey, Tx};
 use crate::Paykit;
 use paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS;
-use paykit_lib::records::ListPublicationRecord;
+use paykit_lib::records::UnknownMembers;
 use paykit_lib::ListVersion;
-use pubky_dispatch_client::app::RecordApplication;
+use pubky_dispatch_client::app::{ReceiveReport, RecordApplication};
 use pubky_dispatch_core::ops::Condition;
 use serde::{Deserialize, Serialize};
 
@@ -82,8 +82,7 @@ impl ListReservation {
     /// unknown delivery is never renewed: another version waits for the user (Paykit spec
     /// 8.4, "Publishing"; 9).
     pub(super) fn renewal_due(&self, accepted: Option<u64>, now: u64) -> bool {
-        self.revision.is_some()
-            && (accepted.is_some() || self.delivery != FirstDelivery::Unknown)
+        (accepted.is_some() || self.delivery != FirstDelivery::Unknown)
             && now > self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS / 2)
     }
 
@@ -107,13 +106,25 @@ impl ListReservation {
 }
 
 impl Paykit {
-    /// Read the record under the generation that actually issued the withdrawal.
-    /// After a move the same batch also reserves a number under the new generation.
-    pub(super) async fn withdrawal_base(
+    /// What a version that repeats what `expected` offered or withdrew is built on: the
+    /// record of `expected`'s own generation, read now and still naming exactly it, with the
+    /// condition that the batch applies only while it does. After a move the version is the
+    /// first of `generation`, and goes only when no generation after `expected`'s holds one.
+    /// `None` when the app reserved a newer version since: another copy of it replaced or
+    /// withdrew the list, and a version built here would put back what that one ended
+    /// (Paykit spec 8.4.1). `expected` is a version of `prior`'s recipient and generation,
+    /// this copy's or another's.
+    pub(super) async fn repeated_base(
         &mut self,
         prior: &ListReservation,
-    ) -> Result<(ListPublicationRecord, Condition)> {
-        let target = target(&self.app_id(), &prior.recipient, prior.generation);
+        expected: ListVersion,
+        generation: u64,
+        report: Option<&ReceiveReport>,
+    ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>)>> {
+        if generation < expected.generation() {
+            return Err(counter_unavailable().into());
+        }
+        let target = target(&self.app_id(), &prior.recipient, expected.generation());
         let Some(RecordApplication {
             record: held,
             application,
@@ -122,19 +133,27 @@ impl Paykit {
         else {
             return Err(counter_unavailable().into());
         };
+        // Its generation is `expected`'s, which its key names, and at this copy's own
+        // counter it is this copy's own message.
         let current = self.publication_at(&held).await?;
-        if !prior.matches(&current) {
-            if current.counter > prior.counter {
-                self.retire_obsolete_withdrawal(prior).await?;
-            }
+        if current.counter > expected.counter() {
+            return Ok(None);
+        }
+        if current.counter < expected.counter() {
             return Err(counter_unavailable().into());
         }
-        let condition = Condition::RecordCurrent {
+        let conditions = vec![Condition::RecordCurrent {
             key: held.key,
             revision: application,
             deleted: false,
-        };
-        Ok((current, condition))
+        }];
+        if generation == expected.generation() {
+            return Ok(Some((current.counter, current.unknown, conditions)));
+        }
+        if self.newer_list_reserved(prior, generation, report).await? {
+            return Ok(None);
+        }
+        Ok(Some((0, UnknownMembers::default(), conditions)))
     }
 
     pub(super) async fn retire_obsolete_withdrawal(
@@ -156,8 +175,9 @@ impl Paykit {
     /// schedule replace an empty list. An unknown outcome is kept with a notice for the
     /// host while the list is the counterparty's current one and its outcome still
     /// matters ([`ListReservation::unknown_matters`]): only the user can authorize
-    /// another version ([`Paykit::send_list_again`]; Paykit spec 8.4, 9). A list with a
-    /// single-use endpoint is never sent again, so its outcome is kept without a notice. A
+    /// another version ([`Paykit::send_list_again`]; Paykit spec 8.4, 9). A list whose
+    /// endpoints the host changed since is replaced without the user, and one with a
+    /// single-use endpoint is never sent again, so neither gets a notice. A
     /// failed resend or permanent refusal records nothing. Whether `id` is the recipient's
     /// current issue.
     pub(crate) async fn take_list_delivery(
@@ -181,8 +201,9 @@ impl Paykit {
                     .await?
                     .filter(|recipient| {
                         recipient.choice == issue.choice
+                            && recipient.revision() == issue.revision
                             && recipient.answers.first(&issue).is_none()
-                            && !recipient.single_use_issue(&issue)
+                            && !issue.single_use
                     });
                 let now = self.service_time().unwrap_or(0);
                 let at = key::restored_delivery(&issue.recipient, &issue.id, &issue.hash);
@@ -207,7 +228,9 @@ impl Paykit {
     /// Keep the unknown-delivery notice of a carried list before it is withdrawn at a
     /// restore, while its outcome still matters: the device the backup came from may have
     /// delivered it, and the recipient state a restore makes no longer names its choice
-    /// (Paykit spec 7.2, 9). Kept once; [`Paykit::take_list_delivery`] then finds it.
+    /// (Paykit spec 7.2, 9). Kept once; [`Paykit::take_list_delivery`] then finds it. None is
+    /// kept for a list with a single-use endpoint: no confirmation sends it again (Paykit
+    /// spec 8.4).
     pub(crate) async fn note_carried_list(
         &mut self,
         queued: &pubky_dispatch_client::app::QueuedMessage,
@@ -220,7 +243,7 @@ impl Paykit {
             .local_get::<ListReservation>(&key::list_reservation(&queued.to))
             .await?
             .filter(|issue| issue.id == queued.msg_id && issue.hash == queued.hash);
-        let Some(issue) = issue else {
+        let Some(issue) = issue.filter(|issue| !issue.single_use) else {
             return Ok(());
         };
         let now = self.service_time().unwrap_or(0);
@@ -282,8 +305,9 @@ impl Paykit {
 
     /// The recipient's current list, under its current choice, whose delivery ended
     /// unknown and whose outcome still matters, unless the recipient has accepted it
-    /// since or the user already confirmed another version. A list with a single-use
-    /// endpoint is none: no confirmation sends it again (Paykit spec 8.4).
+    /// since or the user already confirmed another version. A list whose endpoints the host
+    /// changed since is none: the changed one goes without a confirmation. Nor is one with a
+    /// single-use endpoint: no confirmation sends it again (Paykit spec 8.4).
     pub(super) async fn unknown_issue(
         &mut self,
         recipient: &mut ListRecipient,
@@ -305,7 +329,8 @@ impl Paykit {
         if issue.delivery != FirstDelivery::Unknown
             || issue.confirmed
             || !issue.unknown_matters(now)
-            || recipient.single_use_issue(&issue)
+            || issue.revision != recipient.revision()
+            || issue.single_use
             || self
                 .observe_list_acceptance(recipient, &issue)
                 .await?
@@ -355,6 +380,7 @@ mod tests {
             counter: 2,
             choice: [3; 16],
             revision: None,
+            single_use: false,
             id: "37463d05-59a1-4267-bdd5-f152b03476dc".into(),
             hash: [4; 32],
             expires: 5 * DAY,
@@ -411,9 +437,6 @@ mod tests {
         list.delivery = FirstDelivery::Unknown;
         assert!(!list.renewal_due(None, 25 * DAY + 1));
         assert!(list.renewal_due(Some(10 * DAY), 25 * DAY + 1));
-        // A withdrawal isn't renewed.
-        list.revision = None;
-        assert!(!list.renewal_due(Some(10 * DAY), 25 * DAY + 1));
     }
 
     #[test]

@@ -4265,6 +4265,74 @@ async fn test_publication_waiting_confirmation_leaves_the_list_once_the_list_cha
 }
 
 #[tokio::test]
+async fn test_publication_unknown_list_of_a_changed_set_asks_for_no_confirmation() {
+    use paykit_sdk::UserConfirmed;
+
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = contacts_shop(&w, crate::common::store()).await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.receive(None).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: "/inbox".into(),
+            after: 0,
+        });
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+    let issue = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
+    // The host changes the set while the payer is blocked, then the client gives up the
+    // first list: the changed one goes in its place without the user (Paykit spec 8.4,
+    // "Publishing"), so nothing is asked.
+    shop.block(&payer).await.unwrap();
+    shop.publish_list_to(payer, offered("lno1second"))
+        .await
+        .unwrap_err();
+    assert!(shop
+        .app_mut()
+        .withdraw_message("paykit", &issue.msg_id)
+        .await
+        .unwrap());
+    shop.receive(None).await.unwrap();
+    assert!(list_notices(&shop).await.is_empty());
+    // With the first set back, its delivery is the current one's, and is shown.
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap_err(),
+    );
+    // Changed again, a confirmation of the list shown is not kept for a later set.
+    shop.publish_list_to(payer, offered("lno1second"))
+        .await
+        .unwrap_err();
+    shop.send_list_again(&shown, UserConfirmed::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unknown_shown(
+            shop.publish_list_to(payer, offered("lno1first"))
+                .await
+                .unwrap_err()
+        ),
+        shown
+    );
+    assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
+    shop.publish_list_to(payer, offered("lno1second"))
+        .await
+        .unwrap_err();
+    shop.unblock(&payer).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
+    buyer.receive(None).await.unwrap();
+    assert!(pays(&w, &mut buyer).await);
+}
+
+#[tokio::test]
 async fn test_publication_waiting_confirmation_stays_after_the_earlier_list_expired() {
     let w = World::new();
     let buyer = w.wallet("wallet").await;
@@ -4879,6 +4947,10 @@ async fn test_publication_does_not_renew_a_list_with_half_its_lifetime_left() {
     shop.receive(None).await.unwrap();
     assert_eq!(w.router.log().len() - requests, idle);
     assert_eq!(w.record_writes(&w.bob, &key), 1);
+    // A moment later less than half is left.
+    w.clock.advance_ms(1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
 }
 
 #[tokio::test]
@@ -4934,13 +5006,13 @@ async fn test_publication_renewal_replaces_a_list_still_queued() {
 }
 
 #[tokio::test]
-async fn test_publication_never_renews_a_list_of_unknown_delivery() {
+async fn test_publication_renews_a_list_of_unknown_delivery_only_once_it_arrived() {
     let w = World::new();
     let buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
     let mut shop = w.shop().await;
     shop.app_mut().invite(&payer).await.unwrap();
-    let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
+    let (issue, key) = unknown_list(&w, &mut shop, payer, async |shop| {
         shop.publish_list_to(payer, offered("lno1first"))
             .await
             .unwrap();
@@ -4952,6 +5024,12 @@ async fn test_publication_never_renews_a_list_of_unknown_delivery() {
         shop.receive(None).await.unwrap();
         assert_eq!(w.record_writes(&w.bob, &key), 1);
     }
+    // A payment from it shows that it arrived, so nothing is unknown any more (Paykit spec
+    // 9, "Deliveries of unknown outcome").
+    let held = paykit_sdk::ListVersion::new(issue.generation, issue.counter).unwrap();
+    proof_naming(&w, shop.app_id(), Some(held), "t1");
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
 }
 
 #[tokio::test]
@@ -5001,7 +5079,7 @@ async fn test_publication_renewal_is_judged_by_the_service_time_not_the_device_c
     shop.app_mut().invite(&payer).await.unwrap();
     let app_id = shop.app_id();
     drop(shop);
-    // The device clock stays behind the service by more than half of a list's lifetime.
+    // The device clock is behind the service by more than half of a list's lifetime.
     let device = w.device_clock(w.clock.now_ms());
     w.clock
         .advance_ms(HALF_LIFETIME_MS + pubky_dispatch_core::records::DAY_MS);
@@ -5017,8 +5095,11 @@ async fn test_publication_renewal_is_judged_by_the_service_time_not_the_device_c
         shop.receive(None).await.unwrap();
         assert_eq!(w.record_writes(&w.bob, &key), 1);
     }
+    // Neither the list's age on the device clock nor its expiry there makes it due.
+    device.advance_ms(2 * HALF_LIFETIME_MS + pubky_dispatch_core::records::DAY_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 1);
     w.clock.advance_ms(HALF_LIFETIME_MS + 1);
-    device.advance_ms(HALF_LIFETIME_MS + 1);
     for _ in 0..2 {
         shop.receive(None).await.unwrap();
         assert_eq!(w.record_writes(&w.bob, &key), 2);
