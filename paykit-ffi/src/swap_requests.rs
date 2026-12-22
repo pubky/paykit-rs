@@ -38,7 +38,7 @@ const CARRIED_PREFIX: &[u8] = b"carried/";
 const WAITING_PREFIX: &[u8] = b"waiting/";
 
 /// The local keys of the status requests made after the wallet saw their swap final,
-/// `after_final/<hash>`, which Section 6 keeps open past that end.
+/// `after_final/<hash>`, which Section 6 keeps open past that end: [`end_seen`]'s byte.
 const AFTER_FINAL_PREFIX: &[u8] = b"after_final/";
 
 /// The local key held from a restore until the wallet reconciles no more: only a restored app
@@ -81,6 +81,9 @@ async fn restoring(app: &Paykit) -> Result<bool, AppError> {
 /// Forget the restore once the wallet reconciles no more.
 pub(crate) async fn end_restored(app: &mut Paykit) -> Result<(), AppError> {
     let swap = app.app_mut();
+    if !swap.protocols().contains(PROTOCOL) {
+        return Ok(());
+    }
     if !swap.reconcile_mode() && swap.protocol_get(PROTOCOL, RESTORING_KEY).await?.is_some() {
         let ended = LocalWrite::Delete {
             key: RESTORING_KEY.to_vec(),
@@ -106,12 +109,26 @@ pub(crate) async fn after_final(
         return Ok(None);
     };
     let upload = held.divergent || upload_current(app, &held).await?;
-    Ok(ReadNow { record, upload }
-        .is_final()
-        .then(|| LocalWrite::Put {
-            key: after_final_key(hash),
-            value: Vec::new(),
-        }))
+    let read = ReadNow { record, upload };
+    Ok(read.is_final().then(|| LocalWrite::Put {
+        key: after_final_key(hash),
+        value: vec![end_seen(&read.record)],
+    }))
+}
+
+/// Which end of the swap `record` shows: a contract recovered after the end reopens a swap,
+/// whose second end closes the requests made after the first.
+fn end_seen(record: &SwapRecord) -> u8 {
+    u8::from(record.holds_contract())
+}
+
+/// Whether the wallet made the status request `hash` after it saw the end `record` shows.
+async fn made_after(app: &Paykit, record: &SwapRecord, hash: &[u8; 32]) -> Result<bool, AppError> {
+    Ok(app
+        .app()
+        .protocol_get(PROTOCOL, &after_final_key(hash))
+        .await?
+        .is_some_and(|seen| seen == [end_seen(record)]))
 }
 
 fn after_final_key(hash: &[u8; 32]) -> Vec<u8> {
@@ -309,10 +326,16 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 
 /// Before a flush: write the grant of each request waiting for it, then let the request go
 /// (Section 4.4). One whose grant can't be written now waits for the next flush and holds up
-/// no other, nor does one that fails for another reason, which is the error only when none was
-/// let go. What a restore brought back is [`settle_requests`]'s. Returns whether one was let go.
-pub(crate) async fn release_requests(app: &mut Paykit) -> Result<bool, WalletError> {
+/// no other, nor does one that fails for another reason, whose error is returned once the rest
+/// had their turn. What a restore brought back is [`settle_requests`]'s. Returns whether one was
+/// let go, also with an error.
+pub(crate) async fn release_requests(app: &mut Paykit) -> (bool, Result<(), WalletError>) {
     let mut released = false;
+    let settled = release_each(app, &mut released).await;
+    (released, settled)
+}
+
+async fn release_each(app: &mut Paykit, released: &mut bool) -> Result<(), WalletError> {
     let mut failed = None;
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if !is_request(&queued.kind) || !queued.held || from_restore(app, &queued).await? {
@@ -335,12 +358,9 @@ pub(crate) async fn release_requests(app: &mut Paykit) -> Result<bool, WalletErr
             key: waiting_key(&queued.hash),
         };
         swap.protocol_commit(PROTOCOL, &[gone]).await?;
-        released = true;
+        *released = true;
     }
-    match failed {
-        Some(error) if !released => Err(error),
-        _ => Ok(released),
-    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
@@ -402,8 +422,7 @@ pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError>
         };
         swap.protocol_commit(PROTOCOL, &[settled]).await?;
     }
-    release_requests(app).await?;
-    Ok(())
+    release_requests(app).await.1
 }
 
 /// Whether a request whose grant failed with `error` waits for the next flush.
@@ -479,6 +498,7 @@ async fn still_open(
     let Some(read) = read_now(app, provider, &request.quote_id).await? else {
         return Ok(true);
     };
+    let after_final = made_after(app, &read.record, hash).await?;
     let mut newest = true;
     for (key, kept) in app.app().protocol_scan(PROTOCOL, SENT_PREFIX).await? {
         let Some(other) = status_request(&kept).filter(|o| o.quote_id == request.quote_id) else {
@@ -491,17 +511,14 @@ async fn still_open(
         else {
             continue;
         };
-        // Two made in the same millisecond go by their hashes, so one of them is the newest.
-        if (other.created_at_ms, &of) > (request.created_at_ms, hash) {
+        // One made after the end is newer than one from before it, whatever the clock said, and
+        // two made in the same millisecond go by their hashes, so one of them is the newest.
+        let other_after = made_after(app, &read.record, &of).await?;
+        if (other_after, other.created_at_ms, &of) > (after_final, request.created_at_ms, hash) {
             newest &= !unanswered(app, provider, &of).await?;
         }
     }
     let now_ms = app.app().highest_service_time().unwrap_or(0);
-    let after_final = app
-        .app()
-        .protocol_get(PROTOCOL, &after_final_key(hash))
-        .await?
-        .is_some();
     Ok(keeps_open(&read, after_final, newest, now_ms))
 }
 
@@ -795,6 +812,13 @@ mod tests {
             // A claim may have been broadcast, or an upload can't show that none was.
             (json!({"failed_back": true}), false, Claim::MaybeSpent, true),
             (json!({"failed_back": true}), true, Claim::Quiet, true),
+            // A rebuilt record lacks the claim's transaction too.
+            (
+                json!({"failed_back": true, "recovered": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
             (
                 json!({"failed_back": true, "uploaded": true}),
                 false,

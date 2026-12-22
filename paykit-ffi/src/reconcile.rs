@@ -259,7 +259,11 @@ impl NativeWallet {
     /// call again after a later `receive`.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.finish_reconcile().await?.into()) })
+            Box::pin(async move {
+                let end = app.finish_reconcile().await?;
+                crate::swap_requests::end_restored(app).await?;
+                Ok(end.into())
+            })
         })
         .await
     }
@@ -342,6 +346,7 @@ async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), Wal
     settle_swap_held(app).await?;
     app.end_reconcile_every_protocol(paykit_sdk::UserConfirmed::new())
         .await?;
+    crate::swap_requests::end_restored(app).await?;
     Ok(())
 }
 

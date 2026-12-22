@@ -5327,8 +5327,15 @@ impl Paykit {
         if !reads_lists(self.app.cert().scopes()) {
             return Ok(Some(false));
         }
+        // An unblock that counts no more needs a read of the lists too.
+        self.drop_unblocks_not_kept().await?;
         self.refresh_lists_when_due().await?;
-        self.deny_decides(pubky).await
+        match self.deny_decides(pubky).await? {
+            // The refresh can leave the copy as it is, as while a batch it waits for is kept:
+            // one no longer fresh, or that a deny change told since overtook, admits no one.
+            Some(false) if self.delivery_held(pubky).await? => Ok(None),
+            decided => Ok(decided),
+        }
     }
 
     /// [`Paykit::denied_as_last_read`], with the copy of the deny list taken from `denied`,

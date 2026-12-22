@@ -2124,7 +2124,8 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    let released = crate::swap_requests::release_requests(app).await?;
+                    let (released, settled) = crate::swap_requests::release_requests(app).await;
+                    settled?;
                     Ok((refused, released))
                 })
             })
@@ -2321,7 +2322,9 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    assert!(!crate::swap_requests::release_requests(app).await?);
+                    let (released, settled) = crate::swap_requests::release_requests(app).await;
+                    settled?;
+                    assert!(!released);
                     Ok(())
                 })
             })
