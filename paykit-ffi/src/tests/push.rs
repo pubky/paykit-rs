@@ -53,6 +53,8 @@ struct ScriptedRelay {
     sent: Mutex<Vec<String>>,
     /// Whether the own feed's reads fail to connect.
     feed_down: AtomicBool,
+    /// The same app on another device, which replaces the push key during each registration.
+    rival: Mutex<Option<Arc<NativeWallet>>>,
 }
 
 impl ScriptedRelay {
@@ -64,6 +66,7 @@ impl ScriptedRelay {
             push_keys: Mutex::default(),
             sent: Mutex::default(),
             feed_down: AtomicBool::new(false),
+            rival: Mutex::default(),
         })
     }
 
@@ -134,7 +137,20 @@ impl Transport for ScriptedRelay {
         }
         if request.method == "POST" && request.url() == format!("{RELAY_ORIGIN}/v1/register") {
             let response = self.register(&request);
-            return Box::pin(async move { Ok(response) });
+            let rival = self.rival.lock().unwrap().clone();
+            return Box::pin(async move {
+                if let Some(rival) = rival {
+                    // The first rotation names the key it knows, and may only learn the
+                    // newest one: the second then replaces that one.
+                    for _ in 0..2 {
+                        rival
+                            .rotate_push_key(relay())
+                            .await
+                            .expect("the rival's rotation");
+                    }
+                }
+                Ok(response)
+            });
         }
         self.world.send(request)
     }
@@ -335,6 +351,133 @@ fn test_push_rotate_key_binds_a_new_push_key_on_scripted() {
 #[test]
 fn test_push_rotate_key_binds_a_new_push_key_on_postgresql() {
     run(Backend::Service, rotation);
+}
+
+/// A rotation says `push_not_registered` only when there is no push key to replace, and then
+/// sends nothing. An interrupted registration that got its push key is rotated, and what the
+/// client waits for stays `client_not_now`.
+async fn rotation_without_a_key(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    // A registration whose start never reached the service keeps a setting with no push key.
+    world.unreachable("PUT", "/push");
+    assert!(wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await
+        .is_err());
+    scripted.forget_sent();
+    refused(
+        wallet.rotate_push_key(relay()).await,
+        "not_sent",
+        "push_not_registered",
+    )?;
+    assert_eq!(scripted.first_sent("PUT", "/push"), None);
+    assert_eq!(scripted.calls(), 0);
+    // `register_push` finishes it.
+    let registered = wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_rotate_without_a_push_key_sends_nothing_on_scripted() {
+    run(Backend::Scripted, rotation_without_a_key);
+}
+#[test]
+fn test_push_rotate_without_a_push_key_sends_nothing_on_postgresql() {
+    run(Backend::Service, rotation_without_a_key);
+}
+
+async fn rotation_during_a_display_read(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    wallet
+        .lend(async |app| app.app_mut().begin_display_read().await.map(drop))
+        .await??;
+    scripted.forget_sent();
+    // No registration either, but `register_push` waits for the same read.
+    refused(
+        wallet.rotate_push_key(relay()).await,
+        "retry_later",
+        "client_not_now",
+    )?;
+    refused(
+        wallet
+            .register_push(relay(), RELAY_URL.into(), "device-token".into())
+            .await,
+        "retry_later",
+        "client_not_now",
+    )?;
+    assert_eq!(scripted.first_sent("PUT", "/push"), None);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_rotate_waits_for_a_display_read_on_scripted() {
+    run(Backend::Scripted, rotation_during_a_display_read);
+}
+
+async fn contended_rotation(world: &World) -> TestResult {
+    let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, app_id, _) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let on = |host: &crate::WalletHost| {
+        let scripted = ScriptedRelay::over(host.transport.clone());
+        let mut relayed = host.clone();
+        relayed.transport = scripted.clone();
+        (relayed, scripted)
+    };
+    let (host, scripted) = on(&host);
+    let wallet = host.load(app_id.clone()).await?;
+    let (rival_host, _) = on(&super::wallet::host(world, other.path(), account));
+    let rival = rival_host.restore(app_id, backup).await?;
+
+    // The service minted the push key, and the relay had no room under it.
+    scripted.answer(Answer::QuotaExceeded);
+    refused(
+        wallet
+            .register_push(relay(), RELAY_URL.into(), "device-token".into())
+            .await,
+        "needs_user",
+        "push_relay_quota_exceeded",
+    )?;
+    scripted.answer(Answer::Accept);
+    rival
+        .register_push(relay(), RELAY_URL.into(), "rival-token".into())
+        .await?;
+
+    // The rotation reaches the service and the relay, and loses each of its three starts to
+    // the other device: a wait, never one that says nothing was sent.
+    *scripted.rival.lock().unwrap() = Some(rival.clone());
+    scripted.forget_sent();
+    let calls = scripted.calls();
+    refused(
+        wallet.rotate_push_key(relay()).await,
+        "retry_later",
+        "client_not_now",
+    )?;
+    assert!(scripted.first_sent("PUT", "/push").is_some());
+    assert_eq!(scripted.calls(), calls + 3);
+    *scripted.rival.lock().unwrap() = None;
+    rival.shutdown().await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_rotate_contended_after_an_interruption_waits_on_scripted() {
+    run(Backend::Scripted, contended_rotation);
+}
+#[test]
+fn test_push_rotate_contended_after_an_interruption_waits_on_postgresql() {
+    run(Backend::Service, contended_rotation);
 }
 
 async fn relay_refusal_keeps_setting(world: &World) -> TestResult {

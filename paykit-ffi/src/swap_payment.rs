@@ -3,7 +3,9 @@
 //! fail the attempt only on proof that nothing was funded. The host names the attempt; which
 //! swap it is, and every deadline, comes from what these calls keep and the swap's record.
 
-use crate::error::{own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RESOLVED};
+use crate::error::{
+    own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE, SWAP_RESOLVED,
+};
 use crate::swap::{
     fresh, funding_deadline_ms, funding_evidence, later, other_identity, quote_of, reconciling,
     refuse_blocked, refused_now, runs_swap, target, write_record,
@@ -18,7 +20,7 @@ use paykit_sdk::{
     orphan_floor_s, CommitOutcome, NotNowReason, PayOptions, PayOutcome, Paykit, PaymentView, Rail,
     RailDeclaration, Stage, StagedAttempt, UnrequestedPayment, PRE_HANDOFF_BUDGET_MS,
 };
-use pubky_dispatch_client::app::{KeptBatchStatus, LocalWrite, RecordContent};
+use pubky_dispatch_client::app::{KeptBatchStatus, LocalWrite, RecordContent, SharedRecord};
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use serde::{Deserialize, Serialize};
@@ -181,7 +183,8 @@ impl NativeWallet {
     ///
     /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
     /// expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
-    /// when a record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
+    /// when a record for the quote exists, which may be of a commit whose answer was lost; with
+    /// `counterparty_blocked` for a provider the user blocked.
     pub async fn swap_open_payment(
         &self,
         quote: String,
@@ -302,8 +305,11 @@ impl NativeWallet {
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
     /// handoff, or the attempt ended and its swap's record waits for its recovery;
-    /// `swap_not_fundable` for a record that can't be funded on any more, such as one from before a provider loss:
-    /// `swap_fail_payment` ends its attempt past the funding deadline.
+    /// `swap_not_fundable` for a record that can't be funded on any more, such as one from
+    /// before a provider loss: this call funded nothing, but the swap may have been funded
+    /// before, and `swap_fail_payment` ends its attempt past the funding deadline;
+    /// `swap_record_unreadable` for a record this version can't read; `dispatch_client_hold`
+    /// while the wallet reconciles.
     pub async fn swap_fund_payment(
         &self,
         attempt_id: String,
@@ -449,8 +455,9 @@ impl NativeWallet {
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record waits for its recovery after a provider loss, also once the
     /// attempt ended. `swap_resolved` for
-    /// a swap with no contract that the user resolved. An attempt handed off, or one a restore
-    /// brought back, is refused.
+    /// a swap with no contract that the user resolved; `swap_record_unreadable` for a record
+    /// this version can't read. An attempt handed off, or one a restore brought back, is
+    /// refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
@@ -731,13 +738,26 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
     let Some(held) = fresh(app, &target(&provider, &link.quote_id)?).await? else {
         return Ok(None);
     };
+    let Some(record) = settled(&held)? else {
+        return Ok(None);
+    };
+    let upload = held.divergent || crate::swap::upload_current(app, &held).await?;
+    Ok(Some(ReadSwap { record, upload }))
+}
+
+/// The record that `held` shows, by the rules of [`read_swap`]. One that doesn't parse is the
+/// user's to see, since no wait changes it.
+pub(crate) fn settled(held: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
     if matches!(held.content, RecordContent::Deleted) {
         return Ok(None);
     }
-    let record =
-        trusted_record(&held).ok_or_else(|| later("the swap's record can't be relied on now"))?;
-    let upload = held.divergent || crate::swap::upload_current(app, &held).await?;
-    Ok(Some(ReadSwap { record, upload }))
+    if matches!(&held.content, RecordContent::Value(json) if serde_json::from_slice::<SwapRecord>(json).is_err())
+    {
+        return Err(own_failure(SWAP_RECORD_UNREADABLE));
+    }
+    trusted_record(held)
+        .map(Some)
+        .ok_or_else(|| later("the swap's record can't be relied on now"))
 }
 
 /// The attempt `record` names as the one its swap pays.
