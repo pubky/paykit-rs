@@ -128,7 +128,9 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// and is retried, with or without kept answers. Returns whether the settle is done.
 async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     let kept = flights.late_of(id);
-    if app.resume_payments().await.is_err() {
+    if crate::swap_requests::ready_outbox(app).await.is_err()
+        || app.resume_payments().await.is_err()
+    {
         return false;
     }
     if kept.is_empty() {
@@ -339,11 +341,8 @@ impl WalletHost {
                 .await
                 // Neither set loads: the first refusal says why.
                 .map_err(|error| if is_usage(&error) { refused } else { error })?;
-                if app.app().reconcile_mode() {
-                    // Only the commits a restore held: reconcile mode also follows a feed gap or a
-                    // provider loss with no restore, whose commits Section 9.3 keeps.
-                    crate::reconcile::withdraw_swap_commits(&mut app, false).await?;
-                }
+                // In case the restore, or the call that queued a message, stopped before it did.
+                crate::swap_requests::ready_queue(&mut app).await?;
                 Ok(app)
             }
             other => other,
@@ -356,8 +355,15 @@ impl WalletHost {
 pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
     ProtocolSet::new(vec![
         paykit as Arc<dyn Protocol>,
-        Arc::new(swap_protocol::SwapProtocol),
+        Arc::new(swap_protocol::SwapProtocol::owner(paykit_permissions)),
     ])
+}
+
+/// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a
+/// wallet's certificate holds no permission its scopes don't need.
+fn paykit_permissions(scopes: &[&str]) -> Vec<pubky_dispatch_core::scopes::Permission> {
+    let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+    paykit_lib::scopes::permissions_for(&scopes)
 }
 
 /// Whether the client refused how it was called, such as a protocol set that isn't the

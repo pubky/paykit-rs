@@ -10,12 +10,22 @@ use pubky_dispatch_client::clock::Clock;
 
 #[tokio::test]
 async fn test_payee_receipt_in_place_restore_keeps_the_installations_signed_receipt() {
-    Box::pin(receipt_on_older_restore()).await;
+    Box::pin(receipt_on_older_restore(true)).await;
+}
+
+#[tokio::test]
+async fn test_payee_receipt_without_a_mark_prevents_a_second_credit_after_restore() {
+    Box::pin(receipt_on_older_restore(false)).await;
 }
 
 /// Another own app writes the record back to its value before the receipt; the shop is
 /// then restored from a backup older than the receipt, in place and on a fresh device.
-async fn receipt_on_older_restore() {
+async fn receipt_on_older_restore(marked: bool) {
+    use crate::receipts::{bucket_key, refuse_next_batch};
+    use paykit_sdk::{ReceiptDetails, Refusal};
+    use pubky_dispatch_client::app::UserConfirmed;
+    use pubky_dispatch_core::http::ErrorCode;
+
     let w = World::new();
     let device = crate::common::store();
     let scopes = || AppScopes::new().request().build().unwrap();
@@ -48,7 +58,25 @@ async fn receipt_on_older_restore() {
         .unwrap()
         .unwrap()
         .content;
-    let id = shop.confirm_payment(&key).await.unwrap().unwrap();
+    let id = if marked {
+        shop.confirm_payment(&key).await.unwrap().unwrap()
+    } else {
+        refuse_next_batch(&w, ErrorCode::TooLarge, serde_json::Value::Null);
+        let refused = shop.confirm_payment(&key).await.unwrap_err();
+        let Some(Refusal::SettlementBucketFull { bucket }) = refused.refusal() else {
+            panic!("expected a full settlement bucket: {refused:?}");
+        };
+        refuse_next_batch(&w, ErrorCode::TooLarge, serde_json::Value::Null);
+        let details = ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new());
+        let id = shop
+            .confirm_payment_with(&key, details)
+            .await
+            .unwrap()
+            .unwrap();
+        let bucket = bucket_key(&shop, *bucket);
+        assert_eq!(w.record_writes(&w.bob, &bucket), 0);
+        id
+    };
     seller_wallet.receive(None).await.unwrap();
     seller_wallet
         .app_mut()
@@ -86,8 +114,11 @@ async fn receipt_on_older_restore() {
     );
     assert_eq!(retained[0].receipt.message().msg_id, id);
     restored.receive(None).await.unwrap();
-    let confirmed = paykit_sdk::ReceiptDetails::new()
-        .with_maybe_credited_confirmed(pubky_dispatch_client::app::UserConfirmed::new());
+    assert_eq!(
+        restored.payee_activity().await.unwrap()[0].status,
+        paykit_sdk::PayeeStatus::ProofReceived
+    );
+    let confirmed = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
     let result = restored.confirm_payment_with(&key, confirmed).await;
     assert_eq!(result.unwrap(), None);
     assert_eq!(w.record_writes(&w.bob, &key), count);

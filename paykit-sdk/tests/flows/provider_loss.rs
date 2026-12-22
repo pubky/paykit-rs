@@ -4251,7 +4251,7 @@ async fn test_provider_loss_list_read_before_the_list_step_isnt_taken_as_fresh()
 /// lost, and the app's first evidence upload goes unanswered, so a receive runs while the
 /// recovery is at its upload step, and a second follows (Dispatch spec 12.6). When `stays`,
 /// every later upload goes unanswered too, and the recovery waits at that step.
-async fn loss_interrupted_at_upload(
+pub(crate) async fn loss_interrupted_at_upload(
     w: &World,
     scopes: paykit_sdk::AppScopes,
     stays: bool,
@@ -4661,7 +4661,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":5,"d":3}"#.to_vec(),
+                value: br#"{"v":7,"d":3}"#.to_vec(),
             }],
         )
         .await

@@ -273,7 +273,8 @@ pub enum AllowanceStatus {
     Ended,
     /// Competing proposals or replies permanently prevent payment (Paykit spec 8.3).
     Conflicted,
-    /// Ordinary placement expired and a conflict check is outstanding (Paykit spec 8.3).
+    /// Ordinary placement expired and a conflict check is outstanding. It may never settle;
+    /// an accepted Allowance can still be ended (Paykit spec 8.3).
     AwaitingConflictCheck,
     /// A status unknown to this binding (Paykit spec 8.3).
     Other,

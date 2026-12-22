@@ -8,7 +8,7 @@ use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
     server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
-    RecordRead, RecordTarget, Refusal, SharedRecord,
+    RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
@@ -21,9 +21,7 @@ use swap_protocol::client::{self, Held, HeldKind, Received, Role};
 use swap_protocol::collection;
 use swap_protocol::frame::{FrameDoc, MAX_FRAME};
 use swap_protocol::kinds::{self, Chained, Commit, Kind, Quote};
-use swap_protocol::record::{
-    merge, merge_change, KeptMessage, Observed, SetOnceConflict, SwapRecord,
-};
+use swap_protocol::record::{merge_change, KeptMessage, Observed, SetOnceConflict, SwapRecord};
 use swap_protocol::PROTOCOL;
 
 /// How many times a record write rebuilds on a newer version before it gives up.
@@ -60,7 +58,7 @@ pub enum SwapRole {
     Status,
     /// A submarine commit's first status carrying a preimage of its `payment_hash`.
     Preimage,
-    /// The commit's first refusal.
+    /// The commit's latest refusal, or the first that shows it made no swap.
     Refusal,
     /// A request's first answer.
     Answer,
@@ -169,7 +167,9 @@ impl NativeWallet {
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
     /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
-    /// record for the quote exists already, since only one commit goes to a quote.
+    /// record for the quote exists already, since only one commit goes to a quote; with
+    /// `counterparty_blocked` for a provider the user blocked; and with `NotNow`
+    /// (`read_again`) while the wallet can't read whether they did.
     pub async fn swap_commit(
         &self,
         provider: String,
@@ -187,6 +187,20 @@ impl NativeWallet {
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &provider)?;
+                // Its batch writes the grant at once, so a block made on another own app must
+                // be known first.
+                match app.counterparty_blocked_now(&provider).await? {
+                    Some(false) => {}
+                    Some(true) => return Err(provider_blocked()),
+                    None => {
+                        return Err(paykit_sdk::PaykitError::from(paykit_sdk::Refusal::NotNow(
+                            paykit_sdk::NotNowReason::ReadAgain(
+                                "the wallet's copy of the deny list isn't known now",
+                            ),
+                        ))
+                        .into())
+                    }
+                }
                 let body: Map<String, Value> =
                     serde_json::from_str(&body).map_err(|_| WalletError::invalid("body"))?;
                 kinds::check_body(Kind::Commit, &body, 0)
@@ -265,7 +279,8 @@ impl NativeWallet {
                     .record_op(&target, Some(&value), Vec::new())
                     .await?;
                 let msg_id = signed.msg_id().to_owned();
-                app.app_mut()
+                let submitted = app
+                    .app_mut()
                     .submit_batch(
                         // The reply grant goes with every commit: a wallet without
                         // `lists.read` can't see whether another own app pruned it (Section
@@ -279,7 +294,22 @@ impl NativeWallet {
                             .local(hold)
                             .queue(signed),
                     )
-                    .await?;
+                    .await;
+                // Its grant is in that batch: the outbox adds none later, when the user may
+                // have blocked the provider. A batch kept unanswered still sends the commit.
+                let queued = !matches!(&submitted, Err(error) if error.kept_batch().is_none());
+                let released = !queued
+                    || app
+                        .app_mut()
+                        .release_message(PROTOCOL, &msg_id, ReplyGrantOnRelease::Withheld)
+                        .await
+                        .is_ok();
+                // The commit is queued also when that failed, which the next flush makes good
+                // before it sends anything.
+                if submitted.is_err() || !released {
+                    crate::swap_requests::recover_queued(app).await;
+                }
+                submitted?;
                 Ok(SwapSent {
                     hash: hex(&chained.hash),
                     msg_id,
@@ -291,6 +321,13 @@ impl NativeWallet {
 
     /// Ask `provider` for the state of the swap of `quote_id` (`swap.status_request`,
     /// `specs/swap/spec.md` Section 9.1), holding the request so its answer is kept.
+    ///
+    /// The request is queued, also offline: the next [`Self::flush`] writes the reply grant
+    /// that lets the provider answer, then sends it (Section 4.4). While the wallet
+    /// reconciles after a restore, the grant is written only when the swap's record, read
+    /// then, shows it still needs the provider (Section 9.3). Refused with
+    /// `counterparty_blocked` for a provider the user blocked; one blocked before the request
+    /// was delivered keeps it waiting.
     pub async fn swap_request_status(
         &self,
         provider: String,
@@ -298,18 +335,31 @@ impl NativeWallet {
     ) -> Result<SwapSent, WalletError> {
         let mut body = Map::new();
         body.insert("quote_id".into(), Value::String(quote_id));
-        self.swap_request(provider, "swap.status_request", body, Held::status_request)
-            .await
+        self.swap_request(
+            provider,
+            "swap.status_request",
+            body,
+            Held::status_request,
+            false,
+        )
+        .await
     }
 
     /// Ask `provider` for a page of the swaps it holds for this identity (`swap.list_request`,
     /// `specs/swap/spec.md` Section 9.3), from after the swap `after`, at most `limit` of
-    /// them, holding the request so its answer is kept.
+    /// them, holding the request so its answer is kept. Queued as [`Self::swap_request_status`]
+    /// queues.
+    ///
+    /// `user_chose` says the user chose to ask this provider. It decides only for a request made
+    /// while the wallet reconciles after a restore, also once reconcile mode is over: only that
+    /// choice, or a record that still needs the provider, has the reply grant written, since the
+    /// user may have removed the provider after the backup.
     pub async fn swap_request_list(
         &self,
         provider: String,
         after: Option<String>,
         limit: Option<u64>,
+        user_chose: bool,
     ) -> Result<SwapSent, WalletError> {
         let mut body = Map::new();
         if let Some(after) = after {
@@ -318,8 +368,14 @@ impl NativeWallet {
         if let Some(limit) = limit {
             body.insert("limit".into(), Value::from(limit));
         }
-        self.swap_request(provider, "swap.list_request", body, Held::list_request)
-            .await
+        self.swap_request(
+            provider,
+            "swap.list_request",
+            body,
+            Held::list_request,
+            user_chose,
+        )
+        .await
     }
 
     /// The commits and requests the wallet holds, each with the answers the receive step kept
@@ -397,30 +453,32 @@ impl NativeWallet {
     }
 
     /// Empty the slot `role` of the held `hash`, once the host has written its answer into
-    /// the swap's record or no longer needs it. The latest status is replaced in its slot
-    /// as newer ones arrive, so it is emptied only by [`Self::swap_release`].
+    /// the swap's record or no longer needs it. The latest status and the commit's refusal are
+    /// replaced in their slots, so only [`Self::swap_release`] empties them.
     pub async fn swap_take(&self, hash: String, role: SwapRole) -> Result<(), WalletError> {
         let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
         let role = match role {
             SwapRole::Contract => Role::Contract,
-            SwapRole::Status => return Err(WalletError::invalid("role")),
+            SwapRole::Status | SwapRole::Refusal => return Err(WalletError::invalid("role")),
             SwapRole::Preimage => Role::Preimage,
-            SwapRole::Refusal => Role::Refusal,
             SwapRole::Answer => Role::Answer,
         };
-        self.swap_local(Some(hash), vec![client::take(&hash, role)])
-            .await
+        self.swap_local(hash, vec![client::take(&hash, role)]).await
     }
 
     /// Forget the held commit or request `hash`, the request as kept and every answer kept
-    /// for it: later answers to it are consumed with no effect.
+    /// for it: later answers to it are consumed with no effect. A request still queued is
+    /// withdrawn.
     pub async fn swap_release(&self, hash: String) -> Result<(), WalletError> {
         let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
-        let mut writes = client::release(&hash).to_vec();
-        writes.push(LocalWrite::Delete {
-            key: sent_key(&hash),
-        });
-        self.swap_local(None, writes).await
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
+                runs_swap(app)?;
+                Ok(crate::swap_requests::withdraw(app, &hash).await?)
+            })
+        })
+        .await
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
@@ -584,13 +642,15 @@ impl NativeWallet {
 }
 
 impl NativeWallet {
-    /// Sign a request of `kind` with `body` to `provider`, and queue it held by `held`.
+    /// Sign a request of `kind` with `body` to `provider`, and queue it held by `held`, until
+    /// a flush writes its reply grant.
     async fn swap_request(
         &self,
         provider: String,
         kind: &'static str,
         body: Map<String, Value>,
         held: fn(&[u8; 32]) -> Held,
+        user_chose: bool,
     ) -> Result<SwapSent, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -598,6 +658,7 @@ impl NativeWallet {
                 runs_swap(app)?;
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &provider)?;
+                refuse_blocked(app, &provider).await?;
                 let parsed = Kind::parse(kind).ok_or_else(|| WalletError::invalid(kind))?;
                 // Checked before signing, so a bad input is the caller's; again with its size.
                 kinds::check_body(parsed, &body, 0).map_err(|_| WalletError::invalid("body"))?;
@@ -617,14 +678,35 @@ impl NativeWallet {
                     value: serde_json::to_vec(&own_kept(app, signed.plaintext())?)
                         .map_err(|_| WalletError::invalid(kind))?,
                 };
-                // The reply grant is left to the outbox, which writes it when it sees none:
-                // a request goes out offline, and a kept peer needs none. A grant another own
-                // app pruned stays unseen by a wallet without `lists.read` until its next
-                // commit, which always writes it (Section 4.4).
-                let msg_id = app
+                let waiting = crate::swap_requests::wait(app, &hash).await?;
+                let mut writes = vec![hold, kept, waiting];
+                if let Some(quote_id) = body.get("quote_id").and_then(Value::as_str) {
+                    writes.extend(
+                        crate::swap_requests::after_final(app, &provider, quote_id, &hash).await?,
+                    );
+                }
+                if user_chose {
+                    writes.push(LocalWrite::Put {
+                        key: crate::swap_requests::asked_key(&hash),
+                        value: Vec::new(),
+                    });
+                }
+                // Held until a flush has written the reply grant, which goes with every
+                // request (Section 4.4): the outbox would skip a grant its copy of the lists
+                // shows, and another own app may have pruned it.
+                let msg_id = signed.msg_id().to_owned();
+                let queued = match app
                     .app_mut()
-                    .queue_signed_with(PROTOCOL, signed, &[hold, kept])
-                    .await?;
+                    .queue_signed_with(PROTOCOL, signed, &writes)
+                    .await
+                {
+                    Ok(_) => app.app_mut().hold_message(PROTOCOL, &msg_id).await,
+                    Err(error) => Err(error),
+                };
+                if queued.is_err() {
+                    crate::swap_requests::recover_queued(app).await;
+                }
+                queued?;
                 Ok(SwapSent {
                     hash: hex(&hash),
                     msg_id,
@@ -636,24 +718,14 @@ impl NativeWallet {
 
     /// Commit `writes` to swap's local state; with `held`, only while that hash is held, so a
     /// take leaves no slot for a hash nothing holds.
-    async fn swap_local(
-        &self,
-        held: Option<[u8; 32]>,
-        writes: Vec<LocalWrite>,
-    ) -> Result<(), WalletError> {
+    async fn swap_local(&self, hash: [u8; 32], writes: Vec<LocalWrite>) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
-                if let Some(hash) = held {
-                    if app
-                        .app()
-                        .protocol_get(PROTOCOL, &client::held_key(&hash))
-                        .await?
-                        .is_none()
-                    {
-                        return Err(WalletError::invalid("hash"));
-                    }
+                let held = client::held_key(&hash);
+                if app.app().protocol_get(PROTOCOL, &held).await?.is_none() {
+                    return Err(WalletError::invalid("hash"));
                 }
                 app.app_mut().protocol_commit(PROTOCOL, &writes).await?;
                 Ok(())
@@ -663,10 +735,13 @@ impl NativeWallet {
     }
 }
 
+/// The prefix of [`sent_key`].
+pub(crate) const SENT_PREFIX: &[u8] = b"sent/";
+
 /// The local key of a request as kept before it was sent: `sent/<hash>`, the hash in
 /// lowercase hex as under [`client::HELD_PREFIX`].
-fn sent_key(hash: &[u8; 32]) -> Vec<u8> {
-    [b"sent/".as_slice(), hex(hash).as_bytes()].concat()
+pub(crate) fn sent_key(hash: &[u8; 32]) -> Vec<u8> {
+    [SENT_PREFIX, hex(hash).as_bytes()].concat()
 }
 
 /// The member a write of `mine` over `stored` changes that only recovery may write first, when
@@ -736,6 +811,41 @@ fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError>
     Ok(provider)
 }
 
+/// Refuse a send to a provider the wallet's copy of the deny list names: it is given no reply
+/// grant (Section 4.4), so nothing it answers would arrive.
+async fn refuse_blocked(app: &Paykit, provider: &[u8; 32]) -> Result<(), WalletError> {
+    if app.counterparty_blocked(provider).await? {
+        return Err(provider_blocked());
+    }
+    Ok(())
+}
+
+fn provider_blocked() -> WalletError {
+    paykit_sdk::PaykitError::from(paykit_sdk::Refusal::HeldForUser(
+        paykit_sdk::HeldForUserReason::CounterpartyBlocked("the provider is blocked"),
+    ))
+    .into()
+}
+
+/// The error of a read that didn't show the Dispatch's record, for `reason`.
+pub(crate) fn unread(reason: KeptReason) -> WalletError {
+    match reason {
+        KeptReason::Unreachable(why) => {
+            paykit_sdk::PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(why)).into()
+        }
+        KeptReason::DispatchRefused { code } => AppError::Dispatch(ClientError::Dispatch {
+            status: code.status(),
+            code,
+            message: String::new(),
+            current: Value::Null,
+            known_version: None,
+            retry_after: None,
+        })
+        .into(),
+        _ => not_now("the Dispatch's current write isn't one the app holds"),
+    }
+}
+
 /// The record at `target` as a fresh read of the Dispatch shows it (Dispatch wire 7.4.9):
 /// `None` when the Dispatch holds none. A read that couldn't reach the Dispatch is retried
 /// later, one it refused keeps its code, and one whose current write the app doesn't hold
@@ -758,27 +868,8 @@ async fn fresh(
             reason: KeptReason::Refused,
             record: Some(held),
         } if held.flagged || held.not_taken => Ok(Some(held)),
-        RecordRead::Kept {
-            reason: KeptReason::Unreachable(why),
-            ..
-        } => {
-            Err(paykit_sdk::PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(why)).into())
-        }
-        RecordRead::Kept {
-            reason: KeptReason::DispatchRefused { code },
-            ..
-        } => Err(AppError::Dispatch(ClientError::Dispatch {
-            status: code.status(),
-            code,
-            message: String::new(),
-            current: Value::Null,
-            known_version: None,
-            retry_after: None,
-        })
-        .into()),
-        _ => Err(not_now(
-            "the Dispatch's current write isn't one the app holds",
-        )),
+        RecordRead::Kept { reason, .. } => Err(unread(reason)),
+        _ => Err(not_now("the read shows no record this version knows")),
     }
 }
 
@@ -810,7 +901,7 @@ fn parse_record(json: &str) -> Result<SwapRecord, WalletError> {
 }
 
 /// The record's target for the swap of `quote_id` with `provider`.
-fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget, WalletError> {
+pub(crate) fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget, WalletError> {
     let quote = kinds::uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     Ok(RecordTarget::new(
         collection::collection(),
@@ -819,7 +910,7 @@ fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget, WalletErr
 }
 
 /// The quote message a record's `quote` frame carries.
-fn quote_of(frame: &str) -> Option<Chained<Quote>> {
+pub(crate) fn quote_of(frame: &str) -> Option<Chained<Quote>> {
     let bytes = unb64(frame).ok()?;
     // A frame is strict JSON of at most 12,288 bytes (Section 4.2 step 0 and 1).
     if bytes.len() > MAX_FRAME {
@@ -883,16 +974,17 @@ fn own_change(mut rules: SwapRecord, mine: &SwapRecord, stored: &SwapRecord) -> 
     rules
 }
 
-/// `mine` merged into `stored`, built on `read` when it was.
+/// `mine` merged into `stored`, built on `read` when it was. A status `mine` only carries over
+/// from `read` is no new one, so it never replaces one `stored` took at the same time.
 fn merged(
     read: Option<&SwapRecord>,
     stored: &SwapRecord,
     mine: &SwapRecord,
 ) -> Result<SwapRecord, SetOnceConflict> {
-    match read {
-        Some(read) => merge_change(read, stored, mine),
-        None => merge(stored, mine),
-    }
+    let brings_status = read.is_none_or(|read| {
+        (&mine.state, &mine.detail, &mine.state_at) != (&read.state, &read.detail, &read.state_at)
+    });
+    merge_change(stored, mine, brings_status)
 }
 
 /// The swap's record as the Dispatch holds it, `None` once deleted. A record this app can't
@@ -910,7 +1002,10 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
 /// Whether the record's current write is an upload after a provider loss, or a copy from
 /// before the loss that the new Dispatch doesn't hold yet (its read leaves no condition
 /// naming it, so the lost generation tells it).
-async fn upload_current(app: &Paykit, record: &SharedRecord) -> Result<bool, WalletError> {
+pub(crate) async fn upload_current(
+    app: &Paykit,
+    record: &SharedRecord,
+) -> Result<bool, WalletError> {
     if matches!(
         app.app().record_condition(&record.key).await?,
         Condition::RecordCurrent { .. }
@@ -965,11 +1060,11 @@ fn role_of(name: &[u8]) -> Option<SwapRole> {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

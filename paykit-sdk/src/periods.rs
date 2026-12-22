@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails};
+use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -30,19 +30,24 @@ use paykit_lib::records::{
     MAX_PERIOD_DETAILS,
 };
 use paykit_lib::{AttemptId, Body, PaymentEndpointIdentifier, Rate};
-use pubky_dispatch_client::app::{Initiator, KeptReason, RecordContent, RecordRead, SharedRecord};
+use pubky_dispatch_client::app::{
+    Initiator, KeptReason, PeerIdentity, RecordContent, RecordRead, SharedRecord,
+};
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
+use crate::destination::Clocks;
 use crate::error::{PaykitError, Refusal, Result};
+use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
     BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer, ExecutorContext,
-    ExecutorDecision, PayOptions, PayResult, Plan, Pricing, StagedAttempt, StagedCommit,
+    ExecutorDecision, Found, Named, PayOptions, PayResult, Plan, Planned, Pricing, Reads,
+    StagedAttempt, StagedCommit,
 };
 use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
@@ -89,11 +94,11 @@ pub enum PeriodPrice<'a> {
 }
 
 /// One Billing Period of a recurring request, from the period record the app holds (Paykit
-/// wire 5.3).
+/// wire 5.3), or, on the payer's side, one attempted with no record yet that may be paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeriodView {
-    /// The record key of the period record.
+    /// The record key of the period record, also where none is written yet.
     pub record: [u8; 32],
     /// The Billing Period.
     pub billing_period: PeriodRef,
@@ -103,12 +108,31 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// The record holds a proof of the period's payment, credited or not.
     pub paid: bool,
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
+    /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
+    /// 7.3). Never set on the payee's side.
+    pub may_be_paid: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
     /// the payee's receipt before it holds the proof (Paykit wire 4.11).
     pub credited: bool,
     /// The receipt shown for the credit.
     pub receipt: Option<ReceivedReceipt>,
+}
+
+impl PeriodView {
+    /// A period with no record, whose key is `record`.
+    pub(crate) fn unrecorded(record: [u8; 32], billing_period: PeriodRef) -> Self {
+        Self {
+            record,
+            billing_period,
+            details: Vec::new(),
+            paid: false,
+            may_be_paid: false,
+            credited: false,
+            receipt: None,
+        }
+    }
 }
 
 /// The period details `record` holds that are valid against `request`, the request of its
@@ -147,7 +171,7 @@ pub(crate) fn needs_period_destination(
 
 /// A later destination must be supplied by the app named in the original request.
 pub(crate) fn destination_app_permitted(request: &PaymentRequest, app: [u8; 16]) -> bool {
-    !matches!(&request.destination, paykit_lib::bodies::RequestDestination::RequiredApp(required) if *required != app)
+    !matches!(&request.destination, RequestDestination::RequiredApp(required) if *required != app)
 }
 
 /// `error`, the refusal of a period's last destination, with the note, when
@@ -163,6 +187,74 @@ fn with_clock_note(error: PaykitError, device_clock_behind: bool) -> PaykitError
             Refusal::UnsupportedEndpoint(format!("{why}{NOTE}")).into()
         }
         _ => error,
+    }
+}
+
+/// The refusal of a period with its own destination that no signed details give it.
+fn no_period_destination() -> PaykitError {
+    Refusal::NoDestination(
+        "Paykit spec 8.2: no current signed details carry an eligible period destination".into(),
+    )
+    .into()
+}
+
+/// What the destination of a Billing Period's payment is taken from (Paykit spec 8.2).
+struct PeriodPayment<'a> {
+    request: RequestRef,
+    period: PeriodRef,
+    stored: &'a StoredMessage,
+    body: &'a PaymentRequest,
+    /// The period's valid signed details.
+    details: Vec<&'a StoredMessage>,
+    /// Whether the period is paid to the endpoints of its own signed details
+    /// ([`needs_period_destination`]).
+    own_destination: bool,
+    by: Initiator,
+}
+
+impl<'a> PeriodPayment<'a> {
+    /// The messages whose destination the payment tries, in order: the request, or for a
+    /// period with its own destination the signed details eligible for it, latest first; and
+    /// whether some expired only by the service's time, when the user is told the device
+    /// clock is behind it. A period details' destination is used while neither clock is at
+    /// its expiry (Paykit spec 7.2).
+    fn candidates(&self, clocks: Clocks, options: &PayOptions) -> (Vec<&'a StoredMessage>, bool) {
+        if !self.own_destination {
+            return (vec![self.stored], false);
+        }
+        let named = options.selected_period_rate();
+        // Eligible as this period's destination, expired or not, by expiry.
+        let eligible = |signed: &'a StoredMessage| match signed.body() {
+            Body::PaymentPeriodDetails(detail)
+                if detail.payment_endpoints.is_some()
+                    && destination_app_permitted(self.body, signed.cert().app_id())
+                    && named.is_none_or(|id| id == signed.message().msg_id) =>
+            {
+                Some((signed, detail.expires_at))
+            }
+            _ => None,
+        };
+        let mut current = Vec::new();
+        let mut device_clock_behind = false;
+        for (signed, expires_at) in self.details.iter().copied().filter_map(eligible) {
+            if !clocks.past(expires_at) {
+                current.push(signed);
+            } else if expires_at > clocks.device {
+                device_clock_behind = true;
+            }
+        }
+        current.sort_by(|a, b| period_details_order(b.message(), a.message()));
+        (current, device_clock_behind)
+    }
+
+    /// Whether `error` says one signed details give the payment no destination it can use, so
+    /// the earlier ones are tried.
+    fn tries_earlier(&self, error: &PaykitError) -> bool {
+        self.own_destination
+            && matches!(
+                error.refusal(),
+                Some(Refusal::NoDestination(_) | Refusal::UnsupportedEndpoint(_))
+            )
     }
 }
 
@@ -254,6 +346,7 @@ fn period_view(
         billing_period,
         details,
         paid: record.shows_paid(),
+        may_be_paid: false,
         credited: receipt.is_some(),
         receipt,
     })
@@ -455,12 +548,17 @@ pub(crate) type PeriodsByRequest = HashMap<[u8; 32], Vec<([u8; 32], ActivityReco
 
 impl Paykit {
     /// Open against the held write, or check the service before creating a period at zero.
+    /// With [`Reads::Only`] a record not held is none: nothing is read.
     async fn period_payment_base(
         &mut self,
         target: &ActivityTarget,
+        reads: Reads,
     ) -> Result<Option<ActivityRecord>> {
         if let Some(held) = self.app.shared_record(&self.activity_key(target)?).await? {
             return self.checked_period_activity(target, &held).map(Some);
+        }
+        if reads == Reads::Only {
+            return Ok(None);
         }
         Box::pin(self.current_period_activity(target, None)).await
     }
@@ -924,7 +1022,7 @@ fn bare_period_record(request: &RequestRef, period: &PeriodRef) -> ActivityRecor
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PeriodPayer {
+pub(crate) enum PeriodPayer {
     User,
     Policy,
     Executor,
@@ -1044,6 +1142,10 @@ impl Paykit {
     ///   when the user confirms paying it early (Paykit spec 7.3, 8.2).
     /// - A payee's cancellation prevents opening a new attempt. If it arrives after the
     ///   attempt batch succeeds, that attempt finishes and sends its proof (Paykit spec 8.1).
+    ///
+    /// A payment approved on a [`Paykit::period_destination_preview`] names what was shown
+    /// ([`PayOptions::expected_payload_hash`]) and is made only to it, as a one-time request's
+    /// (Paykit spec 8.4).
     ///
     /// # Errors
     ///
@@ -1236,53 +1338,54 @@ impl Paykit {
                 payer,
                 options,
                 authorize,
+                Reads::Writing,
                 &mut public_failures,
             )
         })
         .await;
         let outcome = match plan {
-            Ok(plan) => on_heap(|| self.execute_with_commit(plan, commit)).await,
+            Ok(Planned::Pay(plan)) => on_heap(|| self.execute_with_commit(*plan, commit)).await,
+            Ok(Planned::Shown(_)) => Err(PaykitError::corrupt()),
             Err(error) => Err(error),
         };
         self.finish_pay_result(outcome, public_failures).await
     }
 
-    async fn plan_period_payment(
+    /// Plan the payment of one Billing Period, or with [`Reads::Only`] list the destinations it
+    /// can be made to and stop there, having written nothing (Paykit spec 8.1, "Showing the
+    /// destination"; 8.2). Both judge them in the same code.
+    // Each input is a separate part of the plan, and the failures are this call's sink.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn plan_period_payment(
         &mut self,
         request: &RequestRef,
         period: &PeriodRef,
         payer: PeriodPayer,
         mut options: PayOptions,
         authorize: Option<ExecutorAuthorizer<'_>>,
+        reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
-    ) -> Result<Plan> {
-        self.refuse_held_back()?;
-        self.refresh_own()?;
-        if options.quote_only {
-            self.require_first_read()?;
-            self.refuse_while_unlisted().await?;
-        } else {
-            Box::pin(self.first_read_before_writing()).await?;
-            self.refresh_own()?;
-            self.records_known().await?;
-        }
-        self.require_pay()?;
+    ) -> Result<Planned> {
+        options.previewing = reads == Reads::Only;
         let automatic = payer != PeriodPayer::User;
         let by = if automatic {
             Initiator::Automatic
         } else {
             Initiator::User
         };
-        self.app
-            .may_attempt(automatic)
-            .map_err(crate::pay::held_back)?;
-        self.refuse_while_payer_pass_owed().await?;
+        // Up to the claim, a quote makes none of the reads that write either.
+        let first_reads = if options.quote_only {
+            Reads::Only
+        } else {
+            reads
+        };
+        self.payment_gates(first_reads, by).await?;
         let parent = ActivityTarget::payer(natural_key::request_record(
             &request.payee,
             &request.request_hash,
         ));
-        self.period_payment_base(&parent).await?;
-        let (target, record) = if options.quote_only {
+        self.period_payment_base(&parent, reads).await?;
+        let (target, record) = if first_reads == Reads::Only {
             self.read_payer_request(request).await?
         } else {
             self.payer_request(request).await?
@@ -1299,6 +1402,12 @@ impl Paykit {
             Refusal::Usage("Paykit wire 4.4: not a Billing Period of the request".into())
         })?;
         let period = PeriodRef::from(billing);
+        // The payload and amount the user was shown, compared with the destination chosen
+        // (Paykit spec 8.4).
+        let own_destination = needs_period_destination(&body, period)?;
+        let own_endpoints =
+            own_destination || matches!(body.destination, RequestDestination::Endpoints(_));
+        let shown_amount = Named::take(&mut options, own_endpoints)?;
         if rejected(&record) {
             return Err(Refusal::Rejected.into());
         }
@@ -1315,7 +1424,7 @@ impl Paykit {
             ActivityTarget::payer(period_key(&request.payee, &request.request_hash, &period));
         let record_key = self.activity_key(&target)?;
         let period_record_key = self.activity_key(&period_target)?;
-        let held_period = self.period_payment_base(&period_target).await?;
+        let held_period = self.period_payment_base(&period_target, reads).await?;
         // The period record shows it paid (Paykit spec 7.2).
         if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
@@ -1360,18 +1469,22 @@ impl Paykit {
         // checks below, and one whose destination's app is no longer current, or that
         // requires an app the payee removed, is refused for that.
         let deadline = body.attempt_deadline(Some(&billing))?;
+        // Past the payment deadline by the clocks the last check before the handoff takes
+        // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
+        let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
         if automatic {
             for key in [record_key, period_record_key] {
                 if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {
                     return Err(self.divergent_refusal(key).await?);
                 }
             }
-        } else if !self.deadline_passed(deadline) {
+        } else {
+            // Both are read also past a deadline: what is seen divergent now stays paused.
             let mut paused = false;
             for key in [record_key, period_record_key] {
                 paused |= Box::pin(self.pause_at(&key)).await?.blocks_by_hand();
             }
-            if paused {
+            if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
                     &request.payee,
                     &stored,
@@ -1415,11 +1528,11 @@ impl Paykit {
         } else if automatic {
             self.denied(&request.payee).await?
         } else {
-            self.denied_for_user(&request.payee).await?
+            self.denied_reading(&request.payee, reads).await?
         };
         let restored = self.restored_attempts(&obligation).await?;
-        let claim = self
-            .payable_claim(
+        let (claim, doubt_confirmed) = self
+            .claim_reading(
                 &obligation,
                 &stored,
                 Some(period),
@@ -1427,11 +1540,15 @@ impl Paykit {
                 restored,
                 &options,
                 by,
+                reads,
             )
             .await?;
         let step = claim.as_ref().map_or(0, |c| c.step);
-        if self.deadline_passed(deadline) {
-            return Err(self.past_deadline(&target, None).await?);
+        if late || self.deadline_passed(deadline) {
+            return Err(match reads {
+                Reads::Only => Refusal::DeadlinePassed.into(),
+                Reads::Writing => self.past_deadline(&target, None).await?,
+            });
         }
         if automatic {
             let held = self.app.shared_record(&record_key).await?;
@@ -1457,7 +1574,7 @@ impl Paykit {
                 .into());
             }
         }
-        // The claim was read just before: the service time it verified is current.
+        // A payment read the claim just before: the service time it verified is current.
         let mut conditions = vec![self.not_before(&period, &options)?];
         let (funding_key, funding) = if let Some(id) = funding_id {
             let key = self
@@ -1472,48 +1589,17 @@ impl Paykit {
             (None, None)
         };
         let allowance_endpoints = funding.as_ref().and_then(|under| under.endpoints());
-        let per_period_destination = needs_period_destination(&body, period)?;
-        let mut details = held_period
-            .as_ref()
-            .map_or_else(Vec::new, |held| valid_details(held, &body));
-        // Whether a period details' destination expired only by the service's time: the user
-        // is told the device clock is behind it (Paykit spec 7.2).
-        let mut device_clock_behind = false;
-        let mut destinations = if per_period_destination {
-            // A period details' destination is used while neither clock is at its expiry
-            // (Paykit spec 7.2).
-            let clocks = self.clocks();
-            let named = options.selected_period_rate();
-            // The details eligible as this period's destination, expired or not.
-            let eligible = |signed: &StoredMessage| {
-                matches!(signed.body(), Body::PaymentPeriodDetails(detail)
-                    if detail.payment_endpoints.is_some()
-                        && destination_app_permitted(&body, signed.cert().app_id())
-                        && named.is_none_or(|id| id == signed.message().msg_id))
-            };
-            let expires_at = |signed: &StoredMessage| match signed.body() {
-                Body::PaymentPeriodDetails(detail) => detail.expires_at,
-                _ => 0,
-            };
-            device_clock_behind = details.iter().any(|signed| {
-                let at = expires_at(signed);
-                eligible(signed) && clocks.past(at) && at > clocks.device
-            });
-            let mut destinations: Vec<_> = details
-                .iter()
-                .copied()
-                .filter(|signed| eligible(signed) && !clocks.past(expires_at(signed)))
-                .collect();
-            destinations.sort_by(|a, b| period_details_order(a.message(), b.message()));
-            destinations
-        } else {
-            vec![&stored]
+        let paid = PeriodPayment {
+            request: *request,
+            period,
+            stored: &stored,
+            body: &body,
+            details: held_period
+                .as_ref()
+                .map_or_else(Vec::new, |held| valid_details(held, &body)),
+            own_destination,
+            by,
         };
-        let mut unavailable = Refusal::NoDestination(
-            "Paykit spec 8.2: no current signed details carry an eligible period destination"
-                .into(),
-        )
-        .into();
         let mut payee_identity = None;
         if let (Some(hook), Some(key), Some(reservation)) =
             (authorize, funding_key, funding.as_ref())
@@ -1538,15 +1624,12 @@ impl Paykit {
                 .into());
             }
             reservation.check_window_and_asset(&body.amount)?;
+            let (candidates, device_clock_behind) = paid.candidates(self.clocks(), &options);
+            let mut unavailable = no_period_destination();
             let mut eligible = false;
-            for &candidate in destinations.iter().rev() {
-                let (rates, named) = if per_period_destination {
-                    (vec![candidate], None)
-                } else {
-                    (details.clone(), options.selected_period_rate())
-                };
+            for candidate in candidates {
                 let pricing = self
-                    .period_pricing(request, period, &body, rates, by, named)?
+                    .period_pricing(&paid, candidate, &options)?
                     .under_allowance();
                 match Box::pin(self.check_request_allowance_eligible(
                     &request.payee,
@@ -1565,15 +1648,7 @@ impl Paykit {
                         eligible = true;
                         break;
                     }
-                    Err(error)
-                        if per_period_destination
-                            && matches!(
-                                error.refusal(),
-                                Some(Refusal::NoDestination(_) | Refusal::UnsupportedEndpoint(_))
-                            ) =>
-                    {
-                        unavailable = error;
-                    }
+                    Err(error) if paid.tries_earlier(&error) => unavailable = error,
                     Err(error) => return Err(error),
                 }
             }
@@ -1606,82 +1681,69 @@ impl Paykit {
                 }
             }
         }
-        // A Billing Period paid to its signed details is paid to their endpoints, never to a
-        // reviewed public endpoint, even when none is current yet (Paykit spec 8.4).
-        if per_period_destination && options.expected_payload_hash.is_some() {
-            return Err(Refusal::Usage(
-                "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
-                    .into(),
-            )
-            .into());
-        }
         // A list_app the request's required app rules out is refused on every period, also
         // one with no current details yet (Paykit spec 8.1).
         crate::pay::selected_app(&body.destination, &options)?;
+        let chosen = on_heap(|| {
+            self.find_period_destination(
+                &paid,
+                &options,
+                funding.as_ref(),
+                &mut payee_identity,
+                public_failures,
+            )
+        })
+        .await;
+        // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
+        let mut found = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
+            Ok(found) => found,
+            Err(gone) => {
+                // Read again for every app: the failures told are that read's.
+                public_failures.clear();
+                let current = on_heap(|| {
+                    self.find_period_destination(
+                        &paid,
+                        &gone.unnamed,
+                        funding.as_ref(),
+                        &mut payee_identity,
+                        public_failures,
+                    )
+                })
+                .await;
+                return Err(gone.refusal(current));
+            }
+        };
+        if blocked {
+            found.hold_blocked(reads, options.blocked_confirmed.as_ref(), |amount| {
+                BlockedPayment {
+                    payee: request.payee,
+                    request: Some(*request),
+                    period: Some(period),
+                    amount,
+                }
+            })?;
+        }
+        if reads == Reads::Only {
+            let shown = on_heap(|| {
+                self.shown_destinations(
+                    &request.payee,
+                    Some(&request.request_hash),
+                    found,
+                    &options,
+                )
+            })
+            .await?;
+            return Ok(Planned::Shown(shown));
+        }
         let Chosen {
             destination,
             carrier,
             reserve,
             bound,
             payment_amount,
-            paid,
             price,
-        } = loop {
-            let Some(candidate) = destinations.pop() else {
-                return Err(with_clock_note(unavailable, device_clock_behind));
-            };
-            // For a later destination its own signed details must supply any per-period rate.
-            let (rates, named) = if per_period_destination {
-                (vec![candidate], None)
-            } else {
-                (std::mem::take(&mut details), options.selected_period_rate())
-            };
-            let pricing = self.period_pricing(request, period, &body, rates, by, named)?;
-            let pricing = if funding.is_some() {
-                pricing.under_allowance()
-            } else {
-                pricing
-            };
-            match self
-                .request_destination(
-                    &request.payee,
-                    candidate,
-                    &body,
-                    &options,
-                    allowance_endpoints,
-                    &pricing,
-                    &mut payee_identity,
-                    public_failures,
-                )
-                .await
-            {
-                Ok(chosen) => break chosen,
-                Err(error)
-                    if per_period_destination
-                        && matches!(
-                            error.refusal(),
-                            Some(Refusal::NoDestination(_) | Refusal::UnsupportedEndpoint(_))
-                        ) =>
-                {
-                    unavailable = error
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        if blocked {
-            let amount = paid.ok_or_else(|| {
-                Refusal::Destination(
-                    "Paykit spec 8.1: the blocked payment's transfer amount is unknown".into(),
-                )
-            })?;
-            let shown = BlockedPayment {
-                payee: request.payee,
-                request: Some(*request),
-                period: Some(period),
-                amount,
-            };
-            crate::pay::refuse_blocked(true, shown, options.blocked_confirmed.as_ref())?;
-        }
+            ..
+        } = found.first;
         let mut record_writes = Vec::new();
         if let Some(write) = self
             .attempted_write(&target, &record, request, period.start_secs())
@@ -1752,7 +1814,7 @@ impl Paykit {
             user_resolved: None,
             billing_period: Some(KeptPeriod::of(&period)),
         };
-        Ok(Plan {
+        Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
             carrier,
@@ -1764,31 +1826,78 @@ impl Paykit {
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
-            doubt_confirmed: crate::pay::doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
+            doubt_confirmed,
             end_hold,
             conditions,
             record_writes,
             orphan_after_s: options.orphan_after_s,
-        })
+        })))
     }
 
-    /// Select the eligible signed rate sources from this occurrence's bounded period record.
-    /// The destination's endpoint then picks the newest of them that actually prices it.
+    /// The destination `paid` is made to, or for a preview every one it can be made to: the
+    /// request's, or for a period with its own, those of its latest signed details the payment
+    /// can use (Paykit spec 8.2). A later message replaces none, so the earlier details still
+    /// valid serve where the later ones offer nothing it can pay, a destination it names
+    /// included.
+    async fn find_period_destination(
+        &mut self,
+        paid: &PeriodPayment<'_>,
+        options: &PayOptions,
+        funding: Option<&AllowanceReservation>,
+        identity: &mut Option<PeerIdentity>,
+        public_failures: &mut Vec<PublicAppFailure>,
+    ) -> Result<Found> {
+        let (candidates, device_clock_behind) = paid.candidates(self.clocks(), options);
+        let mut unavailable = no_period_destination();
+        for candidate in candidates {
+            let pricing = self.period_pricing(paid, candidate, options)?;
+            let pricing = if funding.is_some() {
+                pricing.under_allowance()
+            } else {
+                pricing
+            };
+            match self
+                .request_destination(
+                    &paid.request.payee,
+                    candidate,
+                    paid.body,
+                    options,
+                    funding.and_then(|under| under.endpoints()),
+                    &pricing,
+                    identity,
+                    public_failures,
+                )
+                .await
+            {
+                Err(error) if paid.tries_earlier(&error) => unavailable = error,
+                answered => return answered,
+            }
+        }
+        Err(with_clock_note(unavailable, device_clock_behind))
+    }
+
+    /// Select the eligible signed rate sources from this occurrence's bounded period record,
+    /// for a destination `candidate` carries: for a period with its own destination the same
+    /// signed details must supply any per-period rate. The destination's endpoint then picks
+    /// the newest of them that actually prices it.
     fn period_pricing<'a>(
         &self,
-        request: &RequestRef,
-        period: PeriodRef,
-        body: &'a PaymentRequest,
-        mut details: Vec<&'a StoredMessage>,
-        by: Initiator,
-        named: Option<&str>,
+        paid: &PeriodPayment<'a>,
+        candidate: &'a StoredMessage,
+        options: &PayOptions,
     ) -> Result<Pricing<'a>> {
+        let body = paid.body;
+        let (mut details, named) = if paid.own_destination {
+            (vec![candidate], None)
+        } else {
+            (paid.details.clone(), options.selected_period_rate())
+        };
         let pricing = Pricing::of_request(
             &body.amount,
-            *request,
-            Some(period),
+            paid.request,
+            Some(paid.period),
             body.conversion.as_ref(),
-            by,
+            paid.by,
         );
         if !matches!(
             body.conversion,

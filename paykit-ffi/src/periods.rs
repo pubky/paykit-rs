@@ -1,9 +1,12 @@
 //! Recurring Payment Requests, subscriptions and Billing Periods (Paykit spec 8.2).
 
 use crate::{
-    fixed, lists::list_endpoints, Amount, BillingPeriod, ConversionRate, ListEndpoint,
-    MessageDelivery, NativeWallet, PaymentOptions, PaymentRefusal, PaymentResult, PeriodView,
-    Receipt, Recurrence, RequestId, WalletError,
+    fixed,
+    lists::list_endpoints,
+    payee::{deadlines, identifiers},
+    Amount, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet,
+    PaymentOptions, PaymentRefusal, PaymentResult, PeriodView, Receipt, Recurrence,
+    RequestConversion, RequestDestination, RequestId, ShownDestination, WalletError,
 };
 use paykit_lib::{bodies, periods::PeriodRef, PaymentEndpointIdentifier, Rate};
 use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
@@ -23,10 +26,36 @@ pub struct RecurringRequest {
     pub payment_reference: String,
     /// The selling scope's label, when present (Paykit spec 3.4).
     pub label: Option<String>,
-    /// The proposal expiry in Unix milliseconds, when present (Paykit wire 4.5).
+    /// The proposal expiry in Unix milliseconds, when present. The payee signed it, and it is
+    /// enforced: the request isn't accepted after it (Paykit spec 8.2, Paykit wire 4.5).
     pub proposal_expires_at_ms: Option<u64>,
+    /// The request's signed creation time, in Unix milliseconds, by the payee app's clock;
+    /// informational, as `OneTimeRequest::created_at_ms` is (Dispatch spec 5.3).
+    pub created_at_ms: u64,
+    /// The signed creation time of this identity's acceptance, in Unix milliseconds, by the
+    /// accepting app's clock; informational (Dispatch spec 5.3). It is the same in every app
+    /// of the identity and after a restore. Absent while the request isn't accepted.
+    pub acceptance_created_at_ms: Option<u64>,
+    /// The payment deadline, in seconds after each period's start, when present. The payee
+    /// signed it, and it is enforced for each period: no attempt starts after it, and the
+    /// payee credits no payment dated after it (Paykit spec 7.1, 8.2, Paykit wire 4.4).
+    pub period_deadline_s: Option<u64>,
+    /// The only Payment Endpoint Identifiers the payer may use, when the request limits them
+    /// (Paykit wire 4.5).
+    pub accepted_endpoint_identifiers: Option<Vec<String>>,
+    /// The payee's signed terms for endpoints in other assets, when present (Paykit wire 4.4).
+    /// With `PerPeriod`, a period's rates are in its `PeriodView::details`.
+    pub conversion: Option<RequestConversion>,
+    /// The payee's metadata encoded as a JSON object, when present (Paykit wire 4.5). The
+    /// payee wrote it: treat it as untrusted text. A number the wallet can't hold exactly
+    /// reads with other digits than the payee signed.
+    pub metadata_json: Option<Vec<u8>>,
     /// The current state of the request (Paykit spec 8.2, 8.5).
     pub status: RecurringRequestStatus,
+    /// The reason the payee gave when it cancelled the request, absent when it gave none or
+    /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
+    /// take it as proof of a payment.
+    pub stop_reason: Option<String>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,
     /// Whether the request can only be paid by hand (Paykit spec 8.3).
@@ -37,9 +66,19 @@ pub struct RecurringRequest {
     pub receipt: Option<Receipt>,
     /// The recurrence defining this request's periods (Paykit wire 4.4).
     pub recurrence: Recurrence,
+    /// Where the request is paid (Paykit wire 4.5). Unless `per_period_endpoints` is set, it
+    /// serves every period (Paykit spec 8.2): before the user accepts, the host checks that
+    /// its payment method can pay one of these endpoints more than once, since otherwise only
+    /// one period could be credited.
+    pub destination: RequestDestination,
+    /// Whether the request's endpoints serve only its first period, each later one being paid
+    /// to the endpoints of its period details (Paykit spec 8.2). False when the request
+    /// doesn't say.
+    pub per_period_endpoints: bool,
     /// The period records the payer holds, in period order. Each period is paid at the
     /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
-    /// not listed: get it from [`billing_period_at`] with this request's `recurrence`.
+    /// listed only while it may be paid (`may_be_paid`); otherwise get it from
+    /// [`billing_period_at`] with this request's `recurrence`.
     pub periods: Vec<PeriodView>,
 }
 
@@ -221,6 +260,7 @@ impl RecurringRequest {
         request: paykit_sdk::RequestView,
         recurrence: paykit_lib::periods::Recurrence,
     ) -> Result<Self, WalletError> {
+        let (_, period_deadline_s) = deadlines(request.payment_deadline);
         Ok(Self {
             id: request.request.into(),
             record: request.record.into(),
@@ -228,7 +268,14 @@ impl RecurringRequest {
             payment_reference: request.payment_reference,
             label: request.label,
             proposal_expires_at_ms: request.proposal_expires_at_ms,
+            created_at_ms: request.created_at_ms,
+            acceptance_created_at_ms: request.acceptance_created_at_ms,
+            period_deadline_s,
+            accepted_endpoint_identifiers: request.accepted_endpoint_identifiers.map(identifiers),
+            conversion: request.conversion.map(Into::into),
+            metadata_json: request.metadata.map(crate::opaque::text),
             status: request.status.into(),
+            stop_reason: request.stop_reason,
             held: request.held.map(|held| {
                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                     held: Box::new(held),
@@ -238,6 +285,8 @@ impl RecurringRequest {
             divergent: request.divergent,
             receipt: request.receipt.map(TryInto::try_into).transpose()?,
             recurrence: recurrence.into(),
+            destination: request.destination.into(),
+            per_period_endpoints: request.per_period_endpoints,
             periods: request
                 .periods
                 .into_iter()
@@ -413,6 +462,44 @@ impl NativeWallet {
                     .accept_subscription_under_allowance(&request, &allowance)
                     .await?
                     .into())
+            })
+        })
+        .await
+    }
+
+    /// The destinations a payment of the period can be made to now, in the payment method's
+    /// order, for the approval screen (Paykit spec 8.1, "Showing the destination"; 8.2): the
+    /// request's, or for a later period of a request with `per_period_endpoints` those of its
+    /// latest signed details with one the method can pay. Preview with the payment's `options`,
+    /// then pay the period with `pay_period`, naming the one the user chose with its
+    /// `confirmations`, as for a one-time request (`request_destination_preview`): only that
+    /// destination is paid, and only that amount. Under per-period conversion terms the
+    /// `priced_by_rate` of a destination names the signed details its rate comes from.
+    ///
+    /// It writes and sends what `request_destination_preview` does, and judges the period's
+    /// start and deadline by the service time the wallet keeps: call `receive` first. Refusals
+    /// and invalid input are as there and for `pay_period`; that a subscription has too many
+    /// periods under way is only known to the payment.
+    pub async fn period_destination_preview(
+        &self,
+        id: RequestId,
+        period: BillingPeriod,
+        options: PaymentOptions,
+    ) -> Result<Vec<ShownDestination>, WalletError> {
+        let options = options.for_preview()?;
+        let request = id.try_into()?;
+        let period = period.try_into()?;
+        let rail = self.rail();
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
+                let shown = app
+                    .period_destination_preview(&request, &period, options)
+                    .await?;
+                Ok(shown.into_iter().map(Into::into).collect())
             })
         })
         .await

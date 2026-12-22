@@ -300,9 +300,9 @@ pub(crate) fn call_error(error: SignerError) -> WalletError {
     match error {
         SignerError::NotNamed { .. }
         | SignerError::HandedOver { .. }
-        | SignerError::Refused(Refusal::NotSetUp | Refusal::FirstAccountPresent) => {
-            WalletError::NotSigner
-        }
+        | SignerError::Refused(
+            Refusal::NotSetUp | Refusal::FirstAccountPresent | Refusal::FirstEnrollmentHeld,
+        ) => WalletError::NotSigner,
         other => map_signer_error(other),
     }
 }
@@ -371,8 +371,8 @@ fn standing_of(signer: &Signer, app_id: &[u8; 16]) -> Result<Option<AppStanding>
         .map(|app| app.standing))
 }
 
-/// Whether the Dispatch or the Homeserver wasn't reached, or the Dispatch asked to come back
-/// later (Dispatch spec 6.4): the same call can pass then.
+/// Whether the Dispatch or the Homeserver couldn't be reached, or the Dispatch allows
+/// an unconditional retry (Dispatch spec 6.4).
 fn unreached(error: &SignerError) -> bool {
     match error {
         SignerError::Homeserver(transport)
@@ -382,7 +382,7 @@ fn unreached(error: &SignerError) -> bool {
         ),
         SignerError::Dispatch(
             ClientError::Dispatch { code, .. } | ClientError::BodyUnread { code, .. },
-        ) => matches!(code.retry(), Retry::Yes | Retry::AfterRetryAfter),
+        ) => matches!(code.retry(), Retry::Yes),
         _ => false,
     }
 }
@@ -492,12 +492,15 @@ impl WalletHost {
     /// choice.
     ///
     /// Nothing is signed, sent or kept, and no signer is created. A link that doesn't read is
-    /// `InvalidInput`, field `sign-in link`. `ApprovalRefused` answers a request made to
+    /// `InvalidInput`, field `sign-in link`, and one whose relay isn't public HTTPS is the same,
+    /// field `sign-in link relay`. `ApprovalRefused` answers a request made to
     /// another identity, the wallet's own app, scopes that are unknown or break their
     /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
     /// behind. An unfinished enrollment, a restore that takes over from another installation, a
-    /// recovery, a hand-over and an erasure are refused too. This reads the device's own
+    /// recovery, a hand-over and an erasure are refused too: an unfinished enrollment or such a
+    /// restore as `RetryLater` with the code `dispatch_unavailable`, which calling this again
+    /// doesn't finish. This reads the device's own
     /// records, so a take-over by another signer it hasn't seen yet passes here, and the signer
     /// refuses it at the approval, before it signs.
     ///
@@ -516,6 +519,7 @@ impl WalletHost {
         {
             return Err(WalletError::ApprovalRefused);
         }
+        self.relays.check(&text)?;
         let this = self.clone();
         crate::runtime::run(move || async move {
             this.with_signer(keyring, async |signer, store| {
@@ -569,14 +573,25 @@ impl WalletHost {
     /// An answer means the revocation is kept, and `RevokedApp` says what is left: revoke the
     /// app's Homeserver grants at once, and call this again while the standing is `Revoking`,
     /// which it stays until the new `identity.json` is published. `Revoking` is answered only
-    /// where the Dispatch or the Homeserver wasn't reached, so a later call can finish it. Any
-    /// other failure is an error, also where the revocation is kept already: `WalletHost::apps`
-    /// then no longer shows the app as `Listed` and names the path of the grants to revoke at
-    /// once, and this call goes on with it once the cause is fixed. `Recovery` means that an alarm holds the publication back until it is dealt with,
-    /// and `RetryLater` with the code `homeserver` that the Homeserver doesn't take the new
-    /// `identity.json`: check the session's capabilities. Calling it for an app whose removal is
-    /// published changes nothing and answers the same, and publishes the removal again where
-    /// the Homeserver lost it.
+    /// when the Dispatch or the Homeserver couldn't be reached or the Dispatch allows an
+    /// unconditional retry. A rate limit returns an error. Wait `retry_after_ms` when set
+    /// (Dispatch spec 6.4).
+    ///
+    /// On `NotSigner` or `SignerRestoreRequired` (`WalletHost::apps` answers the same),
+    /// leave the grants alone because even a revocation kept here may not be in force and the
+    /// current signer may still list the app. If this device doesn't sign (`NotSigner`),
+    /// have the user remove the app where the identity signs, and if its signer records are
+    /// behind (`SignerRestoreRequired`), call `WalletHost::restore_own_signer` first, then
+    /// `WalletHost::revoke_app` again.
+    ///
+    /// After any other error, look the app up in `WalletHost::apps` and revoke the grants
+    /// naming its `app_record_path` at once unless it is still `Listed`. This call goes on
+    /// with the revocation once the cause is fixed. `Recovery` means that an alarm holds the
+    /// publication back until it is dealt with. On `RetryLater` with the code `homeserver`,
+    /// call this again. The write may have timed out while republishing a lost removal. If it
+    /// keeps failing, check that the session may write `identity.json`.
+    /// Calling it for an app whose removal is published changes nothing and answers the same,
+    /// and publishes the removal again where the Homeserver lost it.
     ///
     /// The signer takes one step at a time. One the user confirmed earlier and that stopped,
     /// such as another app's approval or a restore of this signer's own records, is finished
@@ -585,10 +600,8 @@ impl WalletHost {
     /// The wallet's own app is `ApprovalRefused` once `WalletHost::complete_enrollment`
     /// installed it: revoking it would cut the wallet off. Before that, never pass the App ID
     /// that `WalletEnrollment::begin_enrollment` answered. An App ID the identity doesn't have
-    /// is `InvalidInput`, field `app id`. A device that doesn't sign for the identity is
-    /// answered as in `WalletHost::review_app`, and nothing is revoked: the app is revoked where
-    /// the identity signs. The wallet can stay open. The identity secret is handled as in
-    /// `WalletHost::approve_own_enrollment`.
+    /// is `InvalidInput`, field `app id`. The wallet can stay open. The identity secret is
+    /// handled as in `WalletHost::approve_own_enrollment`.
     pub async fn revoke_app(
         &self,
         identity_secret: Vec<u8>,
@@ -649,6 +662,7 @@ mod signer_state_tests {
         for status in [
             SignerStatus::ManagedBy { install },
             SignerStatus::FirstAccountPresent,
+            SignerStatus::FirstEnrollmentHeld,
         ] {
             assert!(matches!(answer(status), Some(WalletError::NotSigner)));
         }
@@ -656,14 +670,14 @@ mod signer_state_tests {
             answer(SignerStatus::RecordsBehind { version: 3 }),
             Some(WalletError::SignerRestoreRequired)
         ));
-        assert!(matches!(
-            answer(SignerStatus::FirstEnrollmentHeld),
-            Some(WalletError::EnrollmentConflict)
-        ));
+        for status in [SignerStatus::Enrolling, SignerStatus::Erasing] {
+            assert!(matches!(
+                answer(status),
+                Some(WalletError::RetryLater { failure }) if failure.code == "dispatch_unavailable"
+            ));
+        }
         let origin = "https://dispatch.example".to_owned();
         for status in [
-            SignerStatus::Enrolling,
-            SignerStatus::Erasing,
             SignerStatus::ErasedUnconfirmed { since_ms: 1 },
             SignerStatus::Recovering {
                 origin: origin.clone(),
@@ -696,32 +710,50 @@ mod signer_state_tests {
 
     #[test]
     fn test_app_revocation_waits_only_for_what_a_later_call_can_reach() {
-        let answered = |status, code| ClientError::Dispatch {
+        let answered = |status, code, retry_after| ClientError::Dispatch {
             status,
             code,
             message: String::new(),
             current: serde_json::Value::Null,
             known_version: None,
-            retry_after: None,
+            retry_after,
         };
         for error in [
             SignerError::Homeserver(TransportError::Connect(String::new())),
             SignerError::Homeserver(TransportError::Timeout),
             SignerError::Dispatch(TransportError::Timeout.into()),
-            SignerError::Dispatch(answered(503, ErrorCode::Unavailable)),
-            SignerError::Dispatch(answered(429, ErrorCode::RateLimited)),
+            SignerError::Dispatch(answered(503, ErrorCode::Unavailable, None)),
         ] {
             assert!(unreached(&error), "{error}");
         }
         for error in [
             SignerError::Homeserver(TransportError::Refused(String::new())),
             SignerError::Dispatch(ClientError::BadServiceSignature { status: 502 }),
-            SignerError::Dispatch(answered(409, ErrorCode::Conflict)),
+            SignerError::Dispatch(answered(409, ErrorCode::Conflict, None)),
+            SignerError::Dispatch(answered(429, ErrorCode::RateLimited, None)),
             SignerError::NotNamed { install: [1; 16] },
             Refusal::RecordsBehind { version: 3 }.into(),
             Refusal::FlowInProgress.into(),
         ] {
             assert!(!unreached(&error), "{error}");
         }
+
+        let limited = SignerError::Dispatch(answered(429, ErrorCode::RateLimited, Some(7)));
+        assert!(!unreached(&limited));
+        assert!(matches!(
+            call_error(limited),
+            WalletError::RetryLater { failure } if failure.retry_after_ms == Some(7_000)
+        ));
+
+        let unread = SignerError::Dispatch(ClientError::BodyUnread {
+            status: 429,
+            code: ErrorCode::RateLimited,
+            retry_after: Some(7),
+        });
+        assert!(!unreached(&unread));
+        assert!(matches!(
+            call_error(unread),
+            WalletError::OutcomeUnknown { failure } if failure.retry_after_ms == Some(7_000)
+        ));
     }
 }

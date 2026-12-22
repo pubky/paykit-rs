@@ -240,6 +240,15 @@ async fn approves_once(world: &World) -> TestResult {
     let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
     let app_id = books.keys.app_id_bytes();
     let link = rig.relay.link(&books)?;
+
+    // A wallet's own host takes only a relay on public HTTPS: the user is shown nothing.
+    let mut public = WalletHost::clone(&rig.own.host);
+    public.relays = Relays::Public;
+    assert!(matches!(
+        public.review_app(rig.own.secret(), link.clone()).await,
+        Err(WalletError::InvalidInput { field }) if field == "sign-in link relay"
+    ));
+
     let app = rig.reviewed(&link).await?;
     assert_eq!(rig.relay.posts(), 0);
 
@@ -505,7 +514,7 @@ async fn only_the_signer_resumes(world: &World) -> TestResult {
     quiet(&other).await?;
 
     // The first device, once the other one took over: it learns so before it acts.
-    other.restore_own_signer(rig.own.secret()).await?;
+    other.take_over_signing(rig.own.secret()).await?;
     let (posts, grants) = (rig.relay.posts(), rig.grants.count());
     assert!(matches!(
         rig.approve(&app).await,

@@ -17,8 +17,7 @@ let package = Package(
             name: "Paykit",
             dependencies: ["PaykitFFI"],
             path: "paykit-ffi/bindings/ios",
-            sources: ["Paykit.swift", "WalletRedaction.swift"],
-            linkerSettings: [.linkedFramework("Security")]
+            sources: ["Paykit.swift", "WalletRedaction.swift"]
         )
     ],
     swiftLanguageVersions: [.v5]

@@ -2,15 +2,15 @@
 //!
 //! An app's link chooses the relay, so nothing of its address is trusted: requests go over
 //! HTTPS to port 443 of public addresses only, and neither a redirect nor a proxy is followed.
-//! The client carries its own TLS provider and root certificates, so the host installs none.
+//! It is the wallet's own sign-in client ([`relay_client`]) with those limits added, so it
+//! carries its own TLS provider and root certificates too.
 
-use crate::WalletError;
+use crate::{approval::relay_client, WalletError};
 use pubky_dispatch_client::approval::{Error, InboxHttp};
 use pubky_dispatch_core::net::{check_addresses, check_url, UrlUse};
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
-    redirect::Policy,
-    Client, ClientBuilder, Method, RequestBuilder, Url,
+    Client, Method, RequestBuilder, Url,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -21,6 +21,10 @@ use std::{
 /// How long connecting to a relay may take. The delivery bounds the whole request (Dispatch
 /// wire 3.10.1).
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long one deletion may take. It only clears what expires at the relay anyway, inside the
+/// signer's call, so a relay that doesn't answer holds that call no longer.
+const DELETE_LIMIT: Duration = Duration::from_secs(3);
 
 /// Refuses a host with any address that isn't public (Dispatch wire 8.2), and returns only the
 /// addresses it checked, so the connection goes to one of them.
@@ -57,41 +61,62 @@ impl RelayClient {
     /// Make one for each call: none then reuses a connection that was cut while the app was
     /// suspended.
     pub(crate) fn new(relays: Relays) -> Result<Self, WalletError> {
-        let mut builder = builder()?;
-        if relays == Relays::Public {
-            builder = builder.https_only(true).dns_resolver(Arc::new(PublicOnly));
-        }
+        let unavailable = || WalletError::invalid("HTTPS relay configuration");
+        let builder = relay_client()
+            .map_err(|_| unavailable())?
+            .connect_timeout(CONNECT_LIMIT);
+        let builder = match relays {
+            Relays::Public => builder.dns_resolver(Arc::new(PublicOnly)),
+            #[cfg(any(test, feature = "test-wallet"))]
+            Relays::Loopback => builder.https_only(false),
+        };
         let client = builder.build().map_err(|_| unavailable())?;
         Ok(Self { client, relays })
     }
 }
 
-fn unavailable() -> WalletError {
-    WalletError::invalid("HTTPS relay configuration")
+impl Relays {
+    /// Refuse a sign-in `link` whose relay the client never contacts, before the user reviews
+    /// the app. The relay is checked as the link spells it, and has to parse to the same host
+    /// and port: the host's Pubky client reads the link again for the grant.
+    pub(crate) fn check(self, link: &str) -> Result<(), WalletError> {
+        if self != Self::Public || names_public_relay(link) {
+            return Ok(());
+        }
+        Err(WalletError::invalid("sign-in link relay"))
+    }
 }
 
-fn builder() -> Result<ClientBuilder, WalletError> {
-    let roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| unavailable())?
-        .with_root_certificates(Arc::new(rustls::RootCertStore { roots }))
-        .with_no_client_auth();
-    Ok(Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .redirect(Policy::none())
-        .connect_timeout(CONNECT_LIMIT))
+fn names_public_relay(link: &str) -> bool {
+    let Ok(link) = Url::parse(link) else {
+        return false;
+    };
+    let Some((_, relay)) = link.query_pairs().find(|(name, _)| name == "relay") else {
+        return false;
+    };
+    let (Ok(url), Ok(checked)) = (Url::parse(&relay), check_url(&relay, &UrlUse::Relay)) else {
+        return false;
+    };
+    // A URL writes an IPv6 address in brackets.
+    let host = url.host_str().unwrap_or_default();
+    host.trim_matches(['[', ']']) == checked.host
+        && url.port_or_known_default() == Some(checked.port)
 }
 
 impl InboxHttp for RelayClient {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, Error> {
         if self.relays == Relays::Public {
-            // An address written into the URL is never resolved, so it is checked here.
-            check_url(url.as_str(), &UrlUse::Relay).map_err(|_| Error::Unavailable)?;
+            // An address written into the URL is never resolved, so it is checked here too. It
+            // stays refused, so this ends the approval ([`InboxHttp::request`]).
+            check_url(url.as_str(), &UrlUse::Relay).map_err(|_| Error::InvalidInbox)?;
         }
-        Ok(self.client.request(method, url))
+        let deletes = method == Method::DELETE;
+        let request = self.client.request(method, url);
+        Ok(if deletes {
+            request.timeout(DELETE_LIMIT)
+        } else {
+            request
+        })
     }
 }
 
@@ -111,7 +136,7 @@ mod tests {
             "https://10.0.0.7/inbox/a",
         ] {
             let request = relay.request(Method::POST, refused.parse().unwrap()).await;
-            assert!(matches!(request, Err(Error::Unavailable)), "{refused}");
+            assert!(matches!(request, Err(Error::InvalidInbox)), "{refused}");
         }
         let url = "https://relay.example/inbox/a".parse().unwrap();
         assert!(relay.request(Method::POST, url).await.is_ok());
@@ -129,6 +154,58 @@ mod tests {
             cause = source;
         }
         assert!(cause.to_string().contains("isn't a public address"));
+    }
+
+    #[tokio::test]
+    async fn test_relay_client_limits_only_a_deletion() {
+        let relay = RelayClient::new(Relays::Public).unwrap();
+        for (method, limit) in [(Method::POST, None), (Method::DELETE, Some(DELETE_LIMIT))] {
+            let url = "https://relay.example/inbox/a".parse().unwrap();
+            let request = relay.request(method, url).await.unwrap().build().unwrap();
+            assert_eq!(request.timeout(), limit.as_ref());
+        }
+    }
+
+    #[test]
+    fn test_relay_of_a_link_is_public_https_in_one_spelling() {
+        let checked = |relay: &str| {
+            let mut link = Url::parse("pubkyauth://signin_grant").unwrap();
+            link.query_pairs_mut()
+                .append_pair("secret", "hidden")
+                .append_pair("relay", relay);
+            Relays::Public.check(link.as_str())
+        };
+        for taken in [
+            "https://relay.example/inbox/",
+            "https://Relay.example:443/inbox",
+            "https://1.1.1.1/inbox/",
+            "https://[2606:4700::1111]/inbox/",
+        ] {
+            assert!(checked(taken).is_ok(), "{taken}");
+        }
+        for refused in [
+            "http://relay.example/inbox/",
+            "https://relay.example:8443/inbox/",
+            "https://user@relay.example/inbox/",
+            "https://relay.example./inbox/",
+            "https://127.0.0.1/inbox/",
+            "https://10.0.0.7/inbox/",
+            "https://[::1]/inbox/",
+            // Each parses to an allowed host in another spelling.
+            "https://1.1/inbox/",
+            "https://0x08080808/inbox/",
+            "https://r\u{e9}lay.example/inbox/",
+            "https://relay\t.example/inbox/",
+        ] {
+            let error = checked(refused).expect_err(refused);
+            assert!(
+                matches!(&error, WalletError::InvalidInput { field } if field == "sign-in link relay"),
+                "{refused}"
+            );
+        }
+        assert!(Relays::Public
+            .check("pubkyauth://signin_grant?secret=hidden")
+            .is_err());
     }
 
     /// A host installs no TLS provider for its process: the client starts a handshake without.

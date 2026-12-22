@@ -26,13 +26,19 @@ pub enum WalletError {
     /// The reference already belongs to another authentication request or approval.
     #[error("the enrollment is bound to another approval or authentication request")]
     EnrollmentConflict,
-    /// This identity already has a Dispatch account or another active signer installation,
-    /// so the host must obtain user confirmation and call `WalletHost::restore_own_signer`
-    /// to restore the signer from its Homeserver backup before approving (Dispatch spec 12.8).
+    /// This installation holds no signer records for an identity that already has a Dispatch
+    /// account, another installation finished the identity's first enrollment before this one,
+    /// or its records are behind a newer version it signed itself. A wallet that
+    /// holds the identity key calls `WalletHost::restore_own_signer`, whose docs say what
+    /// confirms it, and then approves again (Dispatch spec 12.8).
     #[error("restore the signer from its homeserver backup before approving")]
     SignerRestoreRequired,
-    /// This device isn't the identity's signer: another installation signs for the identity, or
-    /// this one holds no signer records for it (Dispatch spec 4.3). Nothing was signed.
+    /// This device isn't the identity's signer (Dispatch spec 4.3). From an approval of the
+    /// wallet's own enrollment or a signer restore, another installation signs, which can be
+    /// another app or device: `identity.json` names it only by a random number. Show it as a
+    /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
+    /// calls that by itself. `WalletHost::review_app`, `apps` and `revoke_app` also answer it
+    /// where this installation holds no signer records for the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
     /// The approval failed verification against the chosen identity and authentication request.
@@ -361,10 +367,12 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // Refused before anything was written.
         K::NoDestination => (NotSent, "no_destination"),
         K::UnsupportedEndpoint => (NotSent, "unsupported_endpoint"),
+        K::EndpointReused { .. } => (NotSent, "endpoint_reused"),
         K::Destination => (NotSent, "destination"),
         K::Label => (NotSent, "label"),
         K::Recurring => (NotSent, "recurring"),
         K::Usage => (NotSent, "usage"),
+        K::MessageTooLarge => (NotSent, "message_too_large"),
         // The attempt was written and then failed before money moved: it is closed. A
         // failure with its cause comes as the cause's case.
         K::AttemptFailed => (Permanent, "attempt_failed"),
@@ -433,6 +441,7 @@ fn held_for_user_code(reason: &crate::HeldForUserKind) -> &'static str {
         R::AllowanceLedgerFull => "allowance_ledger_full",
         R::AnswerOutcomeUnknown => "answer_outcome_unknown",
         R::PublicEndpointChanged => "public_endpoint_changed",
+        R::DestinationChanged => "destination_changed",
         R::Unknown => "held_for_user",
     }
 }

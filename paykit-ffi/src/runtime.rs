@@ -17,7 +17,7 @@ pub(crate) const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const PAY_LIMIT: Duration = Duration::from_secs(30);
 
 /// How long a command waits for any other asynchronous host call: a payment lookup, the
-/// Allowance history, a proof check or a Homeserver call.
+/// Allowance history, a proof check or a Homeserver call ([`host_call`]).
 pub(crate) const HOST_CALL_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a call that uses the identity's signer waits for another one to end. Dispatch and

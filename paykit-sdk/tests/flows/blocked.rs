@@ -243,6 +243,35 @@ async fn test_blocked_copy_older_than_10_minutes_fails_closed_on_a_failed_read()
     assert!(wallet.payments().await.unwrap().is_empty());
 }
 
+/// The answer for a pass over several counterparties: from the copy alone, and none once a read
+/// that was due failed.
+#[tokio::test]
+async fn test_blocked_as_read_answers_from_the_copy_with_no_read() {
+    let w = World::new();
+    let (mut wallet, _shop, _) = received(&w, PaykitConfig::default()).await;
+    let other = [7; 32];
+    wallet.block(&other).await.unwrap();
+    let bob = w.bob_id();
+    assert_eq!(
+        wallet.counterparty_blocked_now(&bob).await.unwrap(),
+        Some(false)
+    );
+    let before = w.router.log().len();
+    let as_read = async |wallet: &Paykit, of: &[u8; 32]| {
+        wallet.counterparty_blocked_as_read(of).await.unwrap()
+    };
+    assert_eq!(as_read(&wallet, &bob).await, Some(false));
+    assert_eq!(as_read(&wallet, &other).await, Some(true));
+    // The copy ages past its 10 minutes and its read fails: it can't tell that bob isn't blocked.
+    w.clock.advance_ms(11 * 60_000);
+    fail_list_read(&w);
+    assert_eq!(list_reads(&w.router.log(), before), 0);
+    assert_eq!(wallet.counterparty_blocked_now(&bob).await.unwrap(), None);
+    let before = w.router.log().len();
+    assert_eq!(as_read(&wallet, &bob).await, None);
+    assert_eq!(list_reads(&w.router.log(), before), 0);
+}
+
 #[tokio::test]
 async fn test_blocked_local_block_seen_with_no_read() {
     let w = World::new();
@@ -408,7 +437,7 @@ async fn kept_resend_request(w: &World, wallet: &mut Paykit, shop: &Paykit, requ
     .unwrap();
     let msg_id = "6f0c2b8e-4a1d-4c3e-9f7a-2b5d8e1c0a93";
     let value = serde_json::json!({
-        "v": 5,
+        "v": 7,
         "d": {
             "seq": 1,
             "msg_id": msg_id,
@@ -580,7 +609,7 @@ async fn shop_with_a_due_mark(w: &World) -> Paykit {
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 5,
+        "v": 7,
         "d": {
             "sender": alice,
             "earliest_ms": at,
@@ -1069,7 +1098,7 @@ async fn wallet_with_block_mark(
     let marks = wallet.app().protocol_scan("paykit", b"bk/").await.unwrap();
     assert_eq!(marks.len(), 1);
     let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
-    assert_eq!(mark["v"], 5);
+    assert_eq!(mark["v"], 6);
     assert_eq!(
         mark["d"]["blocked"],
         !matches!(value, BlockMarkValue::KeptUnblock)
@@ -3649,7 +3678,7 @@ async fn put_confirmed_exemption(
     use pubky_dispatch_core::enc::b64;
 
     let value = serde_json::json!({
-        "v": 5,
+        "v": 7,
         "d": {
             "msg_id": msg_id,
             "reason": {
@@ -6667,11 +6696,16 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     shop.publish_list_to(recipient, offered("lno1chosen"))
         .await
         .unwrap();
-    // A minute inside its window, the lists read again and the client's hold released.
+    let held = shop.app().queued_messages("paykit").await.unwrap();
+    let [held] = held.as_slice() else {
+        panic!("one list is queued: {held:?}")
+    };
+    // A minute inside its window, the lists read again and the client's hold released. A
+    // flush, not a receive, which would renew the list first (Paykit wire 4.13, Renewal).
     let cutoff = signed_at - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
         + pubky_dispatch_client::app::SENT_RETENTION_MS;
     w.clock.advance_ms(cutoff - 60_000 - w.clock.now_ms());
-    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
     shop.app_mut().release_queued(&recipient).await.unwrap();
     // The receive observes the time, then a block the feed brings reads the lists again,
     // and the call runs past the list's window meanwhile: the window is judged on the time
@@ -6682,11 +6716,10 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     reads.after_read("/allow", move || clock.advance_ms(2 * 60_000));
     shop.receive(None).await.unwrap();
     assert!(reads.fired());
-    assert!(
-        sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList])
-            .await
-            .is_empty()
-    );
+    // Only the version that renews the list, signed after that, went.
+    let sent = sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList]).await;
+    assert_eq!(sent.len(), 1);
+    assert!(!sent.contains(&held.msg_id));
     drop(wallet);
 }
 
@@ -6954,7 +6987,7 @@ async fn exempt_copies(
 fn kept(key: String, value: serde_json::Value) -> Vec<pubky_dispatch_client::app::LocalWrite> {
     vec![pubky_dispatch_client::app::LocalWrite::Put {
         key: key.into_bytes(),
-        value: serde_json::to_vec(&serde_json::json!({ "v": 5, "d": value })).unwrap(),
+        value: serde_json::to_vec(&serde_json::json!({ "v": 7, "d": value })).unwrap(),
     }]
 }
 

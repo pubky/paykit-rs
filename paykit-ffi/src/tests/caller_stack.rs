@@ -58,6 +58,7 @@ const EXPORTS: &[&str] = &[
     "drop_wallet",
     "restore",
     "restore_own_signer",
+    "take_over_signing",
     "approve_own_enrollment",
     "review_app",
     "approve_app",
@@ -308,8 +309,8 @@ async fn own_key(world: &World) -> TestResult {
     })
     .await?;
     let (key, granting) = (secret.clone(), grants.clone());
-    let approved = call("approve_app", move || block_on(app.approve(key, granting))).await?;
-    assert_eq!(approved, crate::AppApprovalOutcome::Completed);
+    let outcome = call("approve_app", move || block_on(app.approve(key, granting))).await?;
+    assert_eq!(outcome, crate::AppApprovalOutcome::Completed);
     let (resuming, key) = (signing.clone(), secret.clone());
     let resumed = call("resume_app_approvals", move || {
         block_on(resuming.resume_app_approvals(key, grants))
@@ -327,8 +328,13 @@ async fn own_key(world: &World) -> TestResult {
     let other = tempfile::tempdir()?;
     let account = Arc::new(Account::open(other.path(), world.clock().clone()));
     let restoring = host(world, other.path(), account);
+    let (host, key) = (restoring.clone(), secret.clone());
     call("restore_own_signer", move || {
-        block_on(restoring.restore_own_signer(secret))
+        block_on(host.restore_own_signer(key, approved.signer_id))
+    })
+    .await?;
+    call("take_over_signing", move || {
+        block_on(restoring.take_over_signing(secret))
     })
     .await?;
     Ok(())

@@ -2839,7 +2839,7 @@ async fn test_public_payment_bound_to_the_reviewed_payload() {
     assert_eq!(handed.len(), 1);
     assert_eq!(handed[0].payload.as_str(), "lno1replaced");
 
-    // An expected payload binds only a public payment.
+    // A hash without the app and identifier it was reviewed under binds nothing.
     let private = UnrequestedPayment::new(w.bob_id(), btc("0.001"))
         .with_options(PayOptions::default().with_expected_payload_hash(current.payload_hash()));
     let error = wallet

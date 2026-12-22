@@ -119,7 +119,9 @@ pub enum AllowanceStatus {
     /// answered under it, for good (Paykit spec 8.3, "Conflicted"); the record holds the
     /// second message in `conflicted`, or this app keeps it as the stop, not yet there.
     Conflicted,
-    /// Ordinary placement expired while the record could still establish a conflict.
+    /// Ordinary placement expired while the record could still establish a conflict. Nothing
+    /// is paid automatically meanwhile, and the check may never settle; an accepted Allowance
+    /// can still be ended (Paykit spec 8.3, "Conflicted").
     AwaitingConflictCheck,
 }
 
@@ -1914,7 +1916,8 @@ impl Paykit {
         Ok(!self.denied_as_last_read(peer).await?)
     }
 
-    /// Reconstruct only the same classified end, under ordinary contact authorization.
+    /// Reconstruct only the same classified end, under ordinary contact authorization, and
+    /// never for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
     pub(crate) async fn may_queue_stored_end(
         &self,
         message: &pubky_dispatch_core::message::Message,
@@ -1923,10 +1926,17 @@ impl Paykit {
         if !Box::pin(self.allowance_end_send_permitted(&message.to)).await? {
             return Ok(false);
         }
-        Ok(self
+        let Some(origin) = self
             .local_get::<EndOrigin>(&key::end_origin(&message.msg_id))
             .await?
-            .is_some_and(|origin| origin.matches(message, hash)))
+            .filter(|origin| origin.matches(message, hash))
+        else {
+            return Ok(false);
+        };
+        Ok(!Box::pin(self.conflict_kept(&origin.record)).await?
+            && Box::pin(self.held_allowance(&origin.record))
+                .await?
+                .is_none_or(|held| held.conflicted.is_none()))
     }
 
     fn require_allowance_send(&self, kind: Kind) -> Result<()> {
@@ -2357,9 +2367,6 @@ impl Paykit {
             };
             // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted"), as
             // both parties already stop the Allowance on this conflict.
-            if self.unresolved_for_allowance(&owed.record, &held).await? {
-                continue;
-            }
             if self.past_replay_window(end)
                 || held.conflicted.is_some()
                 || Box::pin(self.conflict_kept(&owed.record)).await?
@@ -2532,7 +2539,8 @@ impl Paykit {
     /// then sent, with an `executor_notice` to the executor the record's grant names when
     /// that is another own app (Paykit wire 4.17). The records stay as history. Returns the
     /// end's `msg_id`. An app with `paykit_allowance` can end it even after the signer
-    /// removes its contacts permission.
+    /// removes its contacts permission, and while an accepted one waits for its conflict check
+    /// ([`AllowanceStatus::AwaitingConflictCheck`]).
     ///
     /// # Errors
     ///
@@ -2582,14 +2590,6 @@ impl Paykit {
                 .await?
                 .ok_or(Refusal::NotFound)?;
             // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
-            if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
-                // The check may never settle, as when the earlier lifetime can't be
-                // established: shown, not waited on.
-                return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                    "Allowance conflict check pending",
-                ))
-                .into());
-            }
             if held.conflicted.is_some() || on_heap(|| self.conflict_kept(record)).await? {
                 return Err(Refusal::AllowanceConflicted.into());
             }
@@ -2597,6 +2597,15 @@ impl Paykit {
                 return Err(Refusal::AllowanceEnded.into());
             }
             if kind != Kind::AllowanceEnd {
+                // Evidence that may still establish a conflict holds an answer, never an end,
+                // which only stops payment. The check may never settle, as when the earlier
+                // lifetime can't be established: shown, not waited on.
+                if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
+                    return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                        "Allowance conflict check pending",
+                    ))
+                    .into());
+                }
                 return Err(Refusal::Usage("there is no pending proposal to answer".into()).into());
             }
             let accepted = acceptance(&held).ok_or_else(|| {
@@ -3082,13 +3091,19 @@ impl Paykit {
         Ok(())
     }
 
-    /// The counterparties of every Allowance not ended or rejected that this app holds a
-    /// record of, for the re-sends after a restore or a `missed` item.
+    /// The counterparties of every Allowance not ended, rejected or conflicted that this app
+    /// holds a record of, one waiting for its conflict check included, for the re-sends after
+    /// a restore or a `missed` item (Paykit spec 7.2).
     pub(crate) async fn open_allowance_counterparties(&self) -> Result<Vec<[u8; 32]>> {
         let mut out: Vec<_> = Box::pin(self.pending_views(None, true))
             .await?
             .into_iter()
-            .filter(|view| view.status == AllowanceStatus::Proposed)
+            .filter(|view| {
+                matches!(
+                    view.status,
+                    AllowanceStatus::Proposed | AllowanceStatus::AwaitingConflictCheck
+                )
+            })
             .map(|view| view.counterparty)
             .collect();
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
@@ -3101,7 +3116,7 @@ impl Paykit {
                     ),
                     AllowanceStatus::Proposed | AllowanceStatus::Accepted
                 );
-                if open && !self.unresolved_for_allowance(&held.key, &record).await? {
+                if open {
                     out.push(record.counterparty);
                 }
             }
@@ -3133,11 +3148,11 @@ impl Paykit {
     pub(crate) async fn consent_state(&self, record: &[u8; 32]) -> Result<ConsentState> {
         // A stop, a kept conflict and a removal this app recorded are final, whatever the
         // record shows now or a `missed` item's mark holds.
-        if Box::pin(self.allowance_stopped(record)).await? {
-            return Ok(ConsentState::Removed(ConsentEnd::Ended));
-        }
         if Box::pin(self.conflict_kept(record)).await? {
             return Ok(ConsentState::Removed(ConsentEnd::Conflicted));
+        }
+        if Box::pin(self.allowance_stopped(record)).await? {
+            return Ok(ConsentState::Removed(ConsentEnd::Ended));
         }
         if let Some(ConsentEntry {
             consent: Consent::Removed { reason },
@@ -3167,11 +3182,11 @@ impl Paykit {
             )));
         }
         let shown = match Box::pin(self.held_allowance(record)).await? {
-            Some(held) if held.end.is_some() => {
-                return Ok(ConsentState::Removed(ConsentEnd::Ended))
-            }
             Some(held) if held.conflicted.is_some() => {
                 return Ok(ConsentState::Removed(ConsentEnd::Conflicted))
+            }
+            Some(held) if held.end.is_some() => {
+                return Ok(ConsentState::Removed(ConsentEnd::Ended))
             }
             Some(held) if rejected(&held) => {
                 return Ok(ConsentState::Removed(ConsentEnd::Rejected))
@@ -3606,9 +3621,6 @@ impl Paykit {
             return self
                 .submit_with_record(target, &next, Vec::new(), locals, None)
                 .await;
-        }
-        if self.unresolved_for_allowance(&record, &held).await? {
-            return Ok(());
         }
         let conflicted = held.conflicted.is_some() || Box::pin(self.conflict_kept(&record)).await?;
         let mut next = held.clone();
@@ -4925,7 +4937,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 5, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 7, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }
@@ -5159,6 +5171,64 @@ mod held_write_tests {
             &AppError::Transport(TransportError::Timeout),
             false
         ));
+    }
+
+    /// A kept conflict removes the consent as conflicted, over an end kept too, as the
+    /// Allowance's status shows it.
+    #[tokio::test]
+    async fn test_allowances_consent_removed_as_conflicted_over_a_kept_end() {
+        let w = Dispatches::new();
+        let scopes = || {
+            crate::AppScopes::new()
+                .allowance()
+                .manage_contacts()
+                .build()
+                .unwrap()
+        };
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", scopes())).await;
+        let shop = Box::pin(w.join(&w.bob, "shop", scopes())).await;
+        let id = AllowanceId::generate().unwrap();
+        let record = wallet
+            .app
+            .record_key(&allowance_target(&shop.identity(), &id))
+            .unwrap();
+        let sent = |kind| {
+            let body = object(json!({ "allowance_id": id.as_str() }));
+            let signed = shop
+                .sign(wallet.identity(), kind, vec![[7; 32]], body)
+                .unwrap();
+            StoredMessage::new(
+                shop.identity(),
+                shop.app.cert().signed(),
+                signed.plaintext().clone(),
+                wallet.service_time(),
+                &wallet.identity(),
+            )
+            .unwrap()
+        };
+        let end = sent(Kind::AllowanceEnd);
+        let rejection = sent(Kind::AllowanceRejection);
+        let at_feed = pubky_dispatch_client::app::FeedPosition {
+            generation: 1,
+            seq: 1,
+        };
+        for (at, message, reason) in [
+            (
+                key::allowance_end(&record, &end.message().msg_id),
+                &end,
+                ConsentEnd::Ended,
+            ),
+            (key::conflict(&record), &rejection, ConsentEnd::Conflicted),
+        ] {
+            wallet
+                .local_put(&at, &KeptMessage::taken_at(message, at_feed))
+                .await
+                .unwrap();
+            assert_eq!(
+                wallet.consent_state(&record).await.unwrap(),
+                ConsentState::Removed(reason)
+            );
+        }
     }
 
     /// A kept message whose later write's batch the client still keeps: the Allowance later

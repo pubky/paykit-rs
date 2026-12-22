@@ -1050,7 +1050,7 @@ async fn test_restore_hold_missed_item_mark_naming_another_time_refused_as_corru
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let key = format!("mi/{:020}", 5);
-    let value = serde_json::to_vec(&serde_json::json!({ "v": 5, "d": 0 })).unwrap();
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 7, "d": 0 })).unwrap();
     wallet
         .app_mut()
         .protocol_commit(
@@ -1378,7 +1378,7 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
     wallet.receive(None).await.unwrap();
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Open);
     let kept = |value: serde_json::Value| {
-        serde_json::to_vec(&serde_json::json!({ "v": 5, "d": value })).unwrap()
+        serde_json::to_vec(&serde_json::json!({ "v": 7, "d": value })).unwrap()
     };
     wallet
         .app_mut()
@@ -1439,7 +1439,7 @@ async fn reconciled(app: &mut Paykit) {
 }
 
 /// The restore's hold as Paykit keeps it (`p/rh`).
-async fn restore_verdict(app: &Paykit) -> serde_json::Value {
+pub(crate) async fn restore_verdict(app: &Paykit) -> serde_json::Value {
     let raw = app
         .app()
         .protocol_get("paykit", b"rh")
@@ -1452,7 +1452,7 @@ async fn restore_verdict(app: &Paykit) -> serde_json::Value {
 /// Two requests from bob open in alice's wallet, and a backup taken with both, the wallet
 /// dropped. Returns the shop, the requests, the backup, the wallet's App ID and its cursor's
 /// `seq` at the backup.
-async fn backed_up_with_requests(
+pub(crate) async fn backed_up_with_requests(
     w: &World,
 ) -> (Paykit, [RequestRef; 2], PaykitBackup, [u8; 16], u64) {
     let mut wallet = w.wallet("wallet").await;

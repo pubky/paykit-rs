@@ -35,6 +35,11 @@ pub(super) struct Account {
     pub throw_after_charge: AtomicBool,
     /// `transfer` and `settlement_id` throw instead of answering.
     pub throw_callbacks: AtomicBool,
+    /// The amount `transfer` answers instead of the one it is asked about, if any.
+    pub other_transfer: std::sync::Mutex<Option<Amount>>,
+    /// A second Payment Endpoint Identifier `select_endpoints` pays, after
+    /// `btc-lightning-bolt11`, if any.
+    pub other_endpoint: std::sync::Mutex<Option<String>>,
     /// A payment lookup answers that the payment hasn't settled yet.
     pub lookup_pending: AtomicBool,
     /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
@@ -78,6 +83,8 @@ impl Account {
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
             throw_after_charge: AtomicBool::new(false),
+            other_transfer: std::sync::Mutex::new(None),
+            other_endpoint: std::sync::Mutex::new(None),
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             lookup_silent: AtomicBool::new(false),
@@ -197,12 +204,18 @@ impl PaymentMethod for Account {
         candidates: Vec<EndpointCandidate>,
         _: Option<Amount>,
     ) -> Result<SelectedEndpoints, MethodError> {
+        let other = self.other_endpoint.lock().unwrap();
+        let mut payable = Vec::new();
+        for identifier in std::iter::once("btc-lightning-bolt11").chain(other.as_deref()) {
+            payable.extend(
+                candidates
+                    .iter()
+                    .filter(|c| c.identifier == identifier)
+                    .map(|c| c.id),
+            );
+        }
         Ok(SelectedEndpoints {
-            payable: candidates
-                .into_iter()
-                .filter(|c| c.identifier == "btc-lightning-bolt11")
-                .map(|c| c.id)
-                .collect(),
+            payable,
             failures: Vec::new(),
         })
     }
@@ -217,7 +230,8 @@ impl PaymentMethod for Account {
                 reason: "transfer threw".into(),
             });
         }
-        Ok(MethodTransfer::new(Some(amount)).unwrap())
+        let other = self.other_transfer.lock().unwrap().clone();
+        Ok(MethodTransfer::new(Some(other.unwrap_or(amount))).unwrap())
     }
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

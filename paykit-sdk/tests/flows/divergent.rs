@@ -170,7 +170,7 @@ async fn test_divergent_request_paid_by_hand_only_after_confirmation() {
 }
 
 /// Whether `wallet` shows `record` paused ([`Paykit::divergent_records`]).
-async fn shown_paused(wallet: &Paykit, record: &[u8; 32]) -> bool {
+pub async fn shown_paused(wallet: &Paykit, record: &[u8; 32]) -> bool {
     wallet
         .divergent_records()
         .await
@@ -203,6 +203,35 @@ async fn test_divergent_request_past_its_deadline_refused_for_the_deadline() {
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::DeadlinePassed));
     assert!(w.rail.all_executions().is_empty());
+    assert!(shown_paused(&wallet, &record).await);
+}
+
+#[tokio::test]
+async fn test_divergent_request_past_its_deadline_on_the_device_clock_refused_for_it() {
+    // As above, the payment deadline passed on the wallet's clock only: the payment is
+    // refused for it, asking the user nothing about the record (Paykit spec 6, 7.2 step 1).
+    let w = World::new();
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let due = draft("1", now).with_payment_deadline_ms(now + 60_000);
+    let request = request_from(&mut shop, w.alice_id(), due).await;
+    wallet.receive(None).await.unwrap();
+    let record = wallet.request(&request).await.unwrap().record;
+    set_divergent(&base, &wallet, &record, true);
+    drop(wallet);
+    let mut wallet = w
+        .load_on_clock(&w.alice, base, app_id, w.device_clock(now + 60_001))
+        .await;
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::DeadlinePassed));
+    assert!(wallet.payments().await.unwrap().is_empty());
     assert!(shown_paused(&wallet, &record).await);
 }
 
@@ -518,7 +547,7 @@ async fn test_divergent_two_own_apps_each_pause_until_their_own_user_confirms() 
 }
 
 /// The `payment_lists` record of bob's shop at `wallet`.
-fn list_record(w: &World, wallet: &Paykit, shop: &Paykit) -> [u8; 32] {
+pub(crate) fn list_record(w: &World, wallet: &Paykit, shop: &Paykit) -> [u8; 32] {
     let target = RecordTarget::new(
         DispatchCollection::new(
             Collection::PaymentLists.name(),
