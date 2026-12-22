@@ -106,6 +106,8 @@ async fn test_lists_waiting_leaves_out_a_proof_of_an_earlier_list() {
     shop.publish_list_to(buyer.identity(), reserved("lno1second"))
         .await
         .unwrap();
+    // By now a request naming the first list would get the second one again.
+    w.clock.advance_ms(2 * HOUR_MS);
     proof_naming(&w, shop.app_id(), Some(version(1)), "t1");
     shop.receive(None).await.unwrap();
     assert_eq!(waiting(&w, &shop).await, []);
