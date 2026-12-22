@@ -201,6 +201,7 @@ const EXPECTED_CALLBACK_ANSWERS = [
   'method.payment=unknown',
   'method.allowance_history=unknown',
   'method.verify=unknown',
+  'method.paid_by=unknown',
 ];
 
 async function stepCallbacks(): Promise<string> {

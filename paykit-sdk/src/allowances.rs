@@ -1320,7 +1320,7 @@ fn put_placed(
     // kept to place (`pr/`).
     if !reflects(&record, &stored.message().msg_id) {
         if let Some(held) = cx.record(target)? {
-            if crate::divergent::step_write_waits(cx, &held, stored, seq, &|_, _| None)? {
+            if crate::divergent::step_write_waits(cx, &held, stored, seq)? {
                 return match stored.body() {
                     Body::AllowanceProposal(_) => stored_entry(cx, stored, position, None),
                     _ => keep_answer(cx, target, stored, position, false, None),
@@ -4937,7 +4937,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 6, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 7, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }

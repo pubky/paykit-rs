@@ -359,7 +359,7 @@ async fn test_payee_receipt_retained_immediately_on_issue_and_sibling_observatio
 
     // Reloading the issuing app preserves the retained receipt.
     drop(shop);
-    let mut reloaded = w
+    let reloaded = w
         .load_on_clock(&w.bob, shop_store, shop_id, Arc::clone(&w.clock))
         .await;
     let after_reload = reloaded.retained_payee_receipts().await.unwrap();
@@ -479,6 +479,7 @@ async fn test_payee_receipt_wrong_period_end_not_retained_on_observation() {
         refs.clone(),
         receipt_body.to_body(refs.len()).unwrap(),
     );
+    activity.settlement = crate::common::recorded_settlement(&bad_proof);
     activity.proof = Some(bad_proof);
     activity.receipt = Some(
         StoredMessage::new(

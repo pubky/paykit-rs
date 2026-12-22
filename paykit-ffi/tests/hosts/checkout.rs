@@ -132,9 +132,12 @@ impl CheckoutFixture {
         let asking = Asking::for_scopes(world.app_keys(&owner, "wallet")?, &names)?;
         let review = issuer.review(asking.request.signed(), &asking.auth)?;
         let approval = Box::pin(issuer.approve(review)).await?;
+        // The shop publishes its record when the wallet under test does (Paykit spec 4).
+        let mut shop = paykit_sdk::PaykitConfig::default();
+        shop.app.publishes_record = host.config.app.publishes_record;
         let mut seller = Box::pin(Paykit::join(
             world.app_env(Arc::new(MemoryStore::new())),
-            Default::default(),
+            shop,
             asking.join_request(owner.public(), &approval)?,
             rail,
             Arc::new(RuntimeTimer),
@@ -204,7 +207,7 @@ fn device_rail(method: &Method) -> HostRail {
 struct Method {
     method: Arc<dyn PaymentMethod>,
     declaration: MethodDeclaration,
-    endpoints: Vec<(PaymentEndpointIdentifier, Option<u32>)>,
+    endpoints: Vec<crate::method::SupportedEndpoint>,
 }
 
 fn invoice() -> paykit_lib::Result<RequestDraft> {
@@ -404,6 +407,20 @@ impl CheckoutFixture {
         })
         .await
     }
+    /// Have the shop publish its checkout endpoint as a public Payment Endpoint (Paykit spec 4),
+    /// which it can when `config` has `publishes_record`.
+    pub async fn publish_checkout_endpoint(self: Arc<Self>) -> Result<(), WalletError> {
+        crate::runtime::run(move || async move {
+            let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")
+                .map_err(paykit_sdk::PaykitError::from)?;
+            let payload = PaymentEndpointPayload::new("lnbc1checkout")
+                .map_err(paykit_sdk::PaykitError::from)?;
+            let mut seller = self.seller.lock().await;
+            Box::pin(seller.set_public_endpoint(identifier, payload)).await?;
+            Ok(())
+        })
+        .await
+    }
     /// Have the enrolled seller verify the original payer proof and issue its signed receipt.
     pub async fn confirm_payment(
         self: Arc<Self>,
@@ -485,6 +502,8 @@ impl CheckoutFixture {
             }))
             .map_err(paykit_sdk::PaykitError::from)?;
             let mut seller = self.seller.lock().await;
+            // What the shop received since its last read is listed first (Paykit spec 6).
+            Box::pin(shop_listed(&mut seller)).await?;
             let sent = match role {
                 crate::AllowanceRole::Allower => {
                     Box::pin(seller.propose_allowance(
@@ -730,6 +749,8 @@ pub async fn test_callback_answers(
             served(host_call(until(), call).await)
         ));
         let payment = crate::MethodPayment {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: "lnbc1checkout".into(),
             amount: Amount {
@@ -781,19 +802,31 @@ pub async fn test_callback_answers(
                 Some(answer) => unknown(answer.map(|_| ())),
             }
         ));
-        let proof = crate::MethodProof {
+        let proof = || crate::MethodProof {
+            payer: vec![5; 32],
+            payee: vec![6; 32],
             endpoint: "btc-lightning-bolt11".into(),
             payload: None,
             amount: Amount {
                 asset: "btc".into(),
                 value: "7".into(),
             },
+            paid_for: crate::PaidFor::Request,
             attempt_id: "AAAAAAAAAAAAAAAAAAAAAA".into(),
             proof_json: b"{}".to_vec(),
         };
-        let call = async move { method.verify(proof).await };
+        let (host, checked) = (method.clone(), proof());
+        let call = async move { host.verify(checked).await };
         answers.push(format!(
             "method.verify={}",
+            match host_call(until(), call).await {
+                None => "no_answer",
+                Some(answer) => unknown(answer.map(|_| ())),
+            }
+        ));
+        let call = async move { method.paid_by(proof(), vec![5; 32]).await };
+        answers.push(format!(
+            "method.paid_by={}",
             match host_call(until(), call).await {
                 None => "no_answer",
                 Some(answer) => unknown(answer.map(|_| ())),

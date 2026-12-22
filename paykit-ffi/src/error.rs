@@ -27,7 +27,8 @@ pub enum WalletError {
     #[error("the enrollment is bound to another approval or authentication request")]
     EnrollmentConflict,
     /// This installation holds no signer records for an identity that already has a Dispatch
-    /// account, or its records are behind a newer version it signed itself. A wallet that
+    /// account, another installation finished the identity's first enrollment before this one,
+    /// or its records are behind a newer version it signed itself. A wallet that
     /// holds the identity key calls `WalletHost::restore_own_signer`, whose docs say what
     /// confirms it, and then approves again (Dispatch spec 12.8).
     #[error("restore the signer from its homeserver backup before approving")]
@@ -207,7 +208,6 @@ impl WalletError {
     }
 
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
-    #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
             Self::NeedsUser { failure }

@@ -31,6 +31,9 @@
 //!
 //! `FakeRail` (feature `test-support`, tests only) is an in-memory rail for tests.
 
+use paykit_lib::bodies::PaymentProof;
+use paykit_lib::identifiers::SettlementId;
+use paykit_lib::records::StoredMessage;
 use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
@@ -110,11 +113,6 @@ pub struct RailDeclaration {
     /// A Lightning method reading its own node's settle time needs its precision and that
     /// node's clock skew: a few minutes. A value reaching before 1970 disables the bound.
     pub payment_time_tolerance_ms: u64,
-    /// The method can state, for a payment it confirms, that the identity that sent a proof
-    /// is the one that paid ([`Rail::paid_by`]). One that doesn't declare it never states it,
-    /// and the app keeps nothing of a proof of a payment without a request: its payer is
-    /// unknown (Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
-    pub states_payer: bool,
 }
 
 impl RailDeclaration {
@@ -131,7 +129,6 @@ impl RailDeclaration {
             history_survives_restore: false,
             longest_completion_ms,
             payment_time_tolerance_ms,
-            states_payer: false,
         }
     }
 
@@ -169,13 +166,6 @@ impl RailDeclaration {
     #[must_use]
     pub fn with_history_survives_restore(mut self, survives: bool) -> Self {
         self.history_survives_restore = survives;
-        self
-    }
-
-    /// The method can state who paid a payment it confirms ([`RailDeclaration::states_payer`]).
-    #[must_use]
-    pub fn with_states_payer(mut self, states: bool) -> Self {
-        self.states_payer = states;
         self
     }
 }
@@ -340,6 +330,11 @@ impl std::fmt::Debug for PaymentEndpointCandidate {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RailPayment {
+    /// The payer: this app's own identity.
+    pub payer: [u8; 32],
+    /// The payee the attempt pays, from its entry in the payment journal, so a resumed or
+    /// repeated call names the same one.
+    pub payee: [u8; 32],
     /// The Payment Endpoint Identifier paid.
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The payload, which only the rail interprets.
@@ -414,10 +409,27 @@ impl RailPaid {
     }
 }
 
+/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
+/// These are all the kinds there are, so a method can match each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaidFor {
+    /// A one-time Payment Request.
+    Request,
+    /// One Billing Period of a Recurring Payment Request.
+    BillingPeriod,
+    /// No request: the payer chose the amount, which the proof message states.
+    Unrequested,
+}
+
 /// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProofCheck {
+    /// The payer: the verified sender of the proof message, never an identity the proof
+    /// states.
+    pub payer: [u8; 32],
+    /// The payee: this app's own identity.
+    pub payee: [u8; 32],
     /// The Payment Endpoint Identifier the proof names.
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The payload of that endpoint, when the payee knows it.
@@ -425,10 +437,45 @@ pub struct ProofCheck {
     /// The amount the payee expects: the request's, or the proof's own for a payment
     /// without a request.
     pub amount: PaymentAmount,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
     /// The attempt the proof reports.
     pub attempt_id: AttemptId,
     /// The opaque proof.
     pub proof: Map<String, Value>,
+}
+
+impl ProofCheck {
+    /// The check of `proof`, the body of the proof message `stored`, by the app of `payee`,
+    /// which expects `amount` at `payload`. What the payment is for comes from the message, so
+    /// every check of one proof is told the same.
+    pub(crate) fn of(
+        stored: &StoredMessage,
+        proof: &PaymentProof,
+        payee: [u8; 32],
+        payload: Option<PaymentEndpointPayload>,
+        amount: PaymentAmount,
+    ) -> Self {
+        // A proof names its request in `refs`, and its Billing Period beside it (Paykit wire
+        // 4.10).
+        let paid_for = if stored.message().refs.is_empty() {
+            PaidFor::Unrequested
+        } else if proof.billing_period.is_some() {
+            PaidFor::BillingPeriod
+        } else {
+            PaidFor::Request
+        };
+        Self {
+            payer: stored.sender(),
+            payee,
+            endpoint_id: proof.payment_endpoint_identifier.clone(),
+            payload,
+            amount,
+            paid_for,
+            attempt_id: proof.attempt_id,
+            proof: proof.proof.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ProofCheck {
@@ -439,15 +486,72 @@ impl std::fmt::Debug for ProofCheck {
 
 /// What a payment method says of the settlement a proof names ([`Rail::settlement_answer`],
 /// Paykit wire 1.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettlementAnswer {
-    /// The settlement ID the method defines for the proof.
+    /// The settlement ID the method defines for the proof: 1 to
+    /// [`paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN`] bytes. Any other length is taken as
+    /// [`SettlementAnswer::NotNow`]; a method whose own names are longer gives their hash.
     Named(Vec<u8>),
     /// The proof names no settlement: a payment without a request isn't credited by it.
     NoSettlement,
     /// The method can't say now: the proof is asked about again later.
     NotNow,
+}
+
+/// Without the settlement ID.
+impl std::fmt::Debug for SettlementAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Named(_) => "Named(..)",
+            Self::NoSettlement => "NoSettlement",
+            Self::NotNow => "NotNow",
+        })
+    }
+}
+
+/// What the payment method says of the settlement a proof names, as the SDK reads it
+/// ([`settled`]): [`SettlementAnswer`] with an ID that is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// The settlement the proof names.
+    Named(SettlementId),
+    /// The proof names no settlement.
+    NoSettlement,
+    /// The method can't say now, which never reads as "names none" (Paykit wire 1.5).
+    NotNow,
+}
+
+impl Settled {
+    /// The settlement named, if one is.
+    pub(crate) fn id(self) -> Option<SettlementId> {
+        match self {
+            Self::Named(id) => Some(id),
+            Self::NoSettlement | Self::NotNow => None,
+        }
+    }
+}
+
+/// An empty ID, or one longer than a settlement ID may be, is an answer the method can't give
+/// now (Paykit wire 1.5): nothing is credited by it.
+impl From<SettlementAnswer> for Settled {
+    fn from(answer: SettlementAnswer) -> Self {
+        match answer {
+            SettlementAnswer::Named(id) => SettlementId::new(id).map_or(Self::NotNow, Self::Named),
+            SettlementAnswer::NoSettlement => Self::NoSettlement,
+            SettlementAnswer::NotNow => Self::NotNow,
+        }
+    }
+}
+
+/// Ask `rail` which settlement `proof`, paid to `endpoint`, names: the one place the SDK
+/// asks.
+pub(crate) fn settled(
+    rail: &dyn Rail,
+    endpoint: &PaymentEndpointIdentifier,
+    proof: &Map<String, Value>,
+) -> Settled {
+    rail.settlement_answer(endpoint, proof).into()
 }
 
 /// A payment method, as Paykit uses it. Object-safe; the SDK holds an `Arc<dyn Rail>`.
@@ -721,7 +825,9 @@ pub trait Rail: Send + Sync {
     /// request once whoever sends its proof (Paykit spec 8.4). `None` for a proof that names
     /// none, which isn't credited. Paykit defines no settlement ID and reads no proof
     /// itself: whether a method names one settlement per transaction, per output or
-    /// otherwise is the method's own rule, and this answer is the answer.
+    /// otherwise is the method's own rule, and this answer is the answer. The ID is 1 to
+    /// [`paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN`] bytes, and the payee's record names
+    /// it with the receipt (Paykit wire 5.3).
     fn settlement_id(
         &self,
         endpoint_id: &PaymentEndpointIdentifier,
@@ -747,11 +853,23 @@ pub trait Rail: Send + Sync {
         }
     }
 
+    /// Whether the method can state, for a payment to `endpoint_id` that it confirms, that the
+    /// identity that sent the proof is the one that paid ([`Rail::paid_by`]; Paykit spec 7.2,
+    /// "What a payment method declares"; 8.4, "Who paid"). Where it can't, the payer is
+    /// unknown: the app keeps nothing of a proof of a payment without a request to that
+    /// endpoint, and asks the method nothing about it. It answers from what the method is, at
+    /// once and always the same for one endpoint. The default is `false`.
+    fn states_payer(&self, _endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        false
+    }
+
     /// Whether the method states, for the payment `check` names, which it confirms, that
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
-    /// "What a payment method declares"; 8.4, "Who paid"). Asked only of a method that
-    /// declares [`RailDeclaration::states_payer`]. `false` states that `sender` didn't pay
-    /// it: the app keeps nothing of the proof. The default states nothing.
+    /// "What a payment method declares"; 8.4, "Who paid"). Asked only for an endpoint for
+    /// which [`Rail::states_payer`] is `true`. `false` states that `sender` didn't pay it: the
+    /// app keeps nothing of the proof. The default can't say now, so the proof of a rail that
+    /// declares an endpoint and doesn't answer here waits instead of being dropped. A rail that
+    /// wraps another hands on both, this one and [`Rail::states_payer`].
     ///
     /// # Errors
     ///
@@ -762,7 +880,11 @@ pub trait Rail: Send + Sync {
         sender: [u8; 32],
     ) -> BoxFuture<'_, Result<bool, RailError>> {
         let _ = (check, sender);
-        Box::pin(async { Ok(false) })
+        Box::pin(async {
+            Err(RailError::Unavailable(
+                "the payment method doesn't answer who paid".into(),
+            ))
+        })
     }
 }
 
@@ -773,6 +895,8 @@ mod tests {
     #[test]
     fn test_rail_payment_debug_hides_the_payload() {
         let payment = RailPayment {
+            payer: [1; 32],
+            payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             payload: PaymentEndpointPayload::new("lnbc-secret-invoice").unwrap(),
             amount: PaymentAmount {
@@ -785,6 +909,38 @@ mod tests {
             allowance_record_key: Some([7; 32]),
         };
         assert_eq!(format!("{payment:?}"), "RailPayment(btc-lightning-bolt11)");
+    }
+
+    #[test]
+    fn test_rail_settlement_of_a_length_no_id_has_is_not_now() {
+        // An empty answer, or one longer than a settlement ID may be, is one the method
+        // can't give now, never "names none" (Paykit wire 1.5).
+        let max = paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN;
+        for len in [1, 33, max] {
+            assert_eq!(
+                Settled::from(SettlementAnswer::Named(vec![7; len])),
+                Settled::Named(SettlementId::new(vec![7; len]).unwrap())
+            );
+        }
+        for len in [0, max + 1] {
+            assert_eq!(
+                Settled::from(SettlementAnswer::Named(vec![7; len])),
+                Settled::NotNow
+            );
+        }
+        assert_eq!(Settled::from(SettlementAnswer::NotNow), Settled::NotNow);
+        assert_eq!(
+            Settled::from(SettlementAnswer::NoSettlement),
+            Settled::NoSettlement
+        );
+    }
+
+    #[test]
+    fn test_rail_settlement_debug_hides_the_id() {
+        let answer = SettlementAnswer::Named(b"visible".to_vec());
+        assert_eq!(format!("{answer:?}"), "Named(..)");
+        let named = Settled::Named(SettlementId::new(b"visible".to_vec()).unwrap());
+        assert_eq!(format!("{named:?}"), "Named(SettlementId(..))");
     }
 
     #[test]
@@ -811,5 +967,74 @@ mod tests {
             text.contains("btc-lightning-bolt11") && text.contains('3'),
             "{text}"
         );
+    }
+
+    /// A rail that says it can state who paid, and answers nothing more than a rail must.
+    struct Unanswering;
+
+    impl Rail for Unanswering {
+        fn declaration(&self) -> RailDeclaration {
+            RailDeclaration::new(1, 0)
+        }
+        fn select_endpoints(
+            &self,
+            _: &[PaymentEndpointCandidate],
+            _: Option<&PaymentAmount>,
+        ) -> Result<EndpointSelection, RailError> {
+            Ok(EndpointSelection::new(Vec::new()))
+        }
+        fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+            Vec::new()
+        }
+        fn transfer(
+            &self,
+            _: &PaymentEndpointIdentifier,
+            _: &PaymentEndpointPayload,
+            amount: &PaymentAmount,
+        ) -> Transfer {
+            Transfer::new(Some(amount.clone()))
+        }
+        fn fraction_digits(&self, _: &PaymentEndpointIdentifier) -> Option<u32> {
+            None
+        }
+        fn pay(&self, _: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+            Box::pin(async { Ok(RailOutcome::Pending) })
+        }
+        fn payment(&self, _: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn verify(&self, _: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+            Box::pin(async { Ok(Some(1)) })
+        }
+        fn settlement_id(
+            &self,
+            _: &PaymentEndpointIdentifier,
+            _: &Map<String, Value>,
+        ) -> Option<Vec<u8>> {
+            None
+        }
+        fn states_payer(&self, _: &PaymentEndpointIdentifier) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rail_who_paid_is_not_now_unless_the_rail_answers() {
+        // `false` would drop the proof for good (Paykit spec 8.4, "Who paid").
+        let check = ProofCheck {
+            payer: [1; 32],
+            payee: [2; 32],
+            endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            payload: None,
+            amount: PaymentAmount {
+                value: paykit_lib::Decimal::new("1").unwrap(),
+                asset: paykit_lib::Asset::new("btc").unwrap(),
+            },
+            paid_for: PaidFor::Unrequested,
+            attempt_id: AttemptId::from_bytes([1; 16]),
+            proof: Map::new(),
+        };
+        let answer = Unanswering.paid_by(check, [1; 32]).await;
+        assert!(matches!(answer, Err(RailError::Unavailable(_))));
     }
 }

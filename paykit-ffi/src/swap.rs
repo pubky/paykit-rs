@@ -4,6 +4,7 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
+use crate::swap_payment::fundable;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -14,13 +15,14 @@ use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::message::Sender;
+use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::time::parse_rfc3339;
 use serde_json::{Map, Value};
 use swap_protocol::client::{self, Held, HeldKind, Received, Role};
 use swap_protocol::collection;
 use swap_protocol::frame::{FrameDoc, MAX_FRAME};
-use swap_protocol::kinds::{self, Chained, Commit, Kind, Quote};
+use swap_protocol::kinds::{self, Chained, Commit, Dir, Kind, Quote};
 use swap_protocol::record::{merge_change, KeptMessage, Observed, SetOnceConflict, SwapRecord};
 use swap_protocol::PROTOCOL;
 
@@ -166,10 +168,15 @@ impl NativeWallet {
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
-    /// record for the quote exists already, since only one commit goes to a quote; with
-    /// `counterparty_blocked` for a provider the user blocked; and with `NotNow`
-    /// (`read_again`) while the wallet can't read whether they did.
+    /// `NeedsUser` (`client_not_now`) while the wallet reconciles (`specs/swap/spec.md`
+    /// Section 9.3) or when a record for the quote exists already, since only one commit goes
+    /// to a quote; with `counterparty_blocked` for a provider the user blocked; and with
+    /// `RetryLater` while the wallet can't read whether they did.
+    ///
+    /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
+    /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
+    /// it still waits, `paykit.claim_key` is that attempt's, and, on a reverse swap,
+    /// `paykit.pay_to` pays the payee its exact amount.
     pub async fn swap_commit(
         &self,
         provider: String,
@@ -234,7 +241,7 @@ impl NativeWallet {
                     || !record
                         .quote_checked_at
                         .as_deref()
-                        .is_some_and(|at| pubky_dispatch_core::time::parse_rfc3339(at).is_ok())
+                        .is_some_and(|at| parse_rfc3339(at).is_ok())
                     || pubky_key(&record.provider).ok() != Some(provider)
                     || record.quote_id != commit.quote_id
                     || record.owner_ref != commit.owner_ref
@@ -270,6 +277,7 @@ impl NativeWallet {
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
+                let marker = crate::swap_payment::commit_marker(app, &record, &quote).await?;
                 let hold = client::hold(&chained.hash, &Held::commit(&chained.body, &provider))
                     .map_err(|_| WalletError::invalid("body"))?;
                 // The record, the hold and the commit go in one batch: the commit is queued
@@ -279,22 +287,25 @@ impl NativeWallet {
                     .record_op(&target, Some(&value), Vec::new())
                     .await?;
                 let msg_id = signed.msg_id().to_owned();
-                let submitted = app
-                    .app_mut()
-                    .submit_batch(
-                        // The reply grant goes with every commit: a wallet without
-                        // `lists.read` can't see whether another own app pruned it (Section
-                        // 4.4, "Reply grant every time").
-                        OpBatch::for_protocol(PROTOCOL)
-                            .op(OpKind::AllowPut {
-                                pubky: provider,
-                                reason: PeerReason::Reply,
-                            })
-                            .entry(write)
-                            .local(hold)
-                            .queue(signed),
-                    )
-                    .await;
+                // The reply grant goes with every commit: a wallet without `lists.read` can't
+                // see whether another own app pruned it (Section 4.4, "Reply grant every time").
+                let mut batch = OpBatch::for_protocol(PROTOCOL)
+                    .op(OpKind::AllowPut {
+                        pubky: provider,
+                        reason: PeerReason::Reply,
+                    })
+                    .entry(write)
+                    .local(hold)
+                    .queue(signed);
+                // Names the batch while it may still land, so the attempt it pays isn't failed
+                // meanwhile.
+                if let Some(attempt) = marker {
+                    for write in crate::swap_payment::landed(&attempt, &chained.hash) {
+                        batch = batch.local(write);
+                    }
+                    batch = batch.keep_id_at(crate::swap_payment::marker_key(&attempt));
+                }
+                let submitted = app.app_mut().submit_batch(batch).await;
                 // Its grant is in that batch: the outbox adds none later, when the user may
                 // have blocked the provider. A batch kept unanswered still sends the commit.
                 let queued = !matches!(&submitted, Err(error) if error.kept_batch().is_none());
@@ -482,8 +493,8 @@ impl NativeWallet {
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
-    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it
-    /// with `NotNow`.
+    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it,
+    /// with `RetryLater` while it can't be opened yet.
     pub async fn swap_records(&self) -> Result<Vec<SwapRecordRead>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -539,106 +550,209 @@ impl NativeWallet {
     /// An upload after a provider loss with no contract takes only recovery's writes
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
-    /// `fence_end_ms`, a service time in Unix milliseconds, makes the write a fenced one
-    /// (`server_time_in` ending there, Dispatch wire 6.3): the contract's write ends at the
-    /// quote's `valid_until`, the first funding write at the funding deadline.
+    /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
+    /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
+    /// quote's `valid_until`, and the first funding evidence (`funding_started` on a reverse
+    /// swap, `observed.funding_txid` on a submarine one) at the contract's funding deadline.
+    /// Funding evidence without a contract is invalid input, and so is the first one of a swap
+    /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
+    /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
+    ///
+    /// `recovered` is written with the contract and never after it: `true` only for a contract
+    /// rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
+    /// may have overtaken or the user resolved. Anything else is invalid input.
     pub async fn swap_write_record(
         &self,
         read: Option<String>,
         mine: String,
-        fence_end_ms: Option<u64>,
     ) -> Result<SwapWrite, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 app.read_first_after_restore().await?;
-                let mut read = read.as_deref().map(parse_record).transpose()?;
-                let mut mine = parse_record(&mine)?;
-                if mine.v != 1
-                    || read.as_ref().is_some_and(|read| {
-                        read.provider != mine.provider || read.quote_id != mine.quote_id
-                    })
-                {
-                    return Err(WalletError::invalid("record"));
-                }
-                let provider =
-                    pubky_key(&mine.provider).map_err(|_| WalletError::invalid("record"))?;
-                let target = target(&provider, &mine.quote_id)?;
-                let mut last = None;
-                for _ in 0..WRITE_ROUNDS {
-                    let held = fresh(app, &target).await?;
-                    // A newer write the app hasn't taken yet is never written over unseen
-                    // (Dispatch spec 8.2): the write waits until it is taken or replaced.
-                    if held.as_ref().is_some_and(|held| held.not_taken) {
-                        return Err(not_now("a newer write waits to be taken"));
-                    }
-                    let stored = held.as_ref().map(stored_record).transpose()?.flatten();
-                    // A write over an upload after a provider loss sets `uploaded`, so the
-                    // record still shows it once live again; merged as over an uploaded
-                    // record, whose missing members prove nothing (Section 6, `uploaded`).
-                    let over_upload = match &held {
-                        Some(held) => upload_current(app, held).await?,
-                        None => false,
-                    };
-                    mine.uploaded |= over_upload;
-                    // A timeout pair the upload carries is no longer final, the swap may have
-                    // been funded or claimed after all: the merge applies that, keeping the
-                    // stored messages.
-                    let carries_pair = over_upload
-                        && stored
-                            .as_ref()
-                            .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
-                    let merges = stored != read || carries_pair;
-                    if let Some(stored) = &stored {
-                        // Every write runs the Section 6 rules: set-once members, flags that
-                        // stay set, the timeout pair. Built on the current version, the host's
-                        // own change stands where the rules leave it the choice.
-                        let rules = match merged(read.as_ref(), stored, &mine) {
-                            Ok(merged) => merged,
-                            Err(SetOnceConflict(member)) => {
-                                return Ok(SwapWrite::Conflict {
-                                    member: member.into(),
-                                })
-                            }
-                        };
-                        mine = if merges {
-                            rules
-                        } else {
-                            own_change(rules, &mine, stored)
-                        };
-                        if let Some(member) = awaits_recovery(stored, &mine, over_upload) {
-                            return Ok(SwapWrite::AwaitsRecovery { member });
-                        }
-                    }
-                    read = stored.clone();
-                    let value =
-                        serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
-                    let conditions = fence_end_ms
-                        .map(|end| vec![server_time_in(None, Some(end))])
-                        .unwrap_or_default();
-                    match app.app_mut().put_record(&target, &value, conditions).await {
-                        Ok(_) => {
-                            return Ok(SwapWrite::Written {
-                                json: String::from_utf8(value)
-                                    .map_err(|_| WalletError::invalid("record"))?,
-                            })
-                        }
-                        // The fence's condition failed: the service's time is past its end
-                        // (Dispatch wire 6.3).
-                        Err(error) if fence_end_ms.is_some() && fence_closed(&error) => {
-                            return Ok(SwapWrite::FenceClosed)
-                        }
-                        Err(error) if is_conflict(&error) => last = Some(error),
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                // The record kept changing: the last conflict, for the host to retry.
-                Err(last.map_or_else(|| not_now("the record kept changing"), Into::into))
+                let read = read.as_deref().map(parse_record).transpose()?;
+                write_record(app, read, parse_record(&mine)?, false).await
             })
         })
         .await
     }
+}
+
+/// Write `mine`, built on `read`, by the rules of [`NativeWallet::swap_write_record`]; with
+/// `funds`, for the call that funds the Paykit attempt the swap pays.
+pub(crate) async fn write_record(
+    app: &mut Paykit,
+    mut read: Option<SwapRecord>,
+    mut mine: SwapRecord,
+    funds: bool,
+) -> Result<SwapWrite, WalletError> {
+    if mine.v != 1
+        || read
+            .as_ref()
+            .is_some_and(|read| read.provider != mine.provider || read.quote_id != mine.quote_id)
+    {
+        return Err(WalletError::invalid("record"));
+    }
+    let provider = pubky_key(&mine.provider).map_err(|_| WalletError::invalid("record"))?;
+    let target = target(&provider, &mine.quote_id)?;
+    let mut last = None;
+    for _ in 0..WRITE_ROUNDS {
+        let held = fresh(app, &target).await?;
+        // A newer write the app hasn't taken yet is never written over unseen
+        // (Dispatch spec 8.2): the write waits until it is taken or replaced.
+        if held.as_ref().is_some_and(|held| held.not_taken) {
+            return Err(later("a newer write waits to be taken"));
+        }
+        let stored = held.as_ref().map(stored_record).transpose()?.flatten();
+        // A write over an upload after a provider loss sets `uploaded`, so the
+        // record still shows it once live again; merged as over an uploaded
+        // record, whose missing members prove nothing (Section 6, `uploaded`).
+        let over_upload = match &held {
+            Some(held) => upload_current(app, held).await?,
+            None => false,
+        };
+        // The host can't claim an upload, which would lift the fences of a live record.
+        mine.uploaded = over_upload || stored.as_ref().is_some_and(|stored| stored.uploaded);
+        // A timeout pair the upload carries is no longer final, the swap may have
+        // been funded or claimed after all: the merge applies that, keeping the
+        // stored messages.
+        let carries_pair = over_upload
+            && stored
+                .as_ref()
+                .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
+        let merges = stored != read || carries_pair;
+        if let Some(stored) = &stored {
+            // Every write runs the Section 6 rules: set-once members, flags that
+            // stay set, the timeout pair. Built on the current version, the host's
+            // own change stands where the rules leave it the choice.
+            let rules = match merged(read.as_ref(), stored, &mine) {
+                Ok(merged) => merged,
+                Err(SetOnceConflict(member)) => {
+                    return Ok(SwapWrite::Conflict {
+                        member: member.into(),
+                    })
+                }
+            };
+            mine = if merges {
+                rules
+            } else {
+                own_change(rules, &mine, stored)
+            };
+            if let Some(member) = awaits_recovery(stored, &mine, over_upload) {
+                return Ok(SwapWrite::AwaitsRecovery { member });
+            }
+        }
+        if !recovery_fits(stored.as_ref(), &mine, over_upload) {
+            return Err(WalletError::invalid("recovered"));
+        }
+        read = stored.clone();
+        let value = serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
+        let fence = fence_of(stored.as_ref(), &mine, funds)?;
+        let conditions = fence
+            .map(|end| vec![server_time_in(None, Some(end))])
+            .unwrap_or_default();
+        match app.app_mut().put_record(&target, &value, conditions).await {
+            Ok(_) => {
+                return Ok(SwapWrite::Written {
+                    json: String::from_utf8(value).map_err(|_| WalletError::invalid("record"))?,
+                })
+            }
+            // The fence's condition failed: the service's time is past its end
+            // (Dispatch wire 6.3).
+            Err(error) if fence.is_some() && fence_closed(&error) => {
+                return Ok(SwapWrite::FenceClosed)
+            }
+            Err(error) if is_conflict(&error) => last = Some(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // The record kept changing: the last conflict, for the host to retry.
+    Err(last.map_or_else(|| later("the record kept changing"), Into::into))
+}
+
+/// Whether `mine` may replace `stored` as far as `recovered` goes (Section 6): it comes with the
+/// contract and stays, and is `true` only where the contract's absence proved nothing. On a
+/// live record it would lift the fences and make a late contract count.
+fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bool) -> bool {
+    let kept = |stored: &SwapRecord| {
+        stored.recovered == mine.recovered && stored.holds_contract() == mine.holds_contract()
+    };
+    let recoverable = |stored: &SwapRecord| over_upload || stored.uploaded || stored.user_resolved;
+    stored.is_some_and(kept)
+        || !stored.is_some_and(SwapRecord::holds_contract)
+            && mine.recovered.is_some() == mine.holds_contract()
+            && (mine.recovered != Some(true) || stored.is_none_or(recoverable))
+}
+
+/// The fence of a write of `mine` over `stored` (Section 6): the first contract's ends at the
+/// quote's `valid_until`, the first funding evidence's at the funding deadline. A recovered
+/// contract and an uploaded record, whose missing members prove nothing, carry none: nobody
+/// funds them.
+fn fence_of(
+    stored: Option<&SwapRecord>,
+    mine: &SwapRecord,
+    funds: bool,
+) -> Result<Option<u64>, WalletError> {
+    let funding = funding_evidence(mine) && !stored.is_some_and(funding_evidence);
+    // Judged on what this write replaces: the record may have changed since the caller read it,
+    // and evidence is never taken back.
+    if funding && funds && ![Some(mine), stored].into_iter().flatten().all(fundable) {
+        return Err(not_now("the swap's record can't be funded on"));
+    }
+    if funding && !mine.holds_contract() {
+        return Err(WalletError::invalid("contract"));
+    }
+    // A recovery may bring a lockup seen on chain, but nobody funds a recovered contract.
+    let recovery = mine.uploaded || mine.recovered == Some(true);
+    let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
+    let refused = if recovery {
+        mine.dir == Dir::Reverse
+    } else {
+        pays && !funds
+    };
+    if funding && refused {
+        return Err(WalletError::invalid("funding evidence"));
+    }
+    if recovery {
+        return Ok(None);
+    }
+    let mut fence = None;
+    if mine.contract.is_some() && !stored.is_some_and(SwapRecord::holds_contract) {
+        let quote = mine.quote.as_deref().and_then(quote_of);
+        let quote = quote.ok_or_else(|| WalletError::invalid("record"))?;
+        fence = Some(quote.body.valid_until.saturating_mul(1000));
+    }
+    if funding {
+        let deadline = funding_deadline_ms(mine).ok_or_else(|| WalletError::invalid("contract"))?;
+        fence = Some(fence.map_or(deadline, |end: u64| end.min(deadline)));
+    }
+    Ok(fence)
+}
+
+/// Whether the record shows its owner may have funded the swap (Section 6, `funding_started`).
+pub(crate) fn funding_evidence(record: &SwapRecord) -> bool {
+    match record.dir {
+        Dir::Reverse => record.funding_started,
+        Dir::Submarine => record.observed.funding_txid.is_some(),
+    }
+}
+
+/// When the time to fund the recorded contract ends, in service time (Section 5): counted from
+/// its acceptance, or its `created_at` when it came inside a status. `None` when the record
+/// doesn't tell.
+pub(crate) fn funding_deadline_ms(record: &SwapRecord) -> Option<u64> {
+    let kept = record.contract.as_ref()?;
+    let start = match kept.accepted_at.as_deref() {
+        Some(at) => parse_rfc3339(at).ok()?,
+        None => {
+            Message::parse(&unb64(&kept.msg).ok()?, &[])
+                .ok()?
+                .created_at_ms
+        }
+    };
+    let quote = quote_of(record.quote.as_deref()?)?;
+    Some(start.saturating_add(quote.body.fund_within_secs.saturating_mul(1000)))
 }
 
 impl NativeWallet {
@@ -790,7 +904,7 @@ fn awaits_recovery(stored: &SwapRecord, mine: &SwapRecord, over_upload: bool) ->
 }
 
 /// Refuse a wallet that doesn't run `swap`.
-fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
+pub(crate) fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
     if !app.app().protocols().contains(PROTOCOL) {
         return Err(WalletError::invalid("swap"));
     }
@@ -803,7 +917,7 @@ fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
 
 /// The provider a swap message goes to: another identity (Section 2: no messages between
 /// own apps).
-fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError> {
+pub(crate) fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError> {
     let provider = pubky_key(provider).map_err(|_| WalletError::invalid("provider"))?;
     if provider == app.app().identity() {
         return Err(WalletError::invalid("provider"));
@@ -813,7 +927,7 @@ fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError>
 
 /// Refuse a send to a provider the wallet's copy of the deny list names: it is given no reply
 /// grant (Section 4.4), so nothing it answers would arrive.
-async fn refuse_blocked(app: &Paykit, provider: &[u8; 32]) -> Result<(), WalletError> {
+pub(crate) async fn refuse_blocked(app: &Paykit, provider: &[u8; 32]) -> Result<(), WalletError> {
     if app.counterparty_blocked(provider).await? {
         return Err(provider_blocked());
     }
@@ -842,7 +956,7 @@ pub(crate) fn unread(reason: KeptReason) -> WalletError {
             retry_after: None,
         })
         .into(),
-        _ => not_now("the Dispatch's current write isn't one the app holds"),
+        _ => later("the Dispatch's current write isn't one the app holds"),
     }
 }
 
@@ -850,7 +964,7 @@ pub(crate) fn unread(reason: KeptReason) -> WalletError {
 /// `None` when the Dispatch holds none. A read that couldn't reach the Dispatch is retried
 /// later, one it refused keeps its code, and one whose current write the app doesn't hold
 /// waits.
-async fn fresh(
+pub(crate) async fn fresh(
     app: &mut Paykit,
     target: &RecordTarget,
 ) -> Result<Option<SharedRecord>, WalletError> {
@@ -874,12 +988,23 @@ async fn fresh(
 }
 
 /// A held or answer slot that doesn't parse: the store is corrupt.
-fn corrupt() -> WalletError {
+pub(crate) fn corrupt() -> WalletError {
     AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt).into()
 }
 
-fn not_now(reason: &str) -> WalletError {
+/// A refusal no repeat of the call clears by itself: the host shows it.
+pub(crate) fn not_now(reason: &str) -> WalletError {
     AppError::Refused(Refusal::NotNow(reason.into())).into()
+}
+
+/// A wait: the same call made again later can succeed, with nothing for the user to do.
+pub(crate) fn later(reason: &'static str) -> WalletError {
+    refused_now(paykit_sdk::NotNowReason::CallAgain(reason))
+}
+
+/// A wait for `reason`.
+pub(crate) fn refused_now(reason: paykit_sdk::NotNowReason) -> WalletError {
+    paykit_sdk::PaykitError::from(paykit_sdk::Refusal::NotNow(reason)).into()
 }
 
 /// A `409 conflict` for a failed `server_time_in` condition, whose `current` names the
@@ -995,7 +1120,7 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
             .map(Some)
             .map_err(|_| not_now("the stored record doesn't parse")),
         RecordContent::Deleted => Ok(None),
-        RecordContent::Unreadable(_) => Err(not_now("the record doesn't open yet")),
+        RecordContent::Unreadable(_) => Err(later("the record doesn't open yet")),
     }
 }
 

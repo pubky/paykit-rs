@@ -437,7 +437,7 @@ async fn kept_resend_request(w: &World, wallet: &mut Paykit, shop: &Paykit, requ
     .unwrap();
     let msg_id = "6f0c2b8e-4a1d-4c3e-9f7a-2b5d8e1c0a93";
     let value = serde_json::json!({
-        "v": 6,
+        "v": 7,
         "d": {
             "seq": 1,
             "msg_id": msg_id,
@@ -609,7 +609,7 @@ async fn shop_with_a_due_mark(w: &World) -> Paykit {
     let alice = pubky_dispatch_core::enc::b64(&w.alice_id());
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 6,
+        "v": 7,
         "d": {
             "sender": alice,
             "earliest_ms": at,
@@ -1098,7 +1098,7 @@ async fn wallet_with_block_mark(
     let marks = wallet.app().protocol_scan("paykit", b"bk/").await.unwrap();
     assert_eq!(marks.len(), 1);
     let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
-    assert_eq!(mark["v"], 6);
+    assert_eq!(mark["v"], 7);
     assert_eq!(
         mark["d"]["blocked"],
         !matches!(value, BlockMarkValue::KeptUnblock)
@@ -3678,7 +3678,7 @@ async fn put_confirmed_exemption(
     use pubky_dispatch_core::enc::b64;
 
     let value = serde_json::json!({
-        "v": 6,
+        "v": 7,
         "d": {
             "msg_id": msg_id,
             "reason": {
@@ -6987,7 +6987,7 @@ async fn exempt_copies(
 fn kept(key: String, value: serde_json::Value) -> Vec<pubky_dispatch_client::app::LocalWrite> {
     vec![pubky_dispatch_client::app::LocalWrite::Put {
         key: key.into_bytes(),
-        value: serde_json::to_vec(&serde_json::json!({ "v": 6, "d": value })).unwrap(),
+        value: serde_json::to_vec(&serde_json::json!({ "v": 7, "d": value })).unwrap(),
     }]
 }
 
@@ -7059,4 +7059,97 @@ async fn test_blocked_payee_cancellation_exempt_only_as_its_original_delivery() 
     )
     .await;
     assert_eq!(copies, [(true, false), (true, false)]);
+}
+
+/// The blocked counterparties `wallet` lists, found with no request, with bob and carol each
+/// judged as `counterparty_blocked` judges them.
+async fn listed_blocked(w: &World, wallet: &Paykit) -> Vec<[u8; 32]> {
+    let before = w.router.log().len();
+    let listed = wallet.blocked_counterparties().await.unwrap();
+    assert_eq!(w.router.log().len(), before);
+    for pubky in [w.bob_id(), w.carol_id()] {
+        assert_eq!(
+            listed.contains(&pubky),
+            wallet.counterparty_blocked(&pubky).await.unwrap()
+        );
+    }
+    listed
+}
+
+/// Another of Alice's own apps, which manages her contacts.
+async fn phone(w: &World) -> Paykit {
+    w.join(
+        &w.alice,
+        "phone",
+        AppScopes::new().pay().manage_contacts().build().unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_blocked_counterparties_own_block_counts_before_the_service_answers() {
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    assert!(listed_blocked(&w, &wallet).await.is_empty());
+    wallet.block(&w.carol_id()).await.unwrap();
+    keep_ops(&w, 8);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let mut both = vec![w.bob_id(), w.carol_id()];
+    both.sort_unstable();
+    assert_eq!(listed_blocked(&w, &wallet).await, both);
+}
+
+#[tokio::test]
+async fn test_blocked_counterparties_own_unblock_counts_before_the_service_answers() {
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    wallet.block(&w.carol_id()).await.unwrap();
+    keep_unblock_ops(&w, 8);
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    assert_eq!(listed_blocked(&w, &wallet).await, vec![w.carol_id()]);
+}
+
+#[tokio::test]
+async fn test_blocked_counterparties_unblock_that_counts_no_more_is_listed() {
+    // The unblock took bob out of the copy; then its batch is dropped, refused for good.
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    keep_unblock_ops(&w, 1);
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    assert!(listed_blocked(&w, &wallet).await.is_empty());
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    let _ = wallet.flush().await;
+    assert_eq!(listed_blocked(&w, &wallet).await, vec![w.bob_id()]);
+}
+
+#[tokio::test]
+async fn test_blocked_counterparties_another_apps_block_seen_after_a_receive() {
+    let w = World::new();
+    let (mut wallet, _, _) = received(&w, PaykitConfig::default()).await;
+    phone(&w).await.block(&w.bob_id()).await.unwrap();
+    assert!(listed_blocked(&w, &wallet).await.is_empty());
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(listed_blocked(&w, &wallet).await, vec![w.bob_id()]);
+}
+
+#[tokio::test]
+async fn test_blocked_counterparties_none_without_paykit_contacts() {
+    let w = World::new();
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "allowances",
+            AppScopes::new().allowance().build().unwrap(),
+        )
+        .await;
+    phone(&w).await.block(&w.bob_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(listed_blocked(&w, &wallet).await.is_empty());
 }

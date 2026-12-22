@@ -11,6 +11,7 @@ import paykit, {
   MethodOutcome,
   MethodOutcome_Tags,
   MethodProof,
+  PaidFor,
   StorageError,
 } from '../generated/paykit';
 import { uniffiTypeNameSymbol } from 'uniffi-bindgen-react-native';
@@ -92,9 +93,12 @@ function expectRedacted(value: object, description: string) {
 
 describe('redaction of lifted wallet values', () => {
   const proof = MethodProof.create({
+    payer: bytes(SECRET),
+    payee: bytes(SECRET),
     endpoint: SECRET,
     payload: SECRET,
     amount: Amount.create({ asset: 'BTC', value: SECRET }),
+    paidFor: PaidFor.Request,
     attemptId: SECRET,
     proofJson: bytes(SECRET),
   });
@@ -102,8 +106,11 @@ describe('redaction of lifted wallet values', () => {
   test('test_redaction_hides_record_fields', () => {
     const { value } = lifted(FfiConverterTypeMethodProof, proof);
     expectRedacted(value, '<MethodProof redacted>');
+    expect(text(value.payer)).toBe(SECRET);
+    expect(text(value.payee)).toBe(SECRET);
     expect(value.endpoint).toBe(SECRET);
     expect(value.payload).toBe(SECRET);
+    expect(value.paidFor).toBe(PaidFor.Request);
     expect(value.attemptId).toBe(SECRET);
     expect(text(value.proofJson)).toBe(SECRET);
   });

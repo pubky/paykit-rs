@@ -2,6 +2,7 @@
 //! settlement in a spelling of its own, which the rail reads ([`Rail::settlement_id`]), so
 //! a payee credits a payment without a request through it, once per settlement.
 
+mod names_none;
 mod restore;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,6 +184,10 @@ impl Rail for LedgerRail {
         let mut check = check;
         check.proof = self.to_fake(&check.proof);
         Box::pin(async move { self.fake.verify(check).await })
+    }
+
+    fn states_payer(&self, endpoint_id: &PaymentEndpointIdentifier) -> bool {
+        self.fake.states_payer(endpoint_id)
     }
 
     fn paid_by(
@@ -483,6 +488,75 @@ fn dropped_unnamed(events: &[pubky_dispatch_client::app::AppEvent]) -> bool {
         matches!(event, pubky_dispatch_client::app::AppEvent::MessageDropped { reason, .. }
             if reason.contains("names no settlement"))
     })
+}
+
+#[tokio::test]
+async fn test_custom_rail_wrapper_hands_on_who_paid_for_each_endpoint() {
+    // The rail wraps the method that owns the endpoints, and hands both questions on: the
+    // method can state who paid at one endpoint and not at the other. A proof at the first is
+    // credited to the sender it states, one it states another paid is dropped, and nothing is
+    // kept or asked of one at the second (Paykit spec 7.2; 8.4, "Who paid").
+    const UNSTATED: &str = "btc-lightning-bolt11";
+    let w = World::new();
+    w.rail.declare_no_payer_on(UNSTATED);
+    let rail = Arc::new(LedgerRail {
+        fake: Arc::clone(&w.rail),
+        last: Mutex::new(None),
+        supplies_id: AtomicBool::new(true),
+        lookalike: false,
+        outputs: Mutex::new(None),
+    });
+    assert!(rail.states_payer(&endpoint(LEDGER_ENDPOINT)));
+    assert!(!rail.states_payer(&endpoint(UNSTATED)));
+    let pay = AppScopes::new().pay().build().unwrap();
+    let wallet = joined(&w, &w.alice, "wallet", pay, &rail).await;
+    let request = AppScopes::new().request().build().unwrap();
+    let mut shop = joined(&w, &w.bob, "shop", request, &rail).await;
+    let shop_id = shop.app_id();
+    let version = list_version(1, 1);
+    w.list_to_alice(&mut shop, &[wallet.app_id()], version)
+        .await;
+    let inject = |at: &str, entry: &str| {
+        let attempt = AttemptId::generate().unwrap();
+        let proof = json!({ "type": "x-ledger", "entry": entry });
+        let proof = proof.as_object().cloned().unwrap();
+        w.rail
+            .confirm_payment(&attempt, &endpoint(at), btc("0.0015"), rail.to_fake(&proof));
+        let body = proof_body_of(shop_id, version, at, attempt, proof);
+        let kind = "paykit.payment_proof";
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[shop_id],
+            kind,
+            Vec::new(),
+            body,
+        );
+        attempt
+    };
+    let unstated = inject(UNSTATED, "first");
+    shop.receive(None).await.unwrap();
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    assert_eq!(w.rail.paid_by_asked(&unstated), 0);
+
+    let by_carol = inject(LEDGER_ENDPOINT, "second");
+    w.rail.state_payer(&by_carol, w.carol_id());
+    shop.receive(None).await.unwrap();
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    assert_eq!(w.rail.paid_by_asked(&by_carol), 1);
+
+    let by_alice = inject(LEDGER_ENDPOINT, "third");
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].payer, w.alice_id());
+    assert!(w.rail.paid_by_asked(&by_alice) > 0);
+    assert!(shop
+        .confirm_payment(&sales[0].record)
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]

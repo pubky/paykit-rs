@@ -39,7 +39,7 @@
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
 //! | `ar/<payee>/<app_id>` | a payee app's records that took part in its comparison, for its public endpoints | |
 //! | `ct` | the acceptance time of the last Paykit entry the receive step passed | |
-//! | `rh` | the cursor verdict, earlier holds and block windows for restored requests (`hold.rs`) | |
+//! | `rh` | the cursor verdict, the holds on requests with their bounds, and the block windows of a restore (`hold.rs`) | |
 //! | `hc/<record key>/<hold identifier>` | the user confirmed a held request under that hold (`he`) | |
 //! | `hb/<record key>/<hold identifier>` | the restore under that hold carried the backup's confirmation of an earlier hold | |
 //! | `rsc/<record key>` | an Allowance whose consent this restore marked for confirmation, until the held cursor settles it | |
@@ -144,13 +144,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 6. A record of another version, such as
+/// The schema version of Paykit's local records: 7. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 6;
+pub(crate) const LOCAL_VERSION: u32 = 7;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -2655,7 +2655,7 @@ pub(crate) mod key {
     pub(crate) const SETTLED_OBLIGATION: &str = "so/";
     /// `ps/<obligation>`: the payments of an obligation seen made (`ObligationPaidSeen`).
     pub(crate) const OBLIGATION_PAID_SEEN: &str = "ps/";
-    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_missed_hold`).
+    /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_holds`).
     pub(crate) const MISSED_END_UNKNOWN: &str = "mu";
     pub(crate) const HOLD_CONFIRMED: &str = "hc/";
     pub(crate) const HOLD_CONFIRMED_BEFORE: &str = "hb/";
@@ -4256,7 +4256,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 6, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 7, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4301,7 +4301,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":6,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":7,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4467,6 +4467,41 @@ mod tests {
                 },
                 partial_is_valid,
             );
+        }
+    }
+
+    #[test]
+    fn test_restore_hold_load_and_restore_require_a_hold_for_each_bound() {
+        use crate::hold::RestoreVerdict::{Clean, NotClean, Open};
+
+        let binder = Binder::unblinded([1; 32]);
+        let key = key::RESTORE_HOLD.as_bytes();
+        for (verdict, bound_ms, earlier, earlier_bound_ms, valid) in [
+            (NotClean, Some(7), false, None, true),
+            (NotClean, Some(7), true, Some(5), true),
+            (Clean, None, true, Some(5), true),
+            (Open, None, true, Some(5), true),
+            // This restore's own bound without its own hold known to stay.
+            (Open, Some(7), false, None, false),
+            (Clean, Some(7), false, None, false),
+            (Clean, Some(7), true, Some(5), false),
+            // An earlier hold's bound without that hold.
+            (NotClean, Some(7), false, Some(5), false),
+            (Clean, None, false, Some(5), false),
+        ] {
+            let bytes = encode(&RestoreHold {
+                verdict,
+                bound_ms,
+                earlier,
+                earlier_bound_ms,
+                ..RestoreHold::of(0, None)
+            })
+            .unwrap();
+            let case = (bound_ms, earlier, earlier_bound_ms);
+            let read = bound::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
+            let read = restored::<RestoreHold>(key, &bytes, &binder);
+            assert_eq!(read.is_ok(), valid, "{case:?}");
         }
     }
 
@@ -4802,8 +4837,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":5,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":6,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":8,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -4814,8 +4849,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":5,"d":7}"#,
-            br#"{"v":7,"d":7}"#,
+            br#"{"v":6,"d":7}"#,
+            br#"{"v":8,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -4868,12 +4903,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":6,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":7,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":5,"d":{"applied":1}}"#,
-                br#"{"v":7,"d":{"applied":1}}"#,
+                br#"{"v":6,"d":{"applied":1}}"#,
+                br#"{"v":8,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -4930,7 +4965,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":6,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":7,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4938,7 +4973,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":6}"#,
+            br#"{"v":7}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {

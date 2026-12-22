@@ -19,9 +19,12 @@ use paykit_lib::bodies::{
 };
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::identifiers::SettlementId;
 use paykit_lib::kinds::Kind;
 use paykit_lib::periods::{PeriodRef, Recurrence};
-use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
+use paykit_lib::records::{
+    ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement, StoredMessage,
+};
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::{
     AttemptId, Body, Label, PaymentAmount, PaymentEndpointIdentifier, PaymentReference,
@@ -61,6 +64,9 @@ struct VerifiedCredit {
     activity: ActivityRecord,
     parent: Option<ActivityTarget>,
     conditions: Vec<Condition>,
+    /// The settlement the receipt is for, as the record names it from the credit on (Paykit
+    /// wire 5.3, Settlement credited): the one this app's own method names for the proof.
+    named: RecordedSettlement,
     settlement: Option<SettlementWrite>,
     /// The kept proof of a payment without a request whose record this credit opens, at
     /// version 0 (Paykit spec 8.4, "Opened once verified").
@@ -538,7 +544,11 @@ pub struct RequestView {
     /// back after the user's block is opened so (Paykit spec 8.1, "Blocked counterparties"):
     /// the host shows that it came from a sender the user had blocked. No app pays it
     /// automatically, a resume's repeat of a payment the user started included; the user
-    /// pays it with [`Paykit::pay_request`].
+    /// pays it with [`Paykit::pay_request`]. After a restore that isn't clean, or a `missed`
+    /// item, it is also set for a request past the hold that may be an old one sent again:
+    /// one the inbox accepted more than 5 minutes before or after its `created_at` (Paykit
+    /// spec 7.2, "What a restore loses"). This app never pays or accepts that one
+    /// automatically; the user does, with no confirmation for the hold.
     pub manual_only: bool,
     /// A recurring request's period records this app holds, in period order, as its copy
     /// shows them, and each period attempted with no record yet that may be paid
@@ -1055,15 +1065,7 @@ impl Paykit {
         let bound = self
             .bind_held(held, ActivitySide::Payee, label.as_ref())
             .ok_or(Refusal::NotFound)?;
-        // The record's own proof is asked about through the call's answers, once per receive
-        // or credit, as every other reader of it (`Paykit::settlement_answer_of`).
-        let own = bound.proof.clone();
-        let target = ActivityTarget::payee(
-            bound.natural_key_with(&self.identity(), &|endpoint, proof| {
-                self.settlement_id_of(own.as_ref(), endpoint, proof)
-            })?,
-            label.as_ref(),
-        );
+        let target = ActivityTarget::of_payee_record(&bound, &self.identity(), label.as_ref())?;
         Ok((target, bound))
     }
 
@@ -1181,11 +1183,13 @@ impl Paykit {
     /// Without fixed endpoints, the method verifies the destination itself.
     ///
     /// **One payment, one occurrence**, as in v0.1: a payment whose settlement this app has
-    /// credited to another request, Billing Period or payment without a request of the same
-    /// payer, that record holding a proof of the same settlement with its receipt, is `None`
-    /// too. Its proof stays in its record and gets no receipt. The settlement is the one the
-    /// payment method names ([`crate::Rail::settlement_id`]): whether one transaction can
-    /// pay two occurrences is the method's rule, not Paykit's. A proof without a receipt,
+    /// credited to another request, Billing Period or payment without a request, of any
+    /// payer, is `None` too: that record's receipt is for the settlement the record names,
+    /// and also for the one the payment method names now for its proof (Paykit wire 5.3,
+    /// Settlement credited). The proof checked stays in its record and gets no receipt. Its
+    /// settlement is the one the payment method names ([`crate::Rail::settlement_id`]):
+    /// whether one transaction can pay two occurrences is the method's rule, not Paykit's. A
+    /// proof without a receipt,
     /// such as late evidence, credits nothing. When two occurrences present one
     /// settlement, either may be credited.
     ///
@@ -1292,7 +1296,7 @@ impl Paykit {
                 else {
                     return Ok(None);
                 };
-                let mut bound = activity::empty(ActivitySide::Payee, one.stored.sender());
+                let mut bound = activity::opened(&one.target, one.stored.sender());
                 activity::place(&mut bound, Role::Proof, one.stored.clone());
                 (one.target.clone(), bound, Some(one))
             }
@@ -1320,7 +1324,7 @@ impl Paykit {
         // states who paid is asked nothing, and nothing is credited, marked, receipted or
         // told (Paykit spec 8.4, "Who paid"; 8.1 step 4).
         let unrequested_credit = binding == RecordBinding::Unrequested && bound.receipt.is_none();
-        if unrequested_credit && !self.states_payer() {
+        if unrequested_credit && !self.states_payer(id) {
             return Ok(None);
         }
         let payment = match request_record.as_ref() {
@@ -1494,13 +1498,7 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
-        let check = ProofCheck {
-            endpoint_id: proof.payment_endpoint_identifier.clone(),
-            payload,
-            amount,
-            attempt_id: proof.attempt_id,
-            proof: proof.proof.clone(),
-        };
+        let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).
@@ -1509,10 +1507,18 @@ impl Paykit {
             &proof.payment_endpoint_identifier,
             &proof.proof,
         ) {
-            crate::rail::SettlementAnswer::Named(id) => Some(id),
-            crate::rail::SettlementAnswer::NotNow => return Ok(None),
-            _ => None,
+            crate::rail::Settled::Named(id) => Some(id),
+            crate::rail::Settled::NotNow => return Ok(None),
+            crate::rail::Settled::NoSettlement => None,
         };
+        // A payment without a request is credited only as the settlement its record names,
+        // and only when this app's own method names that one: another own app that recorded a
+        // false one gives it no credit (Paykit spec 8.1 step 4).
+        if unrequested_credit
+            && settlement_id.as_ref() != bound.settlement.as_ref().and_then(RecordedSettlement::id)
+        {
+            return Ok(None);
+        }
         // For a payment without a request, the method confirms the payment and states who
         // paid it before anything is told of its settlement: a proof whose sender it doesn't
         // state paid it is credited nothing and raises no notice, whether or not another
@@ -1548,7 +1554,7 @@ impl Paykit {
             // The retained receipts are read once, for the standing and for this occurrence's
             // own.
             let index = self.retained_index().await?;
-            let standing = match settlement_id.as_deref() {
+            let standing = match settlement_id.as_ref() {
                 Some(settlement) => self.standing_with(settlement, &index).await?,
                 None => crate::waiting::Standing::default(),
             };
@@ -1572,15 +1578,8 @@ impl Paykit {
                 RetainedCredit::None => {}
             }
             if let Some(settlement) = settlement_id.as_ref() {
-                let unrequested = binding == RecordBinding::Unrequested;
                 match on_heap(|| {
-                    self.other_credit(
-                        record,
-                        &bound.counterparty,
-                        settlement,
-                        &standing,
-                        unrequested,
-                    )
+                    self.other_credit(record, &bound.counterparty, settlement, &standing)
                 })
                 .await?
                 {
@@ -1626,9 +1625,6 @@ impl Paykit {
         let settlement = if bound.receipt.is_some() {
             None
         } else {
-            if settlement_id.is_none() && binding == RecordBinding::Unrequested {
-                return Ok(None);
-            }
             let loss_state = self.loss_state().await?;
             let loss = loss_state.real_boundary();
             let unverified = matches!(loss_state, crate::loss::LossState::Unverified { .. });
@@ -1655,7 +1651,7 @@ impl Paykit {
             let decision = if let Some(id) = &settlement_id {
                 match on_heap(|| {
                     self.settlement_credit(
-                        id,
+                        id.as_bytes(),
                         &target,
                         bound.counterparty,
                         binding,
@@ -1707,7 +1703,7 @@ impl Paykit {
                 let subject = match &settlement_id {
                     Some(id) => crate::SettlementSubject::Tag(paykit_lib::derive::settlement_tag(
                         self.app.naming_key(),
-                        id,
+                        id.as_bytes(),
                     )),
                     None => crate::SettlementSubject::RequestedProof {
                         record: *record,
@@ -1736,6 +1732,7 @@ impl Paykit {
             activity: bound,
             parent,
             conditions,
+            named: settlement_id.map_or(RecordedSettlement::NoneNamed, RecordedSettlement::Named),
             settlement,
             opening,
         })))
@@ -1745,18 +1742,15 @@ impl Paykit {
     /// any payer, held live or by a retained receipt: the settlement's one answer of who it
     /// is credited to ([`Paykit::standing_with`], Paykit spec 6 and 8.1 step 4), by its
     /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
-    /// its copy may lack records, it cannot tell whether another occurrence was credited; nor,
-    /// for a payment without a request (`unrequested`), while another record's receipt holds
-    /// a proof the method can't name now ([`cant_tell`]). A record holding a different write
-    /// at its held version refuses the credit, unless its key fixes it to another payer or
-    /// settlement.
+    /// its copy may lack records, it cannot tell whether another occurrence was credited. A
+    /// record holding a different write at its held version refuses the credit, unless its key
+    /// fixes it to another payer or settlement.
     async fn other_credit(
         &self,
         record: &[u8; 32],
         payer: &[u8; 32],
-        settlement: &[u8],
+        settlement: &SettlementId,
         standing: &crate::waiting::Standing,
-        unrequested: bool,
     ) -> Result<OtherCredit> {
         let verdict = standing.verdict(record);
         if verdict.credited_elsewhere {
@@ -1788,11 +1782,7 @@ impl Paykit {
         // while the copy may lack records; held here all the same, a copy that may lack
         // records can't tell.
         Ok(
-            if cant_tell(
-                unrequested,
-                self.side_unlisted(crate::hold::RecordSide::Payee).await?,
-                &verdict,
-            ) {
+            if verdict.uncertain || self.side_unlisted(crate::hold::RecordSide::Payee).await? {
                 OtherCredit::CantTell
             } else {
                 OtherCredit::None
@@ -1807,7 +1797,7 @@ impl Paykit {
         target: &ActivityTarget,
         other: &ActivityRecord,
         payer: &[u8; 32],
-        settlement: &[u8],
+        settlement: &SettlementId,
     ) -> Result<bool> {
         // The accepted copy still holds this settlement's receipt. Another payer
         // on the requested payment does not resolve the disputed write.
@@ -1824,18 +1814,9 @@ impl Paykit {
                 .and_then(request_of)
                 .is_some_and(|(signed, _)| signed.message().to != *payer));
         }
-        // An unrequested payee record is keyed by endpoint and settlement. The
-        // binding already required a readable proof with a settlement for this key.
-        Ok(other
-            .proof
-            .as_ref()
-            .is_some_and(|stored| match stored.body() {
-                Body::PaymentProof(proof) => self
-                    .rail
-                    .settlement_id(&proof.payment_endpoint_identifier, &proof.proof)
-                    .is_some_and(|id| id != settlement),
-                _ => false,
-            }))
+        // The key of a record of a payment without a request fixes the settlement it names.
+        // This app's own method naming this one for its proof keeps it related all the same.
+        Ok(!self.of_settlement(other, settlement))
     }
 
     /// Verify the proof in `record` and, when the payment method confirms it, send the
@@ -1924,6 +1905,7 @@ impl Paykit {
                 mut activity,
                 parent,
                 conditions,
+                named,
                 settlement,
                 opening,
                 ..
@@ -1982,6 +1964,10 @@ impl Paykit {
                 ))
                 .into());
             }
+            // The record names what its receipt is for in the write that stores it, so no
+            // later reader depends on what its own method can answer (Paykit wire 5.3,
+            // Settlement credited).
+            activity.settlement = Some(named);
             let target = target.record_target();
             let entry = self
                 .app
@@ -2648,10 +2634,13 @@ impl Paykit {
         if live(&status) && self.denied_with(&mut reads.denied, &payee).await? {
             status = RequestStatus::Blocked;
         }
-        // The record's mark, or, for a request still open, the block floor (`crate::floor`):
-        // no automatic attempt is made on it either way.
-        let manual_only =
-            record.manual_only || (open && self.floor_holds_with(&mut reads.floor, stored).await?);
+        // The record's mark, or, for a request still open, the block floor (`crate::floor`) or
+        // what a restore or a `missed` item leaves to the user (`crate::hold`): no automatic
+        // attempt is made on it either way.
+        let manual_only = record.manual_only
+            || (open
+                && (self.floor_holds_with(&mut reads.floor, stored).await?
+                    || self.left_to_the_user_with(&mut reads.hold, record).await?));
         // Divergent shows on its own field whatever the status, so a request held after a
         // restore or blocked shows that too; the status says so only when nothing else holds
         // the request.
@@ -3194,7 +3183,9 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
-    /// do not cover the request refuse automatic acceptance.
+    /// do not cover the request refuse automatic acceptance. So does a request that may be an
+    /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
+    /// spec 7.2): the user may accept it by hand.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3320,6 +3311,12 @@ impl Paykit {
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
             Box::pin(reservation.subscription(self, request, &record)).await?;
+            // One that may be an old one sent again after a restore or a `missed` item is
+            // accepted only by hand (Paykit spec 7.2, "What a restore loses"). Judged once
+            // nothing else stops it, so the refusal names what does.
+            if self.left_to_the_user(&record).await? {
+                return Err(crate::hold::may_be_sent_again().into());
+            }
             Some((reservation, conditions))
         } else {
             None
@@ -3571,15 +3568,6 @@ enum Answer {
     Cancel,
 }
 
-/// Whether a credit can't tell on `verdict` whether another occurrence is credited: with
-/// the copy's record side not fully listed (`side_unlisted`), another record whose credit
-/// can't be told, or, for a payment without a request (`unrequested`), another record's
-/// receipt whose proof the method can't name now (Paykit spec 8.1 step 4). A request's credit
-/// is held by none of the last: its proof is credited on the method's confirmation alone.
-fn cant_tell(unrequested: bool, side_unlisted: bool, verdict: &crate::waiting::Verdict) -> bool {
-    side_unlisted || verdict.uncertain || (unrequested && verdict.unnamed_elsewhere)
-}
-
 /// What the payee's other records say of a settlement ([`Paykit::other_credit`]).
 enum OtherCredit {
     /// No other record credits it.
@@ -3740,29 +3728,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn test_requests_unnamed_receipt_holds_only_an_unrequested_credit() {
-        // Another record's receipt whose proof the method can't name now holds a payment
-        // without a request; a request's credit stands on the method's confirmation alone
-        // (Paykit spec 8.1 step 4). A copy not fully listed, or a record whose credit can't be
-        // told, holds either.
-        let unnamed = crate::waiting::Verdict {
-            unnamed_elsewhere: true,
-            ..Default::default()
-        };
-        let clear = crate::waiting::Verdict::default();
-        assert!(!cant_tell(false, false, &unnamed));
-        assert!(!cant_tell(false, false, &clear));
-        assert!(cant_tell(true, false, &unnamed));
-        assert!(!cant_tell(true, false, &clear));
-        let uncertain = crate::waiting::Verdict {
-            uncertain: true,
-            ..Default::default()
-        };
-        assert!(cant_tell(false, false, &uncertain));
-        assert!(cant_tell(false, true, &clear));
-    }
 
     /// Bob's payee request record of his request to alice, and a payee period record of it,
     /// as another own app wrote them: the period record holds no request.

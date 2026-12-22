@@ -128,7 +128,9 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
             AppError::Refused(AppRefusal::NotNow("device clock off dispatch time".into())).into()
         }
         SignerError::Refused(
-            SignerRefusal::FirstAccountPresent | SignerRefusal::RecordsBehind { .. },
+            SignerRefusal::FirstAccountPresent
+            | SignerRefusal::FirstEnrollmentHeld
+            | SignerRefusal::RecordsBehind { .. },
         ) => WalletError::SignerRestoreRequired,
         SignerError::NotNamed { .. } => WalletError::NotSigner,
         // The survey gives each of these for an answer that passes, such as a proxy's `503`,
@@ -139,9 +141,11 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         SignerError::Refused(SignerRefusal::FlowInProgress) => {
             retry_later("a step the signer took before isn't finished yet")
         }
-        SignerError::Refused(SignerRefusal::AlreadySetUp | SignerRefusal::FirstEnrollmentHeld) => {
-            WalletError::EnrollmentConflict
-        }
+        // The service's store differs from the one the pending first creation was made for, so
+        // that creation can't go on there (Dispatch account binding 3).
+        SignerError::Refused(
+            SignerRefusal::AlreadySetUp | SignerRefusal::FirstEnrollmentUnavailable,
+        ) => WalletError::EnrollmentConflict,
         SignerError::Alarm(_)
         | SignerError::HandedOver { .. }
         | SignerError::Refused(
@@ -151,6 +155,7 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
             | SignerRefusal::ClaimHeld { .. }
             | SignerRefusal::NoBackup
             | SignerRefusal::UnreadableBackup
+            | SignerRefusal::HomeserverCopyUnreadable
             | SignerRefusal::StaleBackup
             | SignerRefusal::KeyRecovery(_),
         ) => AppError::Refused(AppRefusal::Stopped).into(),
@@ -214,16 +219,19 @@ impl WalletHost {
     /// On first use for this identity, this enrolls the identity at `dispatch_origin` and
     /// publishes its initial `identity.json` and signer backup before approving the app
     /// request. When this installation holds no signer records for an identity that already
-    /// has a Dispatch account, or its records are behind a newer version it signed itself,
-    /// this returns `WalletError::SignerRestoreRequired`; call
+    /// has a Dispatch account, another installation finished the identity's first enrollment
+    /// before this one, or its records are behind a newer version it signed itself, this
+    /// returns `WalletError::SignerRestoreRequired`; call
     /// `WalletHost::restore_own_signer` and then this again, once per attempt. When its
     /// records show that another installation signs, this returns `WalletError::NotSigner`,
     /// after which only the user starts a take-over. Passing a different `dispatch_origin` than
     /// the identity's stored origin returns `WalletError::EnrollmentConflict`. Repeating the
-    /// call with the same `signed_request` and `dispatch_origin` after a crash or retry
+    /// call with the same `signed_request` and `dispatch_origin` after a crash or any failure
     /// resumes any unfinished signer step and returns the original approval claim
-    /// idempotently. Pass the returned `identity` and `claim` to
-    /// `WalletEnrollment::accept_approval`, then call `WalletHost::complete_enrollment`.
+    /// idempotently. A first enrollment that failed or expired goes on this way too: each call
+    /// sends it again once, and returns the service's own failure while that lasts. Pass the
+    /// returned `identity` and `claim` to `WalletEnrollment::accept_approval`, then call
+    /// `WalletHost::complete_enrollment`.
     ///
     /// The secret bytes are zeroized as soon as the call finishes and are never stored in
     /// the wallet store or included in errors or logs.

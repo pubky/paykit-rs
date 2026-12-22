@@ -1216,7 +1216,7 @@ project_event_families! {
         /// A restore, or a provider loss whose upload contributed them, left kept peers or reply
         /// grants unverified, or the restored backup left part of its lists out (Dispatch spec 7,
         /// 12.4, 12.6): they don't admit until a list read or a change to that peer confirms
-        /// them. Show the user, who may look over the kept peers, then acknowledge it.
+        /// them. Log the counts, ask the user nothing, and acknowledge it.
         ListsUnverified {
             /// The kept peers not yet verified.
             kept: u64,
@@ -1227,11 +1227,12 @@ project_event_families! {
             /// What the restored backup left out of its lists.
             left_out: ListsLeftOut => left_out.into(),
         },
-        /// The verified service and identity inventories differ.
+        /// The verified service and identity inventories differ. Log the counts, ask the user
+        /// nothing, and acknowledge it (Dispatch spec 12.5).
         ListsDiffer {
             /// Kept peers and deny list entries added back.
             added: u64,
-            /// Kept peers the service holds that the app never saw added; shown, not removed.
+            /// Kept peers the service holds that the app never saw added; they stay in place.
             unverified_kept_peers: u64,
             /// Invite codes withdrawn.
             withdrawn_codes: u64,

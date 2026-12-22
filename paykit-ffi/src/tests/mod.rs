@@ -11,6 +11,7 @@ mod caller_stack;
 mod contacts;
 mod executor;
 mod extensions;
+mod first_setup;
 mod host_calls;
 mod lists;
 mod method;
@@ -28,6 +29,7 @@ use crate::fixture_signer as signer;
 mod statement;
 mod storage;
 mod swap;
+mod swap_payment;
 mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;

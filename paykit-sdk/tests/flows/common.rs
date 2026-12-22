@@ -195,7 +195,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 6, "d": {
+        _ => serde_json::json!({ "v": 7, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -649,9 +649,9 @@ pub struct FailingRecordReads {
     forgets_fail: std::sync::atomic::AtomicBool,
     /// The next listing of local keys under this prefix fails, once.
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
-    /// The next one-row listing of the held records fails, once: a restore's read of the
-    /// installation's records pages them one at a time.
-    failing_record_row: std::sync::atomic::AtomicBool,
+    /// The next listing of a collection's held records fails, once: a restore's read of the
+    /// installation's records starts with one.
+    failing_record_listing: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the retained receipts (`rc/`) were made.
@@ -711,9 +711,9 @@ impl FailingRecordReads {
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Fail the next one-row listing of the held records, once.
-    pub fn fail_next_record_row(&self) {
-        self.failing_record_row
+    /// Fail the next listing of a collection's held records, once.
+    pub fn fail_next_record_listing(&self) {
+        self.failing_record_listing
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -808,14 +808,16 @@ impl StateStore for FailingRecordReads {
             self.retained_scans
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        if prefix.starts_with(b"rec/") && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
+        // The client lists a collection's records by their index (`recc/`), and all of them
+        // by their own keys (`rec/`).
+        if (prefix.starts_with(b"recc/") || prefix.starts_with(b"rec/"))
+            && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
-        if prefix == b"rec/"
-            && limit == 1
+        if prefix.starts_with(b"recc/")
             && self
-                .failing_record_row
+                .failing_record_listing
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
@@ -1137,6 +1139,19 @@ pub fn draft(value: &str, now: u64) -> RequestDraft {
         RequestDestination::Endpoints(endpoints),
     )
     .with_proposal_expires_at_ms(now + 24 * HOUR_MS)
+}
+
+/// The settlement a payee's record names beside the receipt of `proof`, by what the fake rail
+/// names for it (Paykit wire 5.3, Settlement credited).
+pub fn recorded_settlement(
+    proof: &paykit_lib::records::StoredMessage,
+) -> Option<paykit_lib::records::RecordedSettlement> {
+    let paykit_lib::Body::PaymentProof(proof) = proof.body() else {
+        panic!("not a proof")
+    };
+    let id = paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap();
+    let id = paykit_lib::SettlementId::new(id).unwrap();
+    Some(paykit_lib::records::RecordedSettlement::Named(id))
 }
 
 /// Bob sends alice a request from `shop`; alice's `wallets` receive it. Returns the request.
@@ -1632,7 +1647,7 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let at = latest + u64::try_from(i).unwrap();
         let value = serde_json::json!({
-            "v": 6,
+            "v": 7,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": at,
@@ -1721,6 +1736,12 @@ pub async fn held(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_sdk:
         .unwrap()
         .held
         .expect("the request is held")
+}
+
+/// Whether `refusal` leaves a request to the user, no hold covering it: it may be an old one
+/// sent again after a restore or a `missed` item (Paykit spec 7.2).
+pub fn may_be_sent_again(refusal: &paykit_sdk::Refusal) -> bool {
+    matches!(refusal, paykit_sdk::Refusal::NotAutomatic(why) if why.contains("Paykit spec 7.2"))
 }
 
 /// Options confirming the current hold when this request can be shown as held.

@@ -2,11 +2,9 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 
 use super::{
-    payee_natural_key, period_parent, receipt_binding, signed_request, CreditHold, ReceiptBinding,
-    ReceiptEvidence, ReceiptSource, SourceDecision,
+    period_parent, receipt_binding, signed_request, CreditHold, ReceiptBinding, ReceiptEvidence,
 };
 use crate::error::{PaykitError, Result};
-use crate::receive::Settlement;
 use crate::state;
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
@@ -28,21 +26,10 @@ impl RestoredReceipts {
         value: &[u8],
         family: &state::StateKey,
         binder: &state::Binder<'_>,
-        settlement: Settlement<'_>,
-        previous: bool,
     ) -> Result<()> {
         match family {
             state::StateKey::RetainedReceipt(..) => {
-                let mut r = state::restored::<ReceiptEvidence>(key, value, binder)?;
-                let (decision, _) = r.resolve(
-                    binder.identity(),
-                    settlement,
-                    |t| binder.record_key(t),
-                    !previous,
-                )?;
-                if decision != SourceDecision::Misplaced {
-                    self.receipt(r)?;
-                }
+                self.receipt(state::restored::<ReceiptEvidence>(key, value, binder)?);
             }
             state::StateKey::CreditHold(_) => {
                 let h = state::restored::<CreditHold>(key, value, binder)?;
@@ -53,21 +40,21 @@ impl RestoredReceipts {
         Ok(())
     }
 
-    fn receipt(&mut self, r: ReceiptEvidence) -> Result<()> {
+    /// Keep `r`, or, where the same signed receipt is kept already, its signed request only:
+    /// the previous installation's are taken first, so its copy stays.
+    fn receipt(&mut self, r: ReceiptEvidence) {
         match self.receipts.entry(r.key()) {
             Entry::Vacant(v) => {
                 v.insert(r);
             }
-            Entry::Occupied(mut o) => o.get_mut().supplement(r)?,
+            Entry::Occupied(mut o) => o.get_mut().supplement(r),
         }
-        Ok(())
     }
 
     pub(crate) fn previous_activity(
         &mut self,
         restoring: &crate::protocol::Restoring<'_, '_>,
         binder: &state::Binder<'_>,
-        settlement: Settlement<'_>,
     ) -> Result<()> {
         let own = restoring.identity();
         let mut periods = BTreeMap::<_, Vec<_>>::new();
@@ -88,32 +75,14 @@ impl RestoredReceipts {
             if activity.check_label(label.as_ref()).is_err() {
                 continue;
             }
-            let Ok(natural_key) = payee_natural_key(&activity, &own, settlement) else {
+            let Ok(natural_key) = activity.natural_key(&own) else {
                 continue;
             };
-            let Some(natural_key) = natural_key else {
-                let source = ReceiptSource::Pending([held.key].into());
-                if let Some(receipt) =
-                    ReceiptEvidence::of(source, &activity, label.as_ref(), Vec::new())?
-                {
-                    self.receipt(receipt)?;
-                }
-                continue;
-            };
-            let target =
-                crate::activity::ActivityTarget::payee(natural_key.clone(), label.as_ref());
+            let target = crate::activity::ActivityTarget::payee(natural_key, label.as_ref());
             if binder.record_key(&target.record_target())? != held.key {
                 continue;
             }
-            let Some(e) = ReceiptEvidence::of(
-                ReceiptSource::Bound {
-                    record: held.key,
-                    natural_key,
-                },
-                &activity,
-                label.as_ref(),
-                Vec::new(),
-            )?
+            let Some(e) = ReceiptEvidence::of(held.key, &activity, label.as_ref(), Vec::new())?
             else {
                 continue;
             };
@@ -121,7 +90,7 @@ impl RestoredReceipts {
                 let k = binder.record_key(&target.record_target())?;
                 periods.entry(k).or_default().push((e, activity));
             } else if receipt_binding(&activity, None) == ReceiptBinding::Verified {
-                self.receipt(e)?;
+                self.receipt(e);
             }
         }
         if !periods.is_empty() {
@@ -146,7 +115,6 @@ impl RestoredReceipts {
                                 label.as_ref(),
                                 &held.key,
                                 |t| binder.record_key(t).ok(),
-                                settlement,
                             )
                         })
                         .flatten();
@@ -155,9 +123,9 @@ impl RestoredReceipts {
                             if let Some(parent) = parent {
                                 e.parent = signed_request(&parent)?;
                             }
-                            self.receipt(e)?;
+                            self.receipt(e);
                         }
-                        ReceiptBinding::MissingRequest => self.receipt(e)?,
+                        ReceiptBinding::MissingRequest => self.receipt(e),
                         ReceiptBinding::Invalid => {}
                     }
                 }
@@ -165,7 +133,7 @@ impl RestoredReceipts {
             // These signed pairs still restrict a second credit of the same settlement.
             // They can only be shown once the original signed request verifies their period.
             for (e, _) in periods.into_values().flatten() {
-                self.receipt(e)?;
+                self.receipt(e);
             }
         }
         Ok(())
