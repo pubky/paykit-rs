@@ -176,6 +176,7 @@ async fn test_receipts_one_time_credit_is_shown_once_the_payee_holds_the_signed_
     .unwrap();
     let initial = shop.payee_activity().await.unwrap().remove(0);
     record.receipt = Some(signed_receipt(&w, &shop, &request, &proof));
+    record.settlement = crate::common::recorded_settlement(&proof);
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
     let before = shop.payee_activity().await.unwrap().remove(0);
     assert_eq!(before.status, initial.status);

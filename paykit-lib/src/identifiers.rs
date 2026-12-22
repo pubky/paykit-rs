@@ -4,7 +4,7 @@
 //! Each is validated when it is built and keeps its inner value private, so every value that
 //! names a record, a claim or a destination went through its rule.
 
-use pubky_dispatch_core::enc::{b64, unb64_array};
+use pubky_dispatch_core::enc::{b64, unb64, unb64_array};
 use pubky_dispatch_core::json::check_uuid_v4;
 
 use crate::error::{invalid, Error, Result};
@@ -168,6 +168,63 @@ impl AttemptId {
     }
 }
 
+/// The longest settlement ID, in bytes (Paykit wire 1.5): the largest period record still fits
+/// a shared record value with one that long.
+pub const MAX_SETTLEMENT_ID_LEN: usize = 1_024;
+
+/// A settlement ID (Paykit wire 1.5): the bytes a payment method names one settlement by, 1 to
+/// [`MAX_SETTLEMENT_ID_LEN`] of them. Paykit reads nothing in them.
+///
+/// Security: it can name a payment on a public ledger, so `Debug` leaves it out and no error
+/// quotes it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SettlementId(Vec<u8>);
+
+impl SettlementId {
+    /// A settlement ID from the bytes the payment method names (Paykit wire 1.5).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for none, or for more than [`MAX_SETTLEMENT_ID_LEN`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_SETTLEMENT_ID_LEN {
+            return Err(Error::Invalid(
+                "Paykit wire 1.5: a settlement ID is 1 to 1024 bytes".into(),
+            ));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Read a settlement ID from its text, `b64` (Paykit wire 5.3).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for text that isn't base64url of 1 to [`MAX_SETTLEMENT_ID_LEN`]
+    /// bytes.
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::new(
+            unb64(text)
+                .map_err(|_| Error::Invalid("Paykit wire 1.5: a settlement ID is b64".into()))?,
+        )
+    }
+
+    /// The bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The text, `b64`.
+    pub fn to_text(&self) -> String {
+        b64(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SettlementId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SettlementId(..)")
+    }
+}
+
 /// An Allowance ID (Paykit wire 1.3): a lower-case UUID v4, the form of the Dispatch's
 /// `msg_id`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -327,6 +384,26 @@ mod tests {
             AttemptId::generate().unwrap(),
             AttemptId::generate().unwrap()
         );
+    }
+
+    #[test]
+    fn test_settlement_id_is_1_to_1024_bytes() {
+        for len in [1, 32, MAX_SETTLEMENT_ID_LEN] {
+            let id = SettlementId::new(vec![7; len]).unwrap();
+            assert_eq!(id.as_bytes(), vec![7; len]);
+            assert_eq!(SettlementId::parse(&id.to_text()).unwrap(), id);
+        }
+        for len in [0, MAX_SETTLEMENT_ID_LEN + 1] {
+            assert!(SettlementId::new(vec![7; len]).is_err());
+            assert!(SettlementId::parse(&b64(&vec![7; len])).is_err());
+        }
+        assert!(SettlementId::parse("not base64url!").is_err());
+    }
+
+    #[test]
+    fn test_settlement_id_debug_leaves_the_id_out() {
+        let id = SettlementId::new(b"visible".to_vec()).unwrap();
+        assert_eq!(format!("{id:?}"), "SettlementId(..)");
     }
 
     #[test]

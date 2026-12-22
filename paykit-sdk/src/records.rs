@@ -37,7 +37,6 @@ use serde_json::{Map, Value};
 use crate::activity::{self, ActivityTarget, Role, SideTag};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::paykit::Paykit;
-use crate::receive::Settlement;
 
 /// The pending write prepared from an inbox proposal while its signed withdrawal was already held.
 #[derive(Clone, Serialize, Deserialize)]
@@ -466,24 +465,13 @@ impl Paykit {
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
-        // The memo is held only while the record is read: the binding after it calls the
-        // host's rail, which may call this handle again.
         let record = {
             let mut certs = self.certificates();
             ActivityRecord::read_with(value, &own, side, &mut certs.memo).ok()?
         };
-        // The record's own proof is asked about through the call's answers, once per receive
-        // or credit, as every other reader of it ([`Paykit::settlement_answer_of`]).
-        let stored = record.proof.clone();
-        bind_read(
-            record,
-            &own,
-            side,
-            label,
-            &held.key,
-            |t| self.app.record_key(t).ok(),
-            &|endpoint, proof| self.settlement_id_of(stored.as_ref(), endpoint, proof),
-        )
+        bind_read(record, &own, side, label, &held.key, |t| {
+            self.app.record_key(t).ok()
+        })
     }
 
     /// The handle's memo of verified certificates ([`CertificateMemo`]), emptied first
@@ -570,7 +558,7 @@ impl Paykit {
         let current = held.as_ref().and_then(|r| r.content.value());
         let held_record = activity::read(current, &own, side);
         let opens = held_record.is_none();
-        let mut record = held_record.unwrap_or_else(|| activity::empty(side, counterparty));
+        let mut record = held_record.unwrap_or_else(|| activity::opened(target, counterparty));
         let placed = if reflect_only {
             activity::reflect(&mut record, &stored)
         } else {
@@ -794,8 +782,9 @@ impl Paykit {
 
 /// Bind an activity record value held at `key` under the policy of `label` (Paykit wire
 /// 5.1, 5.3, Dispatch spec 8.2): it reads as `own` holds it, its labels are its policy's, and
-/// `key` is the one its messages name, as `record_key` derives it, a payee's settlement read
-/// by `settlement`, the app's rail. `None`: the reader doesn't act on it.
+/// `key` is the one it names, as `record_key` derives it: by its messages, and in a payee's
+/// record of a payment without a request by the settlement it names, whatever the app's
+/// payment method can answer. `None`: the reader doesn't act on it.
 pub(crate) fn bind_activity(
     value: &[u8],
     own: &[u8; 32],
@@ -803,10 +792,9 @@ pub(crate) fn bind_activity(
     label: Option<&Label>,
     key: &[u8; 32],
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
-    settlement: Settlement<'_>,
 ) -> Option<ActivityRecord> {
     let record = ActivityRecord::read(value, own, side).ok()?;
-    bind_read(record, own, side, label, key, record_key, settlement)
+    bind_read(record, own, side, label, key, record_key)
 }
 
 /// The binding of [`bind_activity`] for `record`, read already from the value held at `key`.
@@ -817,10 +805,9 @@ fn bind_read(
     label: Option<&Label>,
     key: &[u8; 32],
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
-    settlement: Settlement<'_>,
 ) -> Option<ActivityRecord> {
     record.check_label(label).ok()?;
-    let natural = record.natural_key_with(own, settlement).ok()?;
+    let natural = record.natural_key(own).ok()?;
     let target = RecordTarget::new(
         activity::dispatch_collection(side.collection(), label),
         &natural,
@@ -876,25 +863,21 @@ pub(crate) fn bind_list(
 /// derives, recomputed with the reader's own naming key.
 ///
 /// `None` when it can't be told here, and the ordinary rules judge the value: a collection
-/// without this binding, a value that doesn't read, or a payee's payment without a request
-/// whose settlement ID `settlement`, the app's rail, doesn't give (Paykit wire 1.5). The limit:
-/// such a payment's value at another key can still become the seen mark there. `Some(Err)`
-/// for a value that belongs at no key under this policy: an activity record whose messages
+/// without this binding, or a value that doesn't read. `Some(Err)` for a value that belongs at no key under this policy: an activity record whose messages
 /// name another label, or a payment without a request lacking what its key is made of.
 pub(crate) fn value_target(
     collection: Collection,
     label: Option<&Label>,
     own: &[u8; 32],
     value: &[u8],
-    settlement: Settlement<'_>,
 ) -> Option<std::result::Result<RecordTarget, &'static str>> {
     let (natural, collection) = match collection {
         Collection::PayerActivity => (
-            activity_natural_key(ActivitySide::Payer, label, own, value, settlement)?,
+            activity_natural_key(ActivitySide::Payer, label, own, value)?,
             activity::dispatch_collection(collection, label),
         ),
         Collection::PayeeActivity => (
-            activity_natural_key(ActivitySide::Payee, label, own, value, settlement)?,
+            activity_natural_key(ActivitySide::Payee, label, own, value)?,
             activity::dispatch_collection(collection, label),
         ),
         Collection::PaymentLists => {
@@ -930,7 +913,6 @@ fn activity_natural_key(
     label: Option<&Label>,
     own: &[u8; 32],
     value: &[u8],
-    settlement: Settlement<'_>,
 ) -> Option<std::result::Result<Vec<u8>, &'static str>> {
     let record = ActivityRecord::read(value, own, side).ok()?;
     if record.check_label(label).is_err() {
@@ -957,8 +939,7 @@ fn activity_natural_key(
             _ => {}
         }
     }
-    // What is left to fail is a settlement ID the app's rail doesn't read.
-    record.natural_key_with(own, settlement).ok().map(Ok)
+    record.natural_key(own).ok().map(Ok)
 }
 
 /// The client's target of the `payment_lists` record of a payee app.

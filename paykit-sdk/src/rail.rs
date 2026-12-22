@@ -31,6 +31,7 @@
 //!
 //! `FakeRail` (feature `test-support`, tests only) is an in-memory rail for tests.
 
+use paykit_lib::identifiers::SettlementId;
 use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
@@ -439,15 +440,72 @@ impl std::fmt::Debug for ProofCheck {
 
 /// What a payment method says of the settlement a proof names ([`Rail::settlement_answer`],
 /// Paykit wire 1.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SettlementAnswer {
-    /// The settlement ID the method defines for the proof.
+    /// The settlement ID the method defines for the proof: 1 to
+    /// [`paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN`] bytes. Any other length is taken as
+    /// [`SettlementAnswer::NotNow`]; a method whose own names are longer gives their hash.
     Named(Vec<u8>),
     /// The proof names no settlement: a payment without a request isn't credited by it.
     NoSettlement,
     /// The method can't say now: the proof is asked about again later.
     NotNow,
+}
+
+/// Without the settlement ID.
+impl std::fmt::Debug for SettlementAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Named(_) => "Named(..)",
+            Self::NoSettlement => "NoSettlement",
+            Self::NotNow => "NotNow",
+        })
+    }
+}
+
+/// What the payment method says of the settlement a proof names, as the SDK reads it
+/// ([`settled`]): [`SettlementAnswer`] with an ID that is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// The settlement the proof names.
+    Named(SettlementId),
+    /// The proof names no settlement.
+    NoSettlement,
+    /// The method can't say now, which never reads as "names none" (Paykit wire 1.5).
+    NotNow,
+}
+
+impl Settled {
+    /// The settlement named, if one is.
+    pub(crate) fn id(self) -> Option<SettlementId> {
+        match self {
+            Self::Named(id) => Some(id),
+            Self::NoSettlement | Self::NotNow => None,
+        }
+    }
+}
+
+/// An empty ID, or one longer than a settlement ID may be, is an answer the method can't give
+/// now (Paykit wire 1.5): nothing is credited by it.
+impl From<SettlementAnswer> for Settled {
+    fn from(answer: SettlementAnswer) -> Self {
+        match answer {
+            SettlementAnswer::Named(id) => SettlementId::new(id).map_or(Self::NotNow, Self::Named),
+            SettlementAnswer::NoSettlement => Self::NoSettlement,
+            SettlementAnswer::NotNow => Self::NotNow,
+        }
+    }
+}
+
+/// Ask `rail` which settlement `proof`, paid to `endpoint`, names: the one place the SDK
+/// asks.
+pub(crate) fn settled(
+    rail: &dyn Rail,
+    endpoint: &PaymentEndpointIdentifier,
+    proof: &Map<String, Value>,
+) -> Settled {
+    rail.settlement_answer(endpoint, proof).into()
 }
 
 /// A payment method, as Paykit uses it. Object-safe; the SDK holds an `Arc<dyn Rail>`.
@@ -720,7 +778,9 @@ pub trait Rail: Send + Sync {
     /// request once whoever sends its proof (Paykit spec 8.4). `None` for a proof that names
     /// none, which isn't credited. Paykit defines no settlement ID and reads no proof
     /// itself: whether a method names one settlement per transaction, per output or
-    /// otherwise is the method's own rule, and this answer is the answer.
+    /// otherwise is the method's own rule, and this answer is the answer. The ID is 1 to
+    /// [`paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN`] bytes, and the payee's record names
+    /// it with the receipt (Paykit wire 5.3).
     fn settlement_id(
         &self,
         endpoint_id: &PaymentEndpointIdentifier,
@@ -784,6 +844,38 @@ mod tests {
             allowance_record_key: Some([7; 32]),
         };
         assert_eq!(format!("{payment:?}"), "RailPayment(btc-lightning-bolt11)");
+    }
+
+    #[test]
+    fn test_rail_settlement_of_a_length_no_id_has_is_not_now() {
+        // An empty answer, or one longer than a settlement ID may be, is one the method
+        // can't give now, never "names none" (Paykit wire 1.5).
+        let max = paykit_lib::identifiers::MAX_SETTLEMENT_ID_LEN;
+        for len in [1, 33, max] {
+            assert_eq!(
+                Settled::from(SettlementAnswer::Named(vec![7; len])),
+                Settled::Named(SettlementId::new(vec![7; len]).unwrap())
+            );
+        }
+        for len in [0, max + 1] {
+            assert_eq!(
+                Settled::from(SettlementAnswer::Named(vec![7; len])),
+                Settled::NotNow
+            );
+        }
+        assert_eq!(Settled::from(SettlementAnswer::NotNow), Settled::NotNow);
+        assert_eq!(
+            Settled::from(SettlementAnswer::NoSettlement),
+            Settled::NoSettlement
+        );
+    }
+
+    #[test]
+    fn test_rail_settlement_debug_hides_the_id() {
+        let answer = SettlementAnswer::Named(b"visible".to_vec());
+        assert_eq!(format!("{answer:?}"), "Named(..)");
+        let named = Settled::Named(SettlementId::new(b"visible".to_vec()).unwrap());
+        assert_eq!(format!("{named:?}"), "Named(SettlementId(..))");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! settlement in a spelling of its own, which the rail reads ([`Rail::settlement_id`]), so
 //! a payee credits a payment without a request through it, once per settlement.
 
+mod names_none;
 mod restore;
 
 use std::sync::atomic::{AtomicBool, Ordering};

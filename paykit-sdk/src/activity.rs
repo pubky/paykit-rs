@@ -9,10 +9,13 @@
 
 use paykit_lib::bodies::period_details_order;
 use paykit_lib::collections::Collection;
+use paykit_lib::derive::natural_key;
+use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{
-    bounded_msg_ids, ActivityRecord, ActivitySide, StoredMessage, MAX_PERIOD_DETAILS,
+    bounded_msg_ids, ActivityRecord, ActivitySide, RecordBinding, RecordedSettlement,
+    StoredMessage, MAX_PERIOD_DETAILS,
 };
-use paykit_lib::{Body, Label};
+use paykit_lib::{Body, Label, PaymentEndpointIdentifier};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +61,9 @@ pub(crate) struct ActivityTarget {
     pub(crate) side: SideTag,
     pub(crate) natural_key: Vec<u8>,
     pub(crate) label: Option<Label>,
+    /// The settlement a payee's record of a payment without a request is keyed by, which the
+    /// write that opens the record names in it (Paykit wire 5.3, Settlement credited).
+    pub(crate) settlement: Option<SettlementId>,
 }
 
 impl std::fmt::Debug for ActivityTarget {
@@ -103,6 +109,7 @@ impl ActivityTarget {
             side: SideTag::Payer,
             natural_key,
             label: None,
+            settlement: None,
         }
     }
 
@@ -112,7 +119,41 @@ impl ActivityTarget {
             side: SideTag::Payee,
             natural_key,
             label: label.cloned(),
+            settlement: None,
         }
+    }
+
+    /// The payee's record of a payment without a request, paid to `endpoint` by `settlement`
+    /// (Paykit wire 1.5): one record per settlement there, under the fixed policy.
+    pub(crate) fn payment_received(
+        endpoint: &PaymentEndpointIdentifier,
+        settlement: SettlementId,
+    ) -> Self {
+        Self {
+            settlement: Some(settlement.clone()),
+            ..Self::payee(
+                natural_key::payee_payment_record(endpoint, settlement.as_bytes()),
+                None,
+            )
+        }
+    }
+
+    /// The target of `record`, a payee's record read under `label`, at the key its messages
+    /// and the settlement it names give it (Paykit wire 5.3, Binding).
+    pub(crate) fn of_payee_record(
+        record: &ActivityRecord,
+        own: &[u8; 32],
+        label: Option<&Label>,
+    ) -> paykit_lib::Result<Self> {
+        let mut target = Self::payee(record.natural_key(own)?, label);
+        if record.binding()? == RecordBinding::Unrequested {
+            target.settlement = record
+                .settlement
+                .as_ref()
+                .and_then(RecordedSettlement::id)
+                .cloned();
+        }
+        Ok(target)
     }
 
     pub(crate) fn label(&self) -> Option<Label> {
@@ -158,6 +199,15 @@ pub(crate) fn family(collection: Collection) -> DispatchCollection {
 /// An empty activity record of `side` with `counterparty`.
 pub(crate) fn empty(side: ActivitySide, counterparty: [u8; 32]) -> ActivityRecord {
     ActivityRecord::new(side, counterparty)
+}
+
+/// The record a write opens at `target` with `counterparty`, before its first message is
+/// placed: a payee's record of a payment without a request names its settlement from then on
+/// (Paykit wire 5.3, Settlement credited).
+pub(crate) fn opened(target: &ActivityTarget, counterparty: [u8; 32]) -> ActivityRecord {
+    let mut record = empty(target.side.side(), counterparty);
+    record.settlement = target.settlement.clone().map(RecordedSettlement::Named);
+    record
 }
 
 fn stored_ids(record: &ActivityRecord) -> Vec<String> {

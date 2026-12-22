@@ -155,11 +155,6 @@ impl std::fmt::Debug for QueuedAnswer {
     }
 }
 
-/// The writes `stored`, a message that passed check 10, causes, added to `cx` (module docs).
-/// The settlement ID of a proof's `proof` object, by the app's rail
-/// ([`crate::Rail::settlement_id`]).
-pub(crate) type Settlement<'a> = &'a paykit_lib::derive::SettlementIdReader<'a>;
-
 /// Check the receiving app's certificate, and the payer's floor before taking any further
 /// one-time request, `one_time_request`, from a sender it saw unblocked (Paykit spec 8.1).
 pub(crate) fn check_before_effect(
@@ -227,21 +222,20 @@ pub(crate) enum Filed {
     NotNow,
 }
 
-/// Whether the payment method can't say now which settlement a proof, `proof` on its
-/// endpoint, names ([`crate::rail::SettlementAnswer::NotNow`]), by the step's one answer
-/// for it.
-pub(crate) type NotNamedNow<'a> = &'a dyn Fn(
+/// What the payment method says of the settlement a proof, `proof` on its endpoint, names,
+/// by the step's one answer for it.
+pub(crate) type AskSettled<'a> = &'a dyn Fn(
     &paykit_lib::PaymentEndpointIdentifier,
     &serde_json::Map<String, serde_json::Value>,
-) -> bool;
+) -> crate::rail::Settled;
 
+/// The writes `stored`, a message that passed check 10, causes, added to `cx` (module docs).
 pub(crate) fn effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     position: pubky_dispatch_client::app::FeedPosition,
     continuity: crate::loss::Continuity,
-    settlement: Settlement<'_>,
-    not_named_now: NotNamedNow<'_>,
+    settled: AskSettled<'_>,
     states_payer: bool,
 ) -> Result<(), Fail> {
     let seq = position.seq;
@@ -261,7 +255,7 @@ pub(crate) fn effect(
                 .as_ref()
                 .filter(|r| crate::records::content_disputed(r))
             {
-                crate::divergent::step_keep(cx, record, stored, seq, settlement, false)?;
+                crate::divergent::step_keep(cx, record, stored, seq, None, false)?;
                 return note_peer(cx, &sender, stored);
             }
             // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
@@ -282,15 +276,7 @@ pub(crate) fn effect(
                     && one_time
                     && came_back_from_block(cx, &sender, stored, continuity)?
                 {
-                    place_manual_only(
-                        cx,
-                        &target,
-                        sender,
-                        stored,
-                        seq,
-                        continuity.recovery_from,
-                        settlement,
-                    )?;
+                    place_manual_only(cx, &target, sender, stored, seq, continuity.recovery_from)?;
                 } else {
                     place(
                         cx,
@@ -300,7 +286,6 @@ pub(crate) fn effect(
                         stored,
                         seq,
                         continuity.recovery_from,
-                        settlement,
                     )?;
                     // A record this step opens without the mark is checked again once the
                     // read is done: a raise of the block floor the read took before this
@@ -332,8 +317,7 @@ pub(crate) fn effect(
                 position,
                 &scopes,
                 continuity.recovery_from,
-                settlement,
-                not_named_now,
+                settled,
                 states_payer,
             )?;
         }
@@ -361,8 +345,7 @@ pub(crate) fn effect(
                         position,
                         &scopes,
                         continuity.recovery_from,
-                        settlement,
-                        not_named_now,
+                        settled,
                         states_payer,
                     )?;
                 }
@@ -371,7 +354,7 @@ pub(crate) fn effect(
             let payee_target =
                 ActivityTarget::payee(natural_key::request_record(&cx.identity(), &request), label);
             let payer_record = cx.record(&payer_target.record_target())?;
-            if has_original(cx, &payer_target, payer_record.as_ref(), settlement)? {
+            if has_original(cx, &payer_target, payer_record.as_ref())? {
                 return keep_cancellation(cx, &payer_target, stored, position, true);
             }
             let mut owed = holds_activity(payer_record.as_ref());
@@ -390,7 +373,7 @@ pub(crate) fn effect(
             // unreadable row or stored message merely referring to the hash does not.
             if writes_payee_label(&scopes, label) {
                 let sale = cx.record(&payee_target.record_target())?;
-                if has_original(cx, &payee_target, sale.as_ref(), settlement)? {
+                if has_original(cx, &payee_target, sale.as_ref())? {
                     if reply {
                         payer_reply(
                             cx,
@@ -398,8 +381,7 @@ pub(crate) fn effect(
                             position,
                             &scopes,
                             continuity.recovery_from,
-                            settlement,
-                            not_named_now,
+                            settled,
                             states_payer,
                         )?;
                     }
@@ -448,18 +430,10 @@ pub(crate) fn effect(
                 position,
                 receipt.attempt_id,
                 continuity.recovery_from,
-                settlement,
             )?;
         }
         Body::PaymentPeriodDetails(_) if pay => {
-            period_details_effect(
-                cx,
-                stored,
-                position,
-                &scopes,
-                continuity.recovery_from,
-                settlement,
-            )?;
+            period_details_effect(cx, stored, position, &scopes, continuity.recovery_from)?;
         }
         Body::PrivatePaymentList(_) if pay => {
             let target = list_target(&sender, &stored.message().from.app_id);
@@ -1001,7 +975,6 @@ fn bound_activity(
     cx: &ReceiveContext<'_>,
     target: &ActivityTarget,
     value: &[u8],
-    settlement: Settlement<'_>,
 ) -> Result<Option<paykit_lib::records::ActivityRecord>, Fail> {
     let key = cx.record_key(&target.record_target())?;
     Ok(crate::records::bind_activity(
@@ -1011,7 +984,6 @@ fn bound_activity(
         target.label().as_ref(),
         &key,
         |t| cx.record_key(t).ok(),
-        settlement,
     ))
 }
 
@@ -1025,12 +997,11 @@ fn has_original(
     cx: &ReceiveContext<'_>,
     target: &ActivityTarget,
     held: Option<&SharedRecord>,
-    settlement: Settlement<'_>,
 ) -> Result<bool, Fail> {
     let Some(value) = held.and_then(|r| r.content.value()) else {
         return Ok(false);
     };
-    Ok(bound_activity(cx, target, value, settlement)?
+    Ok(bound_activity(cx, target, value)?
         .is_some_and(|r| crate::requests::request_of(&r).is_some()))
 }
 
@@ -1128,7 +1099,6 @@ fn side_may_lack(cx: &ReceiveContext<'_>, side: RecordSide) -> Result<bool, Fail
 fn held_bound(
     cx: &ReceiveContext<'_>,
     target: &ActivityTarget,
-    settlement: Settlement<'_>,
 ) -> Result<Option<ActivityRecord>, Fail> {
     let Some(value) = held_value(cx, target)? else {
         return Ok(None);
@@ -1141,7 +1111,6 @@ fn held_bound(
         target.label().as_ref(),
         &key,
         |t| cx.record_key(t).ok(),
-        settlement,
     ))
 }
 
@@ -1202,7 +1171,6 @@ fn held_bound_record(
     cx: &ReceiveContext<'_>,
     target: &ActivityTarget,
     held: Option<&SharedRecord>,
-    settlement: Settlement<'_>,
 ) -> Result<Option<ActivityRecord>, Fail> {
     let Some(value) = held.and_then(|record| match &record.content {
         RecordContent::Value(value) if !record.different_write_at_held_version => Some(value),
@@ -1218,7 +1186,6 @@ fn held_bound_record(
         target.label().as_ref(),
         &key,
         |t| cx.record_key(t).ok(),
-        settlement,
     ))
 }
 
@@ -1231,7 +1198,6 @@ fn place(
     stored: &StoredMessage,
     seq: u64,
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     place_with(
         cx,
@@ -1241,7 +1207,6 @@ fn place(
         stored,
         seq,
         recovery_from,
-        settlement,
         false,
     )
 }
@@ -1256,7 +1221,6 @@ fn place_with(
     stored: &StoredMessage,
     seq: u64,
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
     manual_only: bool,
 ) -> Result<(), Fail> {
     wait_for_key(cx, target)?;
@@ -1291,8 +1255,7 @@ fn place_with(
             }
         }
     }
-    let side = target.side.side();
-    let read = held_bound_record(cx, target, held.as_ref(), settlement)?;
+    let read = held_bound_record(cx, target, held.as_ref())?;
     if read.is_none() && holds_record(held.as_ref().map(|held| &held.content)) {
         return hold_until_it_reads(cx, stored);
     }
@@ -1308,7 +1271,7 @@ fn place_with(
         ));
     }
     let reads = read.is_some();
-    let mut record = read.unwrap_or_else(|| activity::empty(side, counterparty));
+    let mut record = read.unwrap_or_else(|| activity::opened(target, counterparty));
     // A payer's reply never takes the response while a different one its inbox accepted
     // earlier is still kept to write, before the record, stored, or over it while its view
     // is divergent: it is only reflected, and the earlier one is the response once written.
@@ -1335,8 +1298,15 @@ fn place_with(
     // messages kept over the record before it wait to be written. The view is taken either
     // way: a stop written over it leaves the record paused.
     if let Some(held) = held {
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
-            return crate::divergent::step_keep(cx, &held, stored, seq, settlement, reads);
+        if crate::divergent::step_write_waits(cx, &held, stored, seq)? {
+            return crate::divergent::step_keep(
+                cx,
+                &held,
+                stored,
+                seq,
+                target.settlement.as_ref(),
+                reads,
+            );
         }
     }
     cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
@@ -1380,7 +1350,6 @@ fn place_manual_only(
     stored: &StoredMessage,
     seq: u64,
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     place_with(
         cx,
@@ -1390,7 +1359,6 @@ fn place_manual_only(
         stored,
         seq,
         recovery_from,
-        settlement,
         true,
     )
 }
@@ -1753,7 +1721,6 @@ fn period_details_effect(
     position: FeedPosition,
     scopes: &[String],
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -1765,7 +1732,7 @@ fn period_details_effect(
     let Some(value) = held_or_unlisted(cx, &request_target, RecordSide::Payer)? else {
         return keep_until_placed(cx, stored, position, scopes, &request_target);
     };
-    let Some(record) = bound_activity(cx, &request_target, &value, settlement)? else {
+    let Some(record) = bound_activity(cx, &request_target, &value)? else {
         return keep_until_placed(cx, stored, position, scopes, &request_target);
     };
     if record.counterparty != sender || record.request.is_none() {
@@ -1796,8 +1763,8 @@ fn period_details_effect(
     // write over them that adds no stop does (Paykit spec 6).
     for over in [&request_target, &target] {
         if let Some(held) = cx.record(&over.record_target())? {
-            if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
-                return crate::divergent::step_keep(cx, &held, stored, seq, settlement, true);
+            if crate::divergent::step_write_waits(cx, &held, stored, seq)? {
+                return crate::divergent::step_keep(cx, &held, stored, seq, None, true);
             }
         }
     }
@@ -1813,7 +1780,7 @@ fn period_details_effect(
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
         None => None,
-        Some(value) => match bound_activity(cx, &target, &value, settlement)? {
+        Some(value) => match bound_activity(cx, &target, &value)? {
             Some(period) => Some(period),
             None => return keep_until_placed(cx, stored, position, scopes, &request_target),
         },
@@ -1851,7 +1818,6 @@ fn period_details_effect(
         stored,
         seq,
         recovery_from,
-        settlement,
     )
 }
 
@@ -1894,8 +1860,7 @@ fn payer_reply(
     position: FeedPosition,
     scopes: &[String],
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
-    not_named_now: NotNamedNow<'_>,
+    settled: AskSettled<'_>,
     states_payer: bool,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
@@ -1931,7 +1896,7 @@ fn payer_reply(
             let disputed = crate::records::activity_base_changed(held.as_ref());
             // The bound signed request still identifies its payer and its periods.
             let bound = match held.as_ref().and_then(|r| r.content.value()) {
-                Some(bytes) => bound_activity(cx, &target, bytes, settlement)?,
+                Some(bytes) => bound_activity(cx, &target, bytes)?,
                 None => None,
             };
             let Some(bound) = bound else {
@@ -1970,7 +1935,7 @@ fn payer_reply(
                         return Ok(true);
                     }
                     None => None,
-                    Some(value) => match bound_activity(cx, &target, &value, settlement)? {
+                    Some(value) => match bound_activity(cx, &target, &value)? {
                         Some(period) => Some(period),
                         None => {
                             keep_reply(cx, &request_target, stored, position)?;
@@ -1985,16 +1950,7 @@ fn payer_reply(
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
-            place(
-                cx,
-                &target,
-                sender,
-                role,
-                stored,
-                seq,
-                recovery_from,
-                settlement,
-            )?;
+            place(cx, &target, sender, role, stored, seq, recovery_from)?;
             Ok(true)
         }
         None => {
@@ -2017,7 +1973,8 @@ fn payer_reply(
                 }
                 return Ok(true);
             }
-            let Some(settled) = settlement(&proof.payment_endpoint_identifier, &proof.proof) else {
+            let settlement = match settled(&proof.payment_endpoint_identifier, &proof.proof) {
+                crate::rail::Settled::Named(settlement) => settlement,
                 // The method can't say now which settlement it names: the proof is kept as a
                 // reply before its record all the same, under no record key yet, as new state
                 // under the spam rule and within the bounds on kept replies, and asked about
@@ -2025,7 +1982,7 @@ fn payer_reply(
                 // 8.1, "Replies before their record"). Its record isn't known, so the step
                 // can't tell whether one is held: it waits, as any proof for a record the app
                 // doesn't hold, while the copy of the records may lack it.
-                if not_named_now(&proof.payment_endpoint_identifier, &proof.proof) {
+                crate::rail::Settled::NotNow => {
                     hold_while_unlisted(cx, RecordSide::Payee)?;
                     if admits_new_state(cx, &sender, scopes, stored)? {
                         keep_reply_at(cx, NO_RECORD_YET, stored, position)?;
@@ -2033,14 +1990,15 @@ fn payer_reply(
                     }
                     return Ok(true);
                 }
-                return Err(Fail::Drop(
-                    "Paykit wire 1.5: the payment method names no settlement for this proof".into(),
-                ));
+                crate::rail::Settled::NoSettlement => {
+                    return Err(Fail::Drop(
+                        "Paykit wire 1.5: the payment method names no settlement for this proof"
+                            .into(),
+                    ));
+                }
             };
-            let target = ActivityTarget::payee(
-                natural_key::payee_payment_record(&proof.payment_endpoint_identifier, &settled),
-                None,
-            );
+            let target =
+                ActivityTarget::payment_received(&proof.payment_endpoint_identifier, settlement);
             // A proof no held record matches is new state, which the spam rule gates.
             let held = held_or_unlisted(cx, &target, RecordSide::Payee)?;
             // A record held whose value doesn't open, read or bind can't show its
@@ -2052,7 +2010,7 @@ fn payer_reply(
             // payer held; one dropped as never processed shows nothing (Paykit spec 9). It is
             // judged when the proof is taken: a kept proof evicted later for room leaves the
             // evidence, which was genuine.
-            if held_request(cx, &target)? && held_bound(cx, &target, settlement)?.is_none() {
+            if held_request(cx, &target)? && held_bound(cx, &target)?.is_none() {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
                     crate::publish::answers::note_proof(cx, stored, proof)?;
@@ -2068,16 +2026,7 @@ fn payer_reply(
             // `Paykit::open_waiting_proofs`).
             let evidence = match held {
                 Some(_) => {
-                    place(
-                        cx,
-                        &target,
-                        sender,
-                        role,
-                        stored,
-                        seq,
-                        recovery_from,
-                        settlement,
-                    )?;
+                    place(cx, &target, sender, role, stored, seq, recovery_from)?;
                     sender_admitted(cx, &sender, scopes)? == Some(true)
                 }
                 None if admits_new_state(cx, &sender, scopes, stored)? => {
@@ -2155,7 +2104,6 @@ fn receipt_effect(
     position: FeedPosition,
     attempt_id: AttemptId,
     recovery_from: Option<u64>,
-    settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -2169,7 +2117,7 @@ fn receipt_effect(
     }
     let content = held.as_ref().map(|held| held.content.clone());
     let record = match content.as_ref().and_then(RecordContent::value) {
-        Some(value) => bound_activity(cx, &target, value, settlement)?,
+        Some(value) => bound_activity(cx, &target, value)?,
         None => None,
     };
     // A record that reads names its counterparty: a receipt from anyone else does nothing,
@@ -2193,18 +2141,11 @@ fn receipt_effect(
         .as_ref()
         .filter(|held| holds_record(Some(&held.content)))
     {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, held, stored, seq)? {
             if record.is_none() && !admits_receipt_over_unread_record(cx, stored)? {
                 return Ok(());
             }
-            return crate::divergent::step_keep(
-                cx,
-                held,
-                stored,
-                seq,
-                settlement,
-                record.is_some(),
-            );
+            return crate::divergent::step_keep(cx, held, stored, seq, None, record.is_some());
         }
     }
     let (Some(record), Some(found)) = (record, found) else {
@@ -2240,10 +2181,10 @@ fn receipt_effect(
         let Some(held) = held.filter(|h| !crate::records::activity_base_changed(Some(h))) else {
             return keep_reply(cx, &target, stored, position);
         };
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, &held, stored, seq)? {
             return keep_reply(cx, &target, stored, position);
         }
-        let Some(parent) = held_bound(cx, &parent_target, settlement)? else {
+        let Some(parent) = held_bound(cx, &parent_target)? else {
             return keep_reply(cx, &target, stored, position);
         };
         match period_receipt(stored, &record, &parent) {
@@ -2348,7 +2289,6 @@ fn receipt_effect(
                 stored,
                 seq,
                 recovery_from,
-                settlement,
             )?;
         }
         None => {}
@@ -3016,8 +2956,8 @@ fn list_effect(
     // to be written, the list is kept, and written once the user confirms (Paykit spec 6).
     let existing = cx.record(&target)?;
     if let Some(held) = &existing {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, &|_, _| None)? {
-            return crate::divergent::step_keep(cx, held, stored, seq, &|_, _| None, true);
+        if crate::divergent::step_write_waits(cx, held, stored, seq)? {
+            return crate::divergent::step_keep(cx, held, stored, seq, None, true);
         }
     }
     let record_key = cx.record_key(&target)?;
@@ -4038,10 +3978,10 @@ impl Paykit {
             return Err(crate::error::PaykitError::corrupt());
         };
         match self.settlement_answer_of(reply, &proof.payment_endpoint_identifier, &proof.proof) {
-            crate::rail::SettlementAnswer::Named(settled) => {
-                let target = ActivityTarget::payee(
-                    natural_key::payee_payment_record(&proof.payment_endpoint_identifier, &settled),
-                    None,
+            crate::rail::Settled::Named(settlement) => {
+                let target = ActivityTarget::payment_received(
+                    &proof.payment_endpoint_identifier,
+                    settlement,
                 );
                 let record = self.activity_key(&target)?;
                 let kept = key::kept_reply(&reply.sender(), &record, &reply.message().msg_id);
@@ -4058,12 +3998,12 @@ impl Paykit {
                     Filed::Gone
                 })
             }
-            crate::rail::SettlementAnswer::NoSettlement => {
+            crate::rail::Settled::NoSettlement => {
                 self.end_kept_copy(kept_key, reply, crate::stored::KeptEnd::Retired)
                     .await?;
                 Ok(Filed::Gone)
             }
-            crate::rail::SettlementAnswer::NotNow => Ok(Filed::NotNow),
+            crate::rail::Settled::NotNow => Ok(Filed::NotNow),
         }
     }
 
@@ -4172,20 +4112,17 @@ impl Paykit {
                             &proof.payment_endpoint_identifier,
                             &proof.proof,
                         ) {
-                            crate::rail::SettlementAnswer::Named(settled) => {
-                                Some(ActivityTarget::payee(
-                                    natural_key::payee_payment_record(
-                                        &proof.payment_endpoint_identifier,
-                                        &settled,
-                                    ),
-                                    None,
+                            crate::rail::Settled::Named(settlement) => {
+                                Some(ActivityTarget::payment_received(
+                                    &proof.payment_endpoint_identifier,
+                                    settlement,
                                 ))
                             }
-                            crate::rail::SettlementAnswer::NotNow => {
+                            crate::rail::Settled::NotNow => {
                                 not_named = true;
                                 None
                             }
-                            _ => None,
+                            crate::rail::Settled::NoSettlement => None,
                         }
                     };
                     match target {
@@ -4289,7 +4226,14 @@ impl Paykit {
                         .shared_record(&record_key)
                         .await?
                         .ok_or_else(crate::error::PaykitError::corrupt)?;
-                    Box::pin(self.keep_over_paused(&held, &reply, order, &kept_key)).await?;
+                    Box::pin(self.keep_over_paused(
+                        &held,
+                        &reply,
+                        target.settlement.as_ref(),
+                        order,
+                        &kept_key,
+                    ))
+                    .await?;
                     continue;
                 }
                 // A receipt goes into the payer's record it names, which now reads, and a

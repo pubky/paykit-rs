@@ -89,36 +89,6 @@ impl Paykit {
         Ok(seen)
     }
 
-    /// The mark of settlement `id`, when it is credited already as this app's copy of its
-    /// bucket and the marks it has seen show (Paykit wire 5.7): store reads only, no Dispatch
-    /// read. A credit made since and not seen yet is refused by the credit's own read of the
-    /// bucket.
-    pub(crate) async fn known_settlement_mark(
-        &self,
-        id: &[u8],
-    ) -> Result<Option<paykit_lib::records::SettlementMark>> {
-        let tag = settlement_tag(self.app.naming_key(), id);
-        let number = settlement_bucket(&tag);
-        let key = self
-            .app
-            .record_key(&crate::settlement_marks::target(number))?;
-        let seen = self.known_marks(number, &key).await?;
-        Ok(
-            match SettlementBucket::decide_credit(
-                &tag,
-                OccurrenceKind::PaymentWithoutRequest,
-                [0; paykit_lib::derive::OCCURRENCE_TAG_LEN],
-                &self.identity(),
-                self.app.naming_key(),
-                CurrentBucket::Unopened,
-                &seen,
-            )? {
-                CreditDecision::Marked(mark) => Some(mark),
-                _ => None,
-            },
-        )
-    }
-
     pub(crate) async fn settlement_credit(
         &mut self,
         id: &[u8],

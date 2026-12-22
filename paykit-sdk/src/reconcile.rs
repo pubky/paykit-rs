@@ -307,7 +307,6 @@ impl Paykit {
                 None,
                 &held.key,
                 |t| self.app.record_key(t).ok(),
-                &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             ) {
                 out.push((held.key, record));
             }

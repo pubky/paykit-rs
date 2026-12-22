@@ -7,6 +7,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A settlement is credited at most once per payee identity, whatever the payment
+  method can answer at that moment. A payee's record names the settlement its
+  receipt is for, in the new member `settlement_id` (Paykit wire 5.3), and a
+  record of a payment without a request names it from its opening. Before, while
+  a method couldn't say which settlement an earlier proof names, a credit made
+  without a mark could be missed, and a second request paid in the same
+  settlement credited too. Records of such payments, and the receipts an app
+  retained, now stay listed while the method can't answer, and the credit of a
+  payment without a request no longer waits for the method to name another
+  record's proof. `paykit-lib` gains `SettlementId` and `RecordedSettlement`,
+  `ActivityRecord` the member `settlement`, and its `record_key` and `bind` take
+  no settlement reader. A settlement ID is 1 to 1,024 bytes: an empty or longer
+  one is taken as an answer the method can't give now. Payee records holding a
+  receipt, or of a payment without a request, that earlier builds wrote have no
+  `settlement_id` and are refused.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
