@@ -294,13 +294,13 @@ impl NativeWallet {
     ///
     /// Past the deadline, or with too little of a submarine invoice's life left, or when the
     /// payment was cancelled or can't be made any more, the record gets `unfunded` and the
-    /// attempt ends: `Unfunded`. An error never means that money moved: the attempt still
+    /// attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An error never means that money moved: the attempt still
     /// waits, or it ended and the next call says so. Call again.
     /// Funding never goes twice: an attempt already handed off is refused, and
     /// `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
-    /// handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser`
+    /// handoff, or the attempt ended and its swap's record awaits its recovery; `NeedsUser`
     /// for a record that can't be funded on any more, such as one from before a provider loss:
     /// `swap_fail_payment` ends its attempt past the funding deadline.
     pub async fn swap_fund_payment(
@@ -442,13 +442,12 @@ impl NativeWallet {
     /// End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
     /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 2), never on the host's word:
     /// no commit was made for the attempt; the record holds a refusal that shows the commit
-    /// made no swap; the quote expired with no contract in the record; or the contract's
-    /// funding deadline passed.
+    /// made no swap; the quote expired with no contract in the record; the contract's funding
+    /// deadline passed; or the record was compacted, long after the swap's end.
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
-    /// funded, or its record waits for its recovery after a provider loss, also once the
-    /// attempt ended. `NeedsUser` for a
-    /// swap with no contract that the user resolved. An attempt handed off, or one a restore
+    /// funded, or its record awaits its recovery after a provider loss, also once the attempt
+    /// ended. `NeedsUser` for a swap with no contract that the user resolved. An attempt handed off, or one a restore
     /// brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
@@ -910,6 +909,10 @@ pub(crate) async fn commit_marker(
     }
     if commit_may_land(app, &attempt).await? {
         return Err(later("the commit's write may still land"));
+    }
+    // Its record may be missing here, lost with its provider.
+    if committed(app, &attempt).await?.is_some() {
+        return Err(not_now("the attempt's commit was made already"));
     }
     let key = marker_key(&attempt);
     if app.app().protocol_get(PROTOCOL, &key).await?.is_some() {

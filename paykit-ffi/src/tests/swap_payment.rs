@@ -887,6 +887,8 @@ fn test_swap_payment_with_its_record_lost_waits_for_it() {
             .await?;
         assert!(waits(buyer.fail(&attempt).await));
         assert!(buyer.payment(&attempt).await?.commit_pending);
+        // Nor is it committed again, which would replace the hash its record is known by.
+        assert!(needs_user(buyer.commit(&attempt).await));
         // The same once the attempt ended by itself, from either call.
         buyer.cancelled().await?;
         buyer.assert_never_paid(&attempt).await?;
@@ -1312,6 +1314,24 @@ fn test_swap_write_record_takes_no_recovered_mark_on_a_live_record() {
             .is_err());
         let record = buyer.read().await?;
         assert!(record.contract.is_none() && record.recovered.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_rebuilds_a_lost_record_only_as_recovered() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let commit = buyer.commit_with(Value::Null).await?;
+        let mut record = serde_json::to_value(buyer.read().await?)?;
+        record["contract"] = buyer.contract(world, &commit).await?;
+        // Under an ID the Dispatch holds no record for.
+        record["quote_id"] = json!("0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b11");
+        for (recovered, written) in [(false, false), (true, true)] {
+            record["recovered"] = json!(recovered);
+            let write = buyer.wallet.swap_write_record(None, record.to_string());
+            assert_eq!(write.await.is_ok(), written);
+        }
         Ok(())
     });
 }

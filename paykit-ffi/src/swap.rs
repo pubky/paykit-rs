@@ -558,7 +558,7 @@ impl NativeWallet {
     /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
     /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
     ///
-    /// `recovered` is written with the contract and never after it: `true` only for a contract
+    /// `recovered` is written with the contract and never after it: `true` exactly for a contract
     /// rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
     /// may have overtaken or the user resolved. Anything else is invalid input.
     pub async fn swap_write_record(
@@ -672,8 +672,9 @@ pub(crate) async fn write_record(
 }
 
 /// Whether `mine` may replace `stored` as far as `recovered` goes (Section 6): it comes with the
-/// contract and stays, and is `true` only where the contract's absence proved nothing. On a
-/// live record it would lift the fences and make a late contract count.
+/// contract and stays, and is `true` exactly where the contract's absence proved nothing. On a
+/// live record `true` would lift the fences and make a late contract count; on a record that was
+/// lost, `false` would let a rebuilt contract be funded.
 fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bool) -> bool {
     let kept = |stored: &SwapRecord| {
         stored.recovered == mine.recovered && stored.holds_contract() == mine.holds_contract()
@@ -681,8 +682,10 @@ fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bo
     let recoverable = |stored: &SwapRecord| over_upload || stored.uploaded || stored.user_resolved;
     stored.is_some_and(kept)
         || !stored.is_some_and(SwapRecord::holds_contract)
-            && mine.recovered.is_some() == mine.holds_contract()
-            && (mine.recovered != Some(true) || stored.is_none_or(recoverable))
+            && mine.recovered
+                == mine
+                    .holds_contract()
+                    .then(|| stored.is_none_or(recoverable))
 }
 
 /// The fence of a write of `mine` over `stored` (Section 6): the first contract's ends at the
