@@ -15,9 +15,10 @@
 //! client's view of that loss counts instead, with no statement of the user's. A recorded
 //! loss (`p/rl`) no kept or followed boundary covers leaves history unverified.
 //!
-//! An uncertain one-time request stays in doubt, whichever own app attempted it or may have, this
-//! app included, until its claim at the new service shows it SETTLED or the user states that
-//! it wasn't paid before the loss ([`Paykit::confirm_not_paid_before_loss`]):
+//! An uncertain one-time request or Billing Period stays in doubt, whichever own app attempted
+//! it or may have, this app included, until its claim at the new service shows it SETTLED or,
+//! for a one-time request, the user states that it wasn't paid before the loss
+//! ([`Paykit::confirm_not_paid_before_loss`]):
 //!
 //! - a payment by hand is refused [`crate::Refusal::MayBePaid`], its doubt showing
 //!   [`crate::PaymentDoubt::before_loss`], and goes ahead only once the user has seen it and
@@ -25,10 +26,11 @@
 //!   that fails leaves the doubt as it was;
 //! - no automatic payment is made on it, with no confirmation passing it, and a resume never
 //!   repeats a handoff made before the loss;
-//! - the request's status reads [`crate::RequestStatus::MayBePaid`].
+//! - the request's status reads [`crate::RequestStatus::MayBePaid`], a period's view
+//!   [`crate::PeriodView::may_be_paid`].
 //!
-//! A period of an earlier subscription stays held while its payment history is incomplete,
-//! even if the user confirms paying it early or previously stated it was unpaid.
+//! Each Billing Period is an obligation of its own: a confirmation covers one period, and
+//! confirming to pay a period early is none.
 //! An obligation the app can't place before or after the loss, such as one whose request it
 //! can't date, is in doubt.
 //!
@@ -746,9 +748,9 @@ impl Paykit {
     /// or of its Billing Period named by `period`, in doubt (Paykit spec 7.3), its claim at
     /// the new service not SETTLED, which the caller judges first: the loss that decides now,
     /// when it makes the obligation uncertain ([`LossBoundary::uncertain`]) and the user
-    /// hasn't stated a one-time request wasn't paid before it. An unresolved Billing Period
-    /// remains held even after user confirmation. `request` is `None` for one the app holds
-    /// no copy of, which it can't place.
+    /// hasn't stated a one-time request wasn't paid before it. No statement counts for a
+    /// Billing Period. `request` is `None` for one the app holds no copy of, which it can't
+    /// place.
     ///
     /// The statement counts only for `by` the user: an automatic payment, and a resume's
     /// repeat, the repeat of an attempt the user started included, are judged without it,
@@ -805,8 +807,9 @@ impl Paykit {
             .is_doubtful())
     }
 
-    /// Recheck the signed subscription of a journaled payment before reserving or
-    /// handing off its exact Billing Period (Paykit spec 7.3, 8.2).
+    /// Whether a provider loss holds a journaled automatic payment of a Billing Period: the
+    /// signed subscription is checked again before its exact period is reserved or handed
+    /// off (Paykit spec 7.3, 8.2).
     pub(crate) async fn period_recovery_held(&self, entry: &JournalEntry) -> Result<bool> {
         let Some(period) = entry.period()? else {
             return Ok(false);
@@ -867,7 +870,7 @@ impl Paykit {
     /// that comes once another loss decides, a newer one kept or one followed before its
     /// window is kept, is refused
     /// and writes nothing, so it never ends the doubt of a loss the user wasn't shown.
-    /// A Billing Period of an earlier subscription stays held pending its payment history.
+    /// It counts for no Billing Period: the user pays one over the doubt instead.
     ///
     /// # Errors
     ///

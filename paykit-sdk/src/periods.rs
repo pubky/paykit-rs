@@ -1147,8 +1147,10 @@ impl Paykit {
     ///   whatever the attempt's outcome. A record holding the mark already is only
     ///   conditioned on.
     /// - After payer-provider loss, a period of an earlier subscription may already have
-    ///   been paid early. It stays held while its payment history is incomplete, including
-    ///   when the user confirms paying it early (Paykit spec 7.3, 8.2).
+    ///   been paid, early too, or cancelled by the payee since. It is refused
+    ///   [`Refusal::MayBePaid`] until the user confirms that doubt
+    ///   ([`PayOptions::with_may_be_paid_confirmed`]), for this period alone; confirming to
+    ///   pay it early doesn't (Paykit spec 7.3, 8.2).
     /// - A payee's cancellation prevents opening a new attempt. If it arrives after the
     ///   attempt batch succeeds, that attempt finishes and sends its proof (Paykit spec 8.1).
     ///

@@ -98,9 +98,8 @@ pub enum Refusal {
     /// is shown and may pay over: paying anyway carries it back
     /// ([`crate::PayOptions::with_may_be_paid_confirmed`]), and only that same doubt is
     /// passed. `None` for a reason no confirmation passes, such as a pinned deadline other
-    /// than the app's own, a claim that doesn't show this app's attempt open, another own
-    /// app's orphaned open attempt, which is reconciled first, or a Billing Period with
-    /// incomplete payment history after payer-provider loss. Once that orphaned attempt is
+    /// than the app's own, a claim that doesn't show this app's attempt open, or another own
+    /// app's orphaned open attempt, which is reconciled first. Once that orphaned attempt is
     /// reconciled as not paid, a request past its deadline is then refused
     /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains.
     #[error("may already be paid: {reason}")]

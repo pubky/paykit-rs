@@ -20,9 +20,8 @@
 //! Period of a subscription that may have been attempted, of the payer's records still in
 //! doubt from before the loss ([`Doubtful::before_loss`], Paykit spec 7.3, "After a
 //! provider loss"), with no attempt when the new service holds none. A SETTLED claim
-//! resolves the doubt. A Billing Period of an earlier subscription stays held while its
-//! payment history is incomplete. For a one-time request the user can confirm the doubt
-//! or state it wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
+//! resolves the doubt. The user can pay either by hand over the doubt, or state that a
+//! one-time request wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
 //!
 //! The payer pass, the reading of the payer's obligations above, needs `paykit_pay`: without it the
 //! Dispatch answers no claim read. After a restore, no new attempt is made and nothing is
@@ -95,16 +94,17 @@ pub struct Doubtful {
     /// The request, when there is one.
     pub request_hash: Option<[u8; 32]>,
     /// The obligation is in doubt after a provider loss (Paykit spec 7.3, "After a provider
-    /// loss"): a one-time request payable before the loss, not answered here, whose claim at
+    /// loss"): a one-time request, or a Billing Period, payable before the loss, whose claim at
     /// the new service isn't SETTLED, so another own app, or this one, may have paid it at
     /// the old service. It is listed as [`crate::RequestStatus::MayBePaid`] shows the
-    /// request, until its claim shows it SETTLED or the user states it wasn't paid before
-    /// the loss. The host shows the user that it may already be paid; the user pays it by
-    /// hand over the doubt ([`crate::PayOptions::with_may_be_paid_confirmed`], with the
-    /// doubt [`Paykit::pay_request`] refuses it with) or states it wasn't paid
-    /// ([`Paykit::confirm_not_paid_before_loss`], with this loss). A newer loss lists it
-    /// again, under that loss. A Billing Period of an earlier subscription stays held while
-    /// its payment history is incomplete. `None` for an obligation no provider loss leaves in doubt.
+    /// request, until its claim shows it SETTLED or the user states that a one-time request
+    /// wasn't paid before the loss. The host shows the user that it may already be paid, or
+    /// cancelled by the payee since; the user pays it by hand over the doubt
+    /// ([`crate::PayOptions::with_may_be_paid_confirmed`], with the doubt
+    /// [`Paykit::pay_request`] or [`Paykit::pay_period`] refuses it with) or states that a
+    /// one-time request wasn't paid ([`Paykit::confirm_not_paid_before_loss`], with this
+    /// loss). A newer loss lists it again, under that loss. `None` for an obligation no
+    /// provider loss leaves in doubt.
     pub before_loss: Option<crate::LossBoundary>,
 }
 
