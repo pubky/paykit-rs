@@ -140,11 +140,30 @@ the payment can be made to, in the payment method's order, each with its amount
 and `confirmations`: what the user must have confirmed before it is paid, empty
 for none. Build the payment's options once, preview with them, then add the
 destination chosen, with its confirmations, and pay. The review shows each
-confirmation, so the user's one Pay covers it: a rate
-(`Refusal::PricedByRate`), a transfer of another amount than the one asked
-(`Refusal::Transfer`), and a blocked payee (`Refusal::Blocked`), which the host
-must show as such before Pay. A payment that names no destination is made to
-the first that needs no confirmation, which needn't be the first listed.
+confirmation, so the user's one Pay covers it. A payment that names no
+destination is made to the first that needs no confirmation, which needn't be
+the first listed.
+
+Each confirmation, where it comes from and where it goes back (bindings: the
+same refusal in `confirmedRefusals`):
+
+| Confirmation | Comes from | What the user sees | Passed back to |
+|---|---|---|---|
+| A hold after a restore, `Refusal::HeldAfterRestore` | The preview or the payment, refused with it | The payee may have cancelled this request since the backup the wallet was restored from, or in messages it missed | The preview and the payment |
+| A possible earlier payment, `Refusal::MayBePaid` with a `doubt` | The preview or the payment, refused with it | An earlier payment of this may have gone through; paying again can pay twice | The preview and the payment |
+| A rate, `Refusal::PricedByRate` | A destination's `confirmations` | The rate and the amount it gives | The payment to that destination only |
+| Another amount, `Refusal::Transfer` | A destination's `confirmations` | The amount that is transferred, beside the one asked | The payment to that destination only |
+| A blocked payee, `Refusal::Blocked` | Every destination's `confirmations` | The payee is blocked | The payment to that destination only |
+
+The first two hold the payment wherever it goes, so the preview needs them
+before it can list anything. The other three are of one destination and its
+amount: a preview refuses them as input (`Refusal::Usage`; bindings: invalid
+input). `MayBePaid` without a `doubt` can't be confirmed.
+
+A blocked payee's destinations are listed because the user may pay it without
+unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
+doesn't offer that looks for `Refusal::Blocked` in the first destination: all
+carry it or none does. It then shows that the payee is blocked and no Pay.
 
 The payment is made only to that destination, and only for the amount shown:
 `amount` is what the payment method transfers, excluding its fee, and goes back
