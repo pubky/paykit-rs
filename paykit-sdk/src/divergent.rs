@@ -35,7 +35,8 @@
 //!   record of the same counterparty, was seen divergent and its user hasn't confirmed it
 //!   shown that it may hold a credit of a settlement its current write lacks
 //!   ([`DivergentRecord::may_hold_credit`], which only a credit's refusal shows). A plain
-//!   confirmation releases payments and writes, not a credit.
+//!   confirmation releases payments and writes, not a credit. A credit of a payment without a
+//!   request asks for none: it waits, with no refusal, while one of those records holds it.
 //! - **The kept messages go first.** Once the user confirms a record, the messages kept
 //!   over it, receipts included, are written at the next receive, before anything is paid,
 //!   accepted or credited on it: until they are, every gate above holds the record
@@ -832,7 +833,9 @@ pub(crate) fn write_target(
                 settlement?.clone(),
             ),
             Role::Proof,
-            true,
+            // Its record gone, it opens it only as a waiting proof does, once the method
+            // states that its sender paid (`Paykit::open_waiting_proofs`; Paykit spec 8.4).
+            false,
         ),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_) => {
             let role = Role::of(stored.body())?;
@@ -1185,6 +1188,28 @@ pub(crate) fn step_keep(
 }
 
 impl Paykit {
+    /// Every proof of a payment without a request kept over a divergent record (`dw/`), with
+    /// its key, that record and the order its inbox accepted it in: judged by who paid with
+    /// the other proofs kept ([`Paykit::waiting`]).
+    pub(crate) async fn proofs_kept_over(
+        &self,
+    ) -> Result<Vec<(String, [u8; 32], StoredMessage, Order)>> {
+        let own = self.identity();
+        let mut proofs = Vec::new();
+        for (rest, kept) in self
+            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
+            .await?
+        {
+            // Only such a proof is kept with a settlement.
+            if kept.settlement.is_some() {
+                let stored = kept.message.stored(&own)?;
+                let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
+                proofs.push((kept_key, kept.record, stored, kept.order()?));
+            }
+        }
+        Ok(proofs)
+    }
+
     /// The payer's replies to requests kept over the record `record` (`dw/`, the response
     /// role), outside the receive step ([`step_responses_kept`]).
     pub(crate) async fn responses_kept_over(
@@ -1469,9 +1494,10 @@ impl Paykit {
     /// the app can't tell it isn't credited already. Refused naming them, each shown so
     /// ([`DivergentRecord::may_hold_credit`]): a confirmation of what the refusal shows
     /// counts for the credit, a plain one doesn't. A payment without a request
-    /// (`unrequested`) is never credited while the view of one of them shows it divergent,
-    /// whatever the user confirmed: the credit waits with no refusal, and is made once none
-    /// does (Paykit spec 6, "Divergent records"; 8.1 step 4). Whether the credit may go on.
+    /// (`unrequested`) is never credited by hand: while one of them holds a credit, or its
+    /// view shows it divergent whatever the user confirmed, the credit waits with no refusal
+    /// the user could confirm, and is made once none does (Paykit spec 6, "Divergent
+    /// records"; 8.1 step 4). Whether the credit may go on.
     pub(crate) async fn refuse_credit_while_paused(
         &mut self,
         record: &[u8; 32],
@@ -1502,10 +1528,12 @@ impl Paykit {
         }
         if unrequested {
             for record in &records {
-                if self.pause_at(record).await?.divergent {
+                let pause = self.pause_at(record).await?;
+                if pause.divergent || pause.blocks_credit() {
                     return Ok(false);
                 }
             }
+            return Ok(true);
         }
         self.refuse_where(&records, Pause::blocks_credit, true)
             .await?;

@@ -4433,3 +4433,84 @@ async fn test_divergent_unrequested_credit_waits_for_the_view_whatever_the_user_
     assert!(shop.confirm_payment(&unrequested).await.unwrap().is_some());
     assert!(shop.confirm_payment(&requested).await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn test_divergent_unrequested_credit_asks_for_no_confirmation_once_the_view_cleared() {
+    // Alice paid bob's request, and paid bob without a request. Her request's record was shown
+    // divergent, and a newer write has cleared the view, but the user hasn't confirmed the
+    // record. A credit of the request asks for that confirmation. A credit of the payment
+    // without a request is never made by hand: it waits, with no refusal the user could
+    // confirm, a plain confirmation of the record changes nothing, and it is made once the
+    // record holds no credit any more (Paykit spec 6, "Divergent records"; 8.1 step 4).
+    let w = World::new();
+    let base = store();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    crate::waiting_proofs::paid(&w, &mut wallet, &mut shop).await;
+    wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let requested = sale(&shop, &request).await.record;
+    let unrequested = unrequested_sale(&shop).await;
+
+    set_divergent(&base, &shop, &requested, true);
+    assert_eq!(shop.confirm_payment(&unrequested).await.unwrap(), None);
+    set_divergent(&base, &shop, &requested, false);
+    assert_eq!(shop.confirm_payment(&unrequested).await.unwrap(), None);
+    confirm(&mut shop, &requested).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.confirm_payment(&unrequested).await.unwrap(), None);
+    assert!(shop.retained_payee_receipts().await.unwrap().is_empty());
+
+    let refused = shop.confirm_payment(&requested).await.unwrap_err();
+    assert!(shown_for_a_credit(&refused));
+    confirm_refused(&mut shop, &refused).await;
+    assert!(shop.confirm_payment(&unrequested).await.unwrap().is_some());
+}
+
+/// The key of `shop`'s one record of a payment without a request.
+async fn unrequested_sale(shop: &Paykit) -> [u8; 32] {
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales.iter().find(|a| a.request_hash.is_none());
+    sale.unwrap().record
+}
+
+#[tokio::test]
+async fn test_divergent_unrequested_proof_kept_over_its_record_goes_if_its_sender_did_not_pay() {
+    // The shop's record of alice's payment without a request is shown divergent, and another
+    // proof of it comes from her: it is kept over the record. Once the method states that she
+    // didn't pay, nothing is kept of it, with no notice then or 30 days later (Paykit spec 8.4,
+    // "Who paid"). While the method states that she did, it is written once the user has
+    // confirmed the record.
+    for paid in [false, true] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = shop_on(&w, Arc::clone(&base)).await;
+        let attempt = crate::waiting_proofs::paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        let record = unrequested_sale(&shop).await;
+        set_divergent(&base, &shop, &record, true);
+        let again = "123e4567-e89b-42d3-a456-426614174000";
+        crate::waiting_proofs::copy_with_msg_id(&w, &shop, attempt, &w.alice, again).await;
+        if !paid {
+            w.rail.state_payer(&attempt, w.carol_id());
+        }
+        shop.receive(None).await.unwrap();
+        let kept = crate::stored::kept(&shop, "dw/").await.len();
+        assert_eq!(kept, usize::from(paid));
+        if paid {
+            confirm(&mut shop, &record).await.unwrap();
+            shop.receive(None).await.unwrap();
+        } else {
+            w.clock.advance_ms(31 * 24 * HOUR_MS);
+            shop.receive(None).await.unwrap();
+        }
+        assert!(crate::stored::kept(&shop, "dw/").await.is_empty());
+        assert!(shop.notices().await.unwrap().is_empty(), "{paid}");
+    }
+}

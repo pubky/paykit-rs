@@ -720,6 +720,7 @@ async fn unrequested_sale(
         account.clone(),
         WalletScopes {
             request: true,
+            manage_contacts: true,
             ..Default::default()
         },
         None,
@@ -855,6 +856,45 @@ async fn stated_payers(world: &World) -> TestResult {
 fn test_payee_unrequested_payment_credited_once_the_method_states_its_payer() {
     run(Backend::Scripted, stated_payers);
     run(Backend::Service, stated_payers);
+}
+
+/// A payment without a request waits while the host's method can't say who paid, and the
+/// wallet blocks its sender. The method then states that the sender didn't pay: the wallet
+/// keeps nothing of the proof at its next receive, though a block holds it, so an unblock
+/// brings nothing back and nothing is told (Paykit spec 8.4, "Who paid").
+async fn blocked_sender_who_did_not_pay(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Account::open(root.path(), world.clock().clone()).stating_payers();
+    let account = Arc::new(account);
+    let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
+    let peer: Vec<u8> = payer.identity().into();
+    let asked = || account.payers_asked.lock().unwrap().len();
+    Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
+    while wallet.receive().await?.more {}
+    assert!(asked() > 0);
+    wallet.block(peer.clone()).await?;
+    while wallet.receive().await?.more {}
+
+    *account.payer_answer.lock().unwrap() = Some(false);
+    let before = asked();
+    while wallet.receive().await?.more {}
+    assert!(asked() > before);
+
+    *account.payer_answer.lock().unwrap() = Some(true);
+    let before = asked();
+    wallet.unblock(peer).await?;
+    while wallet.receive().await?.more {}
+    assert_eq!(asked(), before);
+    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(wallet.notices().await?.is_empty());
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_unrequested_payment_of_a_blocked_sender_goes_once_the_method_rules_it_out() {
+    run(Backend::Scripted, blocked_sender_who_did_not_pay);
+    run(Backend::Service, blocked_sender_who_did_not_pay);
 }
 
 /// On an endpoint whose payer the method can't state, nothing is kept of a payment without a

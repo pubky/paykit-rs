@@ -656,7 +656,8 @@ pub trait Rail: Send + Sync {
     /// to the method: the payer's and the payee's methods must name the same one for the same
     /// identifier, or an honest payment isn't credited. A method names the unit of every
     /// endpoint it pays: `None` makes a payment of a request to that endpoint unusable,
-    /// priced by a rate or of the requested asset, and a payee credits none to it.
+    /// priced by a rate or of the requested asset, and a payee credits none to it. A payment
+    /// without a request states its own amount and doesn't use it.
     fn fraction_digits(&self, endpoint_id: &PaymentEndpointIdentifier) -> Option<u32>;
 
     /// Pay, with the attempt ID as the idempotency key (Paykit spec 7.2 step 2).
@@ -869,8 +870,10 @@ pub trait Rail: Send + Sync {
     /// Whether the method states, for the payment `check` names, which it confirms, that
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
     /// "What a payment method declares"; 8.4, "Who paid"). Asked only for an endpoint for
-    /// which [`Rail::states_payer`] is `true`. `false` states that `sender` didn't pay it: the
-    /// app keeps nothing of the proof. The default can't say now, so the proof of a rail that
+    /// which [`Rail::states_payer`] is `true`. `sender` is always the `payer` of `check`.
+    /// `false` states that `sender` didn't pay it: the app keeps nothing of a proof that waits
+    /// for its record. A record already open stays and isn't credited, and the method may be
+    /// asked again. The default can't say now, so the proof of a rail that
     /// declares an endpoint and doesn't answer here waits instead of being dropped. A rail that
     /// wraps another hands on both, this one and [`Rail::states_payer`].
     ///

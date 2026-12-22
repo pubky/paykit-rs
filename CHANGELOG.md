@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Who paid is decided first for every kept proof of a payment without a request
+  (Paykit spec 8.4). Once the payment method states that its sender didn't pay, or no
+  longer declares that it can state it, the wallet keeps nothing of the proof at its
+  next receive, with no notice, also while another opening is pending, its sender is
+  blocked, or its record is divergent or doesn't read. A proof kept over a divergent
+  record that is gone opens a new one only once the method states that its sender paid.
+- `Paykit::confirm_payment` (`confirm_payment` in the bindings) no longer refuses a
+  payment without a request with `Refusal::Divergent`. It returns `None` while a record
+  of the same payer that was divergent still holds a credit, and is never credited by
+  hand (Paykit spec 8.1).
+
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.

@@ -829,8 +829,10 @@ impl NativeWallet {
     /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
     /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
     /// (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
-    /// while this record, or another of the same payer, is held as divergent. Show the risk,
-    /// and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
+    /// while this record, or another of the same payer, is held as divergent. A payment without
+    /// a request fails with none of the refusals a user can confirm: it returns no ID while its
+    /// credit can't be made, and is never credited by hand (Paykit spec 8.1). Show the risk, and
+    /// only on the user's explicit confirmation call again with the `ReceiptDetails` flag
     /// that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
     /// `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
     /// double-credit check, so set each one only after the user confirms the risk its own

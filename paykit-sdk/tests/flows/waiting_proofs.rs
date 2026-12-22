@@ -31,7 +31,11 @@ pub(crate) async fn paid(
 }
 
 /// Carol sends bob's shop a copy of the proof of `attempt`, claiming to have paid it.
-async fn copied_by_carol(w: &World, shop: &Paykit, attempt: paykit_lib::AttemptId) -> String {
+pub(crate) async fn copied_by_carol(
+    w: &World,
+    shop: &Paykit,
+    attempt: paykit_lib::AttemptId,
+) -> String {
     let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
         paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
             .await
@@ -65,7 +69,7 @@ async fn copied_by_carol(w: &World, shop: &Paykit, attempt: paykit_lib::AttemptI
 }
 
 /// `signer`'s wallet sends bob's shop a copy of the proof of `attempt` under `msg_id`.
-async fn copy_with_msg_id(
+pub(crate) async fn copy_with_msg_id(
     w: &World,
     shop: &Paykit,
     attempt: paykit_lib::AttemptId,
@@ -4346,4 +4350,217 @@ async fn test_waiting_proofs_credit_retried_over_another_senders_opening_credits
         sales.iter().all(|s| s.status != PayeeStatus::Receipted),
         "{sales:?}"
     );
+}
+
+/// Another own app writes a value no reader reads at the record of `alice`'s waiting proof.
+async fn unreadable_at_its_settlement(
+    w: &World,
+    shop: &mut Paykit,
+    (attempt, alice): &WaitingProofOf,
+) {
+    use paykit_lib::collections::Collection;
+    use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
+    let settlement = settlement_of(w, *attempt).await;
+    let collection = Collection::PayeeActivity;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.fixed_policy()),
+        &paykit_lib::derive::natural_key::payee_payment_record(&alice.endpoint, &settlement),
+    );
+    assert_eq!(shop.app().record_key(&target).unwrap(), alice.record);
+    crate::common::inject_raw_value(&w.bob, "shop", shop, &target, b"{\"v\":2}").await;
+}
+
+/// The settlement the method names for the payment of `attempt`.
+async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
+    let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
+        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
+            .await
+            .unwrap()
+    else {
+        panic!("not paid")
+    };
+    let on = endpoint("btc-lightning-bolt12");
+    paykit_sdk::rail::Rail::settlement_id(&*w.rail, &on, &paid.proof).unwrap()
+}
+
+/// `shop` keeps nothing it could ask for, credit or tell of: no notice and no mark of a
+/// dropped message.
+async fn nothing_told(shop: &Paykit, case: &str) {
+    assert!(shop.notices().await.unwrap().is_empty(), "{case}");
+    assert!(crate::stored::kept(shop, "pd/").await.is_empty(), "{case}");
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_sender_who_did_not_pay_goes_whatever_holds_the_opening() {
+    // A proof can't open its record now: a batch that opens it with another proof is pending,
+    // its sender is blocked, or the record at its key doesn't read. The method states that its
+    // sender didn't pay. Nothing is kept of it at the next receive all the same, so it isn't
+    // given up with a notice 30 days later (Paykit spec 8.4, "Who paid").
+    for case in ["opening pending", "sender blocked", "record unreadable"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let _carol = w
+            .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+            .await;
+        let mut shop = contacts_shop(&w).await;
+        let waiting = alice_may_open(&w, &mut wallet, &mut shop).await;
+        let mut left = Vec::new();
+        match case {
+            "opening pending" => {
+                over_quota(&w, 1);
+                assert!(shop.confirm_payment(&waiting.1.record).await.is_err());
+                copied_by_carol(&w, &shop, waiting.0).await;
+                over_quota(&w, 20);
+                left.push(waiting.1.msg_id.clone());
+            }
+            "sender blocked" => {
+                w.rail.state_payer(&waiting.0, w.carol_id());
+                shop.block(&w.alice_id()).await.unwrap();
+            }
+            _ => {
+                w.rail.state_payer(&waiting.0, w.carol_id());
+                unreadable_at_its_settlement(&w, &mut shop, &waiting).await;
+            }
+        }
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            crate::stored::kept(&shop, "pr/").await.len(),
+            left.len(),
+            "{case}"
+        );
+        let listed = shop.waiting_proofs().await.unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|p| p.msg_id).collect();
+        assert_eq!(listed, left, "{case}");
+        nothing_told(&shop, case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_kept_proof_goes_once_the_method_no_longer_declares_the_payer() {
+    // A proof waits because the method can't say now which settlement it names, or who paid.
+    // The method then no longer declares that it states who paid: nothing is kept of the
+    // proof, with no notice, and the method is asked nothing about it (Paykit spec 8.4, "Who
+    // paid").
+    for unnamed_too in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        w.rail.settlement_not_now(unnamed_too);
+        w.rail.set_paid_by_unanswered(w.alice_id(), true);
+        let attempt = paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        assert_eq!(crate::stored::kept(&shop, "pr/").await.len(), 1);
+        w.rail.declare_no_payer(true);
+        let asked = || {
+            (
+                w.rail.settlement_lookups(),
+                w.rail.proof_checks().len(),
+                w.rail.paid_by_asked(&attempt),
+            )
+        };
+        let before = asked();
+        shop.receive(None).await.unwrap();
+        assert_eq!(asked(), before, "{unnamed_too}");
+        assert!(
+            crate::stored::kept(&shop, "pr/").await.is_empty(),
+            "{unnamed_too}"
+        );
+        assert!(shop.payee_activity().await.unwrap().is_empty());
+        nothing_told(&shop, "no longer declared").await;
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_undeclared_payer_asks_nothing_while_the_opening_is_kept() {
+    // The batch that opens alice's record is kept over a quota when the method stops declaring
+    // that it states who paid. Her proof stays, since that batch may still apply, but the
+    // method is asked neither to verify the payment nor who paid it (Paykit spec 8.4, "Who
+    // paid"; 8.1, "Kept batch").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    over_quota(&w, 1);
+    assert!(shop.confirm_payment(&alice.record).await.is_err());
+    over_quota(&w, 20);
+    w.rail.declare_no_payer(true);
+    let asked = || (w.rail.proof_checks().len(), w.rail.paid_by_asked(&attempt));
+    let before = asked();
+    shop.receive(None).await.unwrap();
+    assert_eq!(asked(), before);
+    assert_eq!(crate::stored::kept(&shop, "pr/").await.len(), 1);
+    nothing_told(&shop, "opening kept").await;
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_kept_over_a_record_now_gone_opens_it_only_for_who_paid() {
+    // Carol's copy of alice's proof was kept over a record shown divergent, which the shop no
+    // longer holds. It opens that record only as any waiting proof does: not while the method
+    // can't say who paid, and never once it states that alice did, whose own proof opens it.
+    // Nothing is kept of carol's then, with no notice (Paykit spec 8.4, "Opened once verified"
+    // and "Who paid").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    w.rail.set_paid_by_unanswered(w.carol_id(), true);
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    let copy = copied_by_carol(&w, &shop, attempt).await;
+    shop.receive(None).await.unwrap();
+    kept_over_its_record(&mut shop, &copy, &settlement_of(&w, attempt).await).await;
+
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(sales.is_empty(), "{sales:?}");
+    assert_eq!(crate::stored::kept(&shop, "dw/").await.len(), 1);
+
+    w.rail.set_paid_by_unanswered(w.carol_id(), false);
+    w.rail.set_paid_by_unanswered(w.alice_id(), false);
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(
+        (sales[0].record, sales[0].payer),
+        (alice.record, w.alice_id())
+    );
+    assert!(crate::stored::kept(&shop, "dw/").await.is_empty());
+    nothing_told(&shop, "carol didn't pay").await;
+    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
+}
+
+/// Move the proof `msg_id` that `shop` keeps before its record over that record, as the
+/// receive step keeps one while the record is shown divergent.
+async fn kept_over_its_record(shop: &mut Paykit, msg_id: &str, settlement: &[u8]) {
+    use pubky_dispatch_client::app::LocalWrite;
+    let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
+    let (key, value) = kept
+        .into_iter()
+        .find(|(key, _)| key.ends_with(msg_id.as_bytes()))
+        .unwrap();
+    let at = String::from_utf8(key.clone()).unwrap();
+    let [_, sender, record, _] = at.split('/').collect::<Vec<_>>()[..] else {
+        panic!("{at}");
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(&value).unwrap();
+    let mut message = value["d"].take();
+    message.as_object_mut().unwrap().remove("generation");
+    let settlement = paykit_lib::identifiers::SettlementId::new(settlement.to_vec()).unwrap();
+    value["d"] = serde_json::json!({
+        "record": record,
+        "role": "proof",
+        "seen": { "generation": 1, "version": 1 },
+        "settlement": settlement.to_text(),
+        "message": message,
+    });
+    let over = LocalWrite::Put {
+        key: format!("dw/{record}/proof/{sender}/{msg_id}").into_bytes(),
+        value: serde_json::to_vec(&value).unwrap(),
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[LocalWrite::Delete { key }, over])
+        .await
+        .unwrap();
 }

@@ -1860,7 +1860,8 @@ impl Paykit {
     /// record, or another of the same payer, was seen divergent and its user hasn't
     /// confirmed it as the refusal shows it, that it may hold a credit
     /// ([`crate::DivergentRecord::may_hold_credit`]), or the messages kept over it wait to
-    /// be written; [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked
+    /// be written, but never for a payment without a request, whose credit waits then
+    /// (`None`), as it is never made by hand (Paykit spec 8.1 step 4); [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked
     /// credit, when the Dispatch refuses the write of the settlement's bucket without
     /// keeping the batch, as for its size (`too_large`, Paykit wire 5.7);
     /// [`PaykitError::SettlementNoticeUnavailable`] when
@@ -1942,8 +1943,8 @@ impl Paykit {
             let binding = bound.binding()?;
             // A credit waits for the user while this record, or another of the same
             // counterparty, is divergent or was seen so: its upload may hold a receipt of the
-            // same settlement (Paykit spec 6, 8.1 step 4). A payment without a request isn't
-            // credited while one's view shows it divergent, whatever the user confirmed.
+            // same settlement (Paykit spec 6, 8.1 step 4). A payment without a request is
+            // never credited by hand: it waits meanwhile, with nothing to confirm.
             if !on_heap(|| {
                 self.refuse_credit_while_paused(
                     record,
