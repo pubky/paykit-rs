@@ -7,6 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The Dispatch crates are pinned at `b1d14c5`. Two things change for a host that
+  holds the identity key. `WalletHost::approve_own_enrollment` goes on by itself
+  with a first enrollment that failed on an answer the signer couldn't check,
+  such as a proxy's error page, on a refusal by the service, or because its
+  request expired: each call sends it once and returns the service's own failure
+  while that lasts. Before, every later call answered `EnrollmentConflict`. And
+  where another installation finished the identity's first enrollment before this
+  one, the call now returns `SignerRestoreRequired`, as for any identity that is
+  set up already, so `take_over_signing` goes on from there; `review_app`,
+  `apps` and `revoke_app` answer `NotSigner` there.
+- The events `ListsUnverified` and `ListsDiffer` are for the log only: the host
+  records their counts, acknowledges them and asks the user nothing. Kept peers
+  they count stay in place until the user removes them.
 - The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
   can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
   shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a
