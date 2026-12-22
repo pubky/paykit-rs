@@ -1438,7 +1438,7 @@ impl Paykit {
             self.denied_for_user(&request.payee).await?
         };
         let restored = self.restored_attempts(&obligation).await?;
-        let claim = self
+        let (claim, doubt_confirmed) = self
             .payable_claim(
                 &obligation,
                 &stored,
@@ -1784,7 +1784,7 @@ impl Paykit {
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
-            doubt_confirmed: crate::pay::doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
+            doubt_confirmed,
             end_hold,
             conditions,
             record_writes,

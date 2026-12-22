@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -1210,6 +1210,23 @@ impl SettledObligation {
         Some(Self { deletable_from_ms })
     }
 
+    /// Record the SETTLED claim the owner's `done` leaves, before the Dispatch's answer to
+    /// it: a claim pinned to `deadline` is deletable from that deadline plus the
+    /// reconciliation window, as its proof will say; one pinned to "none", from the verified
+    /// service time `service_now` plus the longest a claim lives, which is never later than
+    /// the proof's own time gives, so the mark never raises a rollback alarm the proof
+    /// wouldn't. Without a verified service time it gives no bound, and raises none.
+    pub(crate) fn at_done(deadline: Option<u64>, service_now: Option<u64>) -> Self {
+        let deletable_from_ms = match deadline {
+            Some(pinned) => {
+                Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
+            }
+            None => service_now
+                .map(|now| now.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS)),
+        };
+        Self { deletable_from_ms }
+    }
+
     /// Merge two records of the same settled obligation, keeping the stricter bound.
     pub(crate) fn merge(self, other: Self) -> Self {
         let deletable_from_ms = match (self.deletable_from_ms, other.deletable_from_ms) {
@@ -1852,6 +1869,20 @@ impl StoredEntry {
     /// Whether the entry came back from a backup.
     pub(crate) fn restored(&self) -> bool {
         self.0.restored
+    }
+
+    /// Whether a resume may repeat the entry's handoff: it is `Paying`, not an offline
+    /// payment, and no restore brought it back.
+    pub(crate) fn repeatable(&self) -> bool {
+        self.0.stage == crate::journal::Stage::Paying
+            && self.0.offline.is_none()
+            && !self.0.restored
+    }
+
+    /// Whether the entry's attempt is past its wait before the handoff
+    /// ([`JournalEntry::past_staging`]).
+    pub(crate) fn past_staging(&self) -> bool {
+        self.0.past_staging()
     }
 
     /// Whether the installation's offline payment still has an uninterrupted local
@@ -5536,5 +5567,24 @@ mod tests {
             };
             assert!(record.attempt_ids().is_err(), "{record:?}");
         }
+    }
+
+    #[test]
+    fn test_settled_obligation_at_done_never_later_than_its_proof() {
+        use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+        let pinned = SettledObligation::at_done(Some(1_000), Some(5));
+        assert_eq!(pinned.deletable_from_ms, Some(1_000 + RECONCILIATION_MS));
+        let unpinned = SettledObligation::at_done(None, Some(5));
+        assert_eq!(unpinned.deletable_from_ms, Some(5 + MAX_CLAIM_AGE_MS));
+        assert_eq!(
+            SettledObligation::at_done(None, None).deletable_from_ms,
+            None
+        );
+        // The answer's proof, dated after the `done` was built, only raises the bound.
+        let proved = SettledObligation {
+            deletable_from_ms: Some(7 + MAX_CLAIM_AGE_MS),
+        };
+        assert_eq!(unpinned.merge(proved), proved);
+        assert_eq!(SettledObligation::at_done(None, None).merge(proved), proved);
     }
 }
