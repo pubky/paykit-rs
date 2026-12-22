@@ -6,7 +6,7 @@ use crate::{
     payee::{deadlines, identifiers},
     Amount, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet,
     PaymentOptions, PaymentRefusal, PaymentResult, PeriodView, Receipt, Recurrence,
-    RequestConversion, RequestDestination, RequestId, WalletError,
+    RequestConversion, RequestDestination, RequestId, ShownDestination, WalletError,
 };
 use paykit_lib::{bodies, periods::PeriodRef, PaymentEndpointIdentifier, Rate};
 use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
