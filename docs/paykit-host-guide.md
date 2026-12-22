@@ -1079,8 +1079,8 @@ A request the recipient's Dispatch refused because the sender isn't admitted yet
 
 A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
 
-1. `swapOpenPayment` with the checked quote and the payment. It answers `Pending` with the attempt ID, and nothing is paid. A payment for another amount or endpoint than the quote delivers is refused.
-2. `swapCommit` with that ID in the record's `paykit.attempt_id`. A record that names an attempt not opened for its quote is refused.
+1. `swapOpenPayment` with the checked quote and the payment. It answers `Pending` with the attempt for the record's `paykit` member, and nothing is paid. The quote delivers to the payment's endpoint: a submarine quote's `amount_sat` is the payment's exact amount, a reverse one's is larger by your claim fee budget. Anything else is refused.
+2. `swapCommit` with that attempt in the record's `paykit`, on a reverse swap with `pay_to` at the payee's exact amount. A record that names an attempt not opened for its quote is refused.
 3. When the contract comes, verify it with its lockup and hold invoice, and write it with `swapWriteRecord`. The write is refused (`FenceClosed`) past the quote's `valid_until`: don't fund.
 4. `swapFundPayment`, for a submarine swap with the signed lockup not yet broadcast. It records that funding starts, before the funding deadline or not at all, and only then calls the payment method's `pay` with the attempt ID. `pay` pays the hold invoice, or broadcasts exactly that lockup, and answers pending until the swap completes. A record that pays an attempt takes its first funding evidence from this call only.
 

@@ -64,6 +64,27 @@ pub enum SwapPayment {
     },
 }
 
+/// How [`NativeWallet::swap_open_payment`] went.
+#[derive(uniffi::Record)]
+pub struct SwapOpening {
+    /// The payment's result: `Pending` for an attempt that waits for its swap.
+    pub result: PaymentResult,
+    /// That attempt, with what the swap's record names of it; `None` when none waits.
+    pub attempt: Option<SwapAttempt>,
+}
+
+/// The attempt a swap pays, for the record's `paykit` member (`specs/swap/spec.md` Section 6).
+#[derive(uniffi::Record)]
+pub struct SwapAttempt {
+    /// `attempt_id`.
+    pub attempt_id: String,
+    /// `claim_key`.
+    pub claim_key: String,
+    /// The payee's Payment Endpoint Payload for the endpoint the quote delivers to: the
+    /// address a reverse swap's `pay_to` names, or what the payee's invoice comes from.
+    pub payload: String,
+}
+
 /// The lockup of a submarine swap, built and signed by the host and not yet broadcast.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct SwapLockup {
@@ -124,10 +145,12 @@ impl NativeWallet {
     /// the outcome is `Pending`, and nothing is paid.
     ///
     /// The payment goes to the endpoint the quote delivers to, `options.endpoint` when given
-    /// must be that one, and the amount must be the quote's: another one ends the attempt with
+    /// must be that one. A submarine quote's `amount_sat` is the payment's exact amount; a
+    /// reverse one's is larger, by the claim fee budget its claim spends beside the payee's
+    /// exact output (`specs/swap/spec.md` Section 7.1). Another amount ends the attempt with
     /// nothing paid.
     ///
-    /// Then name the attempt in the record's `paykit.attempt_id` and call `swap_commit`. After
+    /// Then write the attempt into the record's `paykit` and call `swap_commit`. After
     /// a crash, `payments` lists an attempt that still waits with `commit_pending`; one no
     /// commit was made for is ended with `swap_fail_payment`.
     ///
@@ -138,7 +161,7 @@ impl NativeWallet {
         &self,
         quote: String,
         payment: SwapPayment,
-    ) -> Result<PaymentResult, WalletError> {
+    ) -> Result<SwapOpening, WalletError> {
         let quote = quote_of(&quote).ok_or_else(|| WalletError::invalid("quote"))?;
         let payment = Opening::new(payment, &quote.body.to)?;
         let rail = self.rail();
@@ -171,23 +194,25 @@ impl NativeWallet {
                 }
                 let horizon = horizon_s(&quote.body, now_ms, &rail.declaration());
                 let opened = Arc::new(Mutex::new(None));
-                let amount = u128::from(quote.body.amount_sat.0).saturating_mul(SAT_SCALED);
+                let (dir, delivers) = (quote.body.dir, quote.body.amount_sat);
                 let commit = {
                     let opened = opened.clone();
                     move |staged: StagedAttempt| {
-                        std::future::ready(
-                            if staged.amount.asset.as_str() == "btc"
-                                && staged.amount.value.scaled() == amount
-                            {
-                                *opened.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some(staged.attempt_id);
-                                CommitOutcome::Pending
-                            } else {
-                                CommitOutcome::Refused(
-                                    "the quote doesn't deliver the payment's amount".into(),
-                                )
-                            },
-                        )
+                        std::future::ready(if delivered(dir, delivers, &staged.amount) {
+                            *opened.lock().unwrap_or_else(PoisonError::into_inner) = Some((
+                                staged.attempt_id,
+                                SwapAttempt {
+                                    attempt_id: staged.attempt_id.to_text(),
+                                    claim_key: b64(&staged.obligation),
+                                    payload: staged.payload.as_str().to_owned(),
+                                },
+                            ));
+                            CommitOutcome::Pending
+                        } else {
+                            CommitOutcome::Refused(
+                                "the quote doesn't deliver the payment's amount".into(),
+                            )
+                        })
                     }
                 };
                 let result = match payment {
@@ -204,8 +229,8 @@ impl NativeWallet {
                         app.pay_without_request_staged(payment, commit).await
                     }
                 };
-                let attempt = *opened.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(attempt) = attempt {
+                let opened = opened.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some((attempt, _)) = &opened {
                     let link = Link {
                         provider: b64(&provider),
                         quote_id: quote.body.quote_id,
@@ -217,13 +242,16 @@ impl NativeWallet {
                         .protocol_commit(
                             PROTOCOL,
                             &[LocalWrite::Put {
-                                key: attempt_key(&attempt),
+                                key: attempt_key(attempt),
                                 value,
                             }],
                         )
                         .await?;
                 }
-                Ok(result.into())
+                Ok(SwapOpening {
+                    result: result.into(),
+                    attempt: opened.map(|(_, attempt)| attempt),
+                })
             })
         })
         .await
@@ -282,13 +310,8 @@ impl NativeWallet {
                 }
                 // Another app's swap, or one a provider loss may have overtaken, is never
                 // funded here (swap spec Section 6, "One funder").
-                if read.upload
-                    || record.uploaded
-                    || record.recovered != Some(false)
-                    || record.user_resolved
-                    || record.final_at.is_some()
-                {
-                    return Err(not_now("the swap's record can't be funded on"));
+                if read.upload || !fundable(record) {
+                    return Err(not_now(NOT_FUNDABLE));
                 }
                 let quote = contract_quote(app, record)?;
                 let mut mine = record.clone();
@@ -327,8 +350,8 @@ impl NativeWallet {
                             if written.unfunded {
                                 return stop(app, &attempt, &written, "recorded unfunded").await;
                             }
-                            if written.uploaded || written.final_at.is_some() {
-                                return Err(not_now("the swap's record can't be funded on"));
+                            if !fundable(&written) {
+                                return Err(not_now(NOT_FUNDABLE));
                             }
                         }
                         SwapWrite::FenceClosed => {
@@ -346,12 +369,20 @@ impl NativeWallet {
                     Ok(PayOutcome::Resolved { .. }) => {
                         ended(app, &attempt, Some(&link), resolved(&attempt)).await
                     }
-                    Ok(outcome) if !payment(app, &attempt).await?.never_started => {
+                    Ok(outcome) => {
+                        let view = payment(app, &attempt).await?;
+                        if view.never_started {
+                            return ended(app, &attempt, Some(&link), outcome.into()).await;
+                        }
+                        // `Pending` comes from a hold before the handoff too: the method was
+                        // never called, and the attempt still waits.
+                        if view.commit_pending {
+                            return Err(not_now("the payment is held before its handoff"));
+                        }
                         Ok(SwapFunding::Funded {
                             outcome: outcome.into(),
                         })
                     }
-                    Ok(outcome) => ended(app, &attempt, Some(&link), outcome.into()).await,
                     // A check that ended the attempt before the handoff comes as an error, and
                     // so does a hold, which leaves it waiting.
                     Err(error) => {
@@ -433,6 +464,7 @@ impl NativeWallet {
     }
 }
 
+const NOT_FUNDABLE: &str = "the swap's record can't be funded on";
 const PAST_DEADLINE: &str = "the time to fund the contract has passed";
 
 /// A [`SwapPayment`], checked against the endpoint the quote delivers to.
@@ -500,6 +532,29 @@ fn horizon_s(quote: &Quote, now_ms: u64, declaration: &RailDeclaration) -> u64 {
         .valid_until
         .saturating_sub(now_ms / 1000)
         .saturating_add(orphan_floor_s(declaration).max(swap))
+}
+
+/// Whether a quote of `amount_sat` in direction `dir` delivers `amount` to the payee: a
+/// submarine one is the payee's invoice amount; a reverse one is the lockup, which holds the
+/// claim's fee beside the payee's exact output (swap spec Sections 5, 7.1).
+fn delivered(dir: Dir, amount_sat: kinds::Sats, amount: &PaymentAmount) -> bool {
+    let quoted = u128::from(amount_sat.0).saturating_mul(SAT_SCALED);
+    let paid = amount.value.scaled();
+    amount.asset.as_str() == "btc"
+        && match dir {
+            Dir::Submarine => quoted == paid,
+            Dir::Reverse => quoted > paid,
+        }
+}
+
+/// Whether the funder may still fund the swap of `record`, which holds its contract: not one
+/// stopped, ended or resolved, nor one a provider loss may have overtaken (swap spec Section 6).
+pub(crate) fn fundable(record: &SwapRecord) -> bool {
+    record.recovered == Some(false)
+        && !record.uploaded
+        && !record.unfunded
+        && !record.user_resolved
+        && record.final_at.is_none()
 }
 
 fn service_time(app: &Paykit) -> Result<u64, WalletError> {
@@ -686,6 +741,22 @@ pub(crate) async fn commit_marker(
     let view = payment(app, &attempt).await?;
     if link.quote != b64(&quote.hash) || !view.commit_pending || view.restored {
         return Err(invalid());
+    }
+    let named = record.paykit.as_ref().ok_or_else(invalid)?;
+    if named
+        .claim_key
+        .as_ref()
+        .is_some_and(|key| *key != b64(&view.obligation))
+    {
+        return Err(invalid());
+    }
+    // The claim of a reverse swap pays the payee exactly what the attempt pays (Section 7.1).
+    if quote.body.dir == Dir::Reverse {
+        let sats = named.pay_to.as_ref().ok_or_else(invalid)?.amount_sat;
+        let paid = view.paid.as_ref().ok_or_else(invalid)?;
+        if u128::from(sats.0).saturating_mul(SAT_SCALED) != paid.value.scaled() {
+            return Err(invalid());
+        }
     }
     if commit_may_land(app, &attempt).await? {
         return Err(not_now("the commit's write may still land"));

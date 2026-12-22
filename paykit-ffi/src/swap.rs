@@ -4,6 +4,7 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
+use crate::swap_payment::fundable;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -174,7 +175,7 @@ impl NativeWallet {
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
-    /// it still waits.
+    /// it still waits, and, on a reverse swap, `paykit.pay_to` pays the payee its exact amount.
     pub async fn swap_commit(
         &self,
         provider: String,
@@ -668,6 +669,12 @@ fn fence_of(
     mine: &SwapRecord,
     funds: bool,
 ) -> Result<Option<u64>, WalletError> {
+    let funding = funding_evidence(mine) && !stored.is_some_and(funding_evidence);
+    // Judged on what this write replaces: the record may have changed since the caller read it,
+    // and evidence is never taken back.
+    if funding && funds && ![Some(mine), stored].into_iter().flatten().all(fundable) {
+        return Err(not_now("the swap's record can't be funded on"));
+    }
     if mine.uploaded || mine.recovered == Some(true) {
         return Ok(None);
     }
@@ -677,7 +684,7 @@ fn fence_of(
         let quote = quote.ok_or_else(|| WalletError::invalid("record"))?;
         fence = Some(quote.body.valid_until.saturating_mul(1000));
     }
-    if funding_evidence(mine) && !stored.is_some_and(funding_evidence) {
+    if funding {
         let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
         if pays && !funds {
             return Err(WalletError::invalid("funding evidence"));

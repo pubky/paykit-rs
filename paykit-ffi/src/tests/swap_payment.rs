@@ -36,12 +36,13 @@ const VALID_MS: u64 = 300_000;
 const FUND_MS: u64 = 600_000;
 
 fn quote(dir: Dir, valid_until_s: u64) -> Value {
-    let (name, from, to) = match dir {
-        Dir::Reverse => ("reverse", LIGHTNING, ONCHAIN),
-        Dir::Submarine => ("submarine", ONCHAIN, LIGHTNING),
+    // A reverse quote locks up the claim's fee budget too.
+    let (name, from, to, amount, total) = match dir {
+        Dir::Reverse => ("reverse", LIGHTNING, ONCHAIN, "20600", "21308"),
+        Dir::Submarine => ("submarine", ONCHAIN, LIGHTNING, "20000", "20708"),
     };
-    json!({"quote_id": QID, "dir": name, "from": from, "to": to, "amount_sat": "20000",
-        "service_fee_sat": "150", "onchain_fee_sat": "558", "total_sat": "20708",
+    json!({"quote_id": QID, "dir": name, "from": from, "to": to, "amount_sat": amount,
+        "service_fee_sat": "150", "onchain_fee_sat": "558", "total_sat": total,
         "fee_rate_sat_vb": 2, "htlc_timeout_blocks": 144, "required_confirmations": 1,
         "fund_within_secs": 600, "lock_profiles": ["p2wsh"], "valid_until": valid_until_s})
 }
@@ -135,10 +136,15 @@ impl Buyer {
     /// Opens the attempt, which waits.
     async fn open(&self) -> Res<String> {
         let opened = Box::pin(self.wallet.swap_open_payment(self.frame()?, self.request())).await?;
-        match opened.decision {
+        match opened.result.decision {
             PaymentDecision::Outcome {
                 outcome: PaymentOutcome::Pending { attempt_id },
-            } => Ok(attempt_id),
+            } => {
+                let attempt = opened.attempt.ok_or("no attempt")?;
+                assert_eq!(attempt.attempt_id, attempt_id);
+                assert_eq!(attempt.payload, "payee-destination");
+                Ok(attempt_id)
+            }
             PaymentDecision::Outcome { outcome } => Err(name(&outcome).into()),
             PaymentDecision::Error { error } => Err(error.into()),
         }
@@ -146,8 +152,17 @@ impl Buyer {
 
     /// Commits to the quote for `attempt`.
     async fn commit(&self, attempt: &str) -> Result<SwapSent, WalletError> {
+        let pay_to = match self.dir {
+            Dir::Reverse => json!({"address": "payee-destination", "amount_sat": "20000"}),
+            Dir::Submarine => Value::Null,
+        };
+        self.commit_with(json!({"attempt_id": attempt, "pay_to": pay_to}))
+            .await
+    }
+
+    async fn commit_with(&self, paykit: Value) -> Result<SwapSent, WalletError> {
         let mut record = self.record.clone();
-        record["paykit"] = json!({"attempt_id": attempt});
+        record["paykit"] = paykit;
         let mut body = json!({"quote_id": QID, "lock_profile": "p2wsh",
             "payment_hash": PAYMENT_HASH, "owner_ref": "bitkit-swap-v4:test"});
         match self.dir {
@@ -216,7 +231,7 @@ impl Buyer {
             "timeout_block_height": 1000, "provider_pubkey": KEY,
             "lock": {"address": "bcrt1qlockup", "script": "51"}});
         if self.dir == Dir::Reverse {
-            body["onchain_amount_sat"] = json!("20000");
+            body["onchain_amount_sat"] = json!("20600");
             body["invoice"] = json!("lnbcrt1hold");
         }
         self.kept(world, "swap.contract", &commit.hash, body).await
@@ -622,6 +637,100 @@ fn test_swap_payment_fails_once_the_quote_expired_with_no_contract() {
 }
 
 #[test]
+fn test_swap_payment_commit_pays_the_payee_its_exact_amount() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let pay_to = |sats: &str| json!({"address": "payee-destination", "amount_sat": sats});
+        let other_claim = b64(&[9; 32]);
+        for paykit in [
+            json!({"attempt_id": attempt}),
+            json!({"attempt_id": attempt, "pay_to": pay_to("20600")}),
+            json!({"attempt_id": attempt, "pay_to": pay_to("20000"), "claim_key": other_claim}),
+        ] {
+            assert!(invalid(buyer.commit_with(paykit).await));
+        }
+        let claim_key = b64(&buyer.payment(&attempt).await?.obligation);
+        let paykit =
+            json!({"attempt_id": attempt, "pay_to": pay_to("20000"), "claim_key": claim_key});
+        buyer.commit_with(paykit).await?;
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_held_before_its_handoff_is_not_called_funded() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        // The claim can't be read: the payment is held and the attempt still waits.
+        world.unreachable("GET", "/claims");
+        let held = buyer.fund(world, &attempt).await;
+        if held.is_ok() {
+            return Err("a held payment was called funded".into());
+        }
+        assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        assert_eq!(
+            ended(buyer.fund(world, &attempt).await)?,
+            ("funded", "paid")
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_payment_evidence_is_never_written_on_a_record_resolved_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer
+            .write(|record| record["user_resolved"] = json!(true))
+            .await?;
+        assert!(waits(buyer.fund(world, &attempt).await));
+        // The same, for a write built on the record from before it was resolved.
+        let mut before = buyer.read().await?;
+        before.user_resolved = false;
+        let mut mine = before.clone();
+        mine.funding_started = true;
+        let written = buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(
+                    async move { crate::swap::write_record(app, Some(before), mine, true).await },
+                )
+            })
+            .await;
+        assert!(waits(written));
+        assert!(!buyer.read().await?.funding_started);
+        assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_fences_the_funding_of_a_swap_that_pays_no_attempt() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let commit = buyer.commit_with(Value::Null).await?;
+        let funding = |record: &mut Value| record["funding_started"] = json!(true);
+        // Nothing to fund yet.
+        assert!(buyer.write(funding).await.is_err());
+        let contract = buyer.contract(world, &commit).await?;
+        buyer
+            .write(|record| {
+                record["contract"] = contract;
+                record["recovered"] = json!(false);
+            })
+            .await?;
+        world.advance_ms(FUND_MS + 1000);
+        assert_eq!(buyer.write(funding).await?, SwapWrite::FenceClosed);
+        assert!(!buyer.read().await?.funding_started);
+        Ok(())
+    });
+}
+
+#[test]
 fn test_swap_payment_evidence_is_written_only_by_its_funding() {
     run(Backend::Scripted, async |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
@@ -656,18 +765,20 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
         assert!(invalid(buyer.commit("AAAAAAAAAAAAAAAAAAAAAA").await));
         assert!(buyer.wallet.payments().await?.is_empty());
 
-        // A quote that delivers another amount ends the attempt with nothing paid.
+        // A quote that delivers another amount ends the attempt with nothing paid: a reverse
+        // one that leaves the claim no fee.
         let owner = world.identity("buyer")?.public();
         let now_ms = world.now_ms();
         let mut body = quote(Dir::Reverse, (now_ms + VALID_MS) / 1000);
-        body["amount_sat"] = json!("20001");
-        body["total_sat"] = json!("20709");
+        body["amount_sat"] = json!("20000");
+        body["total_sat"] = json!("20708");
         let other = record_with(&buyer.wallet, buyer.provider, owner, now_ms, body).await?;
         let other: Value = serde_json::from_str(&other)?;
         let frame = other["quote"].as_str().ok_or("quote")?.to_owned();
         let refused = open(frame, buyer.request()).await?;
+        assert!(refused.attempt.is_none());
         assert!(matches!(
-            refused.decision,
+            refused.result.decision,
             PaymentDecision::Error { .. }
                 | PaymentDecision::Outcome {
                     outcome: PaymentOutcome::Failed { .. }
