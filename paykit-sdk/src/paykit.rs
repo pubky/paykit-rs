@@ -836,6 +836,9 @@ pub struct Paykit {
     /// order they failed: a receive tries the others first (`Paykit::renew_lists`). Held in
     /// memory only, so a load starts again with the lists that expire first.
     pub(crate) failed_renewals: BTreeMap<[u8; 32], u64>,
+    /// When, in service time, this handle last dropped the list offers it no longer keeps:
+    /// once a day is enough, so a receive doesn't read them all (`publish/offers.rs`).
+    pub(crate) offers_pruned_at: Option<u64>,
     /// Whether the floor may need rewriting, as the last view of it this app kept showed
     /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
@@ -951,6 +954,7 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
+            offers_pruned_at: None,
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
@@ -1601,9 +1605,9 @@ impl Paykit {
     /// A receive that returns an error shows no report. When the client's read returned
     /// before the error, the client counts the duty events the read raised as handed to the
     /// host, so no later report shows them: after an error, the host takes them from
-    /// [`App::unacknowledged_events`] (through [`Paykit::app_mut`]), and acknowledges them,
-    /// as above, only once a later receive has returned, up to the last event its report
-    /// shows, so the SDK has taken those about stored entries first.
+    /// [`Paykit::unacknowledged_events`], and acknowledges them, as above, only once a later
+    /// receive has returned, up to the last event its report shows, so the SDK has taken
+    /// those about stored entries first.
     ///
     /// # Errors
     ///
@@ -1633,6 +1637,19 @@ impl Paykit {
             Some(earlier) => summary.after(*earlier),
             None => summary,
         })
+    }
+
+    /// The duty events kept and not acknowledged yet, as [`App::unacknowledged_events`] lists
+    /// and hands them over, without those a receive leaves out of its report: the ends of
+    /// deliveries the cancellation of their request gave up (Paykit spec 8.1, "Cancelled
+    /// before delivery").
+    ///
+    /// # Errors
+    ///
+    /// The client's errors.
+    pub async fn unacknowledged_events(&mut self) -> Result<Vec<AppEvent>> {
+        let events = self.app.unacknowledged_events().await?;
+        self.shown_events(events).await
     }
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
@@ -1887,7 +1904,7 @@ impl Paykit {
     /// The steps of [`Paykit::after_read`].
     async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
         let ReadResult {
-            report,
+            mut report,
             paused_before,
             keys_held_before,
             blocks_after_read,
@@ -1909,6 +1926,7 @@ impl Paykit {
         // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
         // the Dispatch (`stored.rs`, `divergent.rs`).
         on_heap(|| self.take_stored_events(&duties)).await?;
+        report.events = on_heap(|| self.shown_events(report.events)).await?;
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
         // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
@@ -2348,6 +2366,7 @@ mod tests {
         };
         assert_send(&wallet.send_list_again(&unknown, confirmed));
         assert_send(&wallet.lists_waiting_to_send_again());
+        assert_send(&wallet.lists_waiting_for_endpoints());
         assert_send(&wallet.spam_count(&key));
         assert_send(&wallet.send_request(key, draft));
         assert_send(&wallet.message_delivery(""));

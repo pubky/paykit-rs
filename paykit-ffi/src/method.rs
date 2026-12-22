@@ -291,7 +291,10 @@ pub struct MethodProof {
     pub payee: Vec<u8>,
     /// The selected Payment Endpoint Identifier.
     pub endpoint: String,
-    /// The payload of that endpoint, when the payee knows it.
+    /// The payload the payment must have been made to, when the payee knows it: the one the
+    /// request or the period details gave, or the one this app offered the payer at the
+    /// Private Payment List version the proof names, kept until 30 days after that list's
+    /// expiry.
     pub payload: Option<String>,
     /// The amount the payee expects: the request's, or the proof's own for a payment without a
     /// request.

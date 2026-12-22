@@ -250,58 +250,42 @@ pub(crate) fn held_on_receive(
 /// receipt whose signed request does not match its period boundaries.
 pub(crate) fn observe_receipt(
     observation: &RecordObservation<'_>,
+    activity: &ActivityRecord,
+    label: Option<&Label>,
     cx: &ReceiveContext<'_>,
 ) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
-    if observation.record.collection != Collection::PayeeActivity.name()
-        || observation.record.not_taken
-        || observation.record.flagged
-    {
-        return Ok(Vec::new());
-    }
-    let Some(bytes) = observation.record.content.value() else {
-        return Ok(Vec::new());
-    };
-    let Some(label) = Collection::PayeeActivity.policy_label(&observation.record.policy) else {
-        return Ok(Vec::new());
-    };
-    let own = cx.identity();
-    let Ok(activity) = ActivityRecord::read(bytes, &own, ActivitySide::Payee) else {
-        return Ok(Vec::new());
-    };
     if activity.proof.is_none() || activity.receipt.is_none() {
         return Ok(Vec::new());
     }
-    if activity.check_label(label.as_ref()).is_err() {
-        return Ok(Vec::new());
-    }
+    let own = cx.identity();
     let Ok(natural_key) = activity.natural_key(&own) else {
         return Ok(Vec::new());
     };
-    let target = ActivityTarget::payee(natural_key, label.as_ref());
+    let target = ActivityTarget::payee(natural_key, label);
     if cx.record_key(&target.record_target()).ok() != Some(observation.record.key) {
         return Ok(Vec::new());
     }
-    let parent_bytes = if let Some(parent_target) = period_parent(&own, &activity, label.as_ref()) {
+    let parent_bytes = if let Some(parent_target) = period_parent(&own, activity, label) {
         let parent_key = cx
             .record_key(&parent_target.record_target())
             .map_err(|_| crate::protocol::view_failure(PaykitError::corrupt()))?;
         let parent = cx
             .record(&parent_target.record_target())
             .map_err(|_| crate::protocol::view_failure(PaykitError::corrupt()))?
-            .filter(|r| usable(r, label.as_ref()))
+            .filter(|r| usable(r, label))
             .and_then(|r| {
                 r.content.value().and_then(|v| {
                     crate::records::bind_activity(
                         v,
                         &own,
                         ActivitySide::Payee,
-                        label.as_ref(),
+                        label,
                         &parent_key,
                         |t| cx.record_key(t).ok(),
                     )
                 })
             });
-        match receipt_binding(&activity, parent.as_ref()) {
+        match receipt_binding(activity, parent.as_ref()) {
             ReceiptBinding::Verified => match parent {
                 Some(parent) => signed_request(&parent).map_err(crate::protocol::view_failure)?,
                 None => return Ok(Vec::new()),
@@ -309,18 +293,13 @@ pub(crate) fn observe_receipt(
             ReceiptBinding::MissingRequest => Vec::new(),
             ReceiptBinding::Invalid => return Ok(Vec::new()),
         }
-    } else if receipt_binding(&activity, None) == ReceiptBinding::Verified {
+    } else if receipt_binding(activity, None) == ReceiptBinding::Verified {
         Vec::new()
     } else {
         return Ok(Vec::new());
     };
-    let Some(evidence) = ReceiptEvidence::of(
-        observation.record.key,
-        &activity,
-        label.as_ref(),
-        parent_bytes,
-    )
-    .map_err(crate::protocol::view_failure)?
+    let Some(evidence) = ReceiptEvidence::of(observation.record.key, activity, label, parent_bytes)
+        .map_err(crate::protocol::view_failure)?
     else {
         return Ok(Vec::new());
     };

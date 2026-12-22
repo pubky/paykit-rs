@@ -8,6 +8,8 @@
 
 pub(crate) mod answers;
 pub(crate) mod history;
+pub(crate) mod offers;
+pub(crate) mod waiting;
 mod withdrawal;
 
 use history::PublicationHistory;
@@ -409,6 +411,7 @@ pub(crate) struct RestoredPublications {
     observed: BTreeMap<Vec<u8>, PublicationHistory>,
     recipients: BTreeSet<[u8; 32]>,
     answers: BTreeMap<[u8; 32], answers::Answers>,
+    offers: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl RestoredPublications {
@@ -519,8 +522,24 @@ impl RestoredPublications {
         Ok(())
     }
 
+    /// What a version offered, from either side: only the commit that reserves a version
+    /// writes it, so both hold the same.
+    pub(crate) fn offered(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        binder: &state::Binder<'_>,
+    ) -> Result<()> {
+        state::restored::<offers::ListOffer>(&key, &value, binder)?;
+        self.offers.insert(key, value);
+        Ok(())
+    }
+
     pub(crate) fn writes(mut self) -> Result<Vec<LocalWrite>> {
         let mut writes = Vec::new();
+        for (key, value) in self.offers {
+            writes.push(LocalWrite::Put { key, value });
+        }
         for (original, ids) in self.batches {
             if !self.applied.contains(&original) {
                 writes.push(original.write(&ids)?);
@@ -1155,6 +1174,7 @@ impl Paykit {
             }
         }
         self.renew_lists(due, report).await?;
+        self.prune_list_offers().await?;
         self.prune_list_notices().await
     }
 
@@ -1173,17 +1193,7 @@ impl Paykit {
         if due.is_empty() {
             return Ok(());
         }
-        let publisher = self.app_id();
-        let mut newest = BTreeMap::<[u8; 32], u64>::new();
-        for (_, history) in self
-            .local_scan::<PublicationHistory>(key::PUBLICATION_HISTORY)
-            .await?
-        {
-            if history.floor.publisher == publisher {
-                let newest = newest.entry(history.floor.recipient).or_default();
-                *newest = history.floor.generation.max(*newest);
-            }
-        }
+        let newest = self.newest_list_generations().await?;
         due.retain(|due| {
             newest
                 .get(&due.recipient)
@@ -1225,6 +1235,23 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// The latest generation in which this app or another copy of it published each
+    /// recipient's list, as far as the store shows.
+    async fn newest_list_generations(&self) -> Result<BTreeMap<[u8; 32], u64>> {
+        let publisher = self.app_id();
+        let mut newest = BTreeMap::<[u8; 32], u64>::new();
+        for (_, history) in self
+            .local_scan::<PublicationHistory>(key::PUBLICATION_HISTORY)
+            .await?
+        {
+            if history.floor.publisher == publisher {
+                let newest = newest.entry(history.floor.recipient).or_default();
+                *newest = history.floor.generation.max(*newest);
+            }
+        }
+        Ok(newest)
     }
 
     /// Whether the store shows that `issue` isn't this app's to renew: its counter is used up
@@ -1375,7 +1402,7 @@ impl Paykit {
         if let Some(issue) = prior.as_mut() {
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
-                && self.take_delivery_duty(&issue.id).await?
+                && self.take_delivery_duty(&issue.id).await?.is_some()
             {
                 if let Some(taken) = self.local_get::<ListReservation>(&at).await? {
                     issue.delivery = taken.delivery;
@@ -1606,8 +1633,16 @@ impl Paykit {
             .record_op(&target, Some(&publication.to_json()?), conditions)
             .await?;
         let at = key::list_reservation(&recipient);
+        // The host's next set in place of a single-use one answers what the counterparty
+        // asked or paid since, and counts within the same daily bound (Paykit spec 8.4,
+        // "Answering a list request").
+        let answers = reason == IssueFor::Answer
+            || match previous.filter(|prior| prior.single_use) {
+                Some(prior) => choice.answers.asked_since(prior)?,
+                None => false,
+            };
         let reservation = ListReservation {
-            answer: choice.answers.answer(reason == IssueFor::Answer),
+            answer: choice.answers.answer(answers),
             missing,
             expires: list.expires_at,
             publisher,
@@ -1632,7 +1667,18 @@ impl Paykit {
         };
         let marker = reservation.original().key();
         let mut applied = Tx::default();
-        applied.put(&at, &reservation)?.delete(&marker);
+        applied
+            .put(&at, &reservation)?
+            .put(
+                &key::list_offer(&recipient, version),
+                &offers::ListOffer::new(
+                    recipient,
+                    version,
+                    list.expires_at,
+                    chosen_endpoints(endpoints),
+                ),
+            )?
+            .delete(&marker);
         // The new version supersedes an earlier one whose delivery was unknown: its notice
         // no longer stands for a list any call reports.
         if let Some(prior) = previous {

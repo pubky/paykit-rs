@@ -10,6 +10,8 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
     )
     wallet.withdrawListFrom(recipient)
     check(wallet.heldLists().isEmpty())
+    val waiting: List<ListWaitingForEndpoints> = wallet.listsWaitingForEndpoints()
+    check(waiting.isEmpty())
     check(wallet.publicationConflicts().isEmpty())
 
     val held = ListPublicationRecord(

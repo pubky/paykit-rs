@@ -1251,7 +1251,7 @@ async fn test_waiting_proofs_pool_over_its_bounds_after_a_restore_comes_back() {
 fn no_longer_confirmed(w: &World, attempt: paykit_lib::AttemptId) {
     w.rail.confirm_payment(
         &attempt,
-        &endpoint("btc-lightning-bolt12"),
+        None,
         btc("0.0015"),
         serde_json::json!({ "rail": "fake", "tx": "other" })
             .as_object()

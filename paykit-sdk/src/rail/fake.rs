@@ -59,7 +59,8 @@ pub enum Behaviour {
 
 #[derive(Clone, Debug)]
 struct Paid {
-    endpoint: String,
+    /// The payload paid; `None` for a payment shown without one ([`FakeRail::confirm_payment`]).
+    payload: Option<String>,
     amount: PaymentAmount,
     outcome: RailOutcome,
 }
@@ -508,12 +509,13 @@ impl FakeRail {
             .map(|paid| paid.amount.clone())
     }
 
-    /// The payload money moved to under `key`; `None` when nothing was paid under it.
+    /// The payload money moved to under `key`; `None` when nothing was paid under it, or it
+    /// was shown without one.
     pub fn paid_payload(&self, key: &AttemptId) -> Option<String> {
         self.lock()
             .payments
             .get(key)
-            .map(|paid| paid.endpoint.clone())
+            .and_then(|paid| paid.payload.clone())
     }
 
     /// Report `amount` for every transfer estimate from now on, including `None` when
@@ -683,12 +685,12 @@ impl FakeRail {
     }
 
     /// Show a payment made outside this rail as one the method confirms: of `amount` to
-    /// `endpoint_id`, under `key`, with `proof`, as a payer's proof without a request states
-    /// it (Paykit spec 8.4, "Opened once verified").
+    /// `payload`, or to any when `None`, under `key`, with `proof`, as a payer's proof without
+    /// a request states it (Paykit spec 8.4, "Opened once verified").
     pub fn confirm_payment(
         &self,
         key: &AttemptId,
-        endpoint_id: &PaymentEndpointIdentifier,
+        payload: Option<&str>,
         amount: PaymentAmount,
         proof: Map<String, Value>,
     ) {
@@ -697,7 +699,7 @@ impl FakeRail {
         self.lock().payments.insert(
             *key,
             Paid {
-                endpoint: endpoint_id.as_str().to_owned(),
+                payload: payload.map(str::to_owned),
                 amount,
                 outcome: RailOutcome::Paid(match paid_at {
                     Some(ms) => paid.with_paid_at_ms(ms),
@@ -949,7 +951,7 @@ impl Rail for FakeRail {
                     inner.payments.insert(
                         key,
                         Paid {
-                            endpoint: payment.payload.as_str().to_owned(),
+                            payload: Some(payment.payload.as_str().to_owned()),
                             amount,
                             outcome: outcome.clone(),
                         },
@@ -1121,7 +1123,8 @@ impl Rail for FakeRail {
             let payload_ok = check
                 .payload
                 .as_ref()
-                .is_none_or(|p| p.as_str() == paid.endpoint);
+                .zip(paid.payload.as_ref())
+                .is_none_or(|(asked, paid)| asked.as_str() == paid);
             (payload_ok && *proof == check.proof && paid.amount == check.amount)
                 .then(|| paid_at_ms.unwrap_or(0))
         });
