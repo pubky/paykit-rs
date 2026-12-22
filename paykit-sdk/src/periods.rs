@@ -1478,12 +1478,13 @@ impl Paykit {
                     return Err(self.divergent_refusal(key).await?);
                 }
             }
-        } else if !late && !self.deadline_passed(deadline) {
+        } else {
+            // Both are read also past a deadline: what is seen divergent now stays paused.
             let mut paused = false;
             for key in [record_key, period_record_key] {
                 paused |= Box::pin(self.pause_at(&key)).await?.blocks_by_hand();
             }
-            if paused {
+            if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
                     &request.payee,
                     &stored,

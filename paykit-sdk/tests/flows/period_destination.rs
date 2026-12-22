@@ -15,6 +15,7 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::testing::START_MS;
 
 use crate::common::{btc, endpoint, list_version, store, World, HOUR_MS};
+use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, period_key, period_record,
@@ -480,8 +481,9 @@ async fn test_period_destination_public_preview_shows_public_endpoints() {
 #[tokio::test]
 async fn test_period_destination_past_the_payment_deadline_by_the_device_clock_refused() {
     // January's payment deadline has passed on the wallet's clock, not on the service's: the
-    // preview and every payment are refused before any write, also over a divergent record,
-    // which asks the user nothing (Paykit spec 6, 7.2 step 1).
+    // preview and every payment are refused before any payment state is written, also over a
+    // divergent record, which asks the user nothing but stays paused (Paykit spec 6, 7.2
+    // step 1).
     let w = World::new();
     let base = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
@@ -492,6 +494,7 @@ async fn test_period_destination_past_the_payment_deadline_by_the_device_clock_r
     let offered = details(january(), "lnbc1jan", START_MS + HOUR_MS);
     shop.send_period_details(&sale, offered).await.unwrap();
     wallet.receive(None).await.unwrap();
+    let parent = wallet.request(&request).await.unwrap().record;
     let record = period_key(&wallet, &request, january());
     drop(wallet);
     let deadline = january().starts_at + 60_000;
@@ -501,7 +504,9 @@ async fn test_period_destination_past_the_payment_deadline_by_the_device_clock_r
         .await;
     let applied = w.alice.dispatch().applied().len();
     for divergent in [false, true] {
-        crate::divergent::set_divergent(&base, &early, &record, divergent);
+        for key in [&parent, &record] {
+            crate::divergent::set_divergent(&base, &early, key, divergent);
+        }
         let previewed = preview(&mut early, &request, january(), PayOptions::default())
             .await
             .unwrap_err();
@@ -511,7 +516,12 @@ async fn test_period_destination_past_the_payment_deadline_by_the_device_clock_r
             .unwrap_err();
         assert_eq!(refused.refusal(), Some(&Refusal::DeadlinePassed));
     }
-    crate::divergent::set_divergent(&base, &early, &record, false);
+    // A later write clears what made them divergent, but the user hasn't seen it.
+    for key in [&parent, &record] {
+        crate::divergent::set_divergent(&base, &early, key, false);
+        assert!(shown_paused(&early, key).await);
+        confirm(&mut early, key).await.unwrap();
+    }
     let refused = by_policy(&mut early, &request, january())
         .await
         .unwrap_err();

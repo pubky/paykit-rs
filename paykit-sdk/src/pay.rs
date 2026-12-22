@@ -239,7 +239,7 @@ impl PayOptions {
 
     /// In [`PaymentMode::Public`], pay only the payload the user reviewed, named by its
     /// hash ([`crate::app_records::PublicEndpoint::payload_hash`]; Paykit spec 8.4); for a
-    /// one-time request or a payment without one, in either mode, the
+    /// one-time request, a Billing Period or a payment without a request, in either mode, the
     /// [`ShownDestination::payload_hash`] the user was shown.
     #[must_use]
     pub fn with_expected_payload_hash(mut self, hash: [u8; 32]) -> Self {
