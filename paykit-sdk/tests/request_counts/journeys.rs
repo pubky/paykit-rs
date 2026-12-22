@@ -806,11 +806,15 @@ async fn restore(lab: &Lab) -> TestResult {
     let payer = &checkout.payer;
     Box::pin(lab.measure(&RESTORE_AND_RECONCILE, async {
         let mut restored = Box::pin(lab.restore(payer, "wallet", &backup)).await?;
+        // In reconcile mode a read that got to the end of the feed also reads the store's mark
+        // of an owed listing: a finish counts only a read that owes none (Dispatch spec 8.2).
         Box::pin(restored.receive(None)).await?;
         for _ in 0..8 {
             match Box::pin(restored.reconcile()).await {
                 Ok(report) => {
                     assert!(report.doubtful.is_empty(), "{report:?}");
+                    // Its last store read looks for the mark of a payer pass a finish told the
+                    // host about, which this end answers (Paykit spec 7.3); none is here.
                     Box::pin(restored.end_reconcile(UserConfirmed::new())).await?;
                     return Ok(());
                 }
