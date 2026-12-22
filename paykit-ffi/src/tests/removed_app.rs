@@ -3,9 +3,9 @@
 use super::{
     method::Account,
     refusal::categorized,
-    wallet::{enrolled_payer, run},
+    wallet::{enrolled_payer, enrolled_wallet, run},
 };
-use crate::{fixed, NativeWallet, WalletError, WalletHost};
+use crate::{fixed, NativeWallet, WalletError, WalletHost, WalletScopes};
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, Refusal},
     transport::{BoxFuture, TransportError},
@@ -148,7 +148,13 @@ fn test_removed_app_is_told_once_its_document_reads_without_the_session() {
 async fn block_first(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (_, wallet, id, mut signer) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (_, wallet, id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     Box::pin(wallet.receive()).await?;
     let id = fixed(id, "app id")?;
     let peer = world.identity("blocked-peer")?.public();
