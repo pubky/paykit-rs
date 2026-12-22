@@ -99,9 +99,14 @@ doesn't name the attempt, the request or the period. The payer could sign again 
 any of them, so naming them would stop nothing, and the proof message, which the
 payer's identity signs, names them already.
 
-An account with an EIP-7702 delegate still has its own key and can sign. A contract
-account without one can't make this proof, and neither can a payment sent by an
-exchange. An app doesn't offer them as ways to pay this endpoint through Paykit.
+An account with an EIP-7702 delegate still has its own key, and that key signs. Its
+address then holds code, and a verifier doesn't treat it differently for that: it
+always recovers the signer from the signature, and never asks a contract at the
+address whether the signature is valid (ERC-1271).
+
+A contract account without a key of its own can't make this proof, and neither can a
+payment sent by an exchange. An app doesn't offer them as ways to pay this endpoint
+through Paykit.
 
 ## The settlement ID
 

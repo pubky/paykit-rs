@@ -252,10 +252,10 @@ Notes on version 1 entries:
 - `btc-lightning-lnurl` settles through a resolved BOLT11 invoice, so its direct
   settling proof profile is `bitcoin-bolt11-preimage`.
 - **Deferred USDT entries:** USDT identifiers (such as `usdt-arbitrum-address`,
-  `usdt-ethereum-address`, and `usdt-tron-address`) wait for Paykit v0.2's USDT
-  proof profile and are intentionally omitted from table version `1`. They will
-  be added in a later table version once that proof profile is specified. Until
-  then, wallets MAY still pay USDT endpoints manually or via host-supplied
+  `usdt-ethereum-address`, and `usdt-tron-address`) are intentionally omitted from
+  table version `1`. `usdt-arbitrum-address` has its proof profile in
+  [USDT payment proofs](usdt-payment-proofs.md); the others have none yet. They
+  will be added in a later table version. Until then, wallets MAY still pay USDT endpoints manually or via host-supplied
   units, but USDT identifiers are not part of normative table version `1`.
 
 ### 7.4 Route Proof Leg-Binding Rule (Informative)
