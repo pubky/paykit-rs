@@ -1090,6 +1090,62 @@ fn test_requests_list_the_other_sides_stop_reason() {
     run(Backend::Service, listed_stop_reason);
 }
 
+async fn listed_crossing_cancellation(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    for recurring in [false, true] {
+        let id = w.send_request("btc", recurring).await?;
+        let record = w.sale(&id).await?.record;
+        let status = if recurring {
+            let request = id.clone().try_into()?;
+            w.payer
+                .lend(async |app| {
+                    app.reject_request(&request, Some("too expensive".into()))
+                        .await
+                })
+                .await??;
+            crate::PayeeStatus::Cancelled
+        } else {
+            paid(
+                w.payer
+                    .pay_request(id.clone(), PaymentOptions::default())
+                    .await?,
+            )?;
+            crate::PayeeStatus::ProofReceived
+        };
+        w.seller
+            .cancel_sent_request(record.into(), Some("sold out".into()))
+            .await?;
+        receive(&w.payer).await?;
+        receive(&w.seller).await?;
+
+        if recurring {
+            let view = w.request(&id).await?;
+            assert!(matches!(view.status, RecurringRequestStatus::Rejected));
+            assert_eq!(view.stop_reason, None);
+        } else {
+            let view = w.payer.requests().await?.pop().ok_or("missing request")?;
+            assert!(matches!(view.status, crate::OneTimeRequestStatus::Paid));
+            assert_eq!(view.stop_reason, None);
+        }
+        let sale = w
+            .seller
+            .payee_activity()
+            .await?
+            .into_iter()
+            .find(|sale| sale.request_hash.as_ref() == Some(&id.request_hash))
+            .ok_or("missing payee activity")?;
+        assert_eq!(sale.status, status);
+        assert_eq!(sale.stop_reason, None);
+    }
+    w.close().await
+}
+
+#[test]
+fn test_requests_omit_the_stop_reason_when_a_cancellation_crosses_a_payment_or_rejection() {
+    run(Backend::Scripted, listed_crossing_cancellation);
+    run(Backend::Service, listed_crossing_cancellation);
+}
+
 #[test]
 fn test_requests_list_the_acceptance_time_on_both_sides() {
     run(Backend::Scripted, listed_acceptance_time);

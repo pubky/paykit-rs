@@ -504,9 +504,9 @@ pub struct RequestView {
     /// from the request record, so it is the same at every own app and after a restore.
     /// `None` while the record holds no acceptance.
     pub acceptance_created_at_ms: Option<u64>,
-    /// The reason the payee gave when it cancelled the request (Paykit wire 4.8), `None` when
-    /// it gave none or didn't stop it. Free text from the payee: show it as such, and never
-    /// take it as proof of a payment.
+    /// The payee's reason, if any, when the status is [`RequestStatus::Cancelled`] and the
+    /// payee cancelled the request (Paykit wire 4.8). Otherwise `None`. Show it as free text
+    /// from the payee and never take it as proof of a payment.
     pub stop_reason: Option<String>,
     /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
     /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
@@ -647,9 +647,10 @@ pub struct PayeeActivity {
     /// payer's app put on it, by its own clock, informational (Dispatch spec 5.3). `None`
     /// while the record holds no acceptance.
     pub acceptance_created_at_ms: Option<u64>,
-    /// The reason the payer gave when it rejected or cancelled the request (Paykit wire 4.7,
-    /// 4.8), `None` when it gave none or didn't stop it. Free text from the payer: show it as
-    /// such, and never take it as proof of a payment.
+    /// The payer's reason, if any, for [`PayeeStatus::Rejected`] or for
+    /// [`PayeeStatus::Cancelled`] when the payer cancelled the request (Paykit wire 4.7,
+    /// 4.8). Otherwise `None`. Show it as free text from the payer and never take it as
+    /// proof of a payment.
     pub stop_reason: Option<String>,
     /// The proposal expiry. It bounds when the payer may start paying a one-time request or
     /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
@@ -764,15 +765,9 @@ pub(crate) fn accepted(record: &ActivityRecord) -> bool {
     acceptance(record).is_some()
 }
 
-/// The reason in the message that stopped the request of `record`, when the counterparty sent
-/// it: the cancellation, held or kept to place (`kept_stop`), before the rejection, as the
-/// statuses take them.
-fn stop_reason(record: &ActivityRecord, kept_stop: Option<&StoredMessage>) -> Option<String> {
-    let stop = record
-        .cancellation
-        .as_ref()
-        .or(kept_stop)
-        .or(record.response.as_ref())?;
+/// The counterparty's reason for the stop shown in this view (Paykit wire 4.7, 4.8).
+fn stop_reason(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<String> {
+    let stop = stop?;
     match stop.body() {
         Body::PaymentRequestCancellation(reply) | Body::PaymentRequestRejection(reply)
             if stop.sender() == record.counterparty =>
@@ -879,8 +874,9 @@ impl Paykit {
     /// its copy isn't known, with nothing recorded or queued;
     /// [`Refusal::ScopeMissing`] without `paykit_request` or a label; [`Refusal::Label`];
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
-    /// as a payment deadline of the other kind of request, or both kinds; the
-    /// client's errors. A failure that leaves the request's batch kept (the network, `429`,
+    /// as a payment deadline of the other kind of request, or both kinds;
+    /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
+    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
     /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
     /// and queued by the app's next write or read, so the host doesn't send a second one.
     /// After any other error but a store failure nothing of the request was kept, and the
@@ -938,7 +934,7 @@ impl Paykit {
         let body = request.to_body()?;
         let mut message = OutgoingMessage::new(to, Kind::PaymentRequest.as_str(), body);
         message.invite_code = draft.invite_code;
-        let signed = self.app.sign_message(message)?;
+        let signed = self.sign_message(message)?;
         let msg_id = signed.msg_id().to_owned();
         let hash = signed.hash();
         // The payee's request record, from the signed request, in the batch that queues it
@@ -2640,7 +2636,11 @@ impl Paykit {
             destination: request.destination.clone(),
             per_period_endpoints: request.per_period_endpoints,
             acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-            stop_reason: stop_reason(record, kept_stop.as_ref()),
+            stop_reason: if status == RequestStatus::Cancelled {
+                stop_reason(record, record.cancellation.as_ref().or(kept_stop.as_ref()))
+            } else {
+                None
+            },
             payment_deadline: request.payment_deadline,
             accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
             conversion: request.conversion.clone(),
@@ -3652,6 +3652,11 @@ fn payee_view(
     } else {
         PayeeStatus::Requested
     };
+    let stop = match status {
+        PayeeStatus::Cancelled => record.cancellation.as_ref(),
+        PayeeStatus::Rejected => record.response.as_ref(),
+        _ => None,
+    };
     PayeeActivity {
         record: record_key,
         payer: record.counterparty,
@@ -3672,7 +3677,7 @@ fn payee_view(
         per_period_endpoints: request.is_some_and(|(_, r)| r.per_period_endpoints),
         created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
         acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-        stop_reason: stop_reason(record, None),
+        stop_reason: stop_reason(record, stop),
         proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
         payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
         accepted_endpoint_identifiers: request
@@ -3988,6 +3993,50 @@ mod stop_order_tests {
             Some(accepted_at),
         )
         .unwrap()
+    }
+
+    /// Every message Paykit sends is signed by `sign`: each kind activity records store is
+    /// signed at exactly 16384 bytes of JSON and refused one byte over, or too large for any
+    /// envelope, a payment proof and every other kind are signed past it (Paykit wire 4.1).
+    #[tokio::test]
+    async fn test_requests_sign_refuses_each_recorded_kind_over_its_size() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let shop = w.join(&w.bob, "shop", scopes).await;
+        let alice = w.alice.identity().public();
+        let bounded = [
+            Kind::PaymentRequest,
+            Kind::PaymentRequestAcceptance,
+            Kind::PaymentRequestRejection,
+            Kind::PaymentRequestCancellation,
+            Kind::PaymentPeriodDetails,
+            Kind::PaymentReceipt,
+        ];
+        let limit = paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
+        for kind in Kind::ALL {
+            let sign = |padding: usize| {
+                let body = serde_json::json!({ "padding": "x".repeat(padding) });
+                shop.sign(alice, kind, Vec::new(), crate::testkit::object(body))
+            };
+            let len = |padding| sign(padding).unwrap().plaintext().json().len();
+            let fill = limit - len(0);
+            assert_eq!(len(fill), limit, "{kind:?}");
+            if !bounded.contains(&kind) {
+                assert_eq!(len(fill + 1), limit + 1, "{kind:?}");
+                continue;
+            }
+            for padding in [fill + 1, 100_000] {
+                let refused = sign(padding).map(|_| ()).unwrap_err();
+                assert!(
+                    matches!(
+                        refused.refusal(),
+                        Some(Refusal::MessageTooLarge { kind: named, rule })
+                            if named == kind.as_str() && rule.contains("Paykit wire 4.1")
+                    ),
+                    "{kind:?}: {refused:?}"
+                );
+            }
+        }
     }
 
     /// Two valid stops of one request, from two of the payee's apps, accepted in the same

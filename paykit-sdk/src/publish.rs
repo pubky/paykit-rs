@@ -1587,7 +1587,7 @@ impl Paykit {
             }
             return Err(counter_unavailable().into());
         }
-        let signed = self.app.sign_message(OutgoingMessage::new(
+        let signed = self.sign_message(OutgoingMessage::new(
             recipient,
             Kind::PrivatePaymentList.as_str(),
             list.to_body()?,

@@ -1252,6 +1252,8 @@ async fn restored_before_the_handoff(
                 matches!(funded, paykit_sdk::PayOutcome::Pending { .. }),
                 "{funded:?}"
             );
+            // Kept for the host as every payment call's outcome is.
+            assert_eq!(payer.payment_outcomes().await.unwrap(), [funded]);
             (attempt, backup)
         }
         BackedUp::Nothing => {

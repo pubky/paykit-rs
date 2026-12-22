@@ -605,6 +605,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::DestinationChanged,
         },
         RefusalKind::Usage,
+        RefusalKind::MessageTooLarge,
         RefusalKind::RecordHeld,
         RefusalKind::CertificateRefused,
         RefusalKind::DispatchUnavailable,
@@ -668,6 +669,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::HeldForUser { .. }
             | K::RecoveryNeeded { .. }
             | K::Usage
+            | K::MessageTooLarge
             | K::RecordHeld
             | K::CertificateRefused
             | K::DispatchUnavailable
@@ -911,6 +913,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
             "endpoint_reused",       // refused before the list was stored
             "invalid_input",         // the caller's value breaks a Paykit rule
             "label",                 // refused before the request was sent
+            "message_too_large",     // refused before the message was written
             "method_not_submitted",  // the method submitted nothing
             "no_destination",        // refused before the attempt was written
             "recurring",             // refused before the attempt was written

@@ -120,12 +120,15 @@ async fn paid_without_a_request(world: &World) -> TestResult {
         ..
     } = Box::pin(checkout(world, PaykitConfig::default())).await?;
     Box::pin(shared(&mut wallet, &mut shop, "lno1shop")).await?;
-    // A reusable endpoint: the payer pays it twice, and each payment is its own.
+    // A reusable endpoint: the payer pays it twice, and each payment is its own. The proof,
+    // signed once the money has moved, carries the first amount without its zeros: spelled as
+    // given, its message would be larger than the payee takes (Paykit wire 4.1).
+    let spelled = format!("{}.001", "0".repeat(20_000));
     let first = Box::pin(pay_from_list(
         &mut wallet,
         &mut shop,
         &rail,
-        "0.001",
+        &spelled,
         "lno1shop",
     ))
     .await?;

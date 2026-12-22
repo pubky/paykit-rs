@@ -48,7 +48,9 @@ impl NativeWallet {
     /// verifier requires a scope that only the intended app holds. For a wallet that sells,
     /// that is the plain `paykit_request`, never a labelled `paykit_request:<label>` in its
     /// place: otherwise a server the user approved for one shop could speak for the user's
-    /// wallet at another (Paykit spec 3.4).
+    /// wallet at another (Paykit spec 3.4). A verifier that relies on a Paykit scope must
+    /// also require `paykit_lib::scopes::check_certificate(&cert)` to succeed (Paykit wire
+    /// 3.1) because `AppCert::verify` doesn't check that the permissions match the Paykit scopes.
     ///
     /// Fails with `InvalidInput`, and signs nothing, for a `label` that is empty or starts
     /// with `pubky-dispatch/`, `paykit/` or `swap/`, whose formats only those protocols sign,

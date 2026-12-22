@@ -31,6 +31,7 @@ mod list_reads;
 mod list_renewals;
 mod local_state;
 mod local_version;
+mod message_size;
 mod mixed_protocols;
 mod mixed_versions;
 mod notices;

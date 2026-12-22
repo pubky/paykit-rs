@@ -41,6 +41,55 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   empty one, or restore a backup this version made into an empty store; the
   host guide's section on stores and backups of another version has the
   details.
+- A payment call never answers with an error once the payment may have been made
+  (Paykit spec 7.2). Where the method paid and the wallet as a whole then
+  stopped (the app is no longer current, its certificate expired, the account
+  awaits a recovery, the store failed, a restore question is open, or an alarm),
+  the call returned that stop as its error, in the bindings `Recovery`, `Storage`,
+  `RestoreQuestionOpen` or `OutcomeUnknown` with `protocol_store`, which reads as
+  "not paid". It now returns `PayOutcome::PaidUnreported` (bindings
+  `PaymentOutcome.PaidUnreported`) once the journal holds the method's proof, and
+  `Pending` where the method's answer, a refusal or failure included, couldn't be
+  journaled, or the store failed or the payment was seen made or running after a
+  journaled failure: a resume goes by the journal, so paying anew could pay twice.
+  Show the first as paid, still being recorded. A stop that still stands comes with
+  the next call that meets it, such as `receive`, and a resume after it records the
+  payment. An outcome the store couldn't keep is told once too: acknowledging it
+  keeps it. This covers every payment call: by hand and automatic, with and without
+  a request, Billing Periods, under an Allowance, and staged. `payment_outcomes` now
+  keeps the outcome of `fund_staged_attempt` too. `resume_payments` and `reconcile`
+  return a stop as before. No API or stored shape changes.
+- A wallet that is its identity's signer can review another app's request to
+  join the identity, list the identity's apps and revoke one:
+  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
+  review shows the scopes and permissions as typed values, and an app's
+  client ID as the unverified text it is. Nothing approves another app yet.
+  A revocation names the path whose Homeserver grants the host revokes, and
+  is done once `identity.json` is published without the app. `apps` names
+  that path too (`AppSummaryView::app_record_path`), for a revocation that is
+  kept but ended with an error, unless `apps` itself returns `NotSigner` or
+  `SignerRestoreRequired`.
+  `WalletError::NotSigner` answers a device that isn't the identity's
+  signer.
+- `read_app_request` in the bindings tells which app asks to join from its
+  sign-in link alone, for a wallet that isn't its identity's signer. It also
+  gives the request's hash (`AppRequestView::request_hash`), so that a
+  statement signed for exactly that request can be checked against it.
+- A message over its recipient's size limit has a refusal of its own,
+  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
+  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
+  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
+  wire 4.1). Such a call already failed with nothing written or sent, but as a
+  library or client error (the library's is `Permanent` in the bindings), so a
+  host that handled that error for an over-long input now handles the refusal. A
+  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
+  without a request now spells its amount without needless zeros: before, one
+  spelled long enough to take its proof over the limit was paid, and its outcome
+  then couldn't be written. For the same reason one in an asset of more than 64
+  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
+- `stop_reason` in a request's details gives the other side's reason only for the
+  rejection or cancellation that the status shows. It could give the reason of a
+  cancellation while the request showed as paid.
 
 ## [0.2.0-rc3] - 2026-12-22
 
@@ -157,22 +206,6 @@ Third published build of Paykit v0.2, for integration work. It is not the launch
   entry, so a resumed or repeated call carries the same values. They let a
   host apply its own rules to an automatic payment, such as a fee limit, and
   grant no authority. A Rust `Rail` built by hand sets both members.
-- A wallet that is its identity's signer can review another app's request to
-  join the identity, list the identity's apps and revoke one:
-  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
-  review shows the scopes and permissions as typed values, and an app's
-  client ID as the unverified text it is. Nothing approves another app yet.
-  A revocation names the path whose Homeserver grants the host revokes, and
-  is done once `identity.json` is published without the app. `apps` names
-  that path too (`AppSummaryView::app_record_path`), for a revocation that is
-  kept but ended with an error, unless `apps` itself returns `NotSigner` or
-  `SignerRestoreRequired`.
-  `WalletError::NotSigner` answers a device that isn't the identity's
-  signer.
-- `read_app_request` in the bindings tells which app asks to join from its
-  sign-in link alone, for a wallet that isn't its identity's signer. It also
-  gives the request's hash (`AppRequestView::request_hash`), so that a
-  statement signed for exactly that request can be checked against it.
 - The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they

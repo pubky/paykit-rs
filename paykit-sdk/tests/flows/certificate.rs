@@ -395,9 +395,9 @@ async fn test_certificate_renewal_paykit_refuses_reads_no_lists() {
 
 /// A store that records the key of every write it commits.
 #[derive(Default)]
-struct Recording {
+pub(crate) struct Recording {
     inner: pubky_dispatch_client::store::MemoryStore,
-    keys: std::sync::Mutex<Vec<String>>,
+    pub(crate) keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl StateStore for Recording {

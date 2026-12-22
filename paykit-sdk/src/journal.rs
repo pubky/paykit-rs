@@ -1837,7 +1837,7 @@ pub struct PaymentView {
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
     /// At `Finished` it tells a payment made, its outcome written, from one written failed.
-    /// After a call returned a wallet-wide stop, it is how the host learns of a payment made
+    /// After a resume returned a wallet-wide stop, it is how the host learns of a payment made
     /// in that call, as the call's error carries no outcome (Paykit spec 7.2).
     pub paid_by_method: bool,
     /// Paid by the method, its outcome waits: the payer's activity record holds a value that

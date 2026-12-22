@@ -288,6 +288,9 @@ pub enum RefusalKind {
     },
     /// A value the protocol or the host gave breaks a rule: the text names it.
     Usage,
+    /// The message would be larger than its recipient takes, over 16 KiB: the values the host
+    /// gave are too long. Nothing was written or sent (Paykit wire 4.1).
+    MessageTooLarge,
     /// A payment action is held by its record. If the payer's payment history was lost to
     /// deletion, the obligation stays held and the user cannot confirm another payment.
     RecordHeld,
@@ -427,6 +430,7 @@ impl PaymentRefusal {
                 reason: reason.into(),
             },
             Refusal::Usage(_) => D::Usage,
+            Refusal::MessageTooLarge { .. } => D::MessageTooLarge,
             Refusal::RecordHeld(_) => D::RecordHeld,
             Refusal::CertificateRefused(_) => D::CertificateRefused,
             Refusal::DispatchUnavailable(_) => D::DispatchUnavailable,

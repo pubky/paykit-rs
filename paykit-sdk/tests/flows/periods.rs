@@ -1703,7 +1703,7 @@ fn payee_period(request: &RequestRef) -> RecordTarget {
 }
 
 /// Bob's payee period record of `request`'s `period`.
-fn payee_period_at(request: &RequestRef, period: PeriodRef) -> RecordTarget {
+pub(crate) fn payee_period_at(request: &RequestRef, period: PeriodRef) -> RecordTarget {
     let collection = Collection::PayeeActivity;
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.policy(None)),
