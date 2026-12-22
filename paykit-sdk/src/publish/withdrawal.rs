@@ -77,6 +77,16 @@ impl ListReservation {
         self.predecessors.union(Payable::Until(expires))
     }
 
+    /// Whether less than half of this nonempty list's lifetime is left at the service time
+    /// `now` (Paykit wire 4.13, Renewal), `accepted` when its recipient accepted it. One of
+    /// unknown delivery is never renewed: another version waits for the user (Paykit spec
+    /// 8.4, "Publishing"; 9).
+    pub(super) fn renewal_due(&self, accepted: Option<u64>, now: u64) -> bool {
+        self.revision.is_some()
+            && (accepted.is_some() || self.delivery != FirstDelivery::Unknown)
+            && now > self.expires.saturating_sub(PRIVATE_LIST_MAX_AGE_MS / 2)
+    }
+
     pub(super) fn withdrawal_due(&self, now: u64) -> bool {
         let Some(withdrawal) = self.withdrawal else {
             return false;
@@ -383,6 +393,27 @@ mod tests {
         assert!(empty.withdrawal_due(3 * DAY));
         empty.delivery = FirstDelivery::Unknown;
         assert!(!empty.withdrawal_due(3 * DAY));
+    }
+
+    #[test]
+    fn test_publication_renewal_is_due_once_less_than_half_the_lifetime_is_left() {
+        let mut list = issue(Payable::Until(0));
+        list.revision = Some([8; 16]);
+        list.withdrawal = None;
+        list.expires = 40 * DAY;
+        for delivery in [FirstDelivery::Open, FirstDelivery::Undelivered] {
+            list.delivery = delivery;
+            assert!(!list.renewal_due(None, 25 * DAY));
+            assert!(list.renewal_due(None, 25 * DAY + 1));
+            assert!(list.renewal_due(None, 41 * DAY));
+        }
+        // An unknown delivery waits for the user, unless the recipient accepted the list.
+        list.delivery = FirstDelivery::Unknown;
+        assert!(!list.renewal_due(None, 25 * DAY + 1));
+        assert!(list.renewal_due(Some(10 * DAY), 25 * DAY + 1));
+        // A withdrawal isn't renewed.
+        list.revision = None;
+        assert!(!list.renewal_due(Some(10 * DAY), 25 * DAY + 1));
     }
 
     #[test]

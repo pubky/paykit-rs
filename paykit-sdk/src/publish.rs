@@ -38,6 +38,10 @@ pub(crate) const COLLECTION: &str = paykit_lib::collections::Collection::PRIVATE
 const SCOPE: &str = "paykit_request";
 const HOUR: u64 = DAY / 24;
 
+/// The most list renewals one receive tries: lists published together fall due together,
+/// and have the second half of their lifetime to be renewed in.
+const RENEWALS_PER_RECEIVE: usize = 20;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IssueFor {
     Change,
@@ -46,6 +50,9 @@ enum IssueFor {
     /// A new version the user confirmed after the current one's delivery ended unknown,
     /// built on the current counter.
     Confirmed,
+    /// The same list again, in place of this version of it, which has less than half of its
+    /// lifetime left (Paykit wire 4.13, Renewal).
+    Renewal(ListVersion),
 }
 
 pub(crate) fn collection() -> Collection {
@@ -804,6 +811,11 @@ impl Paykit {
     /// does work already owed to it, such as delivering a queued list or answering a list
     /// request.
     ///
+    /// Once less than half of the list's 30 days is left, a receive sends the counterparty a
+    /// newer version with the same endpoints, at most 20 such renewals in one receive, and
+    /// none while sends to it are held or the list's delivery is unknown (Paykit wire 4.13,
+    /// Renewal). A list with a single-use endpoint is never renewed this way.
+    ///
     /// An endpoint marked `single_use` is offered to one counterparty, in one version of its
     /// list: the counterparty pays that version at most once, whichever endpoint it pays. So
     /// a set holding one is signed once. A list request, a restore or a delivery of unknown
@@ -892,7 +904,7 @@ impl Paykit {
                 chosen
             }
         };
-        Box::pin(self.publish_recipient(choice, None)).await?;
+        Box::pin(self.publish_recipient(choice, None, false)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -957,9 +969,10 @@ impl Paykit {
             self.unknown_issue(&mut prior).await?;
             let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
-            return Box::pin(self.publish_recipient(left, None)).await;
+            Box::pin(self.publish_recipient(left, None, false)).await?;
+            return Ok(());
         }
-        Box::pin(self.publish_recipient(prior, None)).await?;
+        Box::pin(self.publish_recipient(prior, None, false)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -1031,7 +1044,7 @@ impl Paykit {
         // Kept first: an unresolved earlier publication answers "not now", and a later
         // call or receive sends the confirmed version.
         self.resolve_publications(&shown.recipient).await?;
-        Box::pin(self.publish_recipient(recipient, None)).await?;
+        Box::pin(self.publish_recipient(recipient, None, false)).await?;
         self.refuse_unknown_list(&shown.recipient).await
     }
 
@@ -1104,24 +1117,89 @@ impl Paykit {
                 self.local_delete(key::LIST_DISCOVERY).await?;
             }
         }
+        let mut due = Vec::new();
         for (_, recipient) in self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
             .await?
         {
-            if let Err(error) = Box::pin(self.publish_recipient(recipient, report)).await {
+            let to = recipient.recipient;
+            match Box::pin(self.publish_recipient(recipient, report, false)).await {
+                Ok(Some(expires)) => due.push((expires, to)),
+                Err(error) if crate::hold::local_failure(&error) => return Err(error),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        self.renew_lists(due, report).await?;
+        self.prune_list_notices().await
+    }
+
+    /// Renew the lists `due` names, each with its expiry, the earliest first and at most
+    /// [`RENEWALS_PER_RECEIVE`]; the others stay due for a later receive. A renewal that
+    /// fails counts, so a failing service gets no more tries than that. A counterparty that
+    /// sends are held for takes no place: its renewal is owed until they aren't (Paykit
+    /// spec 8.4, "Blocked counterparties").
+    async fn renew_lists(
+        &mut self,
+        mut due: Vec<(u64, [u8; 32])>,
+        report: Option<&ReceiveReport>,
+    ) -> Result<()> {
+        if due.is_empty() {
+            return Ok(());
+        }
+        due.sort_unstable();
+        // One read of the lists for all of them, when it is due.
+        self.refresh_lists_when_due().await?;
+        let mut tried = 0;
+        for (_, to) in due {
+            if tried == RENEWALS_PER_RECEIVE {
+                break;
+            }
+            if let Err(error) = self.require_sends_allowed(&to).await {
+                if crate::hold::local_failure(&error) {
+                    return Err(error);
+                }
+                continue;
+            }
+            let Some(recipient) = self
+                .local_get::<ListRecipient>(&key::list_recipient(&to))
+                .await?
+            else {
+                continue;
+            };
+            tried += 1;
+            if let Err(error) = Box::pin(self.publish_recipient(recipient, report, true)).await {
                 if crate::hold::local_failure(&error) {
                     return Err(error);
                 }
             }
         }
-        self.prune_list_notices().await
+        Ok(())
     }
 
+    /// Whether the counter this app holds is past `issue`'s: another installation of the app
+    /// published since, so `issue` is no longer the recipient's current list. Reads only the
+    /// store.
+    async fn superseded(&self, issue: &ListReservation) -> Result<bool> {
+        let target = target(&self.app_id(), &issue.recipient, issue.generation);
+        let key = self.app.record_key(&target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(false);
+        };
+        Ok(self
+            .publication_at(&held)
+            .await
+            .is_ok_and(|current| current.counter > issue.counter))
+    }
+
+    /// Bring `recipient` the list or withdrawal it is owed. An unchanged list whose renewal
+    /// is due is renewed only with `renew`; otherwise its expiry is returned, so that a
+    /// receive can bound its renewals.
     async fn publish_recipient(
         &mut self,
         mut recipient: ListRecipient,
         report: Option<&ReceiveReport>,
-    ) -> Result<()> {
+        renew: bool,
+    ) -> Result<Option<u64>> {
         let revision = recipient.revision();
         let at = key::list_reservation(&recipient.recipient);
         // Only the original batch's outcome or its atomic applied write settles it.
@@ -1161,7 +1239,7 @@ impl Paykit {
                             .service_time()
                             .is_some_and(|now| prior.withdrawal_due(now))
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     reason = IssueFor::RetryWithdrawal;
                 } else {
@@ -1176,26 +1254,41 @@ impl Paykit {
                     // A version the client gave up never blocks an answer: the newest can't
                     // go again, and the answer reconciles it (Paykit spec 8.4, 9).
                     let given_up = prior.delivery != FirstDelivery::Open;
-                    if version == local && accepted.is_none() && (!requests || !given_up) {
-                        return Ok(());
-                    }
+                    let unanswered =
+                        version == local && accepted.is_none() && (!requests || !given_up);
                     let Some(now) = self.service_time() else {
-                        return Ok(());
+                        return Ok(None);
                     };
-                    let missing = if requests {
-                        self.earlier_list_answers(&recipient, missing, now).await?
+                    // A set with a single-use endpoint isn't renewed, and takes no place
+                    // among a receive's renewals: the host sets its next one.
+                    let renewal = (version == local
+                        && !recipient.single_use()
+                        && prior.renewal_due(accepted, now)
+                        && !self.superseded(prior).await?)
+                        .then_some(prior.expires);
+                    let reply = if unanswered {
+                        answers::Reply::Wait
                     } else {
-                        missing
+                        let missing = if requests {
+                            self.earlier_list_answers(&recipient, missing, now).await?
+                        } else {
+                            missing
+                        };
+                        recipient.answers.decision(now, version, missing)
                     };
-                    match recipient.answers.decision(now, version, missing) {
-                        answers::Reply::Wait => return Ok(()),
+                    match reply {
+                        answers::Reply::Wait if renew && renewal.is_some() => {
+                            reason = IssueFor::Renewal(local);
+                        }
+                        answers::Reply::Wait => return Ok(renewal),
                         answers::Reply::Newer => reason = IssueFor::Answer(version),
                         answers::Reply::Repeat if version == local => {
-                            return self.repeat_list(&mut recipient, prior, now, report).await
+                            self.repeat_list(&mut recipient, prior, now, report).await?;
+                            return Ok(None);
                         }
                         // The other installation queued that list in its own outbox.
                         // Its authenticated counter cannot reproduce the signed plaintext.
-                        answers::Reply::Repeat => return Ok(()),
+                        answers::Reply::Repeat => return Ok(None),
                     }
                 }
             }
@@ -1204,13 +1297,14 @@ impl Paykit {
             && !recipient.withdraw
             && !matches!(reason, IssueFor::RetryWithdrawal | IssueFor::Confirmed)
         {
-            return Ok(());
+            return Ok(None);
         }
         // A single-use endpoint is offered in one signed version. The counterparty may have
         // paid it, so nothing but another set from the host signs a newer version: no list
-        // request and no confirmation (Paykit spec 8.4, "Reusable and single-use endpoints").
+        // request, renewal or confirmation (Paykit spec 8.4, "Reusable and single-use
+        // endpoints").
         if reason != IssueFor::Change && revision.is_some() && recipient.single_use() {
-            return Ok(());
+            return Ok(None);
         }
         // The endpoints and the addressee come from this one record (Paykit spec 8.4).
         let endpoints = match revision {
@@ -1224,6 +1318,12 @@ impl Paykit {
             {
                 if let Some(taken) = self.local_get::<ListReservation>(&at).await? {
                     issue.delivery = taken.delivery;
+                }
+                // The client gave it up meanwhile: another version waits for the user.
+                if matches!(reason, IssueFor::Renewal(_))
+                    && issue.delivery == FirstDelivery::Unknown
+                {
+                    return Ok(None);
                 }
             }
         }
@@ -1250,7 +1350,7 @@ impl Paykit {
             self.observe_list_acceptance(&mut recipient, &applied)
                 .await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn resolve_publications(&mut self, recipient: &[u8; 32]) -> Result<()> {
@@ -1334,7 +1434,7 @@ impl Paykit {
         match self.app.read_record_fresh(target).await? {
             RecordRead::Fresh(held) => {
                 let current = self.publication_at(&held).await?;
-                if let IssueFor::Answer(expected) = reason {
+                if let IssueFor::Answer(expected) | IssueFor::Renewal(expected) = reason {
                     if ListVersion::new(current.generation, current.counter)? != expected {
                         return Err(counter_unavailable().into());
                     }
@@ -1431,7 +1531,9 @@ impl Paykit {
         let list = PrivatePaymentList {
             version,
             payment_endpoints: endpoints.clone(),
-            expires_at: self.now().saturating_add(PRIVATE_LIST_MAX_AGE_MS),
+            // Dated by the service's time, as its renewal is judged: a device clock behind it
+            // would make each new list due for renewal at once, and one ahead of it late.
+            expires_at: now.saturating_add(PRIVATE_LIST_MAX_AGE_MS),
         };
         self.own_identity_confirmed(false).await??;
         if self.app.own_identity().generation() != generation || !self.holds(SCOPE) {

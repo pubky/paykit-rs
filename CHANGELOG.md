@@ -14,12 +14,36 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `PrivateListEndpoint` (`identifier`, `payload`, `single_use`). `ListEndpoint`
   in the bindings is unchanged and stays the endpoint of a request or of a
   Billing Period's details. A set with a single-use endpoint is signed once: a
-  list request, a restore or a delivery of unknown outcome never signs it
-  again, and it raises no `ListDeliveryUnknown`. A changed set needs a new
+  list request, a renewal, a restore or a delivery of unknown outcome never
+  signs it again, and it raises no `ListDeliveryUnknown`. A changed set needs a new
   payload for each single-use endpoint; one that a list this app holds already
   has is refused with the new `Refusal::EndpointReused` (bindings
   `RefusalKind::EndpointReused`, code `endpoint_reused`), naming its
   identifier. The host guide's section "Single-use endpoints" has the rules.
+- Four ways a payer could pay one obligation twice are closed (Paykit spec 7.1,
+  7.2, 8.3). A repeat of a handoff at a resume first asks the payment method
+  about the obligation's earlier attempts, and is not made when one of them was
+  paid. The obligation's SETTLED mark is kept in the same commit as the
+  payment's `done`, so a restart before the next receive no longer loses it. A
+  payment the method showed running is no longer forgotten when the Allowance
+  ledger drops the attempt, or when only the complete payment history showed it
+  running, so its reservation stays counted. A late "paid" answer to a payment
+  the user marked failed is journaled with its proof, even after the method's
+  history window has closed, and is still asked for while the method's call
+  runs. A repeat pays over only the doubt the user confirmed when the attempt
+  was opened, never one found since. The check before a new or staged payment
+  also asks about this app's earlier attempts the claim no longer lists. A
+  history answer showing an earlier attempt paid commits nothing before its
+  proof, and a user's `done` carries the obligation's SETTLED mark in its
+  batch, bound by the claim's own deadline, also for an attempt another own
+  app made. An Allowance attempt handed off after the backup its payer was
+  restored from keeps the doubt too, once the complete payment history shows
+  it running. No public API changes. One stored member changes its meaning: a
+  journal entry's `staged_doubt_confirmed` is now also set for a user's payment
+  that doesn't wait, and kept through `Paying`. A store written by a build made
+  since release candidate 2 that holds a payment in flight over a confirmed
+  doubt reads that doubt as unconfirmed, and holds the payment's repeat until
+  the method answers. The local state version stays 5.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
@@ -118,6 +142,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- A Private Payment List is renewed before it expires (Paykit wire 4.13,
+  Renewal). Once less than half of its 30 days is left by the service's time,
+  a receive sends the counterparty a newer version with the endpoints the
+  host set, at most 20 renewals in one receive, the oldest lists first. A
+  blocked counterparty's renewal goes after the unblock, and a list whose
+  delivery is unknown still waits for the user. A list's `expires_at` is now
+  30 days after the service's time instead of the device clock's. No call
+  changes.
 
 ## [0.2.0-rc2] - 2026-12-21
 

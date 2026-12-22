@@ -5,7 +5,8 @@
 use crate::common::{endpoint, World, HOUR_MS};
 use crate::publishing::{
     ask_shop, list_notices, lists_signed_to, offered, pays, published, request_list, reusable,
-    two_recipients, unknown_list, unknown_shown, version, Endpoints,
+    target, two_recipients, unknown_list, unknown_shown, version, Endpoints, HALF_LIFETIME_MS,
+    RENEWALS_PER_RECEIVE,
 };
 use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_sdk::{Paykit, PaykitConfig, Refusal, UserConfirmed};
@@ -149,6 +150,42 @@ async fn test_single_use_list_is_not_signed_again_for_a_request_its_expiry_or_a_
         payloads_signed_to(&shop, &payer).await,
         [one("lno1first"), one("lno1second")]
     );
+}
+
+#[tokio::test]
+async fn test_single_use_list_past_half_its_lifetime_sends_nothing_by_itself() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    // As many single-use lists as one receive renews, all older than one reusable list.
+    let mut counters = Vec::new();
+    for n in 0..=RENEWALS_PER_RECEIVE {
+        let name = format!("contact{n}");
+        let signer = w.signer(&name, &format!("https://{name}.example"));
+        let to = signer.identity().public();
+        let scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+        let mut contact = w.join(&signer, "wallet", scopes).await;
+        contact.app_mut().invite(&w.bob_id()).await.unwrap();
+        shop.app_mut().invite(&to).await.unwrap();
+        w.clock.advance_ms(1);
+        let payload = format!("lno1{name}");
+        let list = if n < RENEWALS_PER_RECEIVE {
+            reserved(&payload)
+        } else {
+            offered(&payload)
+        };
+        shop.publish_list_to(to, list).await.unwrap();
+        counters.push(shop.app().record_key(&target(&shop, &to, 1)).unwrap());
+    }
+    w.clock.advance_ms(HALF_LIFETIME_MS + 1);
+    // Only the reusable list is renewed, at the first receive: the others take no place
+    // among its renewals (Paykit wire 4.13, Renewal).
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        for (n, key) in counters.iter().enumerate() {
+            let versions = 1 + usize::from(n == RENEWALS_PER_RECEIVE);
+            assert_eq!(w.record_writes(&w.bob, key), versions, "contact {n}");
+        }
+    }
 }
 
 #[tokio::test]
