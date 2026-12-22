@@ -1510,20 +1510,18 @@ impl Paykit {
         // that version offered its sender, while the app keeps the offer, and the method is
         // handed that payload. A receipt the record holds already stands: another own app
         // checks such a proof by its method alone (Paykit spec 8.4, "Only what it offered").
-        let payload = if bound.receipt.is_some() {
-            payload
-        } else {
-            match self.list_offer_of(proof_stored, proof).await? {
-                OfferNamed::None => payload,
-                OfferNamed::Payload(offered)
-                    if payload.as_ref().is_none_or(|named| *named == offered) =>
-                {
-                    Some(offered)
-                }
-                OfferNamed::Payload(_) | OfferNamed::NotOffered => return Ok(None),
+        let offered = match self.list_offer_of(proof_stored, proof).await? {
+            OfferNamed::Payload(offered)
+                if payload.as_ref().is_none_or(|named| *named == offered) =>
+            {
+                Some(offered)
             }
+            OfferNamed::Payload(_) | OfferNamed::NotOffered if bound.receipt.is_none() => {
+                return Ok(None)
+            }
+            _ => payload.clone(),
         };
-        let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
+        let mut check = ProofCheck::of(proof_stored, proof, self.identity(), offered, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).
@@ -1543,6 +1541,14 @@ impl Paykit {
             && settlement_id.as_ref() != bound.settlement.as_ref().and_then(RecordedSettlement::id)
         {
             return Ok(None);
+        }
+        // With a receipt that stands, what the method doesn't confirm for the payload offered
+        // is asked without it, as the app that wrote the receipt may have asked.
+        if bound.receipt.is_some()
+            && check.payload != payload
+            && self.rail.verify(check.clone()).await?.is_none()
+        {
+            check.payload = payload;
         }
         // For a payment without a request, the method confirms the payment and states who
         // paid it before anything is told of its settlement: a proof whose sender it doesn't

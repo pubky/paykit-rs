@@ -189,6 +189,10 @@ async fn test_list_offers_method_is_handed_what_the_named_version_offered() {
         shop.receive(None).await.unwrap();
         for (attempt, payload) in paid.into_iter().zip(["lno1first", "lno1second"]) {
             assert_credited(&mut shop, attempt).await;
+            // Asked again once its receipt is written, too.
+            assert_credited(&mut shop, attempt).await;
+            let record = record_of(&shop, attempt).await.unwrap();
+            assert!(shop.verify_payment(&record).await.unwrap().is_some());
             assert_handed(&w, attempt, Some(payload));
         }
     }
