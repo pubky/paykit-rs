@@ -24,14 +24,15 @@ struct Hint {
     version: Option<ListVersion>,
     id: String,
     hash: [u8; 32],
-    seq: u64,
     at: u64,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestsAnswered {
-    through: u64,
+    /// The signed hash of each request the version answers. It names them, not a place in the
+    /// feed: a feed starts again after a provider loss (Dispatch spec 12.6).
+    requests: Vec<[u8; 32]>,
     named: Vec<ListVersion>,
     last: Option<Hint>,
     requested: bool,
@@ -41,15 +42,19 @@ impl RequestsAnswered {
     pub(super) fn check(&self) -> Result<()> {
         match &self.last {
             Some(last)
-                if last.seq == self.through
+                if self.requests.contains(&last.hash)
                     && last.version.is_none_or(|v| self.named.contains(&v)) =>
             {
                 pubky_dispatch_core::json::check_uuid_v4(&last.id)?;
             }
-            None if self.through == 0 && self.named.is_empty() && !self.requested => {}
+            None if self.requests.is_empty() && self.named.is_empty() && !self.requested => {}
             _ => return Err(PaykitError::corrupt()),
         }
         Ok(())
+    }
+
+    fn answers(&self, hint: &Hint) -> bool {
+        self.requests.contains(&hint.hash)
     }
 }
 
@@ -349,6 +354,7 @@ impl Answers {
         if issue.answer.requested {
             self.daily.push((version, first));
             // The host may set a list past the bound: the latest ones decide it.
+            self.daily.sort_by_key(|(_, at)| *at);
             self.daily.drain(..self.daily.len().saturating_sub(DAILY));
         }
         if let Some(request) = &issue.answer.last {
@@ -363,7 +369,7 @@ impl Answers {
             self.remember(named, first);
         }
         if same_choice {
-            self.hints.retain(|hint| hint.seq > issue.answer.through);
+            self.hints.retain(|hint| !issue.answer.answers(hint));
         }
         let mut answered = None;
         self.other.retain(|(named, at)| {
@@ -445,7 +451,7 @@ impl Answers {
     ) -> impl Iterator<Item = &'a Hint> {
         self.hints
             .iter()
-            .filter(move |hint| hint.seq > issue.answer.through && self.needs_newer(hint, newest))
+            .filter(move |hint| !issue.answer.answers(hint) && self.needs_newer(hint, newest))
     }
 
     /// Whether the counterparty asked for or paid from its list since `issue` was signed, and
@@ -539,8 +545,8 @@ impl Answers {
 
     pub(super) fn answer(&self, requested: bool) -> RequestsAnswered {
         RequestsAnswered {
-            through: self.hints.iter().map(|h| h.seq).max().unwrap_or(0),
-            last: self.hints.iter().max_by_key(|h| h.seq).cloned(),
+            requests: self.hints.iter().map(|h| h.hash).collect(),
+            last: self.hints.last().cloned(),
             named: self.hints.iter().filter_map(|h| h.version).collect(),
             requested,
         }
@@ -575,13 +581,8 @@ pub(crate) fn note_proof(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     proof: &PaymentProof,
-    seq: u64,
 ) -> std::result::Result<(), Fail> {
-    let Some(version) = proof.list_version else {
-        return Ok(());
-    };
-    // Only an app holding plain `paykit_request` has a list recipient (`Paykit::publish_list_to`).
-    if proof.payment_app_id != cx.app_id() {
+    if proof.list_version.is_none() || !cx.cert().holds_scope(SCOPE) {
         return Ok(());
     }
     let sender = stored.sender();
@@ -589,12 +590,35 @@ pub(crate) fn note_proof(
     let Some(mut recipient) = state::cx_get::<ListRecipient>(cx, &at)? else {
         return Ok(());
     };
+    let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?;
+    if take_proof(cx.app_id(), &mut recipient, held, stored, proof)? {
+        keep_local(cx, local(&at, &recipient)?);
+    }
+    Ok(())
+}
+
+/// What `proof`, sent as `stored`, says of the list `held` ([`note_proof`]). Whether
+/// `recipient` changed.
+fn take_proof(
+    app_id: [u8; 16],
+    recipient: &mut ListRecipient,
+    held: Option<ListReservation>,
+    stored: &StoredMessage,
+    proof: &PaymentProof,
+) -> std::result::Result<bool, Fail> {
+    let Some(version) = proof
+        .list_version
+        .filter(|_| proof.payment_app_id == app_id)
+    else {
+        return Ok(false);
+    };
     // Only a nonempty list can be paid from: a proof naming a withdrawal's version shows
     // nothing, since counters are sequential and a payer holding one version can name the
-    // next without having it.
-    let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?
-        .filter(|issue| issue.revision.is_some());
-    let mut changed = observe_version(&mut recipient, held.as_ref(), Some(version), stored)?;
+    // next without having it. Nor can one the counterparty never got be paid from.
+    let held = held.filter(|issue| {
+        issue.revision.is_some() && issue.delivery != super::FirstDelivery::Undelivered
+    });
+    let changed = observe_version(recipient, held.as_ref(), Some(version), stored)?;
     let current = held.is_some_and(|issue| {
         issue.choice == recipient.choice
             && issue.revision == recipient.revision()
@@ -605,23 +629,19 @@ pub(crate) fn note_proof(
         .endpoints
         .get(proof.payment_endpoint_identifier.as_str())
         .is_some_and(|endpoint| endpoint.single_use);
-    if current && used {
-        recipient.answers.note(
-            Hint {
-                version: Some(version),
-                id: stored.message().msg_id.clone(),
-                hash: stored.hash(),
-                at: stored.accepted_at().ok_or_else(Fail::corrupt)?,
-                seq,
-            },
-            Some(version),
-        );
-        changed = true;
+    if !current || !used {
+        return Ok(changed);
     }
-    if changed {
-        keep_local(cx, local(&at, &recipient)?);
-    }
-    Ok(())
+    recipient.answers.note(
+        Hint {
+            version: Some(version),
+            id: stored.message().msg_id.clone(),
+            hash: stored.hash(),
+            at: stored.accepted_at().ok_or_else(Fail::corrupt)?,
+        },
+        Some(version),
+    );
+    Ok(true)
 }
 
 /// The counterparty's message `stored` names `version` of this app's list to it: when that
@@ -654,7 +674,6 @@ pub(crate) fn note(
     stored: &StoredMessage,
     scopes: &[String],
     request: &PrivatePaymentListRequest,
-    seq: u64,
 ) -> std::result::Result<(), Fail> {
     if !cx.cert().holds_scope(SCOPE) || request.app_id.is_some_and(|app| app != cx.app_id()) {
         return Ok(());
@@ -700,7 +719,6 @@ pub(crate) fn note(
             id: stored.message().msg_id.clone(),
             hash: stored.hash(),
             at: accepted,
-            seq,
         },
         reserved,
     );
@@ -709,6 +727,39 @@ pub(crate) fn note(
 }
 
 impl Paykit {
+    /// As [`note_proof`], for a proof with a request that was kept before its record and is
+    /// placed now. Its sender was judged when it was kept, so a copy of the lists that is behind
+    /// them now changes nothing: only one they show blocked or flagged gives no evidence
+    /// (Paykit spec 8.1, 9).
+    pub(crate) async fn note_kept_proof(&mut self, stored: &StoredMessage) -> Result<()> {
+        let paykit_lib::Body::PaymentProof(proof) = stored.body() else {
+            return Ok(());
+        };
+        let sender = stored.sender();
+        if proof.list_version.is_none()
+            || !self.holds(SCOPE)
+            || matches!(
+                self.lists_hold_of(&sender).await?,
+                crate::receive::SenderHold::Blocked | crate::receive::SenderHold::Flagged
+            )
+        {
+            return Ok(());
+        }
+        let at = key::list_recipient(&sender);
+        let Some(mut recipient) = self.local_get::<ListRecipient>(&at).await? else {
+            return Ok(());
+        };
+        let held = self
+            .local_get::<ListReservation>(&key::list_reservation(&sender))
+            .await?;
+        if take_proof(self.app_id(), &mut recipient, held, stored, proof)
+            .map_err(|_| PaykitError::corrupt())?
+        {
+            self.local_put(&at, &recipient).await?;
+        }
+        Ok(())
+    }
+
     /// Drop the requests held from `recipient`: another copy of the app replaced or withdrew
     /// its list since, so they are that copy's to answer ([`Paykit::repeated_base`]).
     pub(super) async fn leave_requests(&mut self, recipient: &mut ListRecipient) -> Result<()> {
@@ -911,12 +962,11 @@ mod tests {
         ListVersion::new(1, counter).unwrap()
     }
 
-    fn hint(counter: u64, seq: u64) -> Hint {
+    fn hint(counter: u64, message: u8) -> Hint {
         Hint {
             version: Some(version(counter)),
-            id: format!("00000000-0000-4000-8000-{seq:012x}"),
-            hash: [0; 32],
-            seq,
+            id: format!("00000000-0000-4000-8000-{message:012x}"),
+            hash: [message; 32],
             at: DAY,
         }
     }
@@ -954,6 +1004,21 @@ mod tests {
             answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None, true),
             Reply::Newer
         ));
+    }
+
+    #[test]
+    fn test_list_answers_bound_the_day_by_the_latest_acceptances() {
+        let mut answers = Answers::default();
+        answers.note(hint(1, 1), None);
+        let mut issue = crate::publish::withdrawal::tests::issue(super::super::Payable::Until(0));
+        issue.answer = answers.answer(true);
+        // An acceptance dated before the ones held goes first, though it came last.
+        answers.daily = (1..=4).map(|n| (version(n), DAY + n)).collect();
+        assert!(answers.observe(&issue, DAY, true).unwrap());
+        assert_eq!(
+            answers.daily,
+            (1..=4).map(|n| (version(n), DAY + n)).collect::<Vec<_>>()
+        );
     }
 
     #[test]

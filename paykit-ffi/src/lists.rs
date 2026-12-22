@@ -136,18 +136,18 @@ impl From<paykit_sdk::HeldList> for HeldList {
     }
 }
 
-/// Why a recipient's Private Payment List waits for new endpoints (Paykit spec 8.4,
+/// Why a counterparty's Private Payment List waits for new endpoints (Paykit spec 8.4,
 /// "Reusable and single-use endpoints").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ListWaitReason {
-    /// The recipient used the list up: its payment proof or its list request says so, which
+    /// The counterparty used the list up: its payment proof or its list request says so, which
     /// doesn't show that money arrived.
     Used,
     /// Less than half of the list's 30 days is left, or it has expired.
     Expiring,
-    /// The recipient asked for a list that this one doesn't answer.
+    /// The counterparty asked for a list that this one doesn't answer.
     Requested,
-    /// The list never reached the recipient, or may not have.
+    /// The list never reached the counterparty, or may not have.
     NotDelivered,
     /// A reason this version of the bindings doesn't name: publish a new set as for any other.
     Other,
@@ -166,10 +166,10 @@ impl From<paykit_sdk::ListWaitReason> for ListWaitReason {
     }
 }
 
-/// A recipient whose Private Payment List waits for new endpoints (Paykit spec 8.4).
+/// A counterparty whose Private Payment List waits for new endpoints (Paykit spec 8.4).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ListWaitingForEndpoints {
-    /// The recipient to publish the next endpoints to.
+    /// The counterparty to publish the next endpoints to.
     pub recipient: Vec<u8>,
     /// Why the list waits.
     pub reason: ListWaitReason,
@@ -310,12 +310,12 @@ impl NativeWallet {
         .await
     }
 
-    /// The recipients whose list has a single-use endpoint and waits for new endpoints, each
+    /// The counterparties whose list has a single-use endpoint and waits for new endpoints, each
     /// with one reason: give each its next ones with `publish_list_to`, and it leaves the
     /// answer. Call it after `receive`; it makes no request and changes nothing. A blocked or
-    /// withdrawn recipient is left out, and so is one whose newest list another installation
+    /// withdrawn counterparty is left out, and so is one whose newest list another installation
     /// with the same App ID published. An address paid without a proof or a list request from
-    /// the recipient shows only in the host's own wallet (Paykit spec 8.4).
+    /// the counterparty shows only in the host's own wallet (Paykit spec 8.4).
     pub async fn lists_waiting_for_endpoints(
         &self,
     ) -> Result<Vec<ListWaitingForEndpoints>, WalletError> {

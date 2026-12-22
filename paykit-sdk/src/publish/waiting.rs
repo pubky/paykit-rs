@@ -1,7 +1,7 @@
 //! The counterparties whose single-use list waits for the host's next endpoints (Paykit
 //! spec 8.4, "Reusable and single-use endpoints").
 
-use super::{FirstDelivery, ListRecipient, ListReservation};
+use super::{FirstDelivery, ListRecipient, ListReservation, SCOPE};
 use crate::error::Result;
 use crate::state::key;
 use crate::Paykit;
@@ -47,7 +47,8 @@ impl Paykit {
     ///
     /// Left out: a counterparty the user blocked, until the unblock; one whose list was
     /// withdrawn; one whose newest list another installation of the app published or
-    /// withdrew, or whose publication counter can't be verified (Paykit spec 8.4.1); and,
+    /// withdrew, or whose publication counter can't be verified (Paykit spec 8.4.1); every one while the
+    /// app doesn't hold plain `paykit_request`; and,
     /// after a restore, every counterparty the host hasn't set a list for since.
     ///
     /// What a counterparty's proofs and list requests ask for is bounded, so that it can't
@@ -65,6 +66,10 @@ impl Paykit {
     /// A store failure.
     pub async fn lists_waiting_for_endpoints(&self) -> Result<Vec<ListWaitingForEndpoints>> {
         let mut waiting = Vec::new();
+        // `publish_list_to` refuses without it.
+        if !self.holds(SCOPE) {
+            return Ok(waiting);
+        }
         let newest = self.newest_list_generations().await?;
         for (_, mut recipient) in self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)

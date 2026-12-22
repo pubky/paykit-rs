@@ -3865,6 +3865,17 @@ pub(crate) fn proof_naming(
     version: Option<paykit_sdk::ListVersion>,
     tx: &str,
 ) -> String {
+    proof_naming_at(w, w.bob.dispatch(), shop, version, tx)
+}
+
+/// [`proof_naming`], accepted by `service`, which holds bob's inbox now.
+pub(crate) fn proof_naming_at(
+    w: &World,
+    service: &pubky_dispatch_client::testing::ScriptedDispatch,
+    shop: [u8; 16],
+    version: Option<paykit_sdk::ListVersion>,
+    tx: &str,
+) -> String {
     let paid = paykit_lib::bodies::PaymentProof {
         attempt_id: paykit_lib::AttemptId::generate().unwrap(),
         billing_period: None,
@@ -3882,15 +3893,27 @@ pub(crate) fn proof_naming(
     };
     w.confirm_proof(&paid);
     let body = paid.to_body(0).unwrap();
-    w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop],
-        "paykit.payment_proof",
-        Vec::new(),
-        body,
-    )
+    sent_by_wallet(w, service, shop, "paykit.payment_proof", body)
+}
+
+/// A message of `kind` with `body`, signed by alice's wallet for bob's `shop` and accepted by
+/// `service`, which holds bob's inbox now.
+pub(crate) fn sent_by_wallet(
+    w: &World,
+    service: &pubky_dispatch_client::testing::ScriptedDispatch,
+    shop: [u8; 16],
+    kind: &str,
+    body: serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let signed = w.sign_as(&w.alice, "wallet", &w.bob, kind, Vec::new(), body);
+    let wallet = w.alice.identity().app_keys("wallet").app_id_bytes();
+    let cert = w.alice.dispatch().app(&wallet).cert.unwrap();
+    service
+        .send_plaintext(w.alice_id(), &cert, &signed, &[shop])
+        .unwrap();
+    pubky_dispatch_core::message::Message::parse(signed.json(), &[])
+        .unwrap()
+        .msg_id
 }
 
 /// The shop's payee record of the payment without a request settled by the fake rail's `tx`.

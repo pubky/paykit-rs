@@ -53,13 +53,23 @@ async fn paid_before_recorded_then(
 /// Bob's shop signs a request to alice and sends it alone, without writing its record;
 /// alice's wallet reads it.
 async fn request_sent_alone(w: &World, wallet: &mut Paykit, shop: &mut Paykit) -> SignedMessage {
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
     let body = json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "order-1",
         "proposal_expires_at": null,
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
+    body_sent_alone(w, wallet, shop, body).await
+}
+
+/// [`request_sent_alone`], with the request's `body`.
+async fn body_sent_alone(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    body: serde_json::Value,
+) -> SignedMessage {
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
     let signed = shop
         .app()
         .sign_message(OutgoingMessage::new(
@@ -130,6 +140,39 @@ async fn test_replies_kept_until_the_record_is_held_then_placed() {
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
     assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
+async fn test_replies_kept_proof_uses_up_its_list_once_placed() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.publish_list_to(w.alice_id(), crate::single_use_lists::reserved("lno1first"))
+        .await
+        .unwrap();
+    // A request to any of the payee's destinations, so it is paid from the list.
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "order-1",
+        "proposal_expires_at": null
+    });
+    let signed = body_sent_alone(&w, &mut wallet, &mut shop, body).await;
+    let request = RequestRef {
+        payee: w.bob_id(),
+        request_hash: signed.hash(),
+    };
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    shop.receive(None).await.unwrap();
+    // Nothing shows yet whose request the proof names.
+    assert!(shop.lists_waiting_for_endpoints().await.unwrap().is_empty());
+    record_request(&w, &mut shop, &signed).await;
+    shop.receive(None).await.unwrap();
+    let waiting = shop.lists_waiting_for_endpoints().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].recipient, w.alice_id());
+    assert_eq!(waiting[0].reason, paykit_sdk::ListWaitReason::Used);
 }
 
 #[tokio::test]
@@ -2817,7 +2860,7 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":6,"d":{
+        json!({"v":7,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
@@ -2833,7 +2876,7 @@ fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":6,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":7,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
     )
 }
 

@@ -4,14 +4,15 @@
 use crate::common::{draft, request_from, store, World, HOUR_MS};
 use crate::list_renewals::{follow, moved};
 use crate::publishing::{
-    contacts_shop, give_up_withdrawal, offered, pays, proof_naming, published, request_list,
-    reusable, target, unknown_list, version, HALF_LIFETIME_MS,
+    contacts_shop, give_up_withdrawal, offered, pays, proof_naming, proof_naming_at, published,
+    request_list, reusable, sent_by_wallet, target, unknown_list, version, HALF_LIFETIME_MS,
 };
 use crate::single_use_lists::{reserved, reserved_with_shared, single_use};
-use paykit_lib::bodies::{RequestDestination, PRIVATE_LIST_MAX_AGE_MS};
+use paykit_lib::bodies::{PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_sdk::{ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use std::sync::Arc;
 
 /// The counterparties waiting for endpoints. Asking makes no request.
 async fn waiting(w: &World, shop: &Paykit) -> Vec<([u8; 32], ListWaitReason)> {
@@ -210,6 +211,9 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
                 .await
                 .unwrap());
             shop.app_mut().release_queued(&payer).await.unwrap();
+            // Nobody paid from a list that never left: a proof naming it is a guess.
+            shop.receive(None).await.unwrap();
+            proof_naming(&w, shop.app_id(), Some(version(1)), "guess");
         }
         shop.receive(None).await.unwrap();
         assert_eq!(
@@ -430,4 +434,115 @@ async fn test_lists_waiting_names_a_paid_list_after_a_restore_that_missed_earlie
     assert!(pays(&w, &mut buyer).await);
     shop.receive(None).await.unwrap();
     assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+}
+
+/// Bob's service is lost, and `shop` follows him to the next one, whose feed starts again.
+async fn after_a_loss(w: &World, shop: &mut Paykit) -> Arc<ScriptedDispatch> {
+    const NEXT: &str = "https://recovered-merchant.example";
+    let next =
+        ScriptedDispatch::recovering(w.bob.identity().key(), [93; 32], w.clock.clone(), 2, 1)
+            .unwrap();
+    let doc = w
+        .bob
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = pubky_dispatch_core::records::Inbox::new(NEXT, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove(crate::common::BOB_ORIGIN);
+    w.router.add_dispatch(NEXT, &next);
+    follow(shop).await;
+    for _ in 0..4 {
+        shop.receive(None).await.unwrap();
+    }
+    next
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_a_list_used_or_asked_for_after_a_provider_loss() {
+    for (by_proof, held, reason) in [
+        (true, Some(version(2)), ListWaitReason::Used),
+        (false, Some(version(2)), ListWaitReason::Used),
+        (false, None, ListWaitReason::Requested),
+    ] {
+        let w = World::new();
+        let (mut shop, buyer) = shared(&w).await;
+        let (payer, publisher) = (buyer.identity(), shop.app_id());
+        // The list answers proofs far along the feed that is lost.
+        for n in 1..=20 {
+            proof_naming(&w, publisher, Some(version(1)), &format!("t{n}"));
+        }
+        shop.receive(None).await.unwrap();
+        shop.publish_list_to(payer, reserved("lno1second"))
+            .await
+            .unwrap();
+        let next = after_a_loss(&w, &mut shop).await;
+        assert_eq!(waiting(&w, &shop).await, [], "{by_proof} {reason:?}");
+        if by_proof {
+            proof_naming_at(&w, &next, publisher, held, "after");
+        } else {
+            let request = PrivatePaymentListRequest {
+                app_id: Some(publisher),
+                held_version: held,
+            };
+            let kind = paykit_lib::Kind::PrivatePaymentListRequest.as_str();
+            sent_by_wallet(&w, &next, publisher, kind, request.to_body().unwrap());
+        }
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [(payer, reason)], "{by_proof}");
+    }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_keeps_the_daily_bound_across_a_provider_loss() {
+    let w = World::new();
+    let (mut shop, buyer) = shared(&w).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    for n in 1..=4 {
+        w.clock.advance_ms(1);
+        proof_naming(&w, publisher, Some(version(n)), &format!("t{n}"));
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await.len(), 1, "{n}");
+        shop.publish_list_to(payer, reserved(&format!("lno1next{n}")))
+            .await
+            .unwrap();
+    }
+    let next = after_a_loss(&w, &mut shop).await;
+    proof_naming_at(&w, &next, publisher, Some(version(5)), "after");
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+    w.clock.advance_ms(24 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_none_without_the_plain_request_scope() {
+    let w = World::new();
+    let (mut shop, buyer) = shared(&w).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    proof_naming(&w, publisher, Some(version(1)), "t1");
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    let labelled = paykit_sdk::AppScopes::new()
+        .request_label(&paykit_lib::Label::parse("shop1").unwrap())
+        .build()
+        .unwrap();
+    let old = shop.app().cert().clone();
+    let limited = crate::certificate::renew_for(&w, &w.bob, "shop", publisher, &labelled, HOUR_MS);
+    crate::certificate::list_for(&w.bob, publisher, &old, &limited);
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), limited.hash());
+    assert_eq!(waiting(&w, &shop).await, []);
+    // Nor does a proof change what is kept of the counterparty.
+    let kept = format!("lrec/{}", pubky_dispatch_core::enc::b64(&payer));
+    let before = shop.app().protocol_get("paykit", kept.as_bytes()).await;
+    let before = before.unwrap().unwrap();
+    proof_naming(&w, publisher, Some(version(1)), "t2");
+    shop.receive(None).await.unwrap();
+    let after = shop.app().protocol_get("paykit", kept.as_bytes()).await;
+    assert_eq!(after.unwrap().unwrap(), before);
 }

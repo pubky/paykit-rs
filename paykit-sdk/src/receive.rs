@@ -503,7 +503,7 @@ pub(crate) fn effect(
             crate::allowances::notice_effect(cx, notice)?;
         }
         Body::PrivatePaymentListRequest(request) => {
-            crate::publish::answers::note(cx, stored, &scopes, request, seq)?;
+            crate::publish::answers::note(cx, stored, &scopes, request)?;
         }
         _ => {}
     }
@@ -1963,7 +1963,7 @@ fn payer_reply(
                 if proof.list_version.is_some()
                     && sender_admitted(cx, &sender, scopes)? == Some(true)
                 {
-                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                    crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
             }
             if disputed {
@@ -2022,7 +2022,7 @@ fn payer_reply(
             // (Paykit spec 8.4, "Who paid"; 9).
             if !states_payer {
                 if sender_admitted(cx, &sender, scopes)? == Some(true) {
-                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                    crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
                 return Ok(true);
             }
@@ -2038,7 +2038,7 @@ fn payer_reply(
                     hold_while_unlisted(cx, RecordSide::Payee)?;
                     if admits_new_state(cx, &sender, scopes, stored)? {
                         keep_reply_at(cx, NO_RECORD_YET, stored, position)?;
-                        crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                        crate::publish::answers::note_proof(cx, stored, proof)?;
                     }
                     return Ok(true);
                 }
@@ -2064,7 +2064,7 @@ fn payer_reply(
             if held_request(cx, &target)? && held_bound(cx, &target, settlement)?.is_none() {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
-                    crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                    crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
                 return Ok(true);
             }
@@ -2096,7 +2096,7 @@ fn payer_reply(
                 None => false,
             };
             if evidence {
-                crate::publish::answers::note_proof(cx, stored, proof, seq)?;
+                crate::publish::answers::note_proof(cx, stored, proof)?;
             }
             Ok(true)
         }
@@ -4320,6 +4320,7 @@ impl Paykit {
                         .await?
                     {
                         PeriodPlace::Record { into, creates } => {
+                            Box::pin(self.note_kept_proof(&reply)).await?;
                             let mut tx = Tx::default();
                             tx.delete(&kept_key);
                             // The write goes on the heap, as `receive`'s steps do: it nests

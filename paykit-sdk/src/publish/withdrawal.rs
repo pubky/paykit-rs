@@ -371,10 +371,10 @@ impl ListReservation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn issue(predecessors: Payable) -> ListReservation {
+    pub(in crate::publish) fn issue(predecessors: Payable) -> ListReservation {
         ListReservation {
             publisher: [1; 16],
             recipient: [2; 32],
