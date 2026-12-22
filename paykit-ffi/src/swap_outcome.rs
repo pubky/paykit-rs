@@ -99,7 +99,7 @@ pub fn swap_payment_outcome(
         return Ok(Unavailable);
     }
     let now_ms = read.service_time_ms;
-    let (upload, divergent) = (read.upload_current || read.divergent, read.divergent);
+    let upload = read.upload_current || read.divergent;
     let record: SwapRecord =
         serde_json::from_str(&read.json).map_err(|_| WalletError::invalid("record"))?;
     let record = &record;
@@ -126,14 +126,32 @@ pub fn swap_payment_outcome(
         return Ok(Failed);
     }
 
-    // Only a final record is compacted, so an upload of it is as good, unless others conflict
-    // with it.
-    let upload = divergent || upload && record.compacted.is_none();
+    // Another copy of a divergent record may show a funding this one lacks, so nothing this one
+    // says ends the payment: only the chain or the user does.
+    if read.divergent {
+        let ended = if record.holds_contract() {
+            record.dir == Dir::Reverse
+                && match facts.spend {
+                    Some(SwapSpend::Refunded) => true,
+                    Some(SwapSpend::PaidOther) => record.user_resolved,
+                    Some(SwapSpend::PaidPayee) | None => false,
+                }
+        } else {
+            record.user_resolved && facts.earlier_funding_ruled_out
+        };
+        return Ok(match (ended, record.holds_contract()) {
+            (true, _) => Failed,
+            (false, true) => Pending,
+            (false, false) => Unavailable,
+        });
+    }
+    // Only a final record is compacted, so an upload of it is as good.
+    let upload = upload && record.compacted.is_none();
     // What a provider loss may have cut from the record proves nothing.
     let proves_absence = !upload && !record.uploaded && record.recovered != Some(true);
     if !record.holds_contract() {
         // Final with no contract: refused, or past its quote.
-        if record.compacted.is_some() && !divergent || refused(record) {
+        if record.compacted.is_some() || refused(record) {
             return Ok(Failed);
         }
         let no_swap = if record.user_resolved {
@@ -148,13 +166,14 @@ pub fn swap_payment_outcome(
         return Ok(if no_swap { Failed } else { Unavailable });
     }
 
+    // A spend seen of the lockup disproves `unfunded`.
     // Set with `timed_out`, it no longer says that nothing can pay the payee once the record
     // shows, or may have lost, evidence of a funding: its flags stay when the swap reopens.
     let mut seen = record.clone();
     if facts.lockup_invalidated && record.dir == Dir::Reverse {
         seen.observed.funding_txid = None;
     }
-    let undone = pair_doubted(&seen, upload) || record.timed_out && facts.spend.is_some();
+    let undone = pair_doubted(&seen, upload) || facts.spend.is_some();
     if record.unfunded && !undone {
         return Ok(Failed);
     }

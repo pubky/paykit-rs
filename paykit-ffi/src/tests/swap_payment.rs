@@ -1558,6 +1558,12 @@ fn upload(read: &SwapRecordRead) -> SwapRecordRead {
     read
 }
 
+fn divergent(read: &SwapRecordRead) -> SwapRecordRead {
+    let mut read = read.clone();
+    read.divergent = true;
+    read
+}
+
 #[test]
 fn test_swap_outcome_without_a_contract() {
     use SwapPaymentOutcome::{Failed, NotThisPayment, Unavailable};
@@ -1618,8 +1624,7 @@ fn test_swap_outcome_without_a_contract() {
             assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
         }
         // Conflicting uploads of a compacted record prove nothing.
-        let mut conflicting = open.clone();
-        conflicting.divergent = true;
+        let conflicting = divergent(&open);
         let change = compacted_with(false, PAYMENT_HASH);
         assert_eq!(
             answers(&attempt, &conflicting, &change, &none)?,
@@ -1738,8 +1743,20 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 Pending,
             ),
             (&late, started.clone(), &quiet, Pending),
+            // Of conflicting copies, none ends it: only the chain does.
+            (&divergent(&late), json!({"unfunded": true}), &none, Pending),
+            (
+                &divergent(&late),
+                with(back.clone(), compacted_with(true, PAYMENT_HASH)),
+                &quiet,
+                Pending,
+            ),
+            (&divergent(&late), started.clone(), &refunded, Failed),
+            (&divergent(&late), started.clone(), &other, Pending),
+            (&divergent(&late), json!({"unfunded": true}), &paid, Paid),
             // Recorded unfunded by its funder, or past the timeout on a live record only.
             (&open, json!({"unfunded": true}), &none, Failed),
+            (&open, json!({"unfunded": true}), &other, Pending),
             (&open, with(started.clone(), pair.clone()), &none, Failed),
             (
                 &upload(&open),
