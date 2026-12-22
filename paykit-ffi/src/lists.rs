@@ -19,6 +19,9 @@ pub struct ListEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
 }
 
@@ -36,6 +39,9 @@ pub struct PrivateListEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
     /// Whether the payload can be paid only once, such as an address or an invoice reserved
     /// for this counterparty. Paying it consumes the whole list, and a changed list needs a

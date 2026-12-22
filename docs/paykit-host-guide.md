@@ -44,6 +44,14 @@ the amount asked for, so a method can accept a payment of more. Without a reques
 what the payer stated and the payee records as paid, so check that the payment is exactly
 that amount (Paykit wire 4.10).
 
+A Payment Endpoint Payload has the form its payment method defines. For Bitcoin it is the
+bare address, the bare BOLT11 invoice or the bare LNURL, as text and nothing else: no
+payment URI (`bitcoin:`, `lightning:`) and no JSON object
+([Bitcoin Payment Proof profile](../specs/bitcoin-payment-proofs.md#payment-endpoint-payload)).
+Paykit carries the payload without reading it, so no payee call refuses a wrong form: it
+shows only at the payer, whose payment method can't use the endpoint. Test a
+payee's endpoints with a payer's payment method, not only with the payee's own code.
+
 `ProofCheck::payload` (`payload` of `MethodProof`) is what the payment must have been made
 to: the payload the request or the period details gave, or, for a proof that names a
 version of a Private Payment List this app shared, the payload that version offered this
@@ -1173,7 +1181,7 @@ A swap that pays a Paykit payment is one attempt, opened before the commit and f
 
 `Paykit::send_request` (`sendRequest` in the bindings) signs a request under the app's selling label, writes its `payee_activity` record in the batch that queues it, and sends it (Paykit spec 8.1 step 1). An app that holds only labelled selling scopes, and more than one label, sets the label it sends under in its configuration (`sellingLabel` in the bindings' `WalletConfig`); otherwise the call is refused with `Refusal::Label`. The whole request message, metadata included, is at most 16 KiB of JSON (Paykit wire 4.1); a longer one is refused with `Refusal::MessageTooLarge` (code `message_too_large`) before anything is written or sent.
 
-Give each request payment endpoints of its own, used for no other request and published nowhere else. A payment method's proof can show that money arrived at an endpoint without showing who sent it, so where several payers share an endpoint, one of them can claim another's payment of the same amount for its own request (Paykit spec 13).
+Give each request payment endpoints of its own, used for no other request and published nowhere else. A payment method's proof can show that money arrived at an endpoint without showing who sent it, so where several payers share an endpoint, one of them can claim another's payment of the same amount for its own request (Paykit spec 13). For Bitcoin, each payload is the bare address, invoice or LNURL, never a payment URI or a JSON object; `send_request` doesn't check it, so a wrong form shows only at the payer ([Payment Endpoint Payload](../specs/bitcoin-payment-proofs.md#payment-endpoint-payload)).
 
 Write the order to the host's own store before calling `send_request`. When the call returns, store the request hash from `SentRequest::request` on the order (`request?.requestHash` in the bindings, where `request` is optional though `sendRequest` always sets it). `Paykit::payee_activity` (`payeeActivity`) answers an `ActivityList` (`PayeeActivityList` in the bindings): its `entries` are the records, each a `PayeeActivity` (`PayeeRequest` in the bindings) with its `record` key, payer, `request_hash`, `payment_reference`, `destination`, amount, label and `PayeeStatus`, and with the request's other signed terms: creation time, proposal expiry, payment deadline, accepted endpoint identifiers, conversion terms, recurrence and metadata. `acceptance_created_at_ms` is when the payer accepted it, by the payer app's clock. `stop_reason` is the reason the payer gave when it rejected or cancelled the request, if any: free text from the payer, never proof of a payment. `stopped_by` (`stoppedBy`) says who stopped a rejected or cancelled request, the payer or the payee; it doesn't say which of the identity's apps did. An app that has just joined calls `receive` first, which lists the records: until then `payee_activity` refuses with `records_not_listed`. A recurring request lists its Billing Periods in `periods`, each with its own `record` key.
 
