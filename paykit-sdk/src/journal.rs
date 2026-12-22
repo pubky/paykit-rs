@@ -1219,6 +1219,18 @@ impl JournalEntry {
         }
     }
 
+    /// Whether the attempt ended under an Allowance with no proof of a payment, one that ended
+    /// before its handoff included, and one whose claim was gone when it was next read
+    /// (`Abandoned`): the batch that opened it may have written it into the Allowance ledger,
+    /// which outlives the claim. The ledger may list it as not `done` for good, and only an
+    /// attempt this journal still holds is released once the payment method doesn't know it,
+    /// so the entry is never pruned (Paykit spec 8.3, Own lookups outside a restore).
+    pub(crate) fn unpaid_under_allowance(&self) -> bool {
+        self.allowance.is_some()
+            && matches!(self.stage, Stage::Finished | Stage::Abandoned)
+            && self.rail_proof.is_none()
+    }
+
     /// The amount passed to the payment method, computed and bound before handoff.
     pub(crate) fn call_amount(&self) -> Result<PaymentAmount> {
         self.payment_amount.amount()

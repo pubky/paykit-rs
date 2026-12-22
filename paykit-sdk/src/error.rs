@@ -187,12 +187,20 @@ pub enum Refusal {
     /// or with its lifetime limit used up and nothing reserved that could come back; the Allowance
     /// the payment was reserved under expired before its first handoff; or the Allowance was
     /// set up before a provider loss and never granted here, so it can't be granted now and
-    /// the user can end it and set up a new one (Paykit spec 8.3, "After provider loss"); or,
-    /// after a restore that isn't clean or a `missed` item, the request may be an old one sent
-    /// again: the inbox accepted it more than 5 minutes before or after its `created_at`
-    /// (Paykit spec 7.2, "What a restore loses"). A recurring request is refused automatic
-    /// acceptance for that too. The user may still pay or accept it by hand. At an open
-    /// attempt's first handoff this is an [`Self::AttemptFailed`].
+    /// the user can end it and set up a new one (Paykit spec 8.3, "After provider loss").
+    ///
+    /// Also an obligation with an earlier unsettled attempt that a confirmed resume counted
+    /// spent, or that may be another installation's (Paykit spec 8.3, Resuming on confirmation;
+    /// Own lookups outside a restore). The last alone can lift: once the executor's own payment
+    /// method says that attempt failed.
+    ///
+    /// Also, after a restore that isn't clean or a `missed` item, a request that may be an old
+    /// one sent again: the inbox accepted it more than 5 minutes before or after its
+    /// `created_at` (Paykit spec 7.2, "What a restore loses"). A recurring request is refused
+    /// automatic acceptance for that too.
+    ///
+    /// The user may still pay or accept it by hand. At an open attempt's first handoff this is an
+    /// [`Self::AttemptFailed`].
     #[error("Paykit spec 8.2, 8.3: not paid automatically: {0}")]
     NotAutomatic(String),
     /// The request record lists 16 Billing Periods that may have an open attempt and none of

@@ -357,12 +357,15 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                             CheckoutReview.ORDINARY -> Unit
                         }
                         wallet.finishReceive()
-                        // The approval screen shows the destination, and the payment names it.
-                        val destination = wallet.requestDestinationPreview(view.id, options)
+                        // The approval screen lists the destinations, and the payment names the one
+                        // chosen, with what it needs confirmed.
+                        val destination = wallet.requestDestinationPreview(view.id, options).single()
+                        check(destination.confirmations.isEmpty())
                         check(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
                         check(destination.amount.value == "7" && method.calls.get() == 0)
                         val approved = options.copy(endpoint = destination.identifier, listApp = destination.appId,
-                            expectedPayloadHash = destination.payloadHash, expectedAmount = destination.amount)
+                            expectedPayloadHash = destination.payloadHash, expectedAmount = destination.amount,
+                            confirmedRefusals = options.confirmedRefusals + destination.confirmations)
                         withTimeout(15_000) {
                             val watch = async { wallet.feedWait(25u) }
                             fixture.waitForHeldFeed()

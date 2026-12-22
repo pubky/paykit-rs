@@ -671,9 +671,10 @@ pub trait Rail: Send + Sync {
     /// While it answers `None`, an executor can still pay automatically from its own method's
     /// lookups instead (Paykit spec 8.3, Own lookups outside a restore): it asks
     /// [`Rail::payment_by`] about each attempt its Allowance ledger lists that isn't `done`,
-    /// and reads an attempt the lookup doesn't know as never handed off. It does so only when
-    /// all of these hold; otherwise `None` holds automatic payment, and this history is what
-    /// lets it pay:
+    /// and reads an attempt its installation made that the lookup doesn't know as never handed
+    /// off; any other one the lookup doesn't know stays reserved until it is `done`. It does so
+    /// only when all of these hold; otherwise `None` holds automatic payment, and this history
+    /// is what lets it pay:
     /// - its state for the Allowance was never restored from a backup, or its user confirmed
     ///   a resume since the last restore: then the lookups answer for the attempts this
     ///   installation journaled after that confirmation, and every attempt the confirmation

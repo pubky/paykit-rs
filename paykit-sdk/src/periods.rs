@@ -1648,6 +1648,7 @@ impl Paykit {
             payment_amount,
             paid,
             price,
+            ..
         } = loop {
             let Some(candidate) = destinations.pop() else {
                 return Err(with_clock_note(unavailable, device_clock_behind));
@@ -1677,7 +1678,7 @@ impl Paykit {
                 )
                 .await
             {
-                Ok(chosen) => break chosen,
+                Ok(found) => break found.first,
                 Err(error)
                     if per_period_destination
                         && matches!(
