@@ -434,7 +434,10 @@ private enum WalletConsumer {
         precondition(Mirror(reflecting: resumed).children.isEmpty)
         // The test client key in z-base-32 (Dispatch wire 1.3). A zero wait verifies the link offline.
         let cpk = "byryonyebyryonyebyryonyebyryonyebyryonyebyryonyebyry"
-        let encodedSecret = secret.base64EncodedString().dropLast() // One padding character for 32 bytes.
+        let encodedSecret = secret.base64EncodedString() // Then base64url without padding.
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
         let grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=\(cpk)&caps=\(caps)" +
             "&secret=\(encodedSecret)&relay=https://relay.example/inbox"
         let link = try dispatchAuthUrl(grantUrl: grant, signedRequest: resumed.signedRequest, dispatchOrigin: nil)

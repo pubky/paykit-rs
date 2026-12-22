@@ -155,13 +155,35 @@ async fn test_approval_wait_of_zero_is_pending_and_checks_the_link() -> TestResu
 }
 
 #[tokio::test]
-async fn test_approval_client_refuses_plain_http_before_it_connects() -> TestResult {
+async fn test_approval_link_accepts_https_in_any_case() -> TestResult {
+    for relay in ["HTTPS://relay.example/inbox", "Https://relay.example/inbox"] {
+        let (grant, signed) = sign_in(relay).await?;
+        let link = dispatch_auth_url(grant, signed, None)?;
+        assert!(dispatch_await_approval(link, 0).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_approval_calls_refuse_a_plain_http_link_before_they_connect() -> TestResult {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let relay = format!("http://{}/inbox", listener.local_addr()?);
     let (grant, signed) = sign_in(&relay).await?;
     let link = ApprovalLink::attach(&grant, &signed, None)?;
-    let refused = dispatch_await_approval(link, 20).await;
+    for wait in [0, 20] {
+        let refused = dispatch_await_approval(link.clone(), wait).await;
+        assert_eq!(refused.err(), Some(Failure::InvalidInbox));
+    }
+    // The link is refused before the receipt is read.
+    let receipt = DispatchApprovalReceipt {
+        progress: b"not a receipt".into(),
+        retry_at_ms: None,
+    };
+    let refused = dispatch_ack_approval(link.clone(), receipt).await;
+    assert_eq!(refused.err(), Some(Failure::InvalidInbox));
+    // The calls' own client refuses plain HTTP by itself, too.
+    let refused = read(&link, &relay_client()?.build()?, WAIT).await;
     assert_eq!(refused.err(), Some(Failure::Unavailable));
     let connected = listener.accept().map(|_| ());
     assert_eq!(
@@ -279,6 +301,14 @@ async fn split_approval(world: &World) -> TestResult {
     assert_eq!(approval.receipt.retry_at_ms, None);
     let foreign = acknowledge(&other, &first, &http).await;
     assert_eq!(foreign.err(), Some(Failure::InvalidReceipt));
+    // Neither does the exported call with this one: the relay speaks plain HTTP, and trying
+    // again wouldn't change that.
+    let plain = DispatchApprovalReceipt {
+        progress: first.clone(),
+        retry_at_ms: None,
+    };
+    let refused = dispatch_ack_approval(link.clone(), plain).await;
+    assert_eq!(refused.err(), Some(Failure::InvalidInbox));
 
     // Throttled with pieces left, then with only the index left. The receipt moves on.
     let busy = Error::Server {

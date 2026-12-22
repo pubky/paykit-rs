@@ -127,16 +127,27 @@ pub fn dispatch_auth_url(
     dispatch_origin: Option<String>,
 ) -> Result<String, DispatchApprovalError> {
     let grant = Zeroizing::new(grant_url);
-    let link = ApprovalLink::attach(&grant, &signed_request, dispatch_origin.as_deref())?;
-    // The client also takes a relay on plain HTTP; the wallet's own must use HTTPS.
-    let https = Url::parse(&grant).is_ok_and(|url| {
-        url.query_pairs()
-            .any(|(name, value)| name == "relay" && value.starts_with("https://"))
-    });
-    if !https {
-        return Err(DispatchApprovalError::InvalidInbox);
+    require_https_relay(&grant)?;
+    Ok(ApprovalLink::attach(
+        &grant,
+        &signed_request,
+        dispatch_origin.as_deref(),
+    )?)
+}
+
+/// The Dispatch client also takes a relay on plain HTTP; the wallet's own must use HTTPS.
+/// Every call checks it first: a link that can never work is refused as such, not reported as
+/// pending or as a relay to try again. The client checks everything else in the link.
+fn require_https_relay(link: &str) -> Result<(), DispatchApprovalError> {
+    let link = Url::parse(link).map_err(|_| DispatchApprovalError::InvalidLink)?;
+    let (_, relay) = link
+        .query_pairs()
+        .find(|(name, _)| name == "relay")
+        .ok_or(DispatchApprovalError::InvalidLink)?;
+    match Url::parse(&relay) {
+        Ok(relay) if relay.scheme() == "https" => Ok(()),
+        _ => Err(DispatchApprovalError::InvalidInbox),
     }
-    Ok(link)
 }
 
 /// Wait up to `timeout_secs` for the approval of a link [`dispatch_auth_url`] made. `None`
@@ -148,6 +159,7 @@ pub async fn dispatch_await_approval(
     timeout_secs: u32,
 ) -> Result<Option<DispatchApproval>, DispatchApprovalError> {
     let link = Zeroizing::new(auth_url);
+    require_https_relay(&link)?;
     let wait = Duration::from_secs(timeout_secs.into());
     runtime::run_while_waited(move || async move {
         Ok(match client() {
@@ -168,6 +180,7 @@ pub async fn dispatch_ack_approval(
     receipt: DispatchApprovalReceipt,
 ) -> Result<DispatchAcknowledgment, DispatchApprovalError> {
     let link = Zeroizing::new(auth_url);
+    require_https_relay(&link)?;
     runtime::run(move || async move {
         Ok(match client() {
             Ok(relay) => acknowledge(&link, &receipt.progress, &relay).await,
