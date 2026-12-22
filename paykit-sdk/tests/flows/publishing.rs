@@ -3893,19 +3893,20 @@ pub(crate) fn proof_naming_at(
     };
     w.confirm_proof(&paid);
     let body = paid.to_body(0).unwrap();
-    sent_by_wallet(w, service, shop, "paykit.payment_proof", body)
+    sent_by_wallet(w, service, shop, "paykit.payment_proof", Vec::new(), body)
 }
 
-/// A message of `kind` with `body`, signed by alice's wallet for bob's `shop` and accepted by
+/// A message of `kind` with `refs` and `body`, signed by alice's wallet for bob's `shop` and accepted by
 /// `service`, which holds bob's inbox now.
 pub(crate) fn sent_by_wallet(
     w: &World,
     service: &pubky_dispatch_client::testing::ScriptedDispatch,
     shop: [u8; 16],
     kind: &str,
+    refs: Vec<[u8; 32]>,
     body: serde_json::Map<String, serde_json::Value>,
 ) -> String {
-    let signed = w.sign_as(&w.alice, "wallet", &w.bob, kind, Vec::new(), body);
+    let signed = w.sign_as(&w.alice, "wallet", &w.bob, kind, refs, body);
     let wallet = w.alice.identity().app_keys("wallet").app_id_bytes();
     let cert = w.alice.dispatch().app(&wallet).cert.unwrap();
     service

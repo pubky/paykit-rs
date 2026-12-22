@@ -8,7 +8,9 @@ use crate::publishing::{
     request_list, reusable, sent_by_wallet, target, unknown_list, version, HALF_LIFETIME_MS,
 };
 use crate::single_use_lists::{reserved, reserved_with_shared, single_use};
-use paykit_lib::bodies::{PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS};
+use paykit_lib::bodies::{
+    PaymentProof, PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS,
+};
 use paykit_sdk::{ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
@@ -488,7 +490,14 @@ async fn test_lists_waiting_names_a_list_used_or_asked_for_after_a_provider_loss
                 held_version: held,
             };
             let kind = paykit_lib::Kind::PrivatePaymentListRequest.as_str();
-            sent_by_wallet(&w, &next, publisher, kind, request.to_body().unwrap());
+            sent_by_wallet(
+                &w,
+                &next,
+                publisher,
+                kind,
+                Vec::new(),
+                request.to_body().unwrap(),
+            );
         }
         shop.receive(None).await.unwrap();
         assert_eq!(waiting(&w, &shop).await, [(payer, reason)], "{by_proof}");
@@ -526,8 +535,9 @@ async fn test_lists_waiting_names_none_without_the_plain_request_scope() {
     proof_naming(&w, publisher, Some(version(1)), "t1");
     shop.receive(None).await.unwrap();
     assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    let label = paykit_lib::Label::parse("shop1").unwrap();
     let labelled = paykit_sdk::AppScopes::new()
-        .request_label(&paykit_lib::Label::parse("shop1").unwrap())
+        .request_label(&label)
         .build()
         .unwrap();
     let old = shop.app().cert().clone();
@@ -537,12 +547,35 @@ async fn test_lists_waiting_names_none_without_the_plain_request_scope() {
     shop.receive(None).await.unwrap();
     assert_eq!(shop.app().cert().hash(), limited.hash());
     assert_eq!(waiting(&w, &shop).await, []);
-    // Nor does a proof change what is kept of the counterparty.
+    // Nor does a proof, now only of a labelled request, change what is kept of the
+    // counterparty.
+    let mut any = draft("1", w.clock.now_ms());
+    any.destination = RequestDestination::Any;
+    let request = request_from(&mut shop, payer, any).await;
     let kept = format!("lrec/{}", pubky_dispatch_core::enc::b64(&payer));
     let before = shop.app().protocol_get("paykit", kept.as_bytes()).await;
     let before = before.unwrap().unwrap();
-    proof_naming(&w, publisher, Some(version(1)), "t2");
-    shop.receive(None).await.unwrap();
+    let proof = PaymentProof {
+        attempt_id: paykit_lib::AttemptId::generate().unwrap(),
+        billing_period: None,
+        payment_endpoint_identifier: crate::common::endpoint("btc-lightning-bolt12"),
+        payment_app_id: publisher,
+        list_version: Some(version(1)),
+        amount: None,
+        allowance_id: None,
+        label: Some(label),
+        payment_reference: None,
+        proof: serde_json::Map::from_iter([("rail".into(), "fake".into())]),
+    };
+    let id = sent_by_wallet(
+        &w,
+        w.bob.dispatch(),
+        publisher,
+        paykit_lib::Kind::PaymentProof.as_str(),
+        vec![request.request_hash],
+        proof.to_body(1).unwrap(),
+    );
+    assert!(shop.receive(None).await.unwrap().applied.contains(&id));
     let after = shop.app().protocol_get("paykit", kept.as_bytes()).await;
     assert_eq!(after.unwrap().unwrap(), before);
 }
