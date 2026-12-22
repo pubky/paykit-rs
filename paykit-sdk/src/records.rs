@@ -1254,11 +1254,12 @@ mod own_message_tests {
         // Every stored message is built in one of these: a received message kept
         // (`KeptMessage::stored`) or parked by the client (`parked_message`), an own message's
         // copy (`own_copy`), an acceptance journaled (`acceptance_message`), and the unit
-        // tests' parties and copies (`as_read`). A copy built anywhere else could store an own message unqueued.
+        // tests' parties and copies (`as_read`, and a counterparty's in `held_write_tests`).
+        // A copy built anywhere else could store an own message unqueued.
         assert_eq!(
             count("StoredMessage::new("),
             named(&[
-                ("allowances.rs", 1),
+                ("allowances.rs", 2),
                 ("journal.rs", 1),
                 ("records.rs", 2),
                 ("stored.rs", 1),
