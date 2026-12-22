@@ -4,7 +4,9 @@ import Paykit
 /// Share Private Payment Lists and confirm another list after an unknown delivery (Paykit spec 8.4.1).
 func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let recipient = fixture.payee()
-    let endpoint = ListEndpoint(identifier: "btc-lightning-bolt11", payload: "lnbc1example")
+    let endpoint = PrivateListEndpoint(
+        identifier: "btc-lightning-bolt11", payload: "lnbc1example", singleUse: false
+    )
     try await wallet.withdrawListFrom(recipient: recipient)
     let lists = try await wallet.heldLists()
     let conflicts = try await wallet.publicationConflicts()
