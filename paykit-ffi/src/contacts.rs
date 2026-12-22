@@ -158,6 +158,19 @@ impl NativeWallet {
             .await
     }
 
+    /// The identities the user has blocked, sorted: local, as last read, with no network request.
+    /// A `receive` reads the list again once it is due; for a fresh answer use `allow_list`. An
+    /// app without `paykit_contacts` knows of no block (Paykit spec 8.1).
+    pub async fn blocked_counterparties(&self) -> Result<Vec<Vec<u8>>, WalletError> {
+        self.with_wallet(|app| {
+            Box::pin(async move {
+                let blocked = app.blocked_counterparties().await?;
+                Ok(blocked.into_iter().map(Into::into).collect())
+            })
+        })
+        .await
+    }
+
     /// Check locally whether `peer` is currently admitted (kept or holding a reply grant) and
     /// not denied under Paykit's effective block state, including pending local blocks and
     /// provider-loss deny entries (Dispatch spec 7; Paykit spec 8.1).
