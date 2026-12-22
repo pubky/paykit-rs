@@ -59,6 +59,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   a request, Billing Periods, under an Allowance, and staged. `payment_outcomes` now
   keeps the outcome of `fund_staged_attempt` too. `resume_payments` and `reconcile`
   return a stop as before. No API or stored shape changes.
+- A payment preview lists every destination the payment can be made to, for the
+  user to choose from, instead of the one the payment would take (Paykit spec
+  8.1, 8.4). `Paykit::request_destination_preview` and
+  `Paykit::contact_destination_preview`, and the calls of the same names on
+  `NativeWallet`, now return a list of `ShownDestination`, in the payment
+  method's order and never empty: with nothing to list, the preview is refused
+  as the payment is. The new `ShownDestination::confirmations` says what the
+  user must have confirmed before that destination is paid. Each is the refusal
+  the payment gives without it: a rate (`Refusal::PricedByRate`), a transfer of
+  another amount (`Refusal::Transfer`), or a blocked payee (`Refusal::Blocked`),
+  which no longer refuse the preview while there is something to list. The host
+  passes them back with the payment. A destination whose amount the method can't
+  say isn't listed. A preview given a rate, a transfer or a blocked payee already
+  confirmed is refused as a usage error (bindings: invalid input).
+- A payment naming a shown destination, with a rate authorized that now gives
+  another amount, is refused with `HeldForUserReason::DestinationChanged`
+  (bindings: `destination_changed`) before any write, no longer with
+  `Refusal::PricedByRate`.
+- A one-time request whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` (bindings: `deadline_passed`) before
+  anything is recorded, as one past it by the service's time (Paykit spec 7.2
+  step 1). The payment used to record an attempt, use up a single-use list and
+  then fail. A preview refuses it without a request to the Dispatch.
 - A wallet that is its identity's signer can review another app's request to
   join the identity, list the identity's apps and revoke one:
   `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
