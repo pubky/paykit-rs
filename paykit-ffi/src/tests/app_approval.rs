@@ -507,6 +507,11 @@ async fn alarm_over_an_unpublished_removal(world: &World) -> TestResult {
         )
     };
     assert!(alarmed().await);
+    // The error doesn't name the path of the app's grants, which the host revokes all the same.
+    let apps = own.host.apps(own.secret()).await?;
+    let removed = apps.iter().find(|app| app.app_id == app_id).unwrap();
+    assert_eq!(removed.standing, AppStandingView::Removed);
+    assert_eq!(removed.app_record_path, app_record_path(&app_id));
     // The other document is gone, and the alarm is still held.
     files.publish(&published)?;
     for _ in 0..2 {

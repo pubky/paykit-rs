@@ -254,6 +254,9 @@ pub struct AppSummaryView {
     pub scopes: Option<Vec<AppScope>>,
     /// When that certificate expires, in Unix milliseconds; `None` as for `scopes`.
     pub expires_at_ms: Option<u64>,
+    /// The path whose Homeserver grants the host revokes once `standing` isn't `Listed`, also
+    /// after `WalletHost::revoke_app` returned an error; see `RevokedApp::app_record_path`.
+    pub app_record_path: String,
 }
 
 impl From<AppSummary> for AppSummaryView {
@@ -266,6 +269,7 @@ impl From<AppSummary> for AppSummaryView {
                 .as_ref()
                 .map(|cert| cert.scopes().iter().map(AppScope::from).collect()),
             expires_at_ms: app.cert.as_ref().map(AppCert::expires_at),
+            app_record_path: app_record_path(&app.app_id),
         }
     }
 }
@@ -559,8 +563,8 @@ impl WalletHost {
     /// which it stays until the new `identity.json` is published. `Revoking` is answered only
     /// where the Dispatch or the Homeserver wasn't reached, so a later call can finish it. Any
     /// other failure is an error, also where the revocation is kept already: `WalletHost::apps`
-    /// then no longer shows the app as `Listed`, and this call goes on with it once the cause is
-    /// fixed. `Recovery` means that an alarm holds the publication back until it is dealt with,
+    /// then no longer shows the app as `Listed` and names the path of the grants to revoke at
+    /// once, and this call goes on with it once the cause is fixed. `Recovery` means that an alarm holds the publication back until it is dealt with,
     /// and `RetryLater` with the code `homeserver` that the Homeserver doesn't take the new
     /// `identity.json`: check the session's capabilities. Calling it for an app whose removal is
     /// published changes nothing and answers the same, and publishes the removal again where
