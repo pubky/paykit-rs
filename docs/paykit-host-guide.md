@@ -108,6 +108,67 @@ async fn payment_after_restart(wallet: &Paykit, attempt_id: &AttemptId) -> Resul
 }
 ```
 
+To show the user where the payment goes before they approve it, preview it with
+`request_destination_preview` and name what was shown in the payment (Paykit
+spec 8.1, "Showing the destination"; 8.4). Build the payment's options once,
+preview with them, then add what was shown and pay.
+The payment is made only to that destination, and only for the amount shown:
+`amount` is what the payment method transfers, excluding its fee, and goes back
+unchanged as `expected_amount`. When the destination is no longer the one
+offered, or the method would now transfer another amount, the payment is refused
+with `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
+before any write, whatever the new one needs. For an endpoint a rate prices, the
+rate is asked for first (`Refusal::PricedByRate`).
+Preview again and show the new one, leaving out `rate_authorized` and
+`transfer_confirmed` (bindings: the rate and transfer refusals in
+`confirmed_refusals`): they were given for the old one, and the preview asks
+for what the new one needs. When nothing can be paid at all, the payment is
+refused for that instead, such as with `WaitingForList`. A request paid to
+public endpoints keeps the public endpoints' rule, `PublicEndpointChanged`.
+
+The preview never calls the payment method to pay or look a payment up, and
+writes no payment state: no journal entry, attempt, claim, activity record,
+paid or settled mark. It answers from what the wallet keeps, and keeps only the
+public records it saw and a divergence it found, so that a later payment is
+never shown older data. A request the payment would hold answers the preview
+with the same refusal: a possible earlier payment it knows of
+(`Refusal::MayBePaid`, passed with the same confirmation), an endpoint of an app
+the payee removed, or an `orphan_after_s` below the method's floor. A transfer
+the user confirmed whose amount the method can't say has no amount to show,
+and the preview is refused with `Refusal::Destination`. With no usable list, the preview sends a list request
+only when one is due, as any list request is sent (reading the deny list
+first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
+a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
+the payment refuses it.
+
+```rust
+use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
+
+async fn approval_screen(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    options: &PayOptions,
+) -> Result<ShownDestination> {
+    // The host's method shows `payload` (such as an address) and `amount`, the amount
+    // the payment moves: a transfer of another amount the user confirmed shows that one.
+    wallet.request_destination_preview(request, options.clone()).await
+}
+
+async fn pay_what_was_shown(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    options: PayOptions,
+    shown: &ShownDestination,
+) -> PayResult {
+    let options = options
+        .with_list_app(shown.app_id)
+        .with_endpoint(shown.endpoint_id.clone())
+        .with_expected_payload_hash(shown.payload_hash)
+        .with_expected_amount(shown.amount.clone());
+    wallet.pay_request(request, options).await
+}
+```
+
 `RequestView::status` describes the SDK's stored view. Read it together with
 `manual_only`, `held` and `divergent`. `PayResult` carries the outcome or error
 and any unavailable public endpoint apps. Keep an explicit conservative fallback
@@ -1280,6 +1341,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment of a request named the destination the user was shown (`request_destination_preview`), and it would now use another: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again without the old rate and transfer confirmations, show the new destination and pay it only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

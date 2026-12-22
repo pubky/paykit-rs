@@ -27,7 +27,7 @@ async fn handed_off(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId) {
 }
 
 /// [`handed_off`], for the request `sent` from `shop`.
-async fn handed_off_with(
+pub(crate) async fn handed_off_with(
     w: &World,
     wallet: &mut Paykit,
     shop: &mut Paykit,
@@ -47,7 +47,7 @@ async fn handed_off_with(
 }
 
 /// The user confirms `attempt` failed while its method still has it.
-async fn user_resolved_failed(wallet: &mut Paykit, attempt: AttemptId) {
+pub(crate) async fn user_resolved_failed(wallet: &mut Paykit, attempt: AttemptId) {
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
         .resolve_attempt(

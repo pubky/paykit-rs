@@ -15,7 +15,7 @@ use crate::common::{draft, request_from, World};
 /// A request paid by hand whose method leaves the payment pending, and the user's
 /// confirmation that it failed: the claim shows `failed` while the method still reports
 /// the payment pending.
-async fn failed_while_pending(w: &World) -> (Paykit, RequestRef, AttemptId) {
+pub(crate) async fn failed_while_pending(w: &World) -> (Paykit, RequestRef, AttemptId) {
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
     request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
@@ -43,7 +43,10 @@ async fn failed_while_pending(w: &World) -> (Paykit, RequestRef, AttemptId) {
 }
 
 /// The doubt a refusal shows, which must name `attempt` as pending at the method.
-fn pending_doubt(outcome: paykit_sdk::Result<PayOutcome>, attempt: AttemptId) -> PaymentDoubt {
+pub(crate) fn pending_doubt(
+    outcome: paykit_sdk::Result<PayOutcome>,
+    attempt: AttemptId,
+) -> PaymentDoubt {
     let error = outcome.unwrap_err();
     let Some(Refusal::MayBePaid {
         doubt: Some(doubt), ..

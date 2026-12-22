@@ -500,6 +500,14 @@ impl FakeRail {
             .map(|paid| paid.amount.clone())
     }
 
+    /// The payload money moved to under `key`; `None` when nothing was paid under it.
+    pub fn paid_payload(&self, key: &AttemptId) -> Option<String> {
+        self.lock()
+            .payments
+            .get(key)
+            .map(|paid| paid.endpoint.clone())
+    }
+
     /// Report `amount` for every transfer estimate from now on, including `None` when
     /// the method cannot determine the amount. Actual execution keeps its payload's amount.
     pub fn set_transfer_amount(&self, amount: Option<PaymentAmount>) {

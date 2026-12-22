@@ -31,6 +31,25 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   since release candidate 2 that holds a payment in flight over a confirmed
   doubt reads that doubt as unconfirmed, and holds the payment's repeat until
   the method answers. The local state version stays 5.
+- A payer app can show a one-time request's destination before the user
+  approves the payment, and pay only that one (Paykit spec 8.1, 8.4).
+  `Paykit::request_destination_preview(request, options)` and
+  `NativeWallet::request_destination_preview(id, options)` return a
+  `ShownDestination` (app, identifier, payload, payload hash, and the amount the
+  payment moves) chosen as the payment would choose it, and refused as the
+  payment would refuse it before its first write. The preview writes no payment state and calls
+  the payment method only to select. A request payment to a Private Payment
+  List or to the request's own endpoints may now set `expected_payload_hash`
+  with `list_app` and `endpoint`, which select as before, and needs the new
+  `expected_amount`, the `amount` the preview gave: the amount the payment
+  method transfers. It is made only to that payload and for that amount, and
+  refused with the new `HeldForUserReason::DestinationChanged` (bindings:
+  `destination_changed`) before any write when that destination is no longer
+  offered or the method would transfer another amount, also when the one
+  offered instead needs a rate or a transfer confirmed: a confirmation counts
+  only for the destination shown. A request payment to public endpoints keeps
+  its own rule for a replaced payload, and may set `expected_amount` too. In the bindings, `expected_payload_hash` on `pay_request` no
+  longer needs `public_endpoints_confirmed`.
 - `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
   gives the request's signed `created_at`, and
   `AllowanceView::acceptance_created_at_ms` (bindings
