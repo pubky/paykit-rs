@@ -831,6 +831,9 @@ pub struct Paykit {
     /// order they failed: a receive tries the others first (`Paykit::renew_lists`). Held in
     /// memory only, so a load starts again with the lists that expire first.
     pub(crate) failed_renewals: BTreeMap<[u8; 32], u64>,
+    /// When, in service time, this handle last dropped the list offers it no longer keeps:
+    /// once a day is enough, so a receive doesn't read them all (`publish/offers.rs`).
+    pub(crate) offers_pruned_at: Option<u64>,
     /// Whether the floor may need rewriting, as the last view of it this app kept showed
     /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
@@ -945,6 +948,7 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
+            offers_pruned_at: None,
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,

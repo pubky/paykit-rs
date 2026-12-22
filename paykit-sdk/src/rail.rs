@@ -432,7 +432,10 @@ pub struct ProofCheck {
     pub payee: [u8; 32],
     /// The Payment Endpoint Identifier the proof names.
     pub endpoint_id: PaymentEndpointIdentifier,
-    /// The payload of that endpoint, when the payee knows it.
+    /// The payload the payment must have been made to, when the payee knows it: the one the
+    /// request or the period details gave, or the one this app offered the payer at the
+    /// Private Payment List version the proof names, kept until 30 days after that list's
+    /// expiry (Paykit spec 7.2, 8.4).
     pub payload: Option<PaymentEndpointPayload>,
     /// The amount the payee expects: the request's, or the proof's own for a payment
     /// without a request.

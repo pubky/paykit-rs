@@ -29,6 +29,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   at every way in, as before. Discard such a store and start from an empty one,
   or restore a backup this version made into an empty store; the host guide's
   section on stores and backups of another version has the details.
+- A proof that names a version of the checking app's own Private Payment List
+  is credited only for an endpoint that version offered its sender (Paykit spec
+  8.4, "Only what it offered"). The app keeps what each version offered, with
+  its payloads, until 30 days after the list's expiry, in its local state and
+  its backups, and hands the offered payload to the payment method in
+  `ProofCheck::payload` (`MethodProof.payload` in the bindings), so a method
+  needs no record of its own of the addresses and invoices given to each payer.
+  A proof of an endpoint the version didn't offer, or of a version the app
+  hasn't signed for that payer, isn't credited: `verify_payment` and
+  `confirm_payment` return `None`, one without a request waits as
+  `ProofWait::NotConfirmed`, and no notice is raised. Once the offer is gone,
+  and for a list another own app shared, the method judges alone, as before.
 - The Kotlin, Swift and React Native bindings have `reject_request`, so a payer
   can dismiss a request (Paykit spec 8.1). It is recorded on the request, which
   shows `Rejected`, after a restore too. `cancel_request` is unchanged, and on a

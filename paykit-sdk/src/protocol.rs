@@ -841,6 +841,7 @@ pub(crate) fn restore_paykit_layer(
         key::LIST_RESERVATIONS,
         key::PUBLICATION_HISTORY,
         key::LIST_RECIPIENTS,
+        key::LIST_OFFERS,
     ] {
         for (key, value) in restoring
             .previous_local_scan(prefix.as_bytes())
@@ -849,6 +850,7 @@ pub(crate) fn restore_paykit_layer(
             match prefix {
                 key::PUBLICATIONS => publications.pending(&key, &value, &binder),
                 key::LIST_RESERVATIONS => publications.applied(&key, &value, &binder),
+                key::LIST_OFFERS => publications.offered(key, value, &binder),
                 key::LIST_RECIPIENTS => {
                     state::restored::<crate::publish::ListRecipient>(&key, &value, &binder)
                         .and_then(|recipient| publications.recipient(recipient))
@@ -1843,6 +1845,12 @@ pub(crate) fn restore_paykit_layer(
                 publications
                     .observed(&key, &value, &binder)
                     .map_err(|err| format!("invalid private list publication in backup: {err}"))?;
+                continue;
+            }
+            StateKey::ListOffer { .. } => {
+                publications
+                    .offered(key, value, &binder)
+                    .map_err(|_| unread())?;
                 continue;
             }
             StateKey::ListReservation(_) => {

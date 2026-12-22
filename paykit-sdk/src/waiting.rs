@@ -7,10 +7,12 @@
 //! judges every proof kept for a record key the app holds nothing at. It goes in the order
 //! the inbox accepted them, and the earliest proof that may open its record does.
 //!
-//! A proof may open its record while both of these hold:
+//! A proof may open its record while all of these hold:
 //! - the payment method confirms its payment and states that its sender paid it
 //!   ([`crate::rail::Rail::paid_by`]);
-//! - the app's copy of the lists shows its sender neither blocked nor flagged.
+//! - the app's copy of the lists shows its sender neither blocked nor flagged;
+//! - where it names a version of this app's own Private Payment List, that version offered
+//!   its sender the endpoint, while the app keeps the offer (`publish/offers.rs`).
 //!
 //! A proof whose payment the method confirms while stating that its sender didn't pay it is
 //! kept nothing of, at once, with no notice. Only a method that declares that it states who
@@ -42,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::{ActivityTarget, Role};
 use crate::error::{PaykitError, Result};
 use crate::paykit::Paykit;
+use crate::publish::offers::OfferNamed;
 use crate::rail::ProofCheck;
 use crate::records::{KeptMessage, KeptOrder};
 use crate::state::{key, StateKey, Tx};
@@ -76,8 +79,9 @@ pub struct WaitingProof {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProofWait {
-    /// The payment method doesn't confirm the payment. It is asked again after each
-    /// receive.
+    /// The payment method doesn't confirm the payment, or the proof names a version of this
+    /// app's own Private Payment List that didn't offer its sender that endpoint (Paykit spec
+    /// 8.4, "Only what it offered"). It is judged again after each receive.
     NotConfirmed,
     /// The payment method can't answer now. It is asked again after each receive.
     MethodUnavailable,
@@ -202,13 +206,19 @@ impl Waiting {
         }
     }
 
-    /// The method's check of this proof, sent to `payee`: what it states, with no payload,
-    /// since no request names one (Paykit spec 8.4). A proof stating no amount has nothing to
-    /// confirm.
-    fn check(&self, payee: [u8; 32]) -> Option<ProofCheck> {
+    /// The method's check of this proof, sent to `payee`: what it states, with the payload
+    /// this app's list `offered` its sender, if any, since no request names one (Paykit spec
+    /// 8.4). A proof stating no amount has nothing to confirm.
+    fn check(&self, payee: [u8; 32], offered: &OfferNamed) -> Option<ProofCheck> {
         let proof = self.proof()?;
         let amount = proof.amount.clone()?;
-        Some(ProofCheck::of(&self.stored, proof, payee, None, amount))
+        Some(ProofCheck::of(
+            &self.stored,
+            proof,
+            payee,
+            offered.payload(),
+            amount,
+        ))
     }
 }
 
@@ -873,7 +883,11 @@ impl Paykit {
         if self.opening_held_for(&sender).await? {
             return Ok(Some(ProofWait::SenderHeld));
         }
-        let Some(check) = one.check(self.identity()) else {
+        let offered = match one.proof() {
+            Some(proof) => self.list_offer_of(&one.stored, proof).await?,
+            None => OfferNamed::None,
+        };
+        let Some(check) = one.check(self.identity(), &offered) else {
             return Ok(Some(ProofWait::NotConfirmed));
         };
         match self.confirms(one, check.clone()).await {
@@ -884,6 +898,12 @@ impl Paykit {
         // Who paid: one of the method's three answers for a payment it confirms (Paykit
         // spec 8.4, "Who paid").
         match self.who_paid(&one.stored, check, sender).await {
+            // A payload or version of this app's own list that it didn't offer the sender
+            // opens nothing. The proof stays kept, since the counter this app knows may be
+            // behind after a restore (Paykit spec 8.4, "Only what it offered").
+            WhoPaid::Sender if offered == OfferNamed::NotOffered => {
+                Ok(Some(ProofWait::NotConfirmed))
+            }
             WhoPaid::Sender => Ok(Some(ProofWait::Opens)),
             WhoPaid::NotDeclared | WhoPaid::NotSender => {
                 if let Some(kept_key) = &one.kept_key {

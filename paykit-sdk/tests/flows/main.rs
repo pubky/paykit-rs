@@ -28,6 +28,7 @@ mod finish_reconcile;
 mod held_back;
 mod hold_confirmation;
 mod labels;
+mod list_offers;
 mod list_reads;
 mod list_renewals;
 mod local_state;
