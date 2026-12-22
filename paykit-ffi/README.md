@@ -193,6 +193,38 @@ A payment without a request is credited only to a sender its payment method stat
 
 `publishListTo(recipient, endpoints)` sets one counterparty's Private Payment List to `endpoints` and shares it; no other counterparty's list changes, and the same endpoints again send nothing new. Call it when adding a counterparty, when its address or invoice was used or the invoice nears expiry, at every start and after a restore, and for each counterparty when the shared details change. No endpoints is `InvalidInput` naming `endpoints`: `withdrawListFrom` removes a counterparty and erases its endpoints. Blocking needs no call. The "Sharing a Private Payment List" section of the [host guide](../docs/paykit-host-guide.md#sharing-a-private-payment-list) gives the rules.
 
+## Sign a statement of the host's own protocol
+
+A host's own service sometimes needs proof that a wallet belongs to an identity whose key the wallet doesn't hold, because another app signs for that identity. `signStatement(label, fields)` signs with the wallet app's own key and returns the 64-byte Ed25519 `signature` and the app's `certificate`. Paykit gives the statement no meaning: the host defines the label, the fields and the checks (Dispatch spec 13.2).
+
+The signed bytes are the label and then each field in order, each after its own length (Dispatch wire 1.4, 2.1):
+
+```text
+u32_be(length of label) || label as UTF-8 || u32_be(length of field 1) || field 1 || ... || u32_be(length of field n) || field n
+```
+
+They are at most 16 KiB in all; more is `InvalidInput` naming `fields`, or `label` when the label alone is too long. Choose a label under a name of your own with a version, such as `example/v1/link`, and a fixed number and order of fields for each label. An empty label, or one that starts with `pubky-dispatch/`, `paykit/` or `swap/`, is `InvalidInput` naming `label`. A wallet that stopped or was removed fails with `Recovery`.
+
+The signature has no expiry and names no recipient. Put both in the fields: the service the statement is for, an expiry, and a one-time value the service issued and takes once.
+
+`certificate` is the app certificate exactly as the identity key signed it, in its signed document bytes (Dispatch wire 2.2):
+
+```text
+u32_be(length of body) || body || u32_be(64) || 64-byte signature
+```
+
+To split them, read a 4-byte big-endian length, that many bytes of body (the certificate's JSON), a 4-byte big-endian length that must be 64, and the signature; refuse bytes that end early or go on after it. The certificate hash that `identity.json` lists is `hash`, BLAKE3 with a 32-byte output, over the whole of `certificate`, both lengths included, so a verifier compares it without decoding any JSON.
+
+The verifier checks, in this order, with the `pubky-dispatch-core` rules, and stops at the first check that fails. Everything it can check from the statement alone comes before it fetches `identity.json`: certificates are public, so a fetch any earlier would let anyone make the service send requests with a certificate they copied and a signature they made up.
+
+1. The certificate verifies for the identity it expects, never one taken from the certificate (Dispatch wire 3.1). `AppCert::verify` in `pubky-dispatch-core` does this. A verifier in another language refuses a body over 2,614 bytes before anything else, verifies the signature with the key of that identity, and then checks every rule of that section, among them that the body's `identity` is that identity and that its `app_id` is the App ID derived from its `signing_key`. The certificate also hasn't expired.
+2. The signature verifies with the certificate's `signing_key` over the bytes above, rebuilt with the label the service expects and the fields it was given (Dispatch wire 2.1).
+3. The certificate holds a scope that only the intended app holds. Any app of the identity can sign a statement, a hosted selling server included, so a listed certificate alone doesn't show that the user's wallet signed. For a wallet that sells, require the plain `paykit_request` and never accept a labelled `paykit_request:<label>` in its place: otherwise a server the user approved for one shop could speak for the user's wallet at another (Paykit spec 3.4).
+4. The fields name this service, the expiry hasn't passed, and the one-time value is one the service issued and nobody has used. This only looks the value up; it doesn't use it yet.
+5. The identity's current `identity.json`, verified, lists the certificate's hash for its App ID (Dispatch wire 3.3, 3.8). This is what refuses a removed app: such a wallet still signs until a `receive` returns a report with `stopped` set, which can take more than one call, so on `Recovery` with the code `dispatch_not_current` the host calls `receive` again. The service reads the document fresh from the identity's Homeserver. A service that has just been approved as an app of the same identity may instead use the document its own approval carries, the newest one when the signer approved, if that approval answers a request the service made a short time ago. For any later statement it reads the document again. During a certificate renewal the listed hash can already be the new one; Dispatch wire 3.8 says when the earlier one still counts.
+
+Only then does the service use up the one-time value, in one step that fails if another request used it first, and accept the statement. A statement refused at any check leaves the value unused.
+
 ## Generate both languages
 
 From the workspace root, build the generator and native library from this same checkout. Set `OUT` to a scratch directory. The commands below use the standard Cargo target directory. Substitute your configured target directory when it differs.
