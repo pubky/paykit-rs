@@ -69,6 +69,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
   behave as before. Existing callers pass `null`.
+- Wallet bindings, breaking for Swift and Kotlin callers: a wallet that holds
+  the identity key restores its signer by itself only while the identity's
+  signer is still the one it had. `SelfEnrollmentApproval` has the new field
+  `signer_id`, which the wallet saves in its own backup.
+  `WalletHost::restore_own_signer(identity_secret, signer_id)` takes the saved
+  ID and returns the new one. The new
+  `WalletHost::take_over_signing(identity_secret)` takes over whichever
+  installation signs now, only when the user starts it. The new
+  `WalletError::NotSigner` answers when another installation signs;
+  `SignerRestoreRequired` now means only that this installation's signer
+  records are missing or behind its own newer version. Exhaustive matches on
+  `WalletError` need the new case.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a
