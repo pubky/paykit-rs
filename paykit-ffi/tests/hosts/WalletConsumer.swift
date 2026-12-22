@@ -293,6 +293,8 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (selection, "SelectedEndpoints"), (failure, "EndpointFailure"), (failure.error, "MethodError"),
         (testDeclaration, "MethodDeclaration"), (testEndpoints[0], "EndpointSupport"),
         (WalletError.InvalidInput(field: "amount"), "WalletError"),
+        (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
+        (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
     ]
     for (value, name) in descriptions {
         let expected = "\(name)(<redacted>)"
@@ -315,6 +317,16 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     precondition(siblingId == sellerId && original.finishSiblingRead(values[6]),
                  "seller wallet could not progress while payer release was gated")
     try await closing.value
+
+    // This device holds no signer records, so it isn't the identity's signer.
+    do {
+        _ = try await sameDevice.apps(identitySecret: Data(repeating: 1, count: 32))
+        preconditionFailure("listed apps without a signer")
+    } catch WalletError.NotSigner {}
+    do {
+        _ = try readAppRequest(link: "pubkyauth://signin_grant")
+        preconditionFailure("read an app request from a link without one")
+    } catch WalletError.InvalidInput(let field) { precondition(field == "sign-in link") }
 
     original.failNextRead(values[6])
     original.holdRelease(values[6])
