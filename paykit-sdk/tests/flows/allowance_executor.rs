@@ -1,5 +1,6 @@
 //! The approving app's first grant from its retained original acceptance.
 
+mod ending;
 mod enrolled;
 mod own_lookups;
 mod pending;

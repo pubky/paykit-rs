@@ -7,6 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- `Paykit::end_allowance` ends an accepted Allowance from its own record alone
+  (Paykit spec 8.3, "Ending"). It was refused while any pending proposal this
+  app holds couldn't be read, one of another Allowance included.
+- After a confirmed resume, a complete payment history that omits another
+  installation's later attempt, or lists it as failed, no longer leaves the
+  doubt of a payment seen running on it (Paykit spec 7.2, 8.3). The attempt
+  stays reserved as before.
+- The journal entry a restore brought back of a payment that ended unpaid
+  under an Allowance is pruned with the others. It was kept for good, though
+  only an entry of an attempt this installation made itself releases one
+  (Paykit spec 8.3, "Own lookups outside a restore").
+
 ## [0.2.0-rc4] - 2026-12-22
 
 Fourth published build of Paykit v0.2, for integration work. It is not the launch build.

@@ -2540,7 +2540,8 @@ impl Paykit {
     /// that is another own app (Paykit wire 4.17). The records stay as history. Returns the
     /// end's `msg_id`. An app with `paykit_allowance` can end it even after the signer
     /// removes its contacts permission, and while an accepted one waits for its conflict check
-    /// ([`AllowanceStatus::AwaitingConflictCheck`]).
+    /// ([`AllowanceStatus::AwaitingConflictCheck`]). An accepted one ends from its own record
+    /// alone, whether or not the pending proposals this app holds can be read.
     ///
     /// # Errors
     ///
@@ -2580,8 +2581,15 @@ impl Paykit {
         if let Some(msg_id) = on_heap(|| self.resume_pending_answer(record, kind)).await? {
             return Ok(msg_id);
         }
-        if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
-            return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
+        // An Allowance this app holds the permanent record of ends from that record alone: no
+        // pending proposal's record that can't be read, its own included, holds the end
+        // (Paykit spec 8.3, "Ending").
+        let from_record =
+            kind == Kind::AllowanceEnd && on_heap(|| self.held_allowance(record)).await?.is_some();
+        if !from_record {
+            if let Some((selected, _)) = on_heap(|| self.pending_by_allowance_key(record)).await? {
+                return on_heap(|| self.answer_pending(&selected, kind, execution, None)).await;
+            }
         }
         let mut tries = 0;
         loop {

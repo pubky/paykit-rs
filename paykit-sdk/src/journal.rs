@@ -1224,9 +1224,11 @@ impl JournalEntry {
     /// (`Abandoned`): the batch that opened it may have written it into the Allowance ledger,
     /// which outlives the claim. The ledger may list it as not `done` for good, and only an
     /// attempt this journal still holds is released once the payment method doesn't know it,
-    /// so the entry is never pruned (Paykit spec 8.3, Own lookups outside a restore).
+    /// so the entry is never pruned (Paykit spec 8.3, Own lookups outside a restore). An entry
+    /// a restore brought back releases nothing, so it goes with the others.
     pub(crate) fn unpaid_under_allowance(&self) -> bool {
         self.allowance.is_some()
+            && !self.restored
             && matches!(self.stage, Stage::Finished | Stage::Abandoned)
             && self.rail_proof.is_none()
     }

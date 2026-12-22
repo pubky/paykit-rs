@@ -1350,6 +1350,10 @@ impl Paykit {
             .all(|entry| entry.grant.app_id == self.app_id());
         let mut own_lookups = false;
         let mut same_executor = false;
+        // What a complete history shows of each attempt it lists: whether running, and whether
+        // made. Its own answers alone, never the word given for it on an attempt it doesn't
+        // show ([`super::hold_later_attempts`]); own lookups are none.
+        let mut listed = HashMap::new();
         // A complete history the caller already read is the one this read takes: the method
         // is asked once (Paykit spec 8.3, Resuming the same executor).
         let history_read = match complete {
@@ -1368,6 +1372,11 @@ impl Paykit {
                 .into())
             }
             Some(Some(handoffs)) => {
+                listed.extend(handoffs.iter().map(|d| {
+                    let pending = d.outcome == crate::rail::RailOutcome::Pending;
+                    let paid = matches!(d.outcome, crate::rail::RailOutcome::Paid(_));
+                    (d.attempt_id, (pending, paid))
+                }));
                 let mut inventory = super::Inventory::from(handoffs);
                 same_executor = checkpoint.restored && checkpoint.resumed.is_none();
                 // After a resume confirmed since the restore, another installation's later
@@ -1444,30 +1453,18 @@ impl Paykit {
         // keeps it there.
         // A trial keeps nothing, and hands them to its caller ([`ReconciledLedger::unkept`]).
         let mut unkept = UnkeptReads::default();
-        if !own_lookups {
-            // Each with whether the history shows it running, which keeps the doubt it
-            // leaves as the verdict on the same answer would (Paykit spec 8.3, Pending holds
-            // a failure).
-            // And whether it shows it made, whose sighting is kept after it.
-            let listed: HashMap<_, _> = inventory
-                .handoffs
-                .iter()
-                .map(|d| {
-                    let pending = d.outcome == crate::rail::RailOutcome::Pending;
-                    let paid = matches!(d.outcome, crate::rail::RailOutcome::Paid(_));
-                    (d.attempt_id, (pending, paid))
-                })
-                .collect();
-            for (id, obligation) in ledger_attempts(&ledger) {
-                let Some(&(pending, paid)) = listed.get(&id) else {
-                    continue;
-                };
-                if recording {
-                    self.keep_history_listed(&id, &obligation, pending, paid)
-                        .await?;
-                } else {
-                    unkept.listed.push((id, obligation, pending));
-                }
+        // Each with whether the history shows it running, which keeps the doubt it leaves as the
+        // verdict on the same answer would (Paykit spec 8.3, Pending holds a failure), and
+        // whether it shows it made, whose sighting is kept after it.
+        for (id, obligation) in ledger_attempts(&ledger) {
+            let Some(&(pending, paid)) = listed.get(&id) else {
+                continue;
+            };
+            if recording {
+                self.keep_history_listed(&id, &obligation, pending, paid)
+                    .await?;
+            } else {
+                unkept.listed.push((id, obligation, pending));
             }
         }
         let mut compactions: Vec<_> = if ledger.count == 0 {
