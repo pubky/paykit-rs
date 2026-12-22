@@ -32,7 +32,7 @@ internal fun driveConsumers() = runBlocking {
                         checkPayee(fixture, wallet)
                         checkLists(fixture, wallet)
                         checkPublic(fixture, wallet)
-                        checkPeriods(fixture, wallet)
+                        checkPeriods(fixture, wallet, method)
                         checkAllowances(fixture, wallet)
                         checkExecutor(fixture, wallet)
                         checkPush(wallet)

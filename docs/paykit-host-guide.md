@@ -216,9 +216,9 @@ spec 8.4). Call `contact_destination_preview` in private mode. If there is no
 private destination, call it again in `PaymentMode::Public` (bindings:
 `public_endpoints_confirmed`), where the mode only selects what to show. Each
 lists every destination of its mode, as for a request. The review shows the
-recipient, the amount, whether the destination is private or public, which is
-the mode previewed, and what the destination needs confirmed. The user's Pay on
-it is the confirmation. Then call `pay_without_request` with the options of the
+recipient, the amount and what the destination needs confirmed. Whether it says
+that the destination is private or public, which is the mode previewed, is the
+host's choice. The user's Pay on it is the confirmation. Then call `pay_without_request` with the options of the
 preview, naming the destination chosen as for a request, its amount and
 confirmations included. Keep the mode: a `ShownDestination` doesn't say whether
 it is private or public, and the payment pays in the mode it is given.
