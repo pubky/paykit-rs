@@ -1,6 +1,7 @@
 //! The approving app's first grant from its retained original acceptance.
 
 mod enrolled;
+mod own_lookups;
 mod pending;
 mod refusals;
 mod regrant;
@@ -2681,7 +2682,7 @@ async fn funded_period_with_older_payable_destination(priced: bool) {
             payer.identity(),
             std::collections::BTreeMap::from([(
                 endpoint.clone(),
-                paykit_lib::PaymentEndpointPayload::new("lnbc1first").unwrap(),
+                crate::publishing::reusable("lnbc1first"),
             )]),
         ))
         .await

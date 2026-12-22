@@ -7,6 +7,40 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A Private Payment List can hold single-use endpoints, such as an address
+  reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
+  `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a
+  payload with `single_use`, and the bindings' `publish_list_to` takes the new
+  `PrivateListEndpoint` (`identifier`, `payload`, `single_use`). `ListEndpoint`
+  in the bindings is unchanged and stays the endpoint of a request or of a
+  Billing Period's details. A set with a single-use endpoint is signed once: a
+  list request, a renewal, a restore or a delivery of unknown outcome never
+  signs it again, and it raises no `ListDeliveryUnknown`. A changed set needs a
+  new payload for each single-use endpoint. A payload that a set this app holds
+  already has, or that the set offers twice, single-use in either place, is
+  refused with the new `Refusal::EndpointReused` (bindings
+  `RefusalKind::EndpointReused`, code `endpoint_reused`), naming its
+  identifier. The host guide's section "Single-use endpoints" has the rules.
+- A Private Payment List is renewed before it expires (Paykit wire 4.13,
+  Renewal). Once less than half of its 30 days is left by the service's time,
+  a receive sends the counterparty a newer version with the endpoints the
+  host set, at most 20 renewals in one receive, the oldest lists first. A
+  blocked counterparty's renewal goes after the unblock, and a list whose
+  delivery is unknown still waits for the user. A list's `expires_at` is now
+  30 days after the service's time instead of the device clock's. No call
+  changes.
+- An app answers a request for a Private Payment List only while the newest
+  version is its own (Paykit spec 8.4.1). Once another copy of the app, with
+  the same App ID, replaced or withdrew the list, this one drops the request:
+  its answer could put back endpoints that copy had ended. A changed set or a
+  withdrawal still goes.
+- Paykit's local state is at schema version 6: the stored state of a Private
+  Payment List says which endpoints are single-use. A store or backup holding
+  Paykit state of another version, such as one release candidate 3 wrote, is
+  refused at every way in, as before. Discard such a store and start from an
+  empty one, or restore a backup this version made into an empty store; the
+  host guide's section on stores and backups of another version has the
+  details.
 - A payment call never answers with an error once the payment may have been made
   (Paykit spec 7.2). Where the method paid and the wallet as a whole then
   stopped (the app is no longer current, its certificate expired, the account
@@ -25,6 +59,37 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   a request, Billing Periods, under an Allowance, and staged. `payment_outcomes` now
   keeps the outcome of `fund_staged_attempt` too. `resume_payments` and `reconcile`
   return a stop as before. No API or stored shape changes.
+- A wallet that is its identity's signer can review another app's request to
+  join the identity, list the identity's apps and revoke one:
+  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
+  review shows the scopes and permissions as typed values, and an app's
+  client ID as the unverified text it is. Nothing approves another app yet.
+  A revocation names the path whose Homeserver grants the host revokes, and
+  is done once `identity.json` is published without the app. `apps` names
+  that path too (`AppSummaryView::app_record_path`), for a revocation that is
+  kept but ended with an error, unless `apps` itself returns `NotSigner` or
+  `SignerRestoreRequired`.
+  `WalletError::NotSigner` answers a device that isn't the identity's
+  signer.
+- `read_app_request` in the bindings tells which app asks to join from its
+  sign-in link alone, for a wallet that isn't its identity's signer. It also
+  gives the request's hash (`AppRequestView::request_hash`), so that a
+  statement signed for exactly that request can be checked against it.
+- A message over its recipient's size limit has a refusal of its own,
+  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
+  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
+  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
+  wire 4.1). Such a call already failed with nothing written or sent, but as a
+  library or client error (the library's is `Permanent` in the bindings), so a
+  host that handled that error for an over-long input now handles the refusal. A
+  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
+  without a request now spells its amount without needless zeros: before, one
+  spelled long enough to take its proof over the limit was paid, and its outcome
+  then couldn't be written. For the same reason one in an asset of more than 64
+  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
+- `stop_reason` in a request's details gives the other side's reason only for the
+  rejection or cancellation that the status shows. It could give the reason of a
+  cancellation while the request showed as paid.
 - Swap requests renew the provider's reply grant (swap spec 4.4, 9.3). A
   `swap_request_status` or `swap_request_list` is queued offline and waits until
   the next `NativeWallet::flush` has written the grant, also when the wallet's
@@ -39,6 +104,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `Paykit::counterparty_blocked`, `Paykit::counterparty_blocked_now` and
   `Paykit::counterparty_blocked_as_read` are new. `swap-protocol` moves to
   `cb40261`.
+- An Allowance's reservation is no longer released on the payment method's
+  silence about an attempt this installation didn't make (Paykit spec 8.3, Own
+  lookups outside a restore). When the wallet supplies no complete history, an
+  attempt the Allowance ledger lists that the method's lookup doesn't know, such
+  as another installation's of the same App ID, stays reserved until it is
+  `done`, its request isn't paid automatically, and the user can pay it by hand.
+  Before, its room came back while the payment might still be made, so the
+  Allowance could be overspent. A failed answer still releases it, and so does
+  silence about an attempt this installation made, whose journal entry is now
+  kept for as long as the attempt isn't paid. A failure the wallet decided for
+  an attempt the method doesn't know is still recorded in the ledger, so it
+  outlives the attempt's claim.
 
 ## [0.2.0-rc3] - 2026-12-22
 
@@ -155,22 +232,6 @@ Third published build of Paykit v0.2, for integration work. It is not the launch
   entry, so a resumed or repeated call carries the same values. They let a
   host apply its own rules to an automatic payment, such as a fee limit, and
   grant no authority. A Rust `Rail` built by hand sets both members.
-- A wallet that is its identity's signer can review another app's request to
-  join the identity, list the identity's apps and revoke one:
-  `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
-  review shows the scopes and permissions as typed values, and an app's
-  client ID as the unverified text it is. Nothing approves another app yet.
-  A revocation names the path whose Homeserver grants the host revokes, and
-  is done once `identity.json` is published without the app. `apps` names
-  that path too (`AppSummaryView::app_record_path`), for a revocation that is
-  kept but ended with an error, unless `apps` itself returns `NotSigner` or
-  `SignerRestoreRequired`.
-  `WalletError::NotSigner` answers a device that isn't the identity's
-  signer.
-- `read_app_request` in the bindings tells which app asks to join from its
-  sign-in link alone, for a wallet that isn't its identity's signer. It also
-  gives the request's hash (`AppRequestView::request_hash`), so that a
-  statement signed for exactly that request can be checked against it.
 - The bindings' `payUnderAllowance` and `payPeriodUnderAllowance` take an
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
@@ -323,18 +384,6 @@ Third published build of Paykit v0.2, for integration work. It is not the launch
   `DispatchApprovalReceipt`, `DispatchAcknowledgment` and
   `DispatchApprovalError`. None of the calls starts or repeats a sign-in grant.
   The host guide says when to save, accept and acknowledge.
-- A message over its recipient's size limit has a refusal of its own,
-  `Refusal::MessageTooLarge`, `RefusalKind.messageTooLarge` in the bindings, as
-  `NotSent` with code `message_too_large`: a request, acceptance, rejection,
-  cancellation, period details or receipt over 16,384 bytes of JSON (Paykit
-  wire 4.1). Such a call already failed with nothing written or sent, but as a
-  library or client error (the library's is `Permanent` in the bindings), so a
-  host that handled that error for an over-long input now handles the refusal. A
-  Swift or Kotlin host that matches every `RefusalKind` adds the case. A payment
-  without a request now spells its amount without needless zeros: before, one
-  spelled long enough to take its proof over the limit was paid, and its outcome
-  then couldn't be written. For the same reason one in an asset of more than 64
-  bytes is refused with `Refusal::MessageTooLarge` before anything is paid.
 
 ## [0.2.0-rc2] - 2026-12-21
 

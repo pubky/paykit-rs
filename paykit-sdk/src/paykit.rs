@@ -11,7 +11,7 @@
 //! Recurring requests' Billing Periods have theirs (`periods.rs`); Allowances and publishing
 //! Private Payment Lists add their own the same way.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
@@ -827,6 +827,10 @@ pub struct Paykit {
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
+    /// The counterparties whose list's last renewal failed since this load, numbered in the
+    /// order they failed: a receive tries the others first (`Paykit::renew_lists`). Held in
+    /// memory only, so a load starts again with the lists that expire first.
+    pub(crate) failed_renewals: BTreeMap<[u8; 32], u64>,
     /// Whether the floor may need rewriting, as the last view of it this app kept showed
     /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
@@ -940,6 +944,7 @@ impl Paykit {
             capability_snapshot: None,
             identity_told: Vec::new(),
             raise_unwritten: false,
+            failed_renewals: BTreeMap::new(),
             floor_rewrite_due: false,
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
