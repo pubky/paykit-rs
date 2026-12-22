@@ -144,8 +144,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `RecurringRequest` and `PayeeRequest` is the signed `created_at` of the
   request's acceptance, `None` while the record holds none.
   `stop_reason` on `RequestView`, `PayeeActivity` and the three binding types
-  is the reason the other side gave when it rejected or cancelled the request:
-  free text, never proof of a payment.
+  gives the other side's reason only for the rejection or cancellation shown
+  in the status. It is free text, never proof of a payment.
   `RequestView` and `RecurringRequest` also gain `destination`, and with
   `PayeeActivity` and `PayeeRequest` `per_period_endpoints`: without that flag
   the destination serves every Billing Period, which a payer's host checks

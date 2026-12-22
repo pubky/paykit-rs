@@ -503,7 +503,8 @@ pub struct PayeeRequest {
     /// How the request prices endpoints in other assets, when it does (Paykit wire 4.4).
     pub conversion: Option<RequestConversion>,
     /// The request's metadata encoded as a JSON object, when present, as the app of this
-    /// identity that sent it wrote it (Paykit wire 4.5). Treat it as untrusted text.
+    /// identity that sent it wrote it (Paykit wire 4.5). Treat it as untrusted text. A number
+    /// the wallet can't hold exactly reads with other digits than that app signed.
     pub metadata_json: Option<Vec<u8>>,
     /// A recurring request's period records, in period order. A period's own record key is
     /// what `verify_payment` and `confirm_payment` take (Paykit spec 8.2, Paykit wire 5.3).

@@ -328,6 +328,83 @@ async fn test_requests_views_carry_the_other_sides_stop_reason() {
 }
 
 #[tokio::test]
+async fn test_requests_stop_reason_when_the_payees_cancellation_crosses_a_rejection_or_payment() {
+    for paid in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let record = shop.payee_activity().await.unwrap()[0].record;
+
+        let (payer_status, payee_status) = if paid {
+            let outcome = wallet
+                .pay_request(&request, PayOptions::default())
+                .await
+                .outcome
+                .unwrap();
+            assert!(matches!(outcome, PayOutcome::Paid { .. }));
+            (RequestStatus::Paid, PayeeStatus::ProofReceived)
+        } else {
+            wallet
+                .reject_request(&request, Some("too expensive".into()))
+                .await
+                .unwrap();
+            (RequestStatus::Rejected, PayeeStatus::Cancelled)
+        };
+        let cancellation = shop
+            .cancel_sent_request(&record, Some("sold out".into()))
+            .await
+            .unwrap();
+        let received = wallet.receive(None).await.unwrap();
+        assert!(received.applied.contains(&cancellation), "{received:?}");
+        shop.receive(None).await.unwrap();
+
+        let view = wallet.request(&request).await.unwrap();
+        assert_eq!(view.status, payer_status);
+        assert_eq!(view.stop_reason, None);
+        let sale = shop.payee_activity().await.unwrap().remove(0);
+        assert_eq!(sale.status, payee_status);
+        assert_eq!(sale.stop_reason, None);
+    }
+}
+
+#[tokio::test]
+async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (request, attempt) = crate::paid_after_failure::handed_off_with(
+        &w,
+        &mut wallet,
+        &mut shop,
+        draft("1", w.clock.now_ms()),
+    )
+    .await;
+    w.rail.settle(&attempt, false);
+    wallet.resume_payments().await.unwrap();
+    wallet
+        .cancel_request(&request, Some("payment failed".into()))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap().remove(0);
+    assert_eq!(sale.status, PayeeStatus::Cancelled);
+    assert_eq!(sale.stop_reason.as_deref(), Some("payment failed"));
+
+    w.rail.complete_after_failure(&attempt);
+    wallet.resume_payments().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap().remove(0);
+    assert_eq!(sale.status, PayeeStatus::ProofReceived);
+    assert_eq!(sale.stop_reason, None);
+    assert!(shop.confirm_payment(&sale.record).await.unwrap().is_some());
+    let sale = shop.payee_activity().await.unwrap().remove(0);
+    assert_eq!(sale.status, PayeeStatus::Receipted);
+    assert_eq!(sale.stop_reason, None);
+}
+
+#[tokio::test]
 async fn test_one_time_payer_rejects_and_the_payee_sees_it() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

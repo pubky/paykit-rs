@@ -503,9 +503,9 @@ pub struct RequestView {
     /// from the request record, so it is the same at every own app and after a restore.
     /// `None` while the record holds no acceptance.
     pub acceptance_created_at_ms: Option<u64>,
-    /// The reason the payee gave when it cancelled the request (Paykit wire 4.8), `None` when
-    /// it gave none or didn't stop it. Free text from the payee: show it as such, and never
-    /// take it as proof of a payment.
+    /// The payee's reason, if any, when the status is [`RequestStatus::Cancelled`] and the
+    /// payee cancelled the request (Paykit wire 4.8). Otherwise `None`. Show it as free text
+    /// from the payee and never take it as proof of a payment.
     pub stop_reason: Option<String>,
     /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
     /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
@@ -646,9 +646,10 @@ pub struct PayeeActivity {
     /// payer's app put on it, by its own clock, informational (Dispatch spec 5.3). `None`
     /// while the record holds no acceptance.
     pub acceptance_created_at_ms: Option<u64>,
-    /// The reason the payer gave when it rejected or cancelled the request (Paykit wire 4.7,
-    /// 4.8), `None` when it gave none or didn't stop it. Free text from the payer: show it as
-    /// such, and never take it as proof of a payment.
+    /// The payer's reason, if any, for [`PayeeStatus::Rejected`] or for
+    /// [`PayeeStatus::Cancelled`] when the payer cancelled the request (Paykit wire 4.7,
+    /// 4.8). Otherwise `None`. Show it as free text from the payer and never take it as
+    /// proof of a payment.
     pub stop_reason: Option<String>,
     /// The proposal expiry. It bounds when the payer may start paying a one-time request or
     /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
@@ -763,15 +764,9 @@ pub(crate) fn accepted(record: &ActivityRecord) -> bool {
     acceptance(record).is_some()
 }
 
-/// The reason in the message that stopped the request of `record`, when the counterparty sent
-/// it: the cancellation, held or kept to place (`kept_stop`), before the rejection, as the
-/// statuses take them.
-fn stop_reason(record: &ActivityRecord, kept_stop: Option<&StoredMessage>) -> Option<String> {
-    let stop = record
-        .cancellation
-        .as_ref()
-        .or(kept_stop)
-        .or(record.response.as_ref())?;
+/// The counterparty's reason for the stop shown in this view (Paykit wire 4.7, 4.8).
+fn stop_reason(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<String> {
+    let stop = stop?;
     match stop.body() {
         Body::PaymentRequestCancellation(reply) | Body::PaymentRequestRejection(reply)
             if stop.sender() == record.counterparty =>
@@ -2626,7 +2621,11 @@ impl Paykit {
             destination: request.destination.clone(),
             per_period_endpoints: request.per_period_endpoints,
             acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-            stop_reason: stop_reason(record, kept_stop.as_ref()),
+            stop_reason: if status == RequestStatus::Cancelled {
+                stop_reason(record, record.cancellation.as_ref().or(kept_stop.as_ref()))
+            } else {
+                None
+            },
             payment_deadline: request.payment_deadline,
             accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
             conversion: request.conversion.clone(),
@@ -3627,6 +3626,11 @@ fn payee_view(
     } else {
         PayeeStatus::Requested
     };
+    let stop = match status {
+        PayeeStatus::Cancelled => record.cancellation.as_ref(),
+        PayeeStatus::Rejected => record.response.as_ref(),
+        _ => None,
+    };
     PayeeActivity {
         record: record_key,
         payer: record.counterparty,
@@ -3647,7 +3651,7 @@ fn payee_view(
         per_period_endpoints: request.is_some_and(|(_, r)| r.per_period_endpoints),
         created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
         acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-        stop_reason: stop_reason(record, None),
+        stop_reason: stop_reason(record, stop),
         proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
         payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
         accepted_endpoint_identifiers: request
