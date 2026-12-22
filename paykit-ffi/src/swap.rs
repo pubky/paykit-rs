@@ -127,10 +127,10 @@ pub struct SwapRecordRead {
     /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
     /// step 3): its missing members prove nothing.
     pub divergent: bool,
-    /// The highest service time the wallet verified by the end of
-    /// [`NativeWallet::swap_read_record`], in Unix milliseconds: the time every deadline here is
-    /// checked against (Dispatch spec 10.1). `None` from [`NativeWallet::swap_records`], which
-    /// reads nothing.
+    /// The service time [`NativeWallet::swap_read_record`] read the record at, in Unix
+    /// milliseconds, for the deadlines here: none passed by then that was still open when the
+    /// record was served (Dispatch spec 10.1). `None` from [`NativeWallet::swap_records`],
+    /// which reads nothing.
     pub service_time_ms: Option<u64>,
 }
 
@@ -150,8 +150,10 @@ pub struct SwapRecords {
     pub complete: bool,
     /// The payment attempts this wallet made a commit for that no record here names: its
     /// write may still land, or its record was lost with its provider. One rebuilt from the
-    /// provider's listing names no attempt. Each may be a funded swap's whatever `complete`
-    /// says, so its payment isn't known now; no other attempt is held up by it.
+    /// provider's listing names no attempt. After a provider loss it names each attempt opened
+    /// for a swap that a restore brought back too, since a commit made after the backup can't
+    /// be ruled out. Each may be a funded swap's whatever `complete` says, so its payment isn't
+    /// known now; no other attempt is held up by it.
     pub unrecorded_attempts: Vec<String>,
 }
 
@@ -574,12 +576,13 @@ impl NativeWallet {
                 let provider =
                     pubky_key(&provider).map_err(|_| WalletError::invalid("provider"))?;
                 let target = target(&provider, &quote_id)?;
-                match fresh(app, &target).await? {
+                let (held, at_ms) = fresh_at(app, &target).await?;
+                match held {
                     Some(held) => {
                         stored_record(&held)?;
                         let read = record_read_of(app, &held).await?;
                         Ok(read.map(|mut read| {
-                            read.service_time_ms = app.app().highest_service_time();
+                            read.service_time_ms = at_ms;
                             read
                         }))
                     }
@@ -1041,6 +1044,51 @@ pub(crate) async fn fresh(
         RecordRead::Kept { reason, .. } => Err(unread(reason)),
         _ => Err(not_now("the read shows no record this version knows")),
     }
+}
+
+/// [`fresh`], with the service time to judge the record at. A read can ask the service more
+/// after the record's own answer, so the highest time by its end can be past a deadline that
+/// was still open when the record was served. When one of its deadlines lies between, the
+/// record is read again: what it lacks then, it lacked at the time returned.
+pub(crate) async fn fresh_at(
+    app: &mut Paykit,
+    target: &RecordTarget,
+) -> Result<(Option<SharedRecord>, Option<u64>), WalletError> {
+    let before = app.app().highest_service_time();
+    let mut held = fresh(app, target).await?;
+    let after = app.app().highest_service_time();
+    if closed_while_read(held.as_ref(), before, after) {
+        held = fresh(app, target).await?;
+    }
+    Ok((held, after))
+}
+
+/// Whether a deadline of the record `held` shows may have passed between its own answer and the
+/// end of its read, so that it is read again, as [`fresh_at`] does.
+pub(crate) fn closed_while_read(
+    held: Option<&SharedRecord>,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> bool {
+    let record = held.and_then(|held| match &held.content {
+        RecordContent::Value(json) => known_record(json),
+        _ => None,
+    });
+    record.is_some_and(|record| deadline_between(&record, before, after))
+}
+
+/// Whether the quote's end or the funding deadline of `record` lies between two service times.
+pub(crate) fn deadline_between(
+    record: &SwapRecord,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> bool {
+    let quote_end = record.quote.as_deref().and_then(quote_of);
+    let quote_end = quote_end.map(|quote| quote.body.valid_until.saturating_mul(1000));
+    [quote_end, funding_deadline_ms(record)]
+        .into_iter()
+        .flatten()
+        .any(|end| before.is_none_or(|at| at <= end) && after.is_some_and(|at| at >= end))
 }
 
 /// A held or answer slot that doesn't parse: the store is corrupt.

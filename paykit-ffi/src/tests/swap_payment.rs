@@ -9,6 +9,8 @@ use super::{
     wallet::{enrolled_wallet, run},
     TestResult,
 };
+use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
+use crate::swap_payment::settled;
 use crate::{
     swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
     PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
@@ -1122,6 +1124,80 @@ fn test_swap_payment_ended_and_refused_before_a_provider_loss_is_no_wait() {
     });
 }
 
+/// Each of a record's deadlines counts as passed during a read when it lies between the
+/// service times before and after it.
+#[test]
+fn test_swap_record_deadline_can_pass_while_it_is_read() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        let record = buyer.read().await?;
+        let quote = quote_of(record.quote.as_deref().ok_or("no quote")?).ok_or("no quote")?;
+        let funding = funding_deadline_ms(&record).ok_or("no contract")?;
+        let mut ends = [quote.body.valid_until * 1000, funding];
+        ends.sort_unstable();
+        assert!(ends[0] + 4 < ends[1]);
+        for end in ends {
+            let between = |before, after| deadline_between(&record, before, Some(after));
+            assert!(between(Some(end - 1), end + 1) && between(Some(end), end + 1));
+            assert!(!between(Some(end - 2), end - 1) && !between(Some(end + 1), end + 2));
+        }
+        assert!(deadline_between(&record, None, Some(ends[0] + 1)));
+        assert!(!deadline_between(&record, None, None));
+        Ok(())
+    });
+}
+
+/// A record whose quote ended since the last answer is read twice, and judged at the time
+/// before the second read; one with no deadline in between is read once.
+#[test]
+fn test_swap_record_read_across_a_deadline_is_read_again() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        let sent = async || -> Res<(usize, u64)> {
+            let before = world.requests_sent();
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), QID.into())
+                .await?
+                .ok_or("no record")?;
+            let at_ms = read.service_time_ms.ok_or("no time")?;
+            Ok((world.requests_sent() - before, at_ms))
+        };
+        let (once, at_ms) = sent().await?;
+        world.advance_ms(VALID_MS + 1000);
+        let (twice, later_ms) = sent().await?;
+        assert_eq!(twice, 2 * once);
+        assert!(later_ms > at_ms + VALID_MS);
+        assert_eq!(sent().await?.0, once);
+        Ok(())
+    });
+}
+
+/// Whatever the copy that is read shows, conflicting copies fund and end no attempt: each of
+/// those calls reads the record through `settled` first.
+#[test]
+fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        let held = buyer
+            .wallet
+            .with_wallet(|app| {
+                Box::pin(async move { Ok(app.app().records_of(collection::SWAPS).await?) })
+            })
+            .await?;
+        let mut held = held.into_iter().next().ok_or("no record")?;
+        assert!(settled(&held)?.is_some());
+        held.divergent = true;
+        assert!(waits(settled(&held)));
+        Ok(())
+    });
+}
+
 /// A compacted record that names no attempt, uploaded after a provider loss, ends the wait of
 /// an attempt, and is no wait for one that ended.
 fn compacted(cancelled: bool, funds: bool, outcome: &'static str) {
@@ -2108,6 +2184,71 @@ fn test_swap_records_name_an_attempt_whose_record_is_missing() {
         assert_eq!(named, unrecorded);
         Ok(())
     });
+}
+
+#[test]
+fn test_swap_records_name_a_restored_attempt_only_after_a_provider_loss() {
+    for lost in [true, false] {
+        run(Backend::Scripted, async move |world: &World| {
+            let mut buyer = buyer(world, Dir::Reverse).await?;
+            // One that ended before the backup made no commit after it.
+            let over = buyer.open().await?;
+            assert_eq!(ended(buyer.fail(&over).await)?, ("unfunded", "failed"));
+            let attempt = buyer.open().await?;
+            // The backup knows the attempt's swap, not the commit made since.
+            let backup = buyer.wallet.backup().await?;
+            if lost {
+                buyer.commit(&attempt).await?;
+                buyer.declare_loss(world).await?;
+            } else {
+                buyer.wallet.shutdown().await?;
+            }
+            buyer.wallet = buyer.host.restore(buyer.app_id.clone(), backup).await?;
+            for _ in 0..8 {
+                let _ = Box::pin(buyer.wallet.receive()).await;
+            }
+            receive(&buyer.wallet, 0).await?;
+            let listed = buyer.wallet.swap_records().await?;
+            assert!(listed.records.is_empty() && listed.complete);
+            // With the provider kept, no record in a whole read proves that no commit was made.
+            let unrecorded = if lost { vec![attempt] } else { Vec::new() };
+            assert_eq!(listed.unrecorded_attempts, unrecorded);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn test_swap_records_forget_a_commit_that_never_went_out_once_its_attempt_ends() {
+    for cancelled in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            let mut buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.open().await?;
+            // Its write was refused so long ago that the client no longer tells.
+            let key = format!("committing/{attempt}").into_bytes();
+            buyer
+                .wallet
+                .with_wallet(move |app| {
+                    Box::pin(async move {
+                        let value = vec![8; 16];
+                        let old = [LocalWrite::Put { key, value }];
+                        app.app_mut().protocol_commit(PROTOCOL, &old).await?;
+                        Ok(())
+                    })
+                })
+                .await?;
+            let listed = buyer.wallet.swap_records().await?;
+            assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+            if cancelled {
+                buyer.cancelled().await?;
+            }
+            let told = if cancelled { "resolved" } else { "failed" };
+            assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", told));
+            let listed = buyer.wallet.swap_records().await?;
+            assert!(listed.unrecorded_attempts.is_empty());
+            Ok(())
+        });
+    }
 }
 
 #[test]
