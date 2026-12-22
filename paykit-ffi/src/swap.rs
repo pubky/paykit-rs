@@ -350,10 +350,10 @@ impl NativeWallet {
     /// them, holding the request so its answer is kept. Queued as [`Self::swap_request_status`]
     /// queues.
     ///
-    /// `user_chose` says the user chose to ask this provider. It decides only while the wallet
-    /// reconciles after a restore: then only that choice, or a record that still needs the
-    /// provider, has the reply grant written, since the user may have removed the provider
-    /// after the backup.
+    /// `user_chose` says the user chose to ask this provider. It decides only for a request made
+    /// while the wallet reconciles after a restore, also once reconcile mode is over: only that
+    /// choice, or a record that still needs the provider, has the reply grant written, since the
+    /// user may have removed the provider after the backup.
     pub async fn swap_request_list(
         &self,
         provider: String,

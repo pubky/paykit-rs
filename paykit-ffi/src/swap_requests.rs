@@ -9,8 +9,9 @@ use crate::swap::{quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, ClaimLookup, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, QueuedMessage,
-    RecordContent, RecordRead, Refusal, ReplyGrantOnRelease, SharedRecord,
+    AppError, ClaimLookup, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
+    QueuedMessage, RecordContent, RecordRead, Refusal, ReplyGrantOnRelease, SharedRecord,
+    DEFAULT_CALL_BUDGET_MS,
 };
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -214,9 +215,9 @@ pub(crate) async fn from_restore(app: &Paykit, queued: &QueuedMessage) -> Result
 
 /// Make the swap's queue ready before anything sends it: withdraw the commits a restore carried
 /// ([`crate::reconcile::withdraw_swap_commits`]) and finish what a stop left out
-/// ([`finish_queued`]). Run at the restore, at the load and before a flush.
-/// Returns `false`, with nothing done, while the client is stopped by an alarm, left, or is
-/// no longer current: it sends nothing then, and the wallet must still open for the host to recover it.
+/// ([`finish_queued`]). Run at the restore, at the load and before a flush. Returns `false`, with
+/// nothing done, while the client is stopped by an alarm, left, or is no longer current: it sends
+/// nothing then, and the wallet must still open for the host to recover it.
 pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
     let ready = async {
         crate::reconcile::withdraw_swap_commits(app).await?;
@@ -232,6 +233,17 @@ pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
         ))) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// [`ready_queue`] on the store read again, before any call that works the outbox: after a store
+/// failure a request may still be let go, or a commit still ask for a grant. A failure here
+/// stops the call before it sends anything. Returns `false` also for a wallet without `swap`.
+pub(crate) async fn ready_outbox(app: &mut Paykit) -> Result<bool, PaykitError> {
+    if !app.app().protocols().contains(PROTOCOL) {
+        return Ok(false);
+    }
+    app.app_mut().pending_duty_events().await?;
+    ready_queue(app).await
 }
 
 /// Hold each request with a [`WAITING_PREFIX`] mark that isn't held: one a stop left so right
@@ -261,12 +273,8 @@ async fn finish_queued(app: &mut Paykit) -> Result<(), AppError> {
 }
 
 /// After a store failure that may have left a message queued without what [`finish_queued`]
-/// adds: read the store again and add it. A failure here leaves it to the next flush or load, or
-/// to the next call that works the outbox, which runs this first.
+/// adds: read the store again and add it. A failure here leaves it to [`ready_outbox`].
 pub(crate) async fn recover_queued(app: &mut Paykit) {
-    if !app.app().protocols().contains(PROTOCOL) {
-        return;
-    }
     if app.app_mut().pending_duty_events().await.is_ok() {
         let _ = finish_queued(app).await;
     }
@@ -334,26 +342,35 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 /// In a flush: write the grant of each request waiting for it, then send the request
 /// (Section 4.4). One whose grant can't be written now waits for the next flush and holds up
 /// no other, nor does one that fails for another reason, whose error is returned once the rest
-/// had their turn. Once one isn't delivered, the provider's others of its kind wait too, so a
-/// provider that can't be reached costs one try for each kind. The other kind still goes: a
-/// provider may take status requests and no listing requests (Section 3). What a restore
-/// brought back is [`settle_requests`]'s.
+/// had their turn. Once one was tried and not delivered, the provider's others of its kind wait
+/// too, so a provider that can't be reached costs one try for each kind. The other kind still
+/// goes: a provider may take status requests and no listing requests (Section 3). What a
+/// restore brought back is [`settle_requests`]'s.
 ///
-/// Each goes on its own, not with the outbox's pass, which tries a few messages a flush and
-/// would count one as tried while it was held.
+/// Each goes on its own, not with the outbox's pass, which would count one as tried while it
+/// was held. As that pass, this one starts no further request once a call's time budget is
+/// spent, but its first. The least tried go first, so those left get their turn next.
 pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
+    let clock = app.app().clock();
+    let began_ms = clock.now_ms();
+    let mut waiting = Vec::new();
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if is_request(&queued.kind) && queued.held && !from_restore(app, &queued).await? {
+            waiting.push((tries(app, &queued.msg_id).await?, queued));
+        }
+    }
+    waiting.sort_by_key(|(tries, _)| *tries);
     let mut failed = None;
     let mut lists_read = false;
-    let mut granted = Vec::new();
+    let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
-    for queued in app.app().queued_messages(PROTOCOL).await? {
+    for (tried, queued) in waiting {
         let route = (queued.to, queued.kind.clone());
-        if !is_request(&queued.kind)
-            || !queued.held
-            || undelivered.contains(&route)
-            || from_restore(app, &queued).await?
-        {
+        if undelivered.contains(&route) {
             continue;
+        }
+        if lists_read && clock.now_ms().saturating_sub(began_ms) >= DEFAULT_CALL_BUDGET_MS {
+            break;
         }
         // One read of the lists serves the pass, also one that failed.
         let blocked = if lists_read {
@@ -363,7 +380,7 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
             app.counterparty_blocked_now(&queued.to).await
         };
         let goes = match blocked {
-            Ok(blocked) => may_go(app, &queued, blocked, &mut granted).await,
+            Ok(blocked) => may_go(app, &queued, blocked, &mut ungranted).await,
             Err(error) => Err(error.into()),
         };
         match goes {
@@ -377,8 +394,10 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
             }
         }
         match send(app, &queued).await {
-            Ok(true) => {}
-            Ok(false) => undelivered.push(route),
+            // One that made no try, as when the service's time can't be read for it, says
+            // nothing of the provider.
+            Ok(Some(tries)) if tries > tried => undelivered.push(route),
+            Ok(_) => {}
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
                 recover_queued(app).await;
@@ -389,27 +408,40 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
     failed.map_or(Ok(()), Err)
 }
 
+/// How many times the queued message `msg_id` was tried.
+async fn tries(app: &Paykit, msg_id: &str) -> Result<u64, AppError> {
+    Ok(match app.app().delivery(msg_id).await? {
+        Some(Delivery::Queued { tries, .. }) => tries,
+        _ => 0,
+    })
+}
+
 /// Let the request `queued` go, try it once, and hold it again unless it left the queue: only
-/// after a next flush's checks is it tried again. Returns whether it left.
-async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppError> {
+/// after a next flush's checks is it tried again. Returns how many times it was tried by now,
+/// `None` once it left.
+async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<Option<u64>, AppError> {
     let swap = app.app_mut();
     swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
         .await?;
     swap.flush_message(&queued.msg_id).await?;
-    Ok(!swap.hold_message(PROTOCOL, &queued.msg_id).await?)
+    if !swap.hold_message(PROTOCOL, &queued.msg_id).await? {
+        return Ok(None);
+    }
+    tries(app, &queued.msg_id).await.map(Some)
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
 /// One to a provider the user `blocked` waits, and so does any while the wallet's copy of the
-/// deny list can't tell (`None`). While the wallet reconciles after a restore, and for a request made
-/// then, the grant needs Section 9.3's evidence, and a request without it goes with no grant.
-/// `granted` holds the providers this pass tried a grant for, and whether it was written: one
-/// try serves all their requests.
+/// deny list can't tell (`None`). While the wallet reconciles after a restore, and for a request
+/// made then, the grant needs Section 9.3's evidence, and a request without it goes with no
+/// grant. Every request has its own grant, since another own app may prune the last one at any
+/// time. `ungranted` holds the providers whose grant this pass couldn't write: it tries no other
+/// for them.
 async fn may_go(
     app: &mut Paykit,
     queued: &QueuedMessage,
     blocked: Option<bool>,
-    granted: &mut Vec<([u8; 32], bool)>,
+    ungranted: &mut Vec<[u8; 32]>,
 ) -> Result<bool, WalletError> {
     let mark = app
         .app()
@@ -429,19 +461,21 @@ async fn may_go(
     if !grants {
         return Ok(true);
     }
-    if let Some((_, written)) = granted.iter().find(|(to, _)| *to == queued.to) {
-        return Ok(*written);
+    if ungranted.contains(&queued.to) {
+        return Ok(false);
     }
     let written = grant(app, queued).await;
-    granted.push((queued.to, matches!(written, Ok(true))));
+    if !matches!(written, Ok(true)) {
+        ungranted.push(queued.to);
+    }
     Ok(written?)
 }
 
-/// Settle the requests a restore brought back (Section 9.3): withdraw each one Section 6 doesn't keep
-/// open, and leave the others to the next flush, which lets each go, with the grant written
+/// Settle the requests a restore brought back (Section 9.3): withdraw each one Section 6 doesn't
+/// keep open, and leave the others to the next flush, which lets each go, with the grant written
 /// first only where a record read then shows a swap that still needs the provider. One whose
-/// record can't be read now holds up no other: its error is returned once the rest had their
-/// turn. Safe to run again.
+/// record can't be read now holds up no other: its error is returned once the rest had their turn.
+/// Safe to run again.
 pub(crate) async fn settle_requests(app: &mut Paykit) -> Result<(), WalletError> {
     let mut unread = None;
     for queued in app.app().queued_messages(PROTOCOL).await? {
