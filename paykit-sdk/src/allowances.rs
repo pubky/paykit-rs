@@ -2581,18 +2581,7 @@ impl Paykit {
                 .held_allowance(record)
                 .await?
                 .ok_or(Refusal::NotFound)?;
-            // Nothing is sent for a conflicted Allowance. Evidence that may still establish a
-            // conflict holds no end, which only stops payment (Paykit spec 8.3, "Conflicted").
-            if kind != Kind::AllowanceEnd
-                && on_heap(|| self.unresolved_for_allowance(record, &held)).await?
-            {
-                // The check may never settle, as when the earlier lifetime can't be
-                // established: shown, not waited on.
-                return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
-                    "Allowance conflict check pending",
-                ))
-                .into());
-            }
+            // Nothing is sent for a conflicted Allowance (Paykit spec 8.3, "Conflicted").
             if held.conflicted.is_some() || on_heap(|| self.conflict_kept(record)).await? {
                 return Err(Refusal::AllowanceConflicted.into());
             }
@@ -2600,6 +2589,15 @@ impl Paykit {
                 return Err(Refusal::AllowanceEnded.into());
             }
             if kind != Kind::AllowanceEnd {
+                // Evidence that may still establish a conflict holds an answer, never an end,
+                // which only stops payment. The check may never settle, as when the earlier
+                // lifetime can't be established: shown, not waited on.
+                if on_heap(|| self.unresolved_for_allowance(record, &held)).await? {
+                    return Err(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                        "Allowance conflict check pending",
+                    ))
+                    .into());
+                }
                 return Err(Refusal::Usage("there is no pending proposal to answer".into()).into());
             }
             let accepted = acceptance(&held).ok_or_else(|| {
@@ -3085,13 +3083,19 @@ impl Paykit {
         Ok(())
     }
 
-    /// The counterparties of every Allowance not ended or rejected that this app holds a
-    /// record of, for the re-sends after a restore or a `missed` item.
+    /// The counterparties of every Allowance not ended, rejected or conflicted that this app
+    /// holds a record of, one waiting for its conflict check included, for the re-sends after
+    /// a restore or a `missed` item (Paykit spec 7.2).
     pub(crate) async fn open_allowance_counterparties(&self) -> Result<Vec<[u8; 32]>> {
         let mut out: Vec<_> = Box::pin(self.pending_views(None, true))
             .await?
             .into_iter()
-            .filter(|view| view.status == AllowanceStatus::Proposed)
+            .filter(|view| {
+                matches!(
+                    view.status,
+                    AllowanceStatus::Proposed | AllowanceStatus::AwaitingConflictCheck
+                )
+            })
             .map(|view| view.counterparty)
             .collect();
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
@@ -3104,7 +3108,7 @@ impl Paykit {
                     ),
                     AllowanceStatus::Proposed | AllowanceStatus::Accepted
                 );
-                if open && !self.unresolved_for_allowance(&held.key, &record).await? {
+                if open {
                     out.push(record.counterparty);
                 }
             }

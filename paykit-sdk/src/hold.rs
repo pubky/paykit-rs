@@ -1368,12 +1368,9 @@ impl Paykit {
                 }
                 // Nothing is sent for a conflicted Allowance, nor under a counterparty's end
                 // kept as the stop, which the record doesn't show yet. Evidence that may still
-                // establish a conflict holds no end (Paykit spec 8.3, "Conflicted").
-                if (record.end.is_none()
-                    && self
-                        .unresolved_for_allowance(&record_held.key, &record)
-                        .await?)
-                    || Box::pin(self.conflict_kept(&record_held.key)).await?
+                // establish a conflict doesn't hold the own end noted here (Paykit spec 8.3,
+                // "Conflicted").
+                if Box::pin(self.conflict_kept(&record_held.key)).await?
                     || Box::pin(self.allowance_stopped(&record_held.key)).await?
                 {
                     continue;
