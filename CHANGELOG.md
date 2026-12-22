@@ -87,6 +87,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   optional endpoint identifier. With one, the payment uses that endpoint or
   none, within the request's and the Allowance's terms; without one they
   behave as before. Existing callers pass `null`.
+- Wallet bindings, breaking for Swift and Kotlin callers: a wallet that holds
+  the identity key restores its signer by itself only while the identity's
+  signer is still the one it had. `SelfEnrollmentApproval` has the new field
+  `signer_id`, which the wallet saves in its own backup.
+  `WalletHost::restore_own_signer(identity_secret, signer_id)` takes the saved
+  ID and returns the new one. The new
+  `WalletHost::take_over_signing(identity_secret)` takes over whichever
+  installation signs now, only when the user starts it. The new
+  `WalletError::NotSigner` answers when another installation signs;
+  `SignerRestoreRequired` now means only that this installation's signer
+  records are missing or behind its own newer version. Exhaustive matches on
+  `WalletError` need the new case.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a
@@ -105,6 +117,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   reconcile mode before the restore's checks finished and a later feed page
   opened the question. The signer keeps
   removals through a recovery and an overwrite, and gains `holds_claim`.
+- `PayeeActivity` (bindings `PayeeRequest`) gains `payment_reference` and
+  `destination`, both from the signed request and `None` for a payment without
+  one. A selling host that stopped during `send_request` finds the request by
+  its reference: the host guide's section on selling with a request says how.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set
@@ -122,6 +138,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   payment it confirms, that the record's payer paid it. `ProofWait` is now
   `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
   `OpeningPending`.
+- Specs: `specs/usdt-payment-proofs.md` defines USDT payments on Arbitrum One for
+  v0.2: the endpoint payload, the payment proof, its settlement ID and the payee's
+  checks, with vectors in `specs/fixtures/usdt-payment-proofs.json`. A proof names
+  the payer's and the payee's identity, and section 7.2 says that the payment method
+  is handed both. The SDK doesn't hand them over yet.
 - A payment without a request is never credited by hand and raises no
   `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
   and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
@@ -141,6 +162,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
   `payer_to_pick`). The local state key family `wp/` is gone; a store or
   backup that release candidate 2 wrote is refused by its schema version.
+- Specs: `specs/bitcoin-payment-proofs.md` defines Bitcoin payments for v0.2,
+  on-chain and over Lightning: the endpoint payload, the payment proofs, their
+  settlement IDs, the payee's checks and what the payee's app ensures, with vectors
+  in `specs/fixtures/bitcoin-payment-proofs.json`. An on-chain proof names the output
+  script of the address paid, so it stays right when another transaction replaces the
+  first. Its type is `bitcoin-onchain-script`, and the identifier table names that in
+  place of `bitcoin-onchain-txout`, which no document had defined.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an
