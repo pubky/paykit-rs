@@ -1758,3 +1758,105 @@ async fn test_allowance_refusals_stale_subscription_copy_waits_for_a_read() {
     );
     assert!(w.rail.all_executions().is_empty());
 }
+
+#[tokio::test]
+async fn test_allowance_refusals_finish_over_unresolved_payments_pays_nothing_automatically() {
+    // A one-time request and a Billing Period paid under the Allowance and not resolved when
+    // the wallet is lost, made before the backup or after it: the restore's finish ends
+    // reconcile mode over them, and neither is paid again, automatically, by a resume or by
+    // hand. Once the user says they can't tell, each still pays nothing automatically, and by
+    // hand only over its doubt (Dispatch spec 12.4 step 2.4; Paykit spec 7.1, 7.3, 8.3).
+    for case in crate::finish_reconcile::LeftOpen::ALL {
+        Box::pin(finished_over_unresolved_allowance_payments(case)).await;
+    }
+}
+
+async fn finished_over_unresolved_allowance_payments(case: crate::finish_reconcile::LeftOpen) {
+    use crate::finish_reconcile::{
+        done, doubt_of, finish_after_receives, pending, reported, restore_on,
+    };
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    case.declare(&w);
+    w.rail.set_history_payer(payer.identity());
+    let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    Box::pin(confirm_hold(&mut payer, &request)).await;
+    let (subscription, periods) = Box::pin(subscribed(&w, &mut shop, &mut payer, &key)).await;
+    let before = payer.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let one_time = pending(
+        Box::pin(payer.pay_under_allowance(&request, &key))
+            .await
+            .outcome,
+    );
+    w.rail.next(Behaviour::Hang);
+    let period = pending(
+        Box::pin(payer.pay_period_under_allowance(&subscription, &periods[0]))
+            .await
+            .outcome,
+    );
+    let after = payer.backup().await.unwrap();
+    drop(payer);
+    case.lose(&w, &[one_time, period]);
+    let backup = if case.journaled { after } else { before };
+    let mut payer = Box::pin(restore_on(&w, &backup, store())).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let report = done(Box::pin(finish_after_receives(&mut payer)).await).expect("the report");
+    assert!(!payer.app().reconcile_mode());
+    let naming = payer.app().naming_key();
+    let claim = |of: &RequestRef, start: u64| {
+        paykit_lib::derive::request_obligation(naming, &of.payee, &of.request_hash, start)
+    };
+    let claims = [
+        (claim(&request, 0), one_time),
+        (claim(&subscription, periods[0].start_secs()), period),
+    ];
+    for (_, attempt) in claims {
+        assert!(reported(&report, attempt), "{case:?}: {report:?}");
+    }
+    for resolved in [false, true] {
+        if resolved {
+            crate::finish_reconcile::orphan_attempts(&w);
+            for (obligation, attempt) in claims {
+                Box::pin(payer.resolve_attempt(
+                    &obligation,
+                    attempt,
+                    paykit_sdk::Resolution::Unknown,
+                    UserConfirmed::new(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+        Box::pin(payer.resume_payments()).await.unwrap();
+        let automatic = [
+            Box::pin(payer.pay_under_allowance(&request, &key)).await,
+            Box::pin(payer.pay_period_under_allowance(&subscription, &periods[0])).await,
+        ];
+        for result in automatic {
+            let refusal = refused(result);
+            if resolved {
+                assert!(
+                    matches!(refusal, Refusal::MayBePaid { .. }),
+                    "{case:?}: {refusal:?}"
+                );
+            } else {
+                assert_eq!(refusal, Refusal::PaymentInProgress, "{case:?}");
+            }
+        }
+        let by_hand = [
+            Box::pin(payer.pay_request(&request, PayOptions::default())).await,
+            Box::pin(payer.pay_period(&subscription, &periods[0], PayOptions::default())).await,
+        ];
+        for (result, (_, attempt)) in by_hand.into_iter().zip(claims) {
+            if resolved {
+                assert_eq!(doubt_of(result.outcome).unknown, vec![attempt], "{case:?}");
+            } else {
+                assert_eq!(refused(result), Refusal::PaymentInProgress, "{case:?}");
+            }
+        }
+    }
+    assert_eq!(w.rail.all_pay_calls().len(), 2, "{case:?}");
+    for (_, attempt) in claims {
+        assert_eq!(w.rail.pay_calls(&attempt), 1, "{case:?}");
+    }
+}

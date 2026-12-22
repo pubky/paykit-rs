@@ -5,6 +5,9 @@ for direct ERC-20 transfers on EVM chains. It composes ERC-20 transfer receipts
 with EIP-712 account signatures. It is a Paykit profile using Ethereum standards,
 not a claim that existing wallets already implement this message format.
 
+This profile is for Paykit v0.1. Paykit v0.2 has its own
+[USDT profile](usdt-payment-proofs.md).
+
 Paykit's generic proof message carries the profile. The wallet integration
 constructs signatures, reads the chain and verifies settlement. Paykit Library
 and SDK do not implement an EVM client or a token/signature verifier.
