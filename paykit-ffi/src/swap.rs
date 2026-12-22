@@ -138,9 +138,11 @@ pub struct SwapRecordRead {
 pub struct SwapRecords {
     /// Each record it can read.
     pub records: Vec<SwapRecordRead>,
-    /// These are all of them: no listing of the Dispatch's records is owed, none of the
-    /// account's records is still to be uploaded after a provider loss, and none is left out as
-    /// one the wallet can't open or parse yet. While `false`, a payment attempt that no
+    /// These are all of them as of the last `receive`: it read the feed to its end since the
+    /// wallet was loaded, took every record it told of, and none is left out as one the wallet
+    /// can't open or parse yet. After a provider loss, this app's own upload is over too; what
+    /// another own app hasn't uploaded yet can't be known here. An answer that isn't complete
+    /// may make the next `receive` list the records anew: receive, then ask again. While `false`, a payment attempt that no
     /// record names may still be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2
     /// item 5).
     pub complete: bool,
@@ -524,7 +526,11 @@ impl NativeWallet {
                     .recovery_info()
                     .await?
                     .is_some_and(|loss| loss.step <= RecoveryStep::Upload);
-                let mut complete = !uploading && !app.app().listing_owed().await?;
+                let current = app
+                    .collection_as_of_last_read(&collection::collection())
+                    .await?;
+                let mut complete =
+                    !uploading && current.is_some_and(|now| now.uncertain_keys.is_empty());
                 let mut out = Vec::new();
                 for record in &records {
                     let read = record_read_of(app, record).await?;

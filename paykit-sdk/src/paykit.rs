@@ -789,6 +789,9 @@ pub struct Paykit {
     pub(crate) hold_bound_owed: bool,
     /// What this load's reads showed of the feed; judged through [`Paykit::feed_reads`].
     pub(crate) feed_reads: crate::feed_reads::FeedReads,
+    /// The client's report of the last read, without its events: what
+    /// [`Paykit::collection_as_of_last_read`] asks the client with.
+    pub(crate) last_read: Option<ReceiveReport>,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -940,6 +943,7 @@ impl Paykit {
             config,
             hold_bound_owed: true,
             feed_reads: Default::default(),
+            last_read: None,
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,
@@ -1774,6 +1778,9 @@ impl Paykit {
         // followed (Dispatch spec 12.6). Its end is looked for only where something waits for
         // it, since telling it reads the store.
         self.feed_reads = self.feed_reads.at(report.cursor.generation);
+        let mut last_read = report.clone();
+        last_read.events.clear();
+        self.last_read = Some(last_read);
         self.feed_reads.key_awaited = report
             .events
             .iter()

@@ -1617,6 +1617,14 @@ fn test_swap_outcome_without_a_contract() {
         ] {
             assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
         }
+        // Conflicting uploads of a compacted record prove nothing.
+        let mut conflicting = open.clone();
+        conflicting.divergent = true;
+        let change = compacted_with(false, PAYMENT_HASH);
+        assert_eq!(
+            answers(&attempt, &conflicting, &change, &none)?,
+            Unavailable
+        );
         for doubt in [
             |read: &mut SwapRecordRead| read.doubtful = true,
             |read: &mut SwapRecordRead| read.not_taken = true,
@@ -1764,6 +1772,18 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 &invalidated,
                 Pending,
             ),
+            // Nor with a claim that may have been broadcast.
+            (
+                &open,
+                with(
+                    with(started.clone(), pair.clone()),
+                    json!({"observed": {"funding_txid": TXID, "claim_txid": TXID}}),
+                ),
+                &invalidated,
+                Pending,
+            ),
+            // A spend the host saw undoes the pair before the record shows it.
+            (&open, with(started.clone(), pair.clone()), &other, Pending),
             // Reopened, the pair stays undone once the swap is final or compacted.
             (
                 &open,
@@ -1840,6 +1860,11 @@ fn test_swap_outcome_of_a_submarine_contract() {
             preimage: Some(preimage.clone()),
             ..none.clone()
         };
+        let invalidated = SwapFacts {
+            lockup_invalidated: true,
+            ..none.clone()
+        };
+        let pair = json!({"unfunded": true, "timed_out": true});
         let refunded = SwapFacts {
             spend: Some(SwapSpend::Refunded),
             ..none.clone()
@@ -1873,6 +1898,16 @@ fn test_swap_outcome_of_a_submarine_contract() {
                 Pending,
             ),
             (&upload(&open), compacted_with(true, hash), &known, Paid),
+            // Only a reverse lockup counts as never seen once invalidated.
+            (&open, with(started.clone(), pair.clone()), &none, Pending),
+            (
+                &open,
+                with(started.clone(), pair.clone()),
+                &invalidated,
+                Pending,
+            ),
+            (&open, with(hashed.clone(), pair.clone()), &none, Failed),
+            (&open, with(hashed.clone(), pair), &refunded, Pending),
             // The provider may have paid before the owner's refund, and a spend is no preimage.
             (&late, started.clone(), &refunded, Pending),
             (&late, started, &claimed, Pending),
@@ -1888,6 +1923,7 @@ fn test_swap_records_are_not_complete_with_one_unread() {
     run(Backend::Scripted, async move |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
         buyer.commit_with(Value::Null).await?;
+        receive(&buyer.wallet, 0).await?;
         assert!(buyer.wallet.swap_records().await?.complete);
         // Another version's record, which this one can't parse.
         buyer
@@ -1917,6 +1953,24 @@ fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
         for _ in 0..8 {
             let _ = Box::pin(wallet.receive()).await;
         }
+        // The first answer after the upload makes the next read list the records anew.
+        assert!(!wallet.swap_records().await?.complete);
+        receive(&wallet, 0).await?;
+        assert!(wallet.swap_records().await?.complete);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_are_not_complete_before_a_read_of_this_load() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        buyer.wallet.shutdown().await?;
+        let wallet = buyer.host.load(buyer.app_id).await?;
+        let listed = wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && !listed.complete);
+        receive(&wallet, 0).await?;
         assert!(wallet.swap_records().await?.complete);
         Ok(())
     });

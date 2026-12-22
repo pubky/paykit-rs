@@ -1144,7 +1144,7 @@ Your payment method answers `payment` for a swap's attempt from the swap's recor
 - `Unavailable`: throw `MethodError.Unknown`, never null or pending, which would release the payee's acceptance for a swap that may not exist. Only a record from `swapReadRecord` carries `serviceTimeMs`, without which no deadline counts as passed: read it again past the quote's `valid_until` or the funding deadline.
 - `NotThisPayment`: the swap doesn't pay this attempt.
 
-Find the attempt's swap first: ask about the record whose `paykit` names the attempt, whatever the others answer. Where none does, throw `MethodError.Unknown` while `swapRecords` doesn't answer `complete`, or while a record rebuilt after a provider loss names no attempt, which answers `Unavailable` for any attempt until the user marks it as paying none (`paykit` as `{"attempt_id": null}`). An attempt none of your swaps pays is your other payment methods' to answer.
+Find the attempt's swap first: ask about the record whose `paykit` names the attempt, whatever the others answer. Where none does, throw `MethodError.Unknown` while `swapRecords` doesn't answer `complete`, which takes a `receive` that read to the end since the wallet was loaded (receive and ask again), or while a record rebuilt after a provider loss names no attempt, which answers `Unavailable` for any attempt until the user marks it as paying none (`paykit` as `{"attempt_id": null}`). An attempt none of your swaps pays is your other payment methods' to answer.
 
 ### Selling with a request
 
