@@ -536,8 +536,9 @@ impl Paykit {
     /// periods, and otherwise as [`Paykit::request_destination_preview`]. For a subscription not
     /// accepted yet, also what accepting it would refuse: [`Refusal::DeadlinePassed`] once its
     /// proposal expired, and [`Refusal::Blocked`] for a blocked payee, which the user confirms
-    /// to accept it; and [`Refusal::NotSubscribed`] when the period's destination or rates come
-    /// from period details, which the payee sends only after the acceptance.
+    /// to accept it; and [`Refusal::NotSubscribed`] when the period's destination, or the rate
+    /// of every one it could show, comes from period details, which the payee sends only after
+    /// the acceptance.
     pub async fn period_destination_preview(
         &mut self,
         request: &RequestRef,

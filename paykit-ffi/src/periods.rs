@@ -489,7 +489,8 @@ impl NativeWallet {
     /// accepts it and pays the period: call `accept_subscription`, then `pay_period` naming what
     /// was shown. It is then also refused where accepting would be, such as `deadline_passed` for
     /// an expired proposal and `blocked` for a blocked payee, and `not_subscribed` when the
-    /// period's destination or rates come from period details, sent only after the acceptance.
+    /// period's destination, or the rate of every one it could show, comes from period details,
+    /// sent only after the acceptance.
     pub async fn period_destination_preview(
         &self,
         id: RequestId,

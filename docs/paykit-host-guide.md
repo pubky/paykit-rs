@@ -236,14 +236,14 @@ the subscription under way, only the payment is refused
 One approval can accept a subscription and pay its first period: preview the
 period of the subscription not accepted yet and show it, then, once the user
 approves, call `accept_subscription` and `pay_period` with the options built as
-above. Nothing but what was shown is paid: a payment refused with
-`DestinationChanged` leaves the subscription accepted and the period unpaid, for
-a new preview, and one refused with `NotSubscribed`, while the acceptance is
-still `Kept`, is made again after a `receive`. The preview is refused where
-accepting would be (`Blocked` and `HeldAfterRestore` are confirmed in
-`accept_subscription_with`), and with `NotSubscribed` when the period's
-destination or rates come from period details, which arrive only after the
-acceptance: accept first, then preview.
+above. When the destination or amount changed between accepting and paying, the
+payment is refused with `DestinationChanged`: the subscription stays accepted,
+nothing was paid, and the app shows a new preview. While the acceptance is still
+`Kept`, the payment is refused with `NotSubscribed`: make it again after a
+`receive`. The preview is refused where accepting would be (`Blocked` and
+`HeldAfterRestore` are confirmed in `accept_subscription_with`), and with
+`NotSubscribed` when the period's destination or every rate comes from period
+details, which arrive only after the acceptance: accept first, then preview.
 
 Paying a contact without a request takes one review and one Pay too (Paykit
 spec 8.4). Call `contact_destination_preview` in private mode. If there is no

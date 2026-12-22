@@ -20,9 +20,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
-use paykit_lib::bodies::{
-    period_details_order, Conversion, PaymentRequest, PeriodDetails, RequestDestination,
-};
+use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -41,6 +39,7 @@ use pubky_dispatch_core::ops::{Condition, OpKind};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
+use crate::conversion::NO_PERIOD_RATE;
 use crate::destination::Clocks;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
@@ -1427,17 +1426,14 @@ impl Paykit {
         }
         // Only a subscription the request record shows accepted is paid (Paykit spec 8.2). A
         // preview also shows what the payment could use once the user accepts, unless accepting
-        // would be refused, or the destination or rates come from period details, which the
-        // payee sends only after the acceptance (Paykit spec 8.1, "Showing the destination").
+        // would be refused, or the destination comes from period details, which the payee sends
+        // only after the acceptance (Paykit spec 8.1, "Showing the destination").
         let unanswered = record.response.is_none();
         if unanswered {
             if reads == Reads::Only && self.deadline_passed(expiry_deadline(&record, &body)) {
                 return Err(Refusal::DeadlinePassed.into());
             }
-            if reads == Reads::Writing
-                || own_destination
-                || matches!(body.conversion, Some(Conversion::PerPeriod))
-            {
+            if reads == Reads::Writing || own_destination {
                 return Err(Refusal::NotSubscribed.into());
             }
         }
@@ -1717,7 +1713,15 @@ impl Paykit {
                 public_failures,
             )
         })
-        .await;
+        .await
+        // Rates too come with period details, after the acceptance: with nothing to show that
+        // needs none, the user accepts first.
+        .map_err(|error| match error.refusal() {
+            Some(Refusal::UnsupportedEndpoint(why)) if unanswered && why == NO_PERIOD_RATE => {
+                Refusal::NotSubscribed.into()
+            }
+            _ => error,
+        });
         // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
         let mut found = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
             Ok(found) => found,
@@ -1923,7 +1927,10 @@ impl Paykit {
             body.conversion.as_ref(),
             paid.by,
         );
-        if !matches!(body.conversion, Some(Conversion::PerPeriod)) {
+        if !matches!(
+            body.conversion,
+            Some(paykit_lib::bodies::Conversion::PerPeriod)
+        ) {
             return if named.is_none() {
                 Ok(pricing)
             } else {

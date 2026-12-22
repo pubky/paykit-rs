@@ -161,7 +161,7 @@ pub enum Refusal {
     Subscribed,
     /// The payer hasn't accepted the recurring request: as the payee's record shows it, its
     /// period details wait for the acceptance, as v0.1's quotes did; as the payer's request
-    /// record shows it, no Billing Period is paid before it, nor one shown whose destination or
+    /// record shows it, no Billing Period is paid before it, nor shown when its destination or
     /// rates come from period details (Paykit spec 8.1, 8.2).
     #[error("Paykit spec 8.2: the payer hasn't accepted the subscription")]
     NotSubscribed,

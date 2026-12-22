@@ -30,6 +30,7 @@ use crate::request_destination::{
 };
 
 const INVOICE: &str = "btc-lightning-bolt11";
+const ACCOUNT: &str = "usd-ach-account";
 const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// [`details`] for February offering `endpoints`, an identifier and a payload each, for an
@@ -790,25 +791,18 @@ async fn test_period_destination_shown_before_accepting_replaced_since_refused()
 }
 
 #[tokio::test]
-async fn test_period_destination_before_accepting_waits_for_period_details() {
-    // Rates and later periods' destinations come with period details, sent only after the
-    // acceptance: the preview says so, and shows no other endpoint or amount in their place.
+async fn test_period_destination_before_accepting_waits_for_its_period_details() {
+    // Later periods of a request with `per_period_endpoints` are paid to their own details,
+    // sent only after the acceptance: the preview says so, though details came early, and
+    // doesn't show the request's endpoints in their place.
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
-    let mut in_usd = crate::conversion::priced(START_MS, &[(INVOICE, "lnbc1usd")], &[]);
-    in_usd.recurrence = monthly().recurrence;
-    for draft in [in_usd, monthly()] {
-        let draft = draft.with_conversion(Conversion::PerPeriod);
-        let request = requested(&w, &mut shop, &mut wallet, draft).await;
-        assert_eq!(
-            not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
-            Refusal::NotSubscribed
-        );
-    }
     let own = monthly().with_per_period_endpoints();
     let own = requested(&w, &mut shop, &mut wallet, own).await;
     let shared = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    crate::periods::inject_details(&w, &[wallet.app_id()], own.request_hash, february());
+    wallet.receive(None).await.unwrap();
     let early = PayOptions::default().with_early_payment_confirmed(UserConfirmed::new());
     assert_eq!(
         not_shown(&mut wallet, &own, february(), early.clone()).await,
@@ -819,6 +813,80 @@ async fn test_period_destination_before_accepting_waits_for_period_details() {
     assert_eq!(payloads(&first.unwrap()), ["lnbc1invoice"]);
     let later = preview(&mut wallet, &shared, february(), early).await;
     assert_eq!(payloads(&later.unwrap()), ["lnbc1invoice"]);
+}
+
+/// Bob's monthly request for 10 usd at the rates of its period details, to an account in usd
+/// and an invoice in btc, or with `invoice_only` just the latter.
+fn monthly_in_usd(invoice_only: bool) -> RequestDraft {
+    let endpoints = [(INVOICE, "lnbc1usd"), (ACCOUNT, "acct-1")];
+    let offered = if invoice_only {
+        &endpoints[..1]
+    } else {
+        &endpoints[..]
+    };
+    let mut draft = crate::conversion::priced(START_MS, offered, &[]);
+    draft.recurrence = monthly().recurrence;
+    draft.with_conversion(Conversion::PerPeriod)
+}
+
+#[tokio::test]
+async fn test_period_destination_before_accepting_leaves_out_what_period_rates_price() {
+    // An endpoint of the requested asset needs no rate: it is shown and paid as asked, also
+    // once rates came after the acceptance. One only period details price is left out.
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(INVOICE), endpoint(ACCOUNT)]);
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly_in_usd(false)).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(payloads(&shown), ["acct-1"]);
+    assert_eq!(shown[0].amount, crate::conversion::usd("10"));
+    assert_eq!(shown[0].confirmations, []);
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    let mut offered = details(january(), "unused", START_MS + DAY_MS);
+    offered.payment_endpoints = None;
+    offered.rates = Some(vec![rate("0.0000123456")]);
+    send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
+    let options = naming(&shown[0]);
+    pays(&w, &mut wallet, &request, january(), options, "acct-1").await;
+}
+
+#[tokio::test]
+async fn test_period_destination_before_accepting_waits_for_the_period_rates() {
+    // With nothing but endpoints that period details price, the user accepts first, though
+    // details with a rate came early. A method that pays none of them refuses for that:
+    // accepting wouldn't help.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly_in_usd(true)).await;
+    let mut early = details(january(), "unused", START_MS + DAY_MS);
+    early.payment_endpoints = None;
+    early.rates = Some(vec![rate("0.0000123456")]);
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_period_details",
+        vec![request.request_hash],
+        early.to_body().unwrap(),
+    );
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+        Refusal::NotSubscribed
+    );
+    w.rail.set_endpoint_identifiers(vec![endpoint(ACCOUNT)]);
+    assert!(matches!(
+        not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+        Refusal::UnsupportedEndpoint(_)
+    ));
 }
 
 #[tokio::test]
@@ -859,6 +927,37 @@ async fn test_period_destination_not_shown_for_a_proposal_expired_or_ended() {
         );
         assert_eq!(not_accepted(&mut wallet, &request).await, refusal);
     }
+}
+
+#[tokio::test]
+async fn test_period_destination_of_an_expired_proposal_asks_for_no_list() {
+    // No list is held: before its expiry the preview asks the payee for one, as the payment
+    // would. After it, nothing is asked or written.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly_by_list()).await;
+    w.clock.set_ms(START_MS + DAY_MS + 1);
+    wallet.receive(None).await.unwrap();
+    let before = kept(&wallet).await;
+    let asked = w.router.log().len();
+    assert_eq!(
+        not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+        Refusal::DeadlinePassed
+    );
+    assert_eq!(kept(&wallet).await, before);
+    assert_eq!(w.router.log().len(), asked);
+
+    let open = requested(&w, &mut shop, &mut wallet, {
+        let mut draft = monthly_by_list();
+        draft.proposal_expires_at_ms = None;
+        draft
+    })
+    .await;
+    assert!(matches!(
+        not_shown(&mut wallet, &open, january(), PayOptions::default()).await,
+        Refusal::WaitingForList { .. }
+    ));
 }
 
 #[tokio::test]
