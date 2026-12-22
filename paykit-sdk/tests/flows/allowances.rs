@@ -7548,6 +7548,144 @@ async fn test_allowances_conflict_established_after_an_end_is_recorded_beside_it
     let error = phone.end_allowance(&mine).await.unwrap_err();
     assert_eq!(refusal(&error), Some(&Refusal::AllowanceConflicted));
     assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
+
+    // Bob asks for what he was sent: the end isn't sent again.
+    let before = w.bob.dispatch().entries_from(&w.alice_id());
+    shop.request_resend(
+        w.alice_id(),
+        paykit_sdk::ResendSelection::default().with_accepted_from_ms(0),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        phone.receive(None).await.unwrap();
+        phone.flush().await.unwrap();
+    }
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), before);
+}
+
+/// An end still queued when the check establishes the conflict is withdrawn, whether the
+/// record shows the conflict yet or its write was refused (Paykit spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_queued_end_withdrawn_once_the_conflict_is_established() {
+    for refused in [false, true] {
+        let w = World::new();
+        let ExpiredAnswer {
+            mut shop,
+            mut phone,
+            mine,
+            ..
+        } = Box::pin(expired_answer(
+            &w,
+            Some("paykit.allowance_rejection"),
+            false,
+        ))
+        .await;
+        let id = shop.allowances().await.unwrap()[0].allowance_id.clone();
+        let target = allowances_target(&w.bob_id(), &id);
+        phone.app_mut().read_record(&target).await.unwrap();
+        phone.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+        let end = phone.end_allowance(&mine).await.unwrap();
+        if refused {
+            refuse_writes(&w, 1);
+        }
+        phone.receive(None).await.unwrap();
+        assert_eq!(
+            Box::pin(kept_under(&phone, b"cf/")).await,
+            usize::from(refused)
+        );
+        assert_eq!(
+            phone.allowance(&mine).await.unwrap().status,
+            AllowanceStatus::Conflicted
+        );
+        phone.app_mut().release_queued(&w.bob_id()).await.unwrap();
+        phone.flush().await.unwrap();
+        assert_eq!(
+            Box::pin(taken(&mut shop, "paykit.allowance_end")).await,
+            0,
+            "refused {refused}"
+        );
+        assert!(!phone
+            .app()
+            .queued_messages("paykit")
+            .await
+            .unwrap()
+            .iter()
+            .any(|queued| queued.msg_id == end));
+    }
+}
+
+/// An end a restored backup carried undelivered is withdrawn when the evidence kept proves
+/// the conflict against the record its user confirmed while it is divergent, which the check
+/// itself doesn't decide on (Paykit spec 7.2, "What a restore loses"; 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_end_carried_by_a_restore_withdrawn_when_evidence_proves_a_conflict() {
+    let w = World::new();
+    let ExpiredAnswer {
+        mut shop,
+        mut phone,
+        mine,
+        ..
+    } = Box::pin(expired_answer(
+        &w,
+        Some("paykit.allowance_rejection"),
+        false,
+    ))
+    .await;
+    let id = shop.allowances().await.unwrap()[0].allowance_id.clone();
+    let target = allowances_target(&w.bob_id(), &id);
+    phone.app_mut().read_record(&target).await.unwrap();
+    phone.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+    let end = phone.end_allowance(&mine).await.unwrap();
+    phone.app_mut().release_queued(&w.bob_id()).await.unwrap();
+    let backup = phone.backup().await.unwrap();
+    drop(phone);
+    w.alice
+        .dispatch()
+        .make_divergent([0x5a; 16], mine, [1; 32])
+        .unwrap();
+
+    let mut restored = Box::pin(restored_unreceived(&w, &backup)).await;
+    Box::pin(read_restored_records(&mut restored)).await;
+    crate::divergent::confirm(&mut restored, &mine)
+        .await
+        .unwrap();
+    restored.receive(None).await.unwrap();
+    restored.flush().await.unwrap();
+    assert_eq!(Box::pin(kept_under(&restored, b"ax/")).await, 1);
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
+    assert!(!restored
+        .app()
+        .queued_messages("paykit")
+        .await
+        .unwrap()
+        .iter()
+        .any(|queued| queued.msg_id == end));
+}
+
+/// A conflict kept as the stop of a proposal shows over the evidence kept beside it, as it
+/// does for an accepted Allowance (Paykit spec 8.3, "Conflicted").
+#[tokio::test]
+async fn test_allowances_kept_conflict_of_a_proposal_shows_over_its_conflict_check() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let proposal = Box::pin(pending_at(&wallet, &mine))
+        .await
+        .proposal()
+        .clone();
+    Box::pin(keep_evidence(&mut wallet, &mine, &proposal, None)).await;
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::AwaitingConflictCheck
+    );
+    let conflict = crate::restore::kept(kept_message(&proposal));
+    crate::local_state::put(&mut wallet, &format!("cf/{}", b64_of(&mine)), &conflict).await;
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Conflicted
+    );
 }
 
 /// A restore from a backup made before the end tells the user that the recorded end may not
@@ -7582,6 +7720,18 @@ async fn test_allowances_restore_reports_an_end_beside_a_conflict_check() {
     }));
 }
 
+/// `message` as a wallet's state keeps a received one.
+fn kept_message(message: &StoredMessage) -> Value {
+    json!({
+        "sender": b64_of(&message.sender()),
+        "cert": serde_json::to_value(message.cert().signed()).unwrap(),
+        "plaintext": pubky_dispatch_core::enc::b64(&message.plaintext().encode()),
+        "accepted_at": message.accepted_at().unwrap(),
+        "seq": 1,
+        "generation": 1,
+    })
+}
+
 /// Keep, in `app`'s state, `proposal` as conflict evidence that stands for another input too,
 /// over the record at `key`: an Allowance record, or a version of a pending one, `pending`.
 async fn keep_evidence(
@@ -7591,14 +7741,7 @@ async fn keep_evidence(
     pending: Option<Value>,
 ) {
     let evidence = crate::restore::kept(json!({
-        "message": {
-            "sender": b64_of(&proposal.sender()),
-            "cert": serde_json::to_value(proposal.cert().signed()).unwrap(),
-            "plaintext": pubky_dispatch_core::enc::b64(&proposal.plaintext().encode()),
-            "accepted_at": proposal.accepted_at().unwrap(),
-            "seq": 1,
-            "generation": 1,
-        },
+        "message": kept_message(proposal),
         "pending": pending,
         "additional": true,
         "pending_pair": false,
