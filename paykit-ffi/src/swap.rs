@@ -9,7 +9,7 @@ use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
     server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
-    RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
+    RecordRead, RecordTarget, RecoveryStep, Refusal, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
@@ -138,8 +138,9 @@ pub struct SwapRecordRead {
 pub struct SwapRecords {
     /// Each record it can read.
     pub records: Vec<SwapRecordRead>,
-    /// These are all of them: no listing of the Dispatch's records is owed, and none is left
-    /// out as one the wallet can't open or parse yet. While `false`, a payment attempt that no
+    /// These are all of them: no listing of the Dispatch's records is owed, none of the
+    /// account's records is still to be uploaded after a provider loss, and none is left out as
+    /// one the wallet can't open or parse yet. While `false`, a payment attempt that no
     /// record names may still be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2
     /// item 5).
     pub complete: bool,
@@ -518,7 +519,12 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let records = app.app().records_of(collection::SWAPS).await?;
-                let mut complete = !app.app().listing_owed().await?;
+                let uploading = app
+                    .app()
+                    .recovery_info()
+                    .await?
+                    .is_some_and(|loss| loss.step <= RecoveryStep::Upload);
+                let mut complete = !uploading && !app.app().listing_owed().await?;
                 let mut out = Vec::new();
                 for record in &records {
                     let read = record_read_of(app, record).await?;

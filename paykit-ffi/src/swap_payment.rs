@@ -704,17 +704,17 @@ async fn already_ended(
 }
 
 /// A swap's record, read from the Dispatch now.
-pub(crate) struct ReadSwap {
-    pub(crate) record: SwapRecord,
+struct ReadSwap {
+    record: SwapRecord,
     /// Its missing members prove nothing, as [`crate::SwapRecordRead::upload_current`].
-    pub(crate) upload: bool,
+    upload: bool,
 }
 
 impl ReadSwap {
     /// Whether the record says that nothing was funded. A timeout pair doubted since says it no
     /// longer (swap spec Section 6), unless the swap is final: only the funding deadline then
     /// ends the attempt.
-    pub(crate) fn unfunded(&self) -> bool {
+    fn unfunded(&self) -> bool {
         let is_final = self.record.final_at.is_some() && (!self.upload || self.record.uploaded);
         self.record.unfunded && (is_final || !pair_doubted(&self.record, self.upload))
     }

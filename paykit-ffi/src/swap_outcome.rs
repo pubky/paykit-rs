@@ -4,7 +4,8 @@
 //! payment method can't call the wallet that asks it.
 
 use crate::swap::{funding_deadline_ms, unhex};
-use crate::swap_payment::{commit_of, quote_expired, refused, ReadSwap};
+use crate::swap_payment::{commit_of, quote_expired, refused};
+use crate::swap_requests::pair_doubted;
 use crate::{SwapRecordRead, WalletError};
 use sha2::{Digest, Sha256};
 use swap_protocol::kinds::Dir;
@@ -39,6 +40,11 @@ pub struct SwapFacts {
     /// "Record before revealing").
     #[uniffi(default = false)]
     pub no_claim_broadcast: bool,
+    /// A transaction conflicting with the reverse lockup in the record's
+    /// `observed.funding_txid` has 6 confirmations, so that lockup counts as never seen
+    /// (`specs/swap/spec.md` Section 6, "Final, then compacted").
+    #[uniffi(default = false)]
+    pub lockup_invalidated: bool,
     /// The wallet accounted for any earlier funding of a swap the user resolved, by every
     /// check of routing Section 4.2 item 5: the tip is past the latest timeout the quote
     /// allows; for a submarine swap, the invoice expired and the on-chain history since the
@@ -93,16 +99,15 @@ pub fn swap_payment_outcome(
         return Ok(Unavailable);
     }
     let now_ms = read.service_time_ms;
-    let read = ReadSwap {
-        record: serde_json::from_str(&read.json).map_err(|_| WalletError::invalid("record"))?,
-        upload: read.upload_current || read.divergent,
-    };
-    let record = &read.record;
+    let upload = read.upload_current || read.divergent;
+    let record: SwapRecord =
+        serde_json::from_str(&read.json).map_err(|_| WalletError::invalid("record"))?;
+    let record = &record;
     match &record.paykit {
         Some(link) if link.attempt_id.as_ref() == Some(&attempt_id) => {}
         // Rebuilt after a provider loss, it may be the swap of any attempt until the user marks
         // it as paying none.
-        None if read.upload || record.recovered == Some(true) => return Ok(Unavailable),
+        None if upload || record.recovered == Some(true) => return Ok(Unavailable),
         _ => return Ok(NotThisPayment),
     }
 
@@ -121,10 +126,12 @@ pub fn swap_payment_outcome(
         return Ok(Failed);
     }
 
+    // Only a final record is compacted, and never changed after, so its upload is as good.
+    let upload = upload && record.compacted.is_none();
     // What a provider loss may have cut from the record proves nothing.
-    let proves_absence = !read.upload && !record.uploaded && record.recovered != Some(true);
+    let proves_absence = !upload && !record.uploaded && record.recovered != Some(true);
     if !record.holds_contract() {
-        // Only a final record is compacted: refused, or past its quote.
+        // Final with no contract: refused, or past its quote.
         if record.compacted.is_some() || refused(record) {
             return Ok(Failed);
         }
@@ -140,7 +147,16 @@ pub fn swap_payment_outcome(
         return Ok(if no_swap { Failed } else { Unavailable });
     }
 
-    if record.unfunded && record.compacted.is_some() || read.unfunded() {
+    // Set with `timed_out`, it no longer says that nothing can pay the payee once the record
+    // shows, or may have lost, evidence of a funding: its flags stay when the swap reopens.
+    let undone = if facts.lockup_invalidated && record.dir == Dir::Reverse {
+        let mut unseen = record.clone();
+        unseen.observed.funding_txid = None;
+        pair_doubted(&unseen, upload)
+    } else {
+        pair_doubted(record, upload)
+    };
+    if record.unfunded && !undone {
         return Ok(Failed);
     }
     // An owner's refund is no failure of a submarine swap: the provider may have paid the
@@ -153,7 +169,8 @@ pub fn swap_payment_outcome(
                 // Compacted, it is final, which it became only with no claim broadcast.
                 record.failed_back
                     && record.observed.claim_txid.is_none()
-                    && (record.compacted.is_some() || facts.no_claim_broadcast && proves_absence)
+                    && proves_absence
+                    && (record.compacted.is_some() || facts.no_claim_broadcast)
             }
         };
         if ended {
@@ -164,7 +181,7 @@ pub fn swap_payment_outcome(
     // tells how it ended.
     if record.compacted.is_some()
         || record.observed.claim_txid.is_some()
-        || record.funding_may_have_started(read.upload)
+        || record.funding_may_have_started(upload)
     {
         return Ok(Pending);
     }

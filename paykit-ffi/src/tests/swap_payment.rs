@@ -1,6 +1,7 @@
 //! Paying a Paykit attempt with a swap (`specs/v0.2/capabilities-and-routing.md` Section 4.2).
 
 use super::{
+    contacts::host_with_fault,
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
@@ -285,6 +286,16 @@ impl Buyer {
 
     /// The identity's Dispatch provider is lost, and the wallet uploads its records to another.
     async fn lose_provider(&mut self, world: &World) -> TestResult {
+        self.declare_loss(world).await?;
+        self.wallet = self.host.load(self.app_id.clone()).await?;
+        for _ in 0..8 {
+            let _ = Box::pin(self.wallet.receive()).await;
+        }
+        Ok(())
+    }
+
+    /// The identity's Dispatch provider is lost, with the wallet stopped.
+    async fn declare_loss(&mut self, world: &World) -> TestResult {
         self.wallet.shutdown().await?;
         let owner = world.identity("buyer")?;
         Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
@@ -295,10 +306,6 @@ impl Buyer {
             pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
         ))
         .await?;
-        self.wallet = self.host.load(self.app_id.clone()).await?;
-        for _ in 0..8 {
-            let _ = Box::pin(self.wallet.receive()).await;
-        }
         Ok(())
     }
 
@@ -1687,6 +1694,11 @@ fn test_swap_outcome_of_a_reverse_contract() {
         let resolved = with(recovered.clone(), json!({"user_resolved": true}));
         let pair = json!({"unfunded": true, "timed_out": true});
         let claimed = json!({"observed": {"claim_txid": TXID}});
+        let lockup = json!({"observed": {"funding_txid": TXID}});
+        let invalidated = SwapFacts {
+            lockup_invalidated: true,
+            ..none.clone()
+        };
         for (read, change, facts, answer) in [
             // Nothing started: only the deadline ends it, on a record that would show a start.
             (&open, json!({}), &none, Unavailable),
@@ -1724,6 +1736,59 @@ fn test_swap_outcome_of_a_reverse_contract() {
             (
                 &upload(&open),
                 with(started.clone(), pair.clone()),
+                &none,
+                Pending,
+            ),
+            // A lockup seen undoes the pair, unless a conflicting transaction invalidated it.
+            (
+                &open,
+                with(started.clone(), with(pair.clone(), lockup.clone())),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(started.clone(), with(pair.clone(), lockup.clone())),
+                &invalidated,
+                Failed,
+            ),
+            (
+                &open,
+                with(started.clone(), lockup.clone()),
+                &invalidated,
+                Pending,
+            ),
+            (
+                &open,
+                with(recovered.clone(), with(pair.clone(), lockup)),
+                &invalidated,
+                Pending,
+            ),
+            // Reopened, the pair stays undone once the swap is final or compacted.
+            (
+                &open,
+                with(
+                    with(pair.clone(), recovered.clone()),
+                    json!({"final_at": "2026-12-18T12:00:00.000Z"}),
+                ),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(
+                    compacted_with(true, PAYMENT_HASH),
+                    with(pair.clone(), recovered.clone()),
+                ),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(
+                    compacted_with(true, PAYMENT_HASH),
+                    with(back.clone(), recovered.clone()),
+                ),
                 &none,
                 Pending,
             ),
@@ -1830,6 +1895,29 @@ fn test_swap_records_are_not_complete_with_one_unread() {
             .await?;
         let listed = buyer.wallet.swap_records().await?;
         assert!(listed.records.is_empty() && !listed.complete);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
+    run(Backend::Scripted, async move |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        buyer.declare_loss(world).await?;
+        let (host, fault) = host_with_fault(buyer.host);
+        fault.fail_on(Some("/recovery/upload"));
+        let wallet = host.load(buyer.app_id).await?;
+        for _ in 0..4 {
+            let _ = Box::pin(wallet.receive()).await;
+        }
+        let listed = wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && !listed.complete);
+        fault.fail_on(None);
+        for _ in 0..8 {
+            let _ = Box::pin(wallet.receive()).await;
+        }
+        assert!(wallet.swap_records().await?.complete);
         Ok(())
     });
 }

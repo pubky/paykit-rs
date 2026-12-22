@@ -194,7 +194,7 @@ async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestRes
 
 /// Transport wrapper that fails requests matching a configured path suffix with a
 /// pre-submission connection error (`TransportError::Connect`).
-struct FailingTransport {
+pub(super) struct FailingTransport {
     inner: Arc<dyn Transport>,
     fail_rule: Mutex<Option<(&'static str, Option<&'static str>)>>,
 }
@@ -207,7 +207,7 @@ impl FailingTransport {
         })
     }
 
-    fn fail_on(&self, suffix: Option<&'static str>) {
+    pub(super) fn fail_on(&self, suffix: Option<&'static str>) {
         *self.fail_rule.lock().unwrap() = suffix.map(|s| (s, None));
     }
 
@@ -247,7 +247,7 @@ impl Transport for FailingTransport {
     }
 }
 
-fn host_with_fault(host: Arc<WalletHost>) -> (Arc<WalletHost>, Arc<FailingTransport>) {
+pub(super) fn host_with_fault(host: Arc<WalletHost>) -> (Arc<WalletHost>, Arc<FailingTransport>) {
     let mut host = Arc::into_inner(host).expect("unique host handle");
     let fault = FailingTransport::over(host.transport.clone());
     host.transport = fault.clone();
