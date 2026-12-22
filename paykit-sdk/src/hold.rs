@@ -23,8 +23,8 @@
 //! Every hold reaches up to its bound, by one rule ([`Reach`]), so a request made later
 //! isn't held. A `missed` item's is its last acceptance time. A restore's, and that of an
 //! item whose end isn't known (the client's `u64::MAX`, `mu`), is the service time verified
-//! at the first read that completes with a feed page once the hold is in force
-//! ([`Paykit::bound_holds`]); until then it holds every open request. A request past the
+//! at the first read that completes with a feed page of the identity's service now, once the
+//! hold is in force ([`Paykit::bound_holds`]); until then it holds every open request. A request past the
 //! bound can still be an old one its payee dated ahead, come again without its cancellation:
 //! nothing marks a copy sent again. So one accepted far from its date is paid or accepted
 //! only by hand ([`Paykit::left_to_the_user`]). While a request is held:
@@ -314,16 +314,14 @@ impl RestoreHold {
 
     /// Set the bounds still missing to `verified_ms`: this restore's own once its verdict
     /// isn't clean, never while that isn't known, and an earlier hold's whatever the
-    /// verdict. A bound once set stays. Whether anything changed.
-    fn bound_by(&mut self, verified_ms: u64) -> bool {
-        let owed = self.bound_owed();
+    /// verdict. A bound once set stays.
+    fn bound_by(&mut self, verified_ms: u64) {
         if self.verdict == RestoreVerdict::NotClean {
             self.bound_ms.get_or_insert(verified_ms);
         }
         if self.earlier {
             self.earlier_bound_ms.get_or_insert(verified_ms);
         }
-        owed
     }
 
     /// Whether a hold in force has no bound yet.
@@ -425,44 +423,71 @@ impl Reach {
         }
     }
 
-    /// Whether the open request of `record` is held. Up to a bound, one the app's inbox
-    /// accepted no later than it is held whatever its signed `created_at` says, a date its
-    /// payee chooses: that the app first saw a request later rests on the service's time
-    /// alone. One accepted later is held only when created earlier than the bound plus the
-    /// clock tolerance, as an old request sent again is: a request created later can't have
-    /// had its cancellation among what this app never saw. A request with no acceptance
-    /// time is held; a record with no request has none to hold.
-    fn holds(self, record: &ActivityRecord) -> bool {
+    /// What the hold makes of the open request of `record` (Paykit spec 7.2, "What a restore
+    /// loses"). Up to a bound, one the app's inbox accepted no later than it is held whatever
+    /// its signed `created_at` says, a date its payee chooses: that the app first saw a
+    /// request later rests on the service's time alone. One accepted later is held only when
+    /// created earlier than the bound plus the clock tolerance, as an old request sent again
+    /// is: a request created later can't have had its cancellation among what this app never
+    /// saw. A request with no acceptance time is held; a record with no request has none to
+    /// hold.
+    ///
+    /// One the hold leaves alone may still be an old one, dated ahead by its payee, read with
+    /// its cancellation by the lost installation, and sent again alone. Its date can't tell,
+    /// so one accepted more than the clock tolerance before or after it is left to the user,
+    /// however long after the bound: the app can't see its first acceptance, nor rely on a
+    /// sender to stop at its replay deadline (Paykit spec 9). One accepted close to its date
+    /// is taken as sent when it was made. A recurring request already accepted is past the
+    /// answer this decides.
+    fn judge(self, record: &ActivityRecord) -> Judged {
         let Self::UpTo(bound) = self else {
-            return true;
+            return Judged::Held;
         };
-        crate::requests::request_of(record).is_some_and(|(request, _)| {
-            request.accepted_at().is_none_or(|at| at <= bound)
-                || request.message().created_at_ms < bound.saturating_add(CLOCK_TOLERANCE_MS)
-        })
+        let Some((request, body)) = crate::requests::request_of(record) else {
+            return Judged::New;
+        };
+        let created = request.message().created_at_ms;
+        match request.accepted_at() {
+            Some(accepted)
+                if accepted > bound && created >= bound.saturating_add(CLOCK_TOLERANCE_MS) =>
+            {
+                let answered = body.is_recurring() && crate::requests::accepted(record);
+                if !answered && accepted.abs_diff(created) > CLOCK_TOLERANCE_MS {
+                    Judged::LeftToTheUser
+                } else {
+                    Judged::New
+                }
+            }
+            _ => Judged::Held,
+        }
     }
 
-    /// Whether the request of `record`, which this hold doesn't hold, may still be an old one
-    /// (Paykit spec 7.2, "What a restore loses"): dated ahead by its payee, read with its
-    /// cancellation by the lost installation, and sent again alone. Its date can't tell, so
-    /// one accepted more than the clock tolerance before or after it counts as such, however
-    /// long after the bound: the app can't see its first acceptance, nor rely on a sender to
-    /// stop at its replay deadline (Paykit spec 9). One accepted close to its date is taken
-    /// as sent when it was made. A recurring request already accepted is past the answer this
-    /// decides.
-    fn may_have_come_again(self, record: &ActivityRecord) -> bool {
-        if self.holds(record) {
-            return false;
-        }
-        crate::requests::request_of(record).is_some_and(|(request, body)| {
-            let answered = body.is_recurring() && crate::requests::accepted(record);
-            let created = request.message().created_at_ms;
-            !answered
-                && request
-                    .accepted_at()
-                    .is_none_or(|at| at.abs_diff(created) > CLOCK_TOLERANCE_MS)
-        })
+    /// Whether the open request of `record` is held.
+    fn holds(self, record: &ActivityRecord) -> bool {
+        self.judge(record) == Judged::Held
     }
+}
+
+/// The refusal of an automatic payment or acceptance of a request no hold covers, left to
+/// the user ([`Paykit::left_to_the_user`]).
+pub(crate) fn may_be_sent_again() -> Refusal {
+    Refusal::NotAutomatic(
+        "Paykit spec 7.2: the request may be an old one sent again after a restore or a \
+         `missed` item"
+            .into(),
+    )
+}
+
+/// What a hold makes of an open request ([`Reach::judge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    /// Held until the user confirms it.
+    Held,
+    /// Not held, and paid or accepted only by hand: it may be an old one that came again
+    /// without its cancellation.
+    LeftToTheUser,
+    /// Made after everything the hold covers.
+    New,
 }
 
 /// The hold a `missed` item set (`p/mh`), bounded. An item whose end isn't known sets `p/mu`
@@ -862,8 +887,8 @@ impl Paykit {
 
     /// Whether the open request of `record`, which no hold covers, is paid or accepted only
     /// by hand after a restore that isn't clean or a `missed` item: it may be an old one that
-    /// came again without its cancellation ([`Reach::may_have_come_again`]). The user needs
-    /// no confirmation for it.
+    /// came again without its cancellation ([`Judged::LeftToTheUser`]). The user needs no
+    /// confirmation for it.
     pub(crate) async fn left_to_the_user(&self, record: &ActivityRecord) -> Result<bool> {
         self.left_to_the_user_with(&mut HoldReads::default(), record)
             .await
@@ -878,7 +903,7 @@ impl Paykit {
         let hold = reads.restore_hold(self).await?;
         let restored = hold.as_ref().and_then(RestoreHold::reach);
         let reach = Reach::covering_both(restored, reads.missed_reach(self).await?);
-        Ok(reach.is_some_and(|reach| reach.may_have_come_again(record)))
+        Ok(reach.is_some_and(|reach| reach.judge(record) == Judged::LeftToTheUser))
     }
 
     /// The hold over the request at `record_key`, as [`HeldRequest`] shows it: what
@@ -940,33 +965,55 @@ impl Paykit {
 
     /// Set the bounds still missing ([`Reach`]): of a restore's hold once its verdict isn't
     /// clean, of an earlier one its backup held, and of a `missed` item whose end isn't
-    /// known (`mu`). Called at a receive whose read completed with a feed page, once the
-    /// verdict is taken: the client noted that page's time, so the highest service time it
-    /// verified (Dispatch spec 10.1) is that time or a later one, never only one kept from
-    /// before the read (Paykit spec 7.2, "What a restore loses"). It is no earlier than
-    /// anything the lost installation read, which its inbox had accepted before the restore,
-    /// or before the report that ended a clean verdict, nor than any entry the item stands
-    /// for. An item's bound is the later of it and the bound of an earlier item, which the
+    /// known (`mu`). Called at a receive whose read completed with a feed page of generation
+    /// `page_generation`, once the verdict is taken: the client noted that page's time, so
+    /// the highest service time it verified (Dispatch spec 10.1) is that time or a later one,
+    /// never only one kept from before the read (Paykit spec 7.2, "What a restore loses"). It
+    /// is no earlier than anything the lost installation read, which its inbox had accepted
+    /// before the restore, or before the report that ended a clean verdict, nor than any entry
+    /// the item stands for.
+    ///
+    /// That holds for a page of the service the identity uses now. One it has moved away from
+    /// may still answer, and its clock says nothing of what the new one accepted. So the own
+    /// `identity.json` is read again here, once per bound, and must name the generation the
+    /// page is of. When it doesn't, or can't be read, no bound is set, every open request stays
+    /// held, and the next read tries again. The receive told any held change before its read
+    /// ([`Paykit::held_change_settled_before_read`]), so a renewal may be taken here.
+    ///
+    /// An item's bound is the later of it and the bound of an earlier item, which the
     /// `missed` step left in place. All in one commit, so a crash before it leaves every
     /// open request held. The hold's identifier stays: a bound sets no new hold, so an
     /// answer the user gives to it counts.
-    pub(crate) async fn bound_holds(&mut self) -> Result<()> {
+    pub(crate) async fn bound_holds(&mut self, page_generation: u64) -> Result<()> {
+        let restored = if self.hold_bound_owed {
+            self.local_get::<RestoreHold>(key::RESTORE_HOLD)
+                .await?
+                .filter(RestoreHold::bound_owed)
+        } else {
+            None
+        };
+        let end_unknown = self
+            .local_get::<bool>(key::MISSED_END_UNKNOWN)
+            .await?
+            .is_some();
+        if restored.is_none() && !end_unknown {
+            self.hold_bound_owed = false;
+            return Ok(());
+        }
+        if Box::pin(self.own_identity_read_now()).await?.is_err()
+            || self.app.own_identity().generation() != page_generation
+        {
+            return Ok(());
+        }
         let Some(verified) = self.service_time() else {
             return Ok(());
         };
         let mut tx = Tx::default();
-        let mut changed = false;
-        if self.hold_bound_owed {
-            let hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
-            if let Some(mut hold) = hold {
-                if hold.bound_by(verified) {
-                    tx.put(key::RESTORE_HOLD, &hold)?;
-                    changed = true;
-                }
-            }
+        if let Some(mut hold) = restored {
+            hold.bound_by(verified);
+            tx.put(key::RESTORE_HOLD, &hold)?;
         }
-        let end_unknown = self.local_get::<bool>(key::MISSED_END_UNKNOWN).await?;
-        if end_unknown.is_some() {
+        if end_unknown {
             let earlier = self
                 .local_get::<MissedHold>(key::MISSED_HOLD)
                 .await?
@@ -976,11 +1023,8 @@ impl Paykit {
                 &MissedHold::bounded_by(earlier.max(verified)),
             )?;
             tx.delete(key::MISSED_END_UNKNOWN);
-            changed = true;
         }
-        if changed {
-            self.local_commit(tx).await?;
-        }
+        self.local_commit(tx).await?;
         self.hold_bound_owed = false;
         Ok(())
     }
@@ -2389,8 +2433,12 @@ mod tests {
         ] {
             for recurring in [false, true] {
                 let record = record(created, Some(accepted), recurring);
-                assert_eq!(reach.may_have_come_again(&record), left, "{accepted}");
-                assert!(!Reach::Every.may_have_come_again(&record));
+                assert_eq!(
+                    reach.judge(&record) == Judged::LeftToTheUser,
+                    left,
+                    "{accepted}"
+                );
+                assert_eq!(Reach::Every.judge(&record), Judged::Held);
             }
         }
     }
@@ -2405,21 +2453,25 @@ mod tests {
         // The verdict not known, or clean: this restore's own hold gets no bound.
         for verdict in [RestoreVerdict::Open, RestoreVerdict::Clean] {
             let mut hold = restored(verdict, false);
-            assert!(!hold.bound_by(20_000));
+            assert!(!hold.bound_owed());
+            hold.bound_by(20_000);
             assert_eq!((hold.bound_ms, hold.earlier_bound_ms), (None, None));
             // The earlier hold's is set whatever this verdict.
             let mut hold = restored(verdict, true);
-            assert!(hold.bound_by(20_000));
+            assert!(hold.bound_owed());
+            hold.bound_by(20_000);
             assert_eq!((hold.bound_ms, hold.earlier_bound_ms), (None, Some(20_000)));
         }
         let mut hold = restored(RestoreVerdict::NotClean, true);
-        assert!(hold.bound_by(20_000));
+        assert!(hold.bound_owed());
+        hold.bound_by(20_000);
         assert_eq!(
             (hold.bound_ms, hold.earlier_bound_ms),
             (Some(20_000), Some(20_000))
         );
         // Once set, a bound stays.
-        assert!(!hold.bound_by(30_000));
+        assert!(!hold.bound_owed());
+        hold.bound_by(30_000);
         assert_eq!(
             (hold.bound_ms, hold.earlier_bound_ms),
             (Some(20_000), Some(20_000))

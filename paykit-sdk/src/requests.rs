@@ -3155,7 +3155,9 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
-    /// do not cover the request refuse automatic acceptance.
+    /// do not cover the request refuse automatic acceptance. So does a request that may be an
+    /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
+    /// spec 7.2): the user may accept it by hand.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3270,11 +3272,7 @@ impl Paykit {
             }
             // A held write not authenticated, or one nothing dates, lasts until a write the
             // app takes replaces it: automatic acceptance only, so the user may accept by hand.
-            // So may they a request that may be an old one come again after a restore or a
-            // `missed` item (Paykit spec 7.2, "What a restore loses").
-            if !held.is_some_and(|r| r.authenticated && !r.doubtful)
-                || self.left_to_the_user(&record).await?
-            {
+            if !held.is_some_and(|r| r.authenticated && !r.doubtful) {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -3285,6 +3283,12 @@ impl Paykit {
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
             Box::pin(reservation.subscription(self, request, &record)).await?;
+            // One that may be an old one sent again after a restore or a `missed` item is
+            // accepted only by hand (Paykit spec 7.2, "What a restore loses"). Judged once
+            // nothing else stops it, so the refusal names what does.
+            if self.left_to_the_user(&record).await? {
+                return Err(crate::hold::may_be_sent_again().into());
+            }
             Some((reservation, conditions))
         } else {
             None

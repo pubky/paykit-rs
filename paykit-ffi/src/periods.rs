@@ -58,7 +58,11 @@ pub struct RecurringRequest {
     pub stop_reason: Option<String>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,
-    /// Whether the request can only be paid by hand (Paykit spec 8.3).
+    /// Whether the request can only be accepted by hand: it may be an old one sent again after
+    /// a restore or a `missed` item (Paykit spec 7.2). It isn't `held`, and needs no
+    /// confirmation of a possible cancellation. Accepting it by hand clears this, and its later
+    /// Billing Periods can then be paid automatically. An accepted request marked manual only
+    /// in its record stays so: its Billing Periods are paid by hand (Paykit spec 8.3).
     pub manual_only: bool,
     /// Whether the request record shows divergence or was paused for it (Paykit spec 6).
     pub divergent: bool,

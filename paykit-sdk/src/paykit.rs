@@ -1999,7 +1999,7 @@ impl Paykit {
             // can end well without reaching a page, while a listing waits: the service time
             // verified may then be one from before it, so it sets none.
             if report.held_cursor.is_some() {
-                on_heap(|| self.bound_holds()).await?;
+                on_heap(|| self.bound_holds(report.cursor.generation)).await?;
             }
         }
         if upkeep_tried {

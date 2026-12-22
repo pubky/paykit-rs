@@ -10,17 +10,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A request made after a restore isn't held for it any more (Paykit spec 7.2,
   "What a restore loses"). After a restore that isn't clean, the hold reaches up
   to the service time verified at the restore's first completed read: the
-  requests accepted by then stay held whatever their date, and so does one
-  created before that time plus the 5-minute clock tolerance that comes later.
-  One created later shows no `RequestView::held` and is paid by hand without
-  the confirmation. It can be paid or accepted automatically if the inbox
-  accepted it within 5 minutes of its `created_at`; any other may be an old
-  request dated ahead and sent again, so it shows `RequestView::manual_only` and
-  is refused automatically with `HeldForUserReason::HeldFromAutomatic`. That
-  now applies after a `missed` item too. A feed gap with an unknown end takes
-  its bound only from a read that reached the feed. The stored restore hold has
-  two new required members, so state an earlier development build wrote after a
-  restore is refused.
+  requests accepted by then stay held whatever their date, and so does one that
+  comes later but was created less than 5 minutes after that time. One created
+  at least 5 minutes after it shows no `RequestView::held` and is paid by hand
+  without the confirmation. It is paid or accepted automatically only if the
+  inbox accepted it within 5 minutes of its `created_at`. Any other may be an
+  old request dated ahead and sent again: it shows `RequestView::manual_only`,
+  and an automatic payment or acceptance of it is refused with
+  `Refusal::NotAutomatic`. That now applies after a `missed` item too.
+- The bound of a hold is set only from a feed page of the service the own
+  `identity.json` names, read again for it. While that can't be read, or names
+  another service, every open request stays held. A feed gap with an unknown end
+  takes its bound the same way.
+- Paykit's local state is at schema version 7: the stored hold of a restore has
+  two more required members. A store or backup of another version is refused at
+  every way in, as before.
 - A Private Payment List can hold single-use endpoints, such as an address
   reserved for one counterparty (Paykit spec 8.4). Breaking: the endpoints
   `Paykit::publish_list_to` takes are `paykit_lib::bodies::ListEndpoint`, a

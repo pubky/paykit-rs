@@ -805,10 +805,19 @@ async fn test_restore_hold_missed_item_keeps_a_stop_past_30_days_until_paykit_li
 
 /// Bob's request of `reference`, signed now by his shop for alice, not sent yet.
 fn signed_request(w: &World, reference: &str) -> pubky_dispatch_core::message::MessagePlaintext {
+    signed_until(w, reference, None)
+}
+
+/// [`signed_request`], expiring at `expires_at`, a timestamp as the wire writes it.
+fn signed_until(
+    w: &World,
+    reference: &str,
+    expires_at: Option<&str>,
+) -> pubky_dispatch_core::message::MessagePlaintext {
     let body = serde_json::json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": reference,
-        "proposal_expires_at": null,
+        "proposal_expires_at": expires_at,
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
     let serde_json::Value::Object(body) = body else {
