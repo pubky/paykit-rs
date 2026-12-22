@@ -195,8 +195,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   endpoints and shares them; it changes no other counterparty's list, and an
   unchanged set sends nothing new. `Paykit::set_list_endpoints`, the one
   shared list it set, and `NativeWallet::set_list_endpoints` are removed;
-  `NativeWallet::publish_list_to` takes `endpoints: Vec<ListEndpoint>` after
-  `recipient`. An empty set is refused (`Refusal::Usage`; `InvalidInput`
+  `NativeWallet::publish_list_to` takes `endpoints: Vec<PrivateListEndpoint>`
+  after `recipient`. An empty set is refused (`Refusal::Usage`; `InvalidInput`
   naming `endpoints` in the bindings): `withdraw_list_from`, unchanged,
   withdraws and erases the counterparty's endpoints. After a restore, a list
   request from a counterparty the restored state holds nothing of causes a
