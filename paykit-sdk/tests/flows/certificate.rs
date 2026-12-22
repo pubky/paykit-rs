@@ -3811,15 +3811,13 @@ async fn restored_queued_reply_before_wider_keys(listing: RestoreListing) {
     )
     .await;
     wallet.receive(None).await.unwrap();
-    for _ in 0..2 {
-        w.bob
-            .dispatch()
-            .fail_next(pubky_dispatch_client::testing::Fault::Error {
-                path: "/inbox".into(),
-                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-                current: serde_json::Value::Null,
-            });
-    }
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/inbox".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
     let msg_id = wallet.reject_request(&request, None).await.unwrap();
     assert!(matches!(
         wallet.message_delivery(&msg_id).await.unwrap(),

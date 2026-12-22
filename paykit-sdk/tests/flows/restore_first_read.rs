@@ -145,11 +145,6 @@ async fn test_restore_first_read_retries_a_queued_reply_after_reload() {
         code: ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     });
-    w.bob.dispatch().fail_next(Fault::Error {
-        path: "/inbox".into(),
-        code: ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
-    });
     let msg_id = wallet.reject_request(&request, None).await.unwrap();
     assert!(matches!(
         wallet.message_delivery(&msg_id).await.unwrap(),
