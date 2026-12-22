@@ -3661,11 +3661,11 @@ async fn test_one_time_proofless_settled_no_deadline_tombstone_survives_receive_
 }
 
 #[tokio::test]
-async fn test_one_time_payment_refused_by_the_records_proof_before_its_mark_is_kept() {
+async fn test_one_time_payment_refused_by_the_records_proof_beside_its_kept_mark() {
     // An ordinary payment's `done` goes in the batch that puts the proof on the payer
-    // record; its SETTLED mark is kept at the next read of the feed. A payment by hand right
-    // after it, with no read in between, is refused by the record's proof before the claim
-    // is read: no mark is written by the refusal either (Paykit spec 7.2, Kept proofs).
+    // record, and its SETTLED mark is committed with it. A payment by hand right after it,
+    // with no read in between, is refused by the record's proof before the claim is read,
+    // and the mark stays as it was (Paykit spec 7.2, Kept proofs).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -3679,16 +3679,17 @@ async fn test_one_time_payment_refused_by_the_records_proof_before_its_mark_is_k
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&obligation));
-    assert!(!crate::paid_after_failure::holds(&wallet, &mark).await);
+    let kept = crate::local_state::held(&wallet, &mark).await;
+    assert!(kept.is_some());
     let again = wallet
         .pay_request(&request, PayOptions::default())
         .await
         .outcome
         .unwrap_err();
     assert_eq!(again.refusal(), Some(&Refusal::AlreadyPaid), "{again:?}");
-    assert!(!crate::paid_after_failure::holds(&wallet, &mark).await);
+    assert_eq!(crate::local_state::held(&wallet, &mark).await, kept);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
-    // The next read of the feed keeps the mark.
+    // The next read of the feed keeps it.
     wallet.receive(None).await.unwrap();
     assert!(crate::paid_after_failure::holds(&wallet, &mark).await);
 }

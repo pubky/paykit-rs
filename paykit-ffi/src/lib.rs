@@ -4,6 +4,7 @@
 #![recursion_limit = "512"]
 mod allowances;
 mod app_approval;
+mod approval;
 #[cfg(feature = "test-wallet")]
 #[path = "../tests/hosts/checkout.rs"]
 mod checkout;
@@ -47,6 +48,7 @@ mod wallet;
 #[allow(unused_imports)]
 pub use allowances::*;
 pub use app_approval::*;
+pub use approval::*;
 #[cfg(feature = "test-wallet")]
 pub use checkout::{enrolled_test_checkout, CheckoutFixture};
 pub use config::*;

@@ -5,6 +5,7 @@ use std::{error::Error, sync::Arc};
 
 mod allowances;
 mod app_approval;
+mod approval;
 mod bindings_script;
 mod caller_stack;
 mod contacts;

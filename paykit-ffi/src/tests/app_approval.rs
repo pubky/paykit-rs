@@ -7,9 +7,9 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    read_app_request, AppPermission, AppReviewView, AppScope, AppStandingView, NativeWallet,
-    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, WalletEnrollment, WalletError,
-    WalletHost, WalletScopes, WalletStore,
+    read_app_request, self_enroll::map_signer_error, AppPermission, AppReviewView, AppScope,
+    AppStandingView, NativeWallet, SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite,
+    WalletEnrollment, WalletError, WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -24,7 +24,7 @@ use pubky_dispatch_core::{
     records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError};
+use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError, UserConfirmed};
 use std::{
     error::Error,
     path::Path,
@@ -587,9 +587,25 @@ async fn alarm_over_an_unpublished_removal(world: &World) -> TestResult {
         assert!(alarmed().await);
     }
     // A restore is refused while the alarm is held, so it is no way around it.
-    assert!(own.host.restore_own_signer(own.secret()).await.is_err());
+    assert!(own.host.take_over_signing(own.secret()).await.is_err());
     assert!(alarmed().await);
     Ok(())
+}
+
+/// Restore `host`'s signer in place from its own backup. The restore calls of `WalletHost`
+/// do this only where the records are behind; a test takes the same steps directly.
+async fn restore_in_place(
+    world: &World,
+    host: &WalletHost,
+    id: &TestIdentity,
+) -> Result<(), WalletError> {
+    let keyring = world.keyring(id).expect("the identity's keyring");
+    host.with_signer(keyring, async |signer, _| {
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        signer.restore(confirmed).await.map_err(map_signer_error)?;
+        signer.resume().await.map_err(map_signer_error)
+    })
+    .await
 }
 
 /// An alarm raised while a restore in place is unfinished is what the host gets, also where the
@@ -607,7 +623,7 @@ async fn alarm_over_a_step_in_the_way(world: &World) -> TestResult {
         store: own.host.store.clone(),
         taken: AtomicBool::new(false),
     });
-    assert!(cut_off.restore_own_signer(own.secret()).await.is_err());
+    assert!(restore_in_place(world, &cut_off, &own.id).await.is_err());
 
     // The Homeserver then shows another document at the version it restored.
     let files = world.files();
@@ -657,7 +673,7 @@ async fn revocation_finishes_a_step_in_its_way(world: &World) -> TestResult {
 
     // So it does with a restore of its own records, which still sign for the identity.
     world.unreachable("PUT", "/identity");
-    assert!(own.host.restore_own_signer(own.secret()).await.is_err());
+    assert!(restore_in_place(world, &own.host, &own.id).await.is_err());
     assert_eq!(own.standing(&films).await?, Some(AppStandingView::Listed));
     let done = own.host.revoke_app(own.secret(), films.into()).await?;
     assert_eq!(done.standing, AppStandingView::Removed);
@@ -677,7 +693,7 @@ async fn unfinished_take_over_goes_no_further(world: &World) -> TestResult {
     let account = Arc::new(Account::open(other_root.path(), world.clock().clone()));
     let other = host(world, other_root.path(), account);
     world.unreachable("PUT", "/identity");
-    assert!(other.restore_own_signer(own.secret()).await.is_err());
+    assert!(other.take_over_signing(own.secret()).await.is_err());
 
     // No call finishes the take-over, and nothing is sent.
     let sent = world.requests_sent();
@@ -696,7 +712,7 @@ async fn unfinished_take_over_goes_no_further(world: &World) -> TestResult {
     assert_eq!(world.requests_sent(), sent);
 
     // The call that started it does.
-    other.restore_own_signer(own.secret()).await?;
+    other.take_over_signing(own.secret()).await?;
     let done = other.revoke_app(own.secret(), app_id.into()).await?;
     assert_eq!(done.standing, AppStandingView::Removed);
     Ok(())
@@ -771,7 +787,7 @@ async fn only_the_signer_answers(world: &World) -> TestResult {
     assert_eq!(world.requests_sent(), sent);
 
     // It takes over: from then on it answers, and the first device doesn't.
-    other.restore_own_signer(own.secret()).await?;
+    other.take_over_signing(own.secret()).await?;
     assert!(not_signer(&own.host, &own.secret(), &again, app_id).await);
     assert!(
         other
