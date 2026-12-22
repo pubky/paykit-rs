@@ -4,12 +4,14 @@ use super::{
     method::Account,
     refusal::categorized,
     signer,
+    storage::DeviceStore,
     wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
     AllowanceResume, AllowanceRole, AllowanceStatus, DispatchAlarm, HostRail, NativeWallet,
-    PaymentDecision, PaymentOutcome, PaymentResult, RefusalKind, RequestId, ResumeOutcome,
-    ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost, WalletScopes,
+    PaymentDecision, PaymentOutcome, PaymentResult, PaymentStage, RefusalKind, RequestId,
+    ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost,
+    WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
@@ -314,6 +316,135 @@ async fn payments(world: &World) -> TestResult {
 fn test_allowance_payment_enforces_terms_and_confirmation() {
     run(Backend::Scripted, payments);
     run(Backend::Service, payments);
+}
+
+/// What stops the wallet as a whole after the method has charged the account and before it
+/// answers the payment call.
+#[derive(Clone, Copy, Debug)]
+enum WalletStop {
+    /// The device store takes no write, so not even the method's answer is journaled.
+    StoreHeld,
+    /// The device store fails the commit that keeps the outcome's batch.
+    BatchUnkept,
+    /// The signer removes the app, so the Dispatch no longer takes its writes.
+    AppRemoved,
+}
+
+/// Pay `request` automatically, with `stop` happening while the method hasn't answered yet.
+/// What the payment call told, which is never an error.
+async fn stopped_while_paying(
+    p: &mut Parties,
+    store: &FaultStore,
+    app_id: [u8; 16],
+    request: RequestId,
+    record: &[u8],
+    stop: WalletStop,
+) -> TestResult<PaymentOutcome> {
+    p.account.park.store(true, Ordering::SeqCst);
+    let payer = p.payer.clone();
+    let mut paying = Box::pin(payer.pay_under_allowance(request, record.to_vec(), None));
+    let account = p.account.clone();
+    tokio::select! {
+        biased;
+        _ = account.entered.notified() => {},
+        _ = &mut paying => return Err("payment did not reach the parked method".into()),
+    }
+    match stop {
+        WalletStop::StoreHeld => DeviceStore::hold_installation(p._directory.path(), true),
+        WalletStop::BatchUnkept => store.fail_put_once(b"opq/"),
+        WalletStop::AppRemoved => {
+            let confirmed = pubky_dispatch_signer::UserConfirmed::shown_and_confirmed();
+            p.signer.revoke(app_id, None, confirmed).await?;
+        }
+    }
+    p.account.park.store(false, Ordering::SeqCst);
+    p.account.finish.notify_one();
+    let told = decision(paying.await?)?;
+    if matches!(stop, WalletStop::StoreHeld) {
+        DeviceStore::hold_installation(p._directory.path(), false);
+    }
+    Ok(told)
+}
+
+/// Automatic payments the method made while the wallet as a whole stopped, told through the
+/// bindings: paid and unreported once the method's answer is journaled, pending before that,
+/// never the stop's error. A resume then reports the payment paid, unless the app was removed:
+/// then the next receive returns the removal as a recovery.
+async fn stopped_after_paying(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let app_id = crate::fixed(p.payer.app_id().await?, "app_id")?;
+    p.payer.shutdown().await?;
+    let mut faults = None;
+    let host = p.host.clone();
+    p.payer = host
+        .open_wallet(app_id, async |mut env| {
+            let store = Arc::new(FaultStore::new(env.store.store().clone(), Fault::None));
+            env.store = StoreHandle::new(store.clone());
+            faults = Some(store);
+            Ok(host.load_app(env, app_id).await?)
+        })
+        .await?;
+    let store = faults.ok_or("the wallet opened without its store")?;
+    let record = Box::pin(p.accept()).await?;
+
+    let stops = [
+        WalletStop::StoreHeld,
+        WalletStop::BatchUnkept,
+        WalletStop::AppRemoved,
+    ];
+    for (paid_before, stop) in stops.into_iter().enumerate() {
+        let request = Box::pin(p.checkout("1")).await?;
+        let told = Box::pin(stopped_while_paying(
+            &mut p, &store, app_id, request, &record, stop,
+        ))
+        .await?;
+        let (made, journaled) = match told {
+            PaymentOutcome::PaidUnreported { attempt_id } => (attempt_id, true),
+            PaymentOutcome::Pending { attempt_id } => (attempt_id, false),
+            _ => return Err(format!("{stop:?}: neither paid nor pending").into()),
+        };
+        assert_eq!(
+            journaled,
+            !matches!(stop, WalletStop::StoreHeld),
+            "{stop:?}"
+        );
+        let entries = p.payer.payments().await?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.attempt_id == made)
+            .ok_or("the payment made is not listed")?;
+        assert_eq!(entry.paid_by_method, journaled, "{stop:?}");
+        assert_eq!(
+            matches!(entry.stage, PaymentStage::RailPaid),
+            journaled,
+            "{stop:?}"
+        );
+        if matches!(stop, WalletStop::AppRemoved) {
+            let failure = p.payer.receive().await.err().and_then(categorized);
+            assert_eq!(failure.ok_or("the removal is not told")?.0, "recovery");
+        } else {
+            let resumed = p.payer.resume_payments().await?;
+            assert!(
+                resumed.iter().any(|outcome| matches!(
+                    outcome,
+                    PaymentOutcome::Paid { attempt_id, .. } if *attempt_id == made
+                )),
+                "{stop:?}"
+            );
+        }
+        // The method was called once for each payment.
+        assert_eq!(p.account.calls.load(Ordering::SeqCst), paid_before + 1);
+    }
+    // The shutdown waits until nothing holds the wallet's store.
+    drop(store);
+    p.payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_payment_made_while_the_wallet_stops_is_never_an_error() {
+    run(Backend::Scripted, stopped_after_paying);
+    run(Backend::Service, stopped_after_paying);
 }
 
 async fn confirmation(world: &World) -> TestResult {

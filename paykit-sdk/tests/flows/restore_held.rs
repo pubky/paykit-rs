@@ -1020,15 +1020,10 @@ async fn test_restore_held_acceptance_queued_before_its_release_mark_is_never_re
         signing.on_stage("paying", move || storage.fail_put_once(b"p/paykit/j/"));
     });
     w.rail.next(paykit_sdk::rail::Behaviour::Hang);
-    let error = Box::pin(wallet.pay_request(&request, PayOptions::default()))
+    let told = Box::pin(wallet.pay_request(&request, PayOptions::default()))
         .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(&error, paykit_sdk::PaykitError::Client(e)
-            if matches!(e.unkept(), AppError::Store(StoreError::Unavailable))),
-        "{error:?}"
-    );
+        .outcome;
+    assert!(matches!(&told, Ok(PayOutcome::Pending { .. })), "{told:?}");
     let app_id = wallet.app_id();
     drop(wallet);
     let mut wallet = Box::pin(w.load_on_clock(&w.alice, journal, app_id, w.clock.clone())).await;
