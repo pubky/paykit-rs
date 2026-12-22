@@ -574,7 +574,7 @@ impl WalletHost {
     /// (Dispatch spec 6.4).
     ///
     /// On `NotSigner` or `SignerRestoreRequired` (`WalletHost::apps` answers the same),
-    /// leave the grants alone because even a revocation kept here isn't in force and the
+    /// leave the grants alone because even a revocation kept here may not be in force and the
     /// current signer may still list the app. If this device doesn't sign (`NotSigner`),
     /// have the user remove the app where the identity signs, and if its signer records are
     /// behind (`SignerRestoreRequired`), call `WalletHost::restore_own_signer` first, then
