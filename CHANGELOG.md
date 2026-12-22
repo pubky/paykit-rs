@@ -98,7 +98,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   A revocation names the path whose Homeserver grants the host revokes, and
   is done once `identity.json` is published without the app. `apps` names
   that path too (`AppSummaryView::app_record_path`), for a revocation that is
-  kept but ended with an error.
+  kept but ended with an error, unless `apps` itself returns `NotSigner` or
+  `SignerRestoreRequired`.
   `WalletError::NotSigner` answers a device that isn't the identity's
   signer.
 - `read_app_request` in the bindings tells which app asks to join from its
