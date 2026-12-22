@@ -243,6 +243,35 @@ async fn test_blocked_copy_older_than_10_minutes_fails_closed_on_a_failed_read()
     assert!(wallet.payments().await.unwrap().is_empty());
 }
 
+/// The answer for a pass over several counterparties: from the copy alone, and none once a read
+/// that was due failed.
+#[tokio::test]
+async fn test_blocked_as_read_answers_from_the_copy_with_no_read() {
+    let w = World::new();
+    let (mut wallet, _shop, _) = received(&w, PaykitConfig::default()).await;
+    let other = [7; 32];
+    wallet.block(&other).await.unwrap();
+    let bob = w.bob_id();
+    assert_eq!(
+        wallet.counterparty_blocked_now(&bob).await.unwrap(),
+        Some(false)
+    );
+    let before = w.router.log().len();
+    let as_read = async |wallet: &Paykit, of: &[u8; 32]| {
+        wallet.counterparty_blocked_as_read(of).await.unwrap()
+    };
+    assert_eq!(as_read(&wallet, &bob).await, Some(false));
+    assert_eq!(as_read(&wallet, &other).await, Some(true));
+    // The copy ages past its 10 minutes and its read fails: it can't tell that bob isn't blocked.
+    w.clock.advance_ms(11 * 60_000);
+    fail_list_read(&w);
+    assert_eq!(list_reads(&w.router.log(), before), 0);
+    assert_eq!(wallet.counterparty_blocked_now(&bob).await.unwrap(), None);
+    let before = w.router.log().len();
+    assert_eq!(as_read(&wallet, &bob).await, None);
+    assert_eq!(list_reads(&w.router.log(), before), 0);
+}
+
 #[tokio::test]
 async fn test_blocked_local_block_seen_with_no_read() {
     let w = World::new();

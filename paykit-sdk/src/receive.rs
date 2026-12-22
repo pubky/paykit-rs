@@ -5362,6 +5362,23 @@ impl Paykit {
         // An unblock that counts no more needs a read of the lists too.
         self.drop_unblocks_not_kept().await?;
         self.refresh_lists_when_due().await?;
+        self.counterparty_blocked_as_read(pubky).await
+    }
+
+    /// As [`Paykit::counterparty_blocked_now`], on the copy as its last call left it, for a pass
+    /// over several counterparties: it reads nothing from the Dispatch, so a read that fails is
+    /// made once, not once for each.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn counterparty_blocked_as_read(
+        &self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<Option<bool>> {
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(Some(false));
+        }
         match self.deny_decides(pubky).await? {
             // The refresh can leave the copy as it is, as while a batch it waits for is kept:
             // one no longer fresh, or that a deny change told since overtook, admits no one.

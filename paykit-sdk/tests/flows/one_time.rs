@@ -4037,3 +4037,100 @@ async fn test_one_time_payment_refused_by_the_records_proof_beside_its_kept_mark
     wallet.receive(None).await.unwrap();
     assert!(crate::paid_after_failure::holds(&wallet, &mark).await);
 }
+
+/// The request hashes the payee's list shows.
+async fn listed(shop: &Paykit) -> Vec<[u8; 32]> {
+    let mut hashes: Vec<_> = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|sale| sale.request_hash)
+        .collect();
+    hashes.sort_unstable();
+    hashes
+}
+
+#[tokio::test]
+async fn test_payee_activity_left_out_zero_when_every_record_opens() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+    let first = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let second = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    let mut both = [first.request_hash, second.request_hash];
+    both.sort_unstable();
+    assert_eq!(listed(&shop).await, both);
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_payee_activity_left_out_counts_a_record_that_doesnt_bind() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let kept = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let damaged = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    let other = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+    for request in [&damaged, &other] {
+        crate::periods::writes_value(
+            &mut shop,
+            &crate::periods::payee_request_at(request),
+            &value,
+        )
+        .await;
+    }
+    assert_eq!(listed(&shop).await, [kept.request_hash]);
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn test_payee_activity_left_out_counts_a_record_awaiting_its_key_until_it_opens() {
+    // The data epoch rotates and bob's other selling app writes the request record again at
+    // the new epoch, which the shop holds unopened until its own key comes.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut other = w
+        .join(
+            &w.bob,
+            "other",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    other.receive(None).await.unwrap();
+    w.bob.next_doc(|body| body.data_epoch += 1).unwrap();
+    crate::periods::store_bob_bundle(&w, other.app_id(), &other.app().cert().clone());
+    other.receive(None).await.unwrap();
+    crate::periods::rewrites(&mut other, &crate::periods::payee_request_at(&request)).await;
+    shop.receive(None).await.unwrap();
+
+    assert!(listed(&shop).await.is_empty());
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 1);
+
+    crate::periods::store_bob_bundle(&w, shop.app_id(), &shop.app().cert().clone());
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(listed(&shop).await, [request.request_hash]);
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_payee_activity_left_out_refused_while_records_are_unlisted() {
+    let w = World::new();
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = crate::periods::bob_restored(&w, &backup).await;
+    let refused = shop.payee_activity_left_out().await.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::NotNow(paykit_sdk::NotNowReason::RecordsNotListed))
+        ),
+        "{refused:?}"
+    );
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.payee_activity_left_out().await.unwrap(), 0);
+}
