@@ -103,12 +103,15 @@ async fn manage_contacts_roundtrip(world: &World) -> TestResult {
     // via Paykit's block-floor path.
     wallet.keep_peer(other.into()).await?;
     assert!(wallet.admits(other.into()).await?);
+    assert!(wallet.blocked_counterparties().await?.is_empty());
     wallet.block(other.into()).await?;
+    assert_eq!(wallet.blocked_counterparties().await?, vec![other.to_vec()]);
     assert!(!wallet.admits(other.into()).await?);
     let blocked_list = wallet.allow_list().await?;
     assert_eq!(blocked_list.deny, vec![other.to_vec()]);
 
     wallet.unblock(other.into()).await?;
+    assert!(wallet.blocked_counterparties().await?.is_empty());
     let unblocked_list = wallet.allow_list().await?;
     assert!(unblocked_list.deny.is_empty());
     assert!(wallet.admits(other.into()).await?);

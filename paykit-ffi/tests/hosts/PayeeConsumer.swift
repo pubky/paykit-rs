@@ -32,6 +32,8 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
             precondition(failure.code() == "not_found")
         }
     }
+    let leftOut = try await wallet.payeeActivityLeftOut()
+    precondition(leftOut == 0)
     let absent = Data(repeating: 0, count: 32)
     try await missing { _ = try await wallet.verifyPayment(record: absent) }
     try await missing { _ = try await wallet.confirmPayment(record: absent, details: ReceiptDetails(storeOnly: true)) }
@@ -43,8 +45,9 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     let store = EnrollmentStore()
     // The shop pays through this method, which settles at once and verifies its own proofs.
     let method = SettlesEach()
-    let checkout = try await enrolledTestCheckout(store: store, method: method,
-                                                 declaration: testDeclaration, endpoints: testEndpoints)
+    let checkout = try await enrolledTestCheckout(store: store, method: method, declaration: testDeclaration,
+                                                 endpoints: testEndpoints,
+                                                 config: WalletConfig(publishesRecord: true))
     method.useClock { checkout.nowMs() }
     let reference = Data(repeating: 31, count: 16)
     let secret = Data(repeating: 9, count: 32)
@@ -68,6 +71,7 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     }
     try await seller.finishReceive()
     try await checkSentRequest(fixture: checkout, wallet: seller, draft: draft)
+    try await checkPayContact(fixture: checkout, wallet: seller, method: method)
     try await seller.shutdown()
 
     // An unreadable retained receipt fails the entire list (Paykit spec 6).
@@ -173,15 +177,49 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     precondition(credited.periods[0].receipt?.period == period)
 }
 
+/// A payment to a contact without a request: the review lists the shop's public endpoint, and only
+/// the payload and amount shown are paid (Paykit spec 8.1, 8.4).
+private func checkPayContact(fixture: CheckoutFixture, wallet: NativeWallet, method: SettlesEach) async throws {
+    try await fixture.publishCheckoutEndpoint()
+    let payee = fixture.payee()
+    let amount = Amount(asset: "btc", value: "0.001")
+    func options(endpoint: String? = nil, listApp: Data? = nil, hash: Data? = nil, shown: Amount? = nil) -> PaymentOptions {
+        PaymentOptions(endpoint: endpoint, listApp: listApp, publicEndpointsConfirmed: true,
+                       unconfirmedIdentityConfirmed: false, confirmedRefusals: [],
+                       expectedPayloadHash: hash, expectedAmount: shown)
+    }
+    let listed = try await wallet.contactDestinationPreview(payee: payee, amount: amount, options: options())
+    precondition(listed.count == 1 && listed[0].confirmations.isEmpty)
+    let destination = listed[0]
+    precondition(destination.identifier == "btc-lightning-bolt11" && destination.payload == "lnbc1checkout")
+    precondition(destination.amount == amount)
+    func approved(_ hash: Data) -> PaymentOptions {
+        options(endpoint: destination.identifier, listApp: destination.appId, hash: hash, shown: destination.amount)
+    }
+    let handed = method.handed.count
+    let other = try await wallet.payWithoutRequest(payee: payee, amount: amount, options: approved(Data(count: 32)))
+    guard case let .error(.NeedsUser(refusal)) = other.decision else {
+        preconditionFailure("paid another payload than the one shown")
+    }
+    precondition(refusal.code() == "public_endpoint_changed" && method.handed.count == handed)
+    let paid = try await wallet.payWithoutRequest(payee: payee, amount: amount, options: approved(destination.payloadHash))
+    guard case .outcome(.paid) = paid.decision else { preconditionFailure("the contact was not paid") }
+    precondition(Array(method.handed.dropFirst(handed)) == [destination.payload])
+}
+
 /// A method that settles each payment at once, in memory, and verifies its own proofs.
 private final class SettlesEach: ReceiptReader, @unchecked Sendable {
     private let guardLock = NSLock()
     private var clock: (() -> UInt64)?
     private var paid: [String: UInt64] = [:]
+    private var payloads: [String] = []
+    /// The payload of each payment handed to `pay`.
+    var handed: [String] { guardLock.withLock { payloads } }
     func useClock(_ now: @escaping () -> UInt64) { guardLock.withLock { clock = now } }
     private func evidence(_ attempt: String) -> Data { Data("{\"settlement\":\"\(attempt)\"}".utf8) }
     override func pay(payment: MethodPayment) async throws -> MethodOutcome {
         guardLock.withLock {
+            payloads.append(payment.payload)
             if paid[payment.attemptId] == nil { paid[payment.attemptId] = clock!() }
         }
         return .paid(proofJson: evidence(payment.attemptId), paidAtMs: nil)

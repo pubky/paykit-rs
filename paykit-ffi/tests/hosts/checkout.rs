@@ -135,9 +135,12 @@ impl CheckoutFixture {
         let asking = Asking::for_scopes(world.app_keys(&owner, "wallet")?, &names)?;
         let review = issuer.review(asking.request.signed(), &asking.auth)?;
         let approval = Box::pin(issuer.approve(review)).await?;
+        // The shop publishes its record when the wallet under test does (Paykit spec 4).
+        let mut shop = paykit_sdk::PaykitConfig::default();
+        shop.app.publishes_record = host.config.app.publishes_record;
         let mut seller = Box::pin(Paykit::join(
             world.app_env(Arc::new(MemoryStore::new())),
-            Default::default(),
+            shop,
             asking.join_request(owner.public(), &approval)?,
             rail,
             Arc::new(RuntimeTimer),
@@ -426,6 +429,20 @@ impl CheckoutFixture {
         })
         .await
     }
+    /// Have the shop publish its checkout endpoint as a public Payment Endpoint (Paykit spec 4),
+    /// which it can when `config` has `publishes_record`.
+    pub async fn publish_checkout_endpoint(self: Arc<Self>) -> Result<(), WalletError> {
+        crate::runtime::run(move || async move {
+            let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")
+                .map_err(paykit_sdk::PaykitError::from)?;
+            let payload = PaymentEndpointPayload::new("lnbc1checkout")
+                .map_err(paykit_sdk::PaykitError::from)?;
+            let mut seller = self.seller.lock().await;
+            Box::pin(seller.set_public_endpoint(identifier, payload)).await?;
+            Ok(())
+        })
+        .await
+    }
     /// Have the enrolled seller verify the original payer proof and issue its signed receipt.
     pub async fn confirm_payment(
         self: Arc<Self>,
@@ -507,6 +524,8 @@ impl CheckoutFixture {
             }))
             .map_err(paykit_sdk::PaykitError::from)?;
             let mut seller = self.seller.lock().await;
+            // What the shop received since its last read is listed first (Paykit spec 6).
+            Box::pin(shop_listed(&mut seller)).await?;
             let sent = match role {
                 crate::AllowanceRole::Allower => {
                     Box::pin(seller.propose_allowance(
