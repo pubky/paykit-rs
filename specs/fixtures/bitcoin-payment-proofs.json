@@ -1,0 +1,3262 @@
+{
+  "description": "Bitcoin payment proofs for Paykit v0.2 (specs/bitcoin-payment-proofs.md). The transactions, blocks and Lightning payments are made up; no case is a live payment.",
+  "profile": {
+    "onchain": {
+      "type": "bitcoin-onchain-script",
+      "payment_endpoint_identifiers": [
+        "btc-bitcoin-p2wpkh",
+        "btc-bitcoin-p2tr",
+        "btc-bitcoin-p2sh",
+        "btc-bitcoin-p2pkh",
+        "btc-testnet-p2wpkh",
+        "btc-testnet-p2tr",
+        "btc-testnet-p2sh",
+        "btc-testnet-p2pkh",
+        "btc-signet-p2wpkh",
+        "btc-signet-p2tr",
+        "btc-signet-p2sh",
+        "btc-signet-p2pkh",
+        "btc-regtest-p2wpkh",
+        "btc-regtest-p2tr",
+        "btc-regtest-p2sh",
+        "btc-regtest-p2pkh"
+      ],
+      "fraction_digits": 8,
+      "settlement_id_prefix": "01",
+      "payment_time_tolerance_ms": 7200000
+    },
+    "lightning": {
+      "type": "bitcoin-bolt11-preimage",
+      "payment_endpoint_identifiers": [
+        "btc-lightning-bolt11",
+        "btc-lightning-lnurl"
+      ],
+      "fraction_digits": 11,
+      "payment_time_tolerance_ms": 300000
+    },
+    "default_confirmations": 1
+  },
+  "keys": {
+    "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+    "other_payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+    "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+    "note": "payer and payee are alice and bob of specs/v0.2/vectors/keys.json, and the other payer is the public key of test 1 of RFC 8032 section 7.1. The payloads are addresses of the public key of the secp256k1 scalar 1; the other addresses are of made-up hashes with no known key"
+  },
+  "note": "an invoice or an LNURL is a label here, and given names the payment hash of each invoice. payload is null where the method is handed none",
+  "payloads": [
+    {
+      "name": "bitcoin_p2wpkh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+      "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "bitcoin_p2tr",
+      "payment_endpoint_identifier": "btc-bitcoin-p2tr",
+      "payload": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+      "script": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "bitcoin_p2sh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2sh",
+      "payload": "3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN",
+      "script": "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "bitcoin_p2pkh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2pkh",
+      "payload": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+      "script": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "testnet_p2wpkh",
+      "payment_endpoint_identifier": "btc-testnet-p2wpkh",
+      "payload": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+      "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "testnet_p2tr",
+      "payment_endpoint_identifier": "btc-testnet-p2tr",
+      "payload": "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47zagq",
+      "script": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "testnet_p2sh",
+      "payment_endpoint_identifier": "btc-testnet-p2sh",
+      "payload": "2NAUYAHhujozruyzpsFRP63mbrdaU5wnEpN",
+      "script": "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "testnet_p2pkh",
+      "payment_endpoint_identifier": "btc-testnet-p2pkh",
+      "payload": "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
+      "script": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "signet_p2wpkh",
+      "payment_endpoint_identifier": "btc-signet-p2wpkh",
+      "payload": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+      "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "signet_p2tr",
+      "payment_endpoint_identifier": "btc-signet-p2tr",
+      "payload": "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47zagq",
+      "script": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "signet_p2sh",
+      "payment_endpoint_identifier": "btc-signet-p2sh",
+      "payload": "2NAUYAHhujozruyzpsFRP63mbrdaU5wnEpN",
+      "script": "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "signet_p2pkh",
+      "payment_endpoint_identifier": "btc-signet-p2pkh",
+      "payload": "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
+      "script": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "regtest_p2wpkh",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+      "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "regtest_p2tr",
+      "payment_endpoint_identifier": "btc-regtest-p2tr",
+      "payload": "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6",
+      "script": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "regtest_p2sh",
+      "payment_endpoint_identifier": "btc-regtest-p2sh",
+      "payload": "2NAUYAHhujozruyzpsFRP63mbrdaU5wnEpN",
+      "script": "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "regtest_p2pkh",
+      "payment_endpoint_identifier": "btc-regtest-p2pkh",
+      "payload": "mrCDrCybB6J1vRfbwM5hemdJz73FwDBC8r",
+      "script": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+      "why": "the form an app publishes"
+    },
+    {
+      "name": "bech32_upper_case",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+      "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the same address in upper case, with the same script"
+    },
+    {
+      "name": "bech32_both_cases",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bc1qw508d6qejxtdg4y5R3ZARVARY0C5XW7KV8F3T4",
+      "script": null,
+      "why": "letters of both cases"
+    },
+    {
+      "name": "bech32_wrong_checksum",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+      "script": null,
+      "why": "a wrong checksum"
+    },
+    {
+      "name": "taproot_with_bech32",
+      "payment_endpoint_identifier": "btc-bitcoin-p2tr",
+      "payload": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd",
+      "script": null,
+      "why": "witness version 1 with the checksum of version 0"
+    },
+    {
+      "name": "base58_wrong_checksum",
+      "payment_endpoint_identifier": "btc-bitcoin-p2pkh",
+      "payload": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMJ",
+      "script": null,
+      "why": "a wrong checksum"
+    },
+    {
+      "name": "base58_lower_case",
+      "payment_endpoint_identifier": "btc-bitcoin-p2pkh",
+      "payload": "1bggz9tcn4rm9kbzdn7kprqz87sz26samh",
+      "script": null,
+      "why": "Base58 has one spelling"
+    },
+    {
+      "name": "another_network",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+      "script": null,
+      "why": "an address of testnet"
+    },
+    {
+      "name": "regtest_address_on_signet",
+      "payment_endpoint_identifier": "btc-signet-p2wpkh",
+      "payload": "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+      "script": null,
+      "why": "an address of regtest under a signet identifier"
+    },
+    {
+      "name": "another_form",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+      "script": null,
+      "why": "a p2tr address under a p2wpkh identifier"
+    },
+    {
+      "name": "p2wsh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bc1qw648wuw3tpt7e6vzk642xz7z2s8x5y32yzgqnuhar6nx2en5mlmqd9u9rw",
+      "script": null,
+      "why": "a form no identifier names"
+    },
+    {
+      "name": "payment_uri",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+      "script": null,
+      "why": "a payment URI"
+    },
+    {
+      "name": "json_object",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "{\"value\":\"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4\"}",
+      "script": null,
+      "why": "a JSON object"
+    },
+    {
+      "name": "script",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "payload": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "script": null,
+      "why": "the script instead of the address"
+    }
+  ],
+  "settlement_ids": [
+    {
+      "name": "document_onchain",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "settlement_id": "010014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the document's example"
+    },
+    {
+      "name": "without_txid",
+      "payment_endpoint_identifier": "btc-bitcoin-p2wpkh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6"
+      },
+      "settlement_id": "010014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the same ID without the hint"
+    },
+    {
+      "name": "p2tr",
+      "payment_endpoint_identifier": "btc-bitcoin-p2tr",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      },
+      "settlement_id": "01512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "why": "35 bytes"
+    },
+    {
+      "name": "p2sh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2sh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487"
+      },
+      "settlement_id": "01a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+      "why": "24 bytes"
+    },
+    {
+      "name": "p2pkh",
+      "payment_endpoint_identifier": "btc-bitcoin-p2pkh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac"
+      },
+      "settlement_id": "0176a914751e76e8199196d454941c45d1b3a323f1433bd688ac",
+      "why": "26 bytes"
+    },
+    {
+      "name": "another_network",
+      "payment_endpoint_identifier": "btc-testnet-p2wpkh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "settlement_id": "010014751e76e8199196d454941c45d1b3a323f1433bd6",
+      "why": "the ID names no network"
+    },
+    {
+      "name": "another_form",
+      "payment_endpoint_identifier": "btc-bitcoin-p2pkh",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "settlement_id": null,
+      "why": "the script isn't of the identifier's form"
+    },
+    {
+      "name": "document_lightning",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the document's example"
+    },
+    {
+      "name": "lnurl",
+      "payment_endpoint_identifier": "btc-lightning-lnurl",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the same payment hash"
+    },
+    {
+      "name": "bolt12",
+      "payment_endpoint_identifier": "btc-lightning-bolt12",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "settlement_id": null,
+      "why": "the identifier has no proof"
+    }
+  ],
+  "given": [
+    {
+      "address": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "address": "bcrt1qy0tsm5dpqek0wwc92xvtke3xkd429n7mqppkgm",
+      "script": "001423d70dd1a1066cf73b055198bb6626b36aa2cfdb",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "address": "bcrt1pldcr4363ctz9q6zsada9yumhtfn2puk5nddfdpyc0rj5pjk4qs6s55h5ht",
+      "script": "5120fb703ac751c2c4506850eb7a5273775a66a0f2d49b5a96849878e540cad50435",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "address": "bcrt1qraz96qy7fuefgnvnm0f998szr2jygyt0f3qexa",
+      "script": "00141f445d009e4f32944d93dbd2529e021aa444116f",
+      "to": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "where": "request"
+    },
+    {
+      "address": "bcrt1qytqtsskwpmw27hmqrajgqlgh42da9sacl8532p",
+      "script": "001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 7
+      }
+    },
+    {
+      "address": "bcrt1q23va6e4acf3959hfmfydqlsm3w23gma0kdm78k",
+      "script": "00145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 8
+      }
+    },
+    {
+      "address": "bcrt1qpmcaapsj6um8mc6auetua4du69neqpjayr4280",
+      "script": "00140ef1de8612d7367de35de657ced5bcd16790065d",
+      "to": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 3
+      }
+    },
+    {
+      "address": "bcrt1qqu92fcg7fshyzfxrkmtr2pa72djngaqmn8kuvu",
+      "script": "0014070aa4e11e4c2e4124c3b6d63507be536534741b",
+      "to": null,
+      "where": "public"
+    },
+    {
+      "address": "bcrt1qkzc8vc92gmn3fg0042xn4jx38wn58wn948z5ur",
+      "script": "0014b0b07660aa46e714a1efaa8d3ac8d13ba743ba65",
+      "to": null,
+      "where": "receive"
+    },
+    {
+      "invoice": "invoice of example",
+      "payment_hash": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "invoice": "invoice of no amount",
+      "payment_hash": "c49626f4a81d52988a08ffeb7ce661cfb01627bdc62fac77f70c4a0047724ba9",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "invoice": "invoice of open invoice",
+      "payment_hash": "73010bcb9dac056f90316e6d2abef6b0a752e58654f08c07c65872851dda3a95",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "request"
+    },
+    {
+      "invoice": "invoice of carol invoice",
+      "payment_hash": "e1273ea72d04c3cac09be434a5e720df2abab040c4b39f2c57b52a0a845372f0",
+      "to": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "where": "request"
+    },
+    {
+      "invoice": "invoice of alice first list invoice",
+      "payment_hash": "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 7
+      }
+    },
+    {
+      "invoice": "invoice of alice list invoice",
+      "payment_hash": "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 8
+      }
+    },
+    {
+      "invoice": "invoice of carol list invoice",
+      "payment_hash": "e71226fe455fc3bcd98389d85705bf57aa5b0a34ecde0a7b2726d6e756e6b2b7",
+      "to": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "where": "list",
+      "list_version": {
+        "generation": 1,
+        "counter": 3
+      }
+    },
+    {
+      "invoice": "invoice of lnurl",
+      "payment_hash": "206d5c9a3970f6ea70a4518edee7f789026b44d2b7e12234e4fc73aa42694204",
+      "to": null,
+      "where": "lnurl"
+    },
+    {
+      "invoice": "invoice of receive invoice",
+      "payment_hash": "a77f48b1e2750de91c98b14911614b69a58d2a8ed7c516f1d02a8c47dab50877",
+      "to": null,
+      "where": "receive"
+    },
+    {
+      "invoice": "invoice of public invoice",
+      "payment_hash": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "to": null,
+      "where": "public"
+    },
+    {
+      "invoice": "invoice of details invoice",
+      "payment_hash": "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1",
+      "to": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "where": "details"
+    }
+  ],
+  "chains": {
+    "current": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          }
+        ],
+        "001423d70dd1a1066cf73b055198bb6626b36aa2cfdb": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 1,
+            "value_sat": 50000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          }
+        ],
+        "5120fb703ac751c2c4506850eb7a5273775a66a0f2d49b5a96849878e540cad50435": [
+          {
+            "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          }
+        ],
+        "00141f445d009e4f32944d93dbd2529e021aa444116f": [
+          {
+            "txid": "3333333333333333333333333333333333333333333333333333333333333333",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          }
+        ],
+        "001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8": [
+          {
+            "txid": "4444444444444444444444444444444444444444444444444444444444444444",
+            "vout": 1,
+            "value_sat": 125000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ],
+        "00145459dd66bdc2625a16e9da48d07e1b8b95146faf": [
+          {
+            "txid": "5555555555555555555555555555555555555555555555555555555555555555",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1004,
+            "block_timestamp": 1767228300,
+            "spent": false
+          }
+        ],
+        "00140ef1de8612d7367de35de657ced5bcd16790065d": [
+          {
+            "txid": "6666666666666666666666666666666666666666666666666666666666666666",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ],
+        "0014070aa4e11e4c2e4124c3b6d63507be536534741b": [
+          {
+            "txid": "7777777777777777777777777777777777777777777777777777777777777777",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ],
+        "0014b0b07660aa46e714a1efaa8d3ac8d13ba743ba65": [
+          {
+            "txid": "8888888888888888888888888888888888888888888888888888888888888888",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "mempool": {
+      "network": "regtest",
+      "height": 1000,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": null,
+            "block_timestamp": null,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "boosted": {
+      "network": "regtest",
+      "height": 1002,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "9999999999999999999999999999999999999999999999999999999999999999",
+            "vout": 1,
+            "value_sat": 125000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "boosted_mempool": {
+      "network": "regtest",
+      "height": 1002,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "9999999999999999999999999999999999999999999999999999999999999999",
+            "vout": 1,
+            "value_sat": 125000,
+            "height": null,
+            "block_timestamp": null,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "one_part": {
+      "network": "regtest",
+      "height": 1001,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vout": 0,
+            "value_sat": 75000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "two_parts": {
+      "network": "regtest",
+      "height": 1002,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vout": 0,
+            "value_sat": 75000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          },
+          {
+            "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "vout": 2,
+            "value_sat": 50000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "three_parts": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vout": 0,
+            "value_sat": 75000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          },
+          {
+            "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "vout": 2,
+            "value_sat": 50000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          },
+          {
+            "txid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "vout": 0,
+            "value_sat": 50000,
+            "height": 1004,
+            "block_timestamp": 1767228300,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "part_in_mempool": {
+      "network": "regtest",
+      "height": 1002,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vout": 0,
+            "value_sat": 75000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          },
+          {
+            "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "vout": 2,
+            "value_sat": 50000,
+            "height": null,
+            "block_timestamp": null,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "two_outputs": {
+      "network": "regtest",
+      "height": 1001,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "vout": 0,
+            "value_sat": 60000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          },
+          {
+            "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "vout": 3,
+            "value_sat": 65000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "spent": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": true
+          }
+        ]
+      }
+    },
+    "part_spent": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vout": 0,
+            "value_sat": 75000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": true
+          },
+          {
+            "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "vout": 2,
+            "value_sat": 50000,
+            "height": 1002,
+            "block_timestamp": 1767227400,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "smaller": {
+      "network": "regtest",
+      "height": 1002,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "vout": 0,
+            "value_sat": 124000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "smaller_then_rest": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "vout": 0,
+            "value_sat": 124000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          },
+          {
+            "txid": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "vout": 0,
+            "value_sat": 1000,
+            "height": 1004,
+            "block_timestamp": 1767228300,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "overpaid": {
+      "network": "regtest",
+      "height": 1000,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 130000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "other_block": {
+      "network": "regtest",
+      "height": 1001,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1001,
+            "block_timestamp": 1767226500,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "block_replaced": {
+      "network": "regtest",
+      "height": 1001,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": null,
+            "block_timestamp": null,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "nothing": {
+      "network": "regtest",
+      "height": 1004,
+      "outputs": {}
+    },
+    "another_network": {
+      "network": "signet",
+      "height": 1004,
+      "outputs": {
+        "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f": [
+          {
+            "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+            "vout": 0,
+            "value_sat": 125000,
+            "height": 1000,
+            "block_timestamp": 1767225900,
+            "spent": false
+          }
+        ]
+      }
+    },
+    "unreachable": null
+  },
+  "nodes": {
+    "current": {
+      "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225900123
+      },
+      "c49626f4a81d52988a08ffeb7ce661cfb01627bdc62fac77f70c4a0047724ba9": {
+        "received_msat": 130000000,
+        "settled_at_ms": 1767225900456
+      },
+      "73010bcb9dac056f90316e6d2abef6b0a752e58654f08c07c65872851dda3a95": {
+        "received_msat": 125000000,
+        "settled_at_ms": 1767225900789
+      },
+      "e1273ea72d04c3cac09be434a5e720df2abab040c4b39f2c57b52a0a845372f0": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225901000
+      },
+      "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225902000
+      },
+      "e71226fe455fc3bcd98389d85705bf57aa5b0a34ecde0a7b2726d6e756e6b2b7": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225903000
+      },
+      "206d5c9a3970f6ea70a4518edee7f789026b44d2b7e12234e4fc73aa42694204": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225904000
+      },
+      "a77f48b1e2750de91c98b14911614b69a58d2a8ed7c516f1d02a8c47dab50877": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225905000
+      },
+      "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225901500
+      },
+      "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225906000
+      },
+      "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1": {
+        "received_msat": 125000500,
+        "settled_at_ms": 1767225907000
+      }
+    },
+    "nothing": {},
+    "unreachable": null
+  },
+  "cases": [
+    {
+      "name": "request",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payer pays the address of its request"
+    },
+    {
+      "name": "request_without_txid",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the transaction is only a hint"
+    },
+    {
+      "name": "request_taproot",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2tr",
+      "payload": "bcrt1pldcr4363ctz9q6zsada9yumhtfn2puk5nddfdpyc0rj5pjk4qs6s55h5ht",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "5120fb703ac751c2c4506850eb7a5273775a66a0f2d49b5a96849878e540cad50435"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767226500000,
+      "settlement_id": "015120fb703ac751c2c4506850eb7a5273775a66a0f2d49b5a96849878e540cad50435",
+      "why": "another form, under its own identifier"
+    },
+    {
+      "name": "request_second_in_one_transaction",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qy0tsm5dpqek0wwc92xvtke3xkd429n7mqppkgm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.0005"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001423d70dd1a1066cf73b055198bb6626b36aa2cfdb",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001423d70dd1a1066cf73b055198bb6626b36aa2cfdb",
+      "why": "one transaction pays two requests, each at its own address"
+    },
+    {
+      "name": "request_boosted",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "boosted",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payer raised the fee: another transaction and another output index confirmed, and the proof still names the first transaction"
+    },
+    {
+      "name": "request_boosted_not_mined",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "boosted_mempool",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the replacement isn't in a block yet"
+    },
+    {
+      "name": "request_txid_never_seen",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "no check reads the transaction ID"
+    },
+    {
+      "name": "request_txid_misspelled",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "not a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transactionnot a transaction"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "no check reads the transaction ID"
+    },
+    {
+      "name": "request_unknown_member",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "vout": 0
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a member the profile doesn't name is ignored"
+    },
+    {
+      "name": "request_first_part",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "one_part",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the first of two payments is less than the amount"
+    },
+    {
+      "name": "request_two_payments",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "two_parts",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the second payment completes the amount, and its block gives the time"
+    },
+    {
+      "name": "request_three_payments",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "three_parts",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a payment after the amount was reached doesn't change the time"
+    },
+    {
+      "name": "request_second_payment_not_mined",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "part_in_mempool",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "an unconfirmed payment doesn't count"
+    },
+    {
+      "name": "request_two_outputs",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "two_outputs",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767226500000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "two outputs of one transaction to the address count together"
+    },
+    {
+      "name": "request_spent_output",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "spent",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payee has spent the output since"
+    },
+    {
+      "name": "request_two_payments_one_spent",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "part_spent",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a spent output counts in the sum"
+    },
+    {
+      "name": "request_smaller_replacement",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "smaller",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the transaction that confirmed pays less than the amount"
+    },
+    {
+      "name": "request_smaller_replacement_then_the_rest",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "smaller_then_rest",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767228300000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the rest arrived at the same address"
+    },
+    {
+      "name": "request_overpaid",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "overpaid",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "more than the amount"
+    },
+    {
+      "name": "request_not_mined",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "mempool",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "an unconfirmed payment has no time"
+    },
+    {
+      "name": "request_not_found",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "nothing",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "nothing arrived at the address"
+    },
+    {
+      "name": "request_enough_confirmations",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 5,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payee requires 5, and the block is the fifth from the newest"
+    },
+    {
+      "name": "request_too_few_confirmations",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 6,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payee requires 6"
+    },
+    {
+      "name": "request_second_payment_too_new",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 2,
+      "chain": "two_parts",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the payee requires 2, and the payment that completes the amount has 1"
+    },
+    {
+      "name": "request_reorganized",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "other_block",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767226500000,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the transaction is in another block now, with that block's time"
+    },
+    {
+      "name": "request_block_replaced",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "block_replaced",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 5,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a reorganization removed its block"
+    },
+    {
+      "name": "request_chain_source_unreachable",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "unreachable",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "no answer"
+    },
+    {
+      "name": "request_chain_source_of_another_network",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "another_network",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the source is on signet, the identifier names regtest"
+    },
+    {
+      "name": "request_another_payers_address",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00141f445d009e4f32944d93dbd2529e021aa444116f",
+        "txid": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "0100141f445d009e4f32944d93dbd2529e021aa444116f",
+      "why": "the address of another payer's request, which that payer paid"
+    },
+    {
+      "name": "request_own_other_address",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001423d70dd1a1066cf73b055198bb6626b36aa2cfdb",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "01001423d70dd1a1066cf73b055198bb6626b36aa2cfdb",
+      "why": "the address of another request of the same payer"
+    },
+    {
+      "name": "request_public_address",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014070aa4e11e4c2e4124c3b6d63507be536534741b",
+        "txid": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "010014070aa4e11e4c2e4124c3b6d63507be536534741b",
+      "why": "the request names its own address"
+    },
+    {
+      "name": "request_another_asset",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a request in usd without a rate: the method is handed its amount in usd, and the same number in btc doesn't pay it"
+    },
+    {
+      "name": "request_asset_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "BTC",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "an asset is compared exactly"
+    },
+    {
+      "name": "request_amount_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "a request for 0: no payment shows that it was paid"
+    },
+    {
+      "name": "period_another_asset",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+        "txid": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "0100145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+      "why": "a period in usd without a rate"
+    },
+    {
+      "name": "period_current_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+        "txid": "5555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767228300000,
+      "settlement_id": "0100145459dd66bdc2625a16e9da48d07e1b8b95146faf",
+      "why": "the address of the payer's current list"
+    },
+    {
+      "name": "period_old_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+        "txid": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+      "why": "a newer list replaced this one before the transaction confirmed: the address is still this payer's"
+    },
+    {
+      "name": "period_another_payers_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00140ef1de8612d7367de35de657ced5bcd16790065d",
+        "txid": "6666666666666666666666666666666666666666666666666666666666666666"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "0100140ef1de8612d7367de35de657ced5bcd16790065d",
+      "why": "an address of another payer's list, which that payer paid"
+    },
+    {
+      "name": "period_own_list_claimed_by_another",
+      "payment": "billing_period",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+        "txid": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "01001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+      "why": "the same address and payment, named by another payer"
+    },
+    {
+      "name": "period_public_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014070aa4e11e4c2e4124c3b6d63507be536534741b",
+        "txid": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "010014070aa4e11e4c2e4124c3b6d63507be536534741b",
+      "why": "nothing shows who paid a public address"
+    },
+    {
+      "name": "period_receive_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0014b0b07660aa46e714a1efaa8d3ac8d13ba743ba65",
+        "txid": "8888888888888888888888888888888888888888888888888888888888888888"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "010014b0b07660aa46e714a1efaa8d3ac8d13ba743ba65",
+      "why": "an address of the wallet that it gave no payer"
+    },
+    {
+      "name": "period_request_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "01001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+      "why": "the address belongs to a request, not to a list"
+    },
+    {
+      "name": "period_unknown_address",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00145e46074ebf147d68dab590ff3bab9a817661ea3a"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "0100145e46074ebf147d68dab590ff3bab9a817661ea3a",
+      "why": "not an address the wallet gave out"
+    },
+    {
+      "name": "spelling_type_txid",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-txid",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "another type"
+    },
+    {
+      "name": "spelling_type_txout",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-txout",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "another type"
+    },
+    {
+      "name": "spelling_missing_type",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no type"
+    },
+    {
+      "name": "spelling_missing_script",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no script"
+    },
+    {
+      "name": "spelling_address_as_script",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "the address instead of its script"
+    },
+    {
+      "name": "spelling_script_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441EA8633FB83FF954C3E4393E1E716C1C8DFBB9F"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "upper case"
+    },
+    {
+      "name": "spelling_script_prefix",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "0x001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a prefix"
+    },
+    {
+      "name": "spelling_script_short",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "one byte short"
+    },
+    {
+      "name": "spelling_script_with_length",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "16001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "the script's length in front, as inside a transaction"
+    },
+    {
+      "name": "spelling_script_number",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": 14
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a JSON number"
+    },
+    {
+      "name": "spelling_script_of_another_form",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "5120fb703ac751c2c4506850eb7a5273775a66a0f2d49b5a96849878e540cad50435"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a p2tr script under a p2wpkh identifier"
+    },
+    {
+      "name": "spelling_script_p2wsh",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "002076aa7771d15857ece982b6aaa30bc2540e6a122a209009f2fd1ea6656674dff6"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a form no identifier names"
+    },
+    {
+      "name": "spelling_lightning_proof",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "a Lightning proof under an on-chain identifier"
+    },
+    {
+      "name": "identifier_not_covered",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-testnet4-p2wpkh",
+      "payload": "bcrt1qg84gvvlms0le2np7gwf7reckc8ydlwul3wectm",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "the identifier isn't one of this profile"
+    },
+    {
+      "name": "lightning_request",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900123,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the invoice of the request"
+    },
+    {
+      "name": "lightning_no_amount",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of no amount",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "cef0d5066cc425d5b7030604c17e6b1ea838c5e9737dc08c409b9f0c1abd4b09"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900456,
+      "settlement_id": "c49626f4a81d52988a08ffeb7ce661cfb01627bdc62fac77f70c4a0047724ba9",
+      "why": "an invoice without an amount, paid with more than the request's"
+    },
+    {
+      "name": "lightning_too_little",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of open invoice",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "d787920dc20f2719863324114951b3fb1d9a3a477b0c296619322bc692231cc6"
+      },
+      "result": "refused",
+      "check": 5,
+      "settlement_id": "73010bcb9dac056f90316e6d2abef6b0a752e58654f08c07c65872851dda3a95",
+      "why": "an invoice without an amount, paid with half a satoshi less"
+    },
+    {
+      "name": "lightning_another_payers_invoice",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "4b6b72905ae18f27a69a9261e9b612372fa18c55b7ea0a1dad733e4acbd6ed84"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "e1273ea72d04c3cac09be434a5e720df2abab040c4b39f2c57b52a0a845372f0",
+      "why": "the invoice of another payer's request"
+    },
+    {
+      "name": "lightning_not_settled",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "nothing",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the node has settled no payment with the hash"
+    },
+    {
+      "name": "lightning_node_unreachable",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "unreachable",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "not_now",
+      "check": 4,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "no answer"
+    },
+    {
+      "name": "lightning_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "caa47bce71b880df88126429af562319e13d4f691728086ec0f4ed351b915619"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225902000,
+      "settlement_id": "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926",
+      "why": "an invoice of the payer's list"
+    },
+    {
+      "name": "lightning_another_payers_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "096b60c2b966594c1fdf34ea6911df73f088fe8cafeee8e93235bf1c33925832"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "e71226fe455fc3bcd98389d85705bf57aa5b0a34ecde0a7b2726d6e756e6b2b7",
+      "why": "an invoice of another payer's list"
+    },
+    {
+      "name": "lightning_old_list",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "3b4138527efd90ed29ad316b4f380fe4ffe56bdb812670e025e8093019842d36"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225901500,
+      "settlement_id": "4001204cbba1f10799788a8b554506ead17614167b45a4a719c31f4a983efe94",
+      "why": "an invoice of a list that a newer one replaced"
+    },
+    {
+      "name": "lightning_public_invoice",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "bba4b2b2fe20a78823f025fa589e5225e599d64ee5201e8091ced636558cbba3"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "why": "nothing shows who paid a public invoice"
+    },
+    {
+      "name": "lightning_period_public_invoice",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "bba4b2b2fe20a78823f025fa589e5225e599d64ee5201e8091ced636558cbba3"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "6dbfde292b8e09c65cad7e4c31974f7e9b664b0ebb21234b2f06432d1c8cf803",
+      "why": "nothing shows who paid a public invoice"
+    },
+    {
+      "name": "lightning_another_asset",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "a request in usd without a rate"
+    },
+    {
+      "name": "lightning_period_another_asset",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": null,
+      "expected_amount": {
+        "asset": "usd",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "caa47bce71b880df88126429af562319e13d4f691728086ec0f4ed351b915619"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "bcb00918c309b5169b5f02779c0bbaf37bc90e0ba175beb0fd034fb3a0515926",
+      "why": "a period in usd without a rate"
+    },
+    {
+      "name": "lightning_amount_zero",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 3,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "a request for 0: no payment shows that it was paid"
+    },
+    {
+      "name": "lightning_first_period_invoice_of_the_request",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900123,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the invoice the recurring request names, for its first period. Naming one without per_period_endpoints is what's wrong: it then serves the later periods too"
+    },
+    {
+      "name": "lightning_next_period_invoice_of_the_request",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225900123,
+      "settlement_id": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+      "why": "the same invoice and preimage for the next period, as without per_period_endpoints"
+    },
+    {
+      "name": "lightning_next_period_invoice_of_the_details",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of details invoice",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "4fd2154358f01f5bede50d2a79167745e967672e05f0478d72b7caab0e1a18e6"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225907000,
+      "settlement_id": "93046d4e836f9c7cdd5c7e75d8863b3b362114e7eccef4de45642c720b6f1dd1",
+      "why": "with per_period_endpoints, the next period's details name an invoice of their own"
+    },
+    {
+      "name": "lightning_lnurl",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-lnurl",
+      "payload": "the LNURL of the payee",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "3ce7d17f2dc45710bb731a547f1da09f2ff7011c46f89c75463263ce06ae07ac"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767225904000,
+      "settlement_id": "206d5c9a3970f6ea70a4518edee7f789026b44d2b7e12234e4fc73aa42694204",
+      "why": "an invoice the LNURL service issued"
+    },
+    {
+      "name": "lightning_lnurl_other_invoice",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-lnurl",
+      "payload": "the LNURL of the payee",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "dbe17b0893108451d0d46765fff2f9b80a406285fb415cba9dbc9db3979748f9"
+      },
+      "result": "refused",
+      "check": 2,
+      "settlement_id": "a77f48b1e2750de91c98b14911614b69a58d2a8ed7c516f1d02a8c47dab50877",
+      "why": "an invoice of the wallet that its LNURL service didn't issue"
+    },
+    {
+      "name": "lightning_spelling_upper_case",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "upper case"
+    },
+    {
+      "name": "lightning_spelling_short",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "one byte short"
+    },
+    {
+      "name": "lightning_spelling_missing",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "no preimage"
+    },
+    {
+      "name": "lightning_spelling_type",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt12-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "another type"
+    },
+    {
+      "name": "lightning_spelling_onchain_proof",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt11",
+      "payload": "invoice of example",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001441ea8633fb83ff954c3e4393e1e716c1c8dfbb9f",
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "an on-chain proof under a Lightning identifier"
+    },
+    {
+      "name": "lightning_bolt12",
+      "payment": "one_time_request",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-lightning-bolt12",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.001250005"
+      },
+      "node": "current",
+      "proof": {
+        "type": "bitcoin-bolt11-preimage",
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "result": "refused",
+      "check": 1,
+      "settlement_id": null,
+      "why": "the identifier has no proof"
+    },
+    {
+      "name": "period_used_address_again",
+      "payment": "billing_period",
+      "payer": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": null,
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+        "txid": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767227400000,
+      "settlement_id": "01001422c0b842ce0edcaf5f601f64807d17aa9bd2c3b8",
+      "why": "a later period, naming the address that paid an earlier one"
+    },
+    {
+      "name": "carol_request",
+      "payment": "one_time_request",
+      "payer": "47pjoycnsrfmxikm95jh13y88e8qnhzu5kungjpxyepgt7a8krpy",
+      "payee": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
+      "payment_endpoint_identifier": "btc-regtest-p2wpkh",
+      "payload": "bcrt1qraz96qy7fuefgnvnm0f998szr2jygyt0f3qexa",
+      "expected_amount": {
+        "asset": "btc",
+        "value": "0.00125"
+      },
+      "confirmations": 1,
+      "chain": "current",
+      "proof": {
+        "type": "bitcoin-onchain-script",
+        "script": "00141f445d009e4f32944d93dbd2529e021aa444116f",
+        "txid": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "result": "confirmed",
+      "paid_at_ms": 1767226500000,
+      "settlement_id": "0100141f445d009e4f32944d93dbd2529e021aa444116f",
+      "why": "the other payer's own request"
+    }
+  ],
+  "credits": [
+    {
+      "name": "another_payer_first",
+      "proofs": [
+        {
+          "occurrence": "alice's request",
+          "case": "request_another_payers_address",
+          "result": "refused",
+          "credited": false
+        },
+        {
+          "occurrence": "carol's request",
+          "case": "carol_request",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "the refused proof marks nothing, so the payer it belongs to is still credited"
+    },
+    {
+      "name": "another_payer_after",
+      "proofs": [
+        {
+          "occurrence": "carol's request",
+          "case": "carol_request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's request",
+          "case": "request_another_payers_address",
+          "result": "refused",
+          "credited": false
+        }
+      ],
+      "why": "the payment counted for its own payer already"
+    },
+    {
+      "name": "old_and_new_list",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "period_old_list",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "period_current_list",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "each list version has an address of its own, so two periods are two settlements"
+    },
+    {
+      "name": "used_address_again",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "period_old_list",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "period_used_address_again",
+          "result": "confirmed",
+          "credited": false
+        }
+      ],
+      "why": "one address is one settlement: a second period can't be paid with it, whatever arrives there later"
+    },
+    {
+      "name": "one_invoice_for_every_period",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_first_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_next_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": false
+        }
+      ],
+      "why": "without per_period_endpoints, an invoice in the request serves every period, and one payment hash is one settlement, so only one is credited"
+    },
+    {
+      "name": "request_invoice_then_details",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_first_period_invoice_of_the_request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_next_period_invoice_of_the_details",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "with per_period_endpoints, the request's invoice serves only the first period and the details bring the next one's"
+    },
+    {
+      "name": "an_invoice_for_each_period",
+      "proofs": [
+        {
+          "occurrence": "alice's first period",
+          "case": "lightning_old_list",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second period",
+          "case": "lightning_list",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "each list version has an invoice of its own"
+    },
+    {
+      "name": "one_transaction_two_requests",
+      "proofs": [
+        {
+          "occurrence": "alice's request",
+          "case": "request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's second request",
+          "case": "request_second_in_one_transaction",
+          "result": "confirmed",
+          "credited": true
+        }
+      ],
+      "why": "two addresses, two settlements"
+    },
+    {
+      "name": "request_address_for_a_period",
+      "proofs": [
+        {
+          "occurrence": "alice's request",
+          "case": "request",
+          "result": "confirmed",
+          "credited": true
+        },
+        {
+          "occurrence": "alice's period",
+          "case": "period_request_address",
+          "result": "refused",
+          "credited": false
+        }
+      ],
+      "why": "the period names no address, and this one went out in a request, so the method refuses it for the period"
+    }
+  ],
+  "times": [
+    {
+      "name": "after_the_request",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767225900,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1767225900000,
+      "in_time": true,
+      "why": "between the request and its deadline"
+    },
+    {
+      "name": "two_hours_before",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767218400,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1767218400000,
+      "in_time": true,
+      "why": "exactly the tolerance before the request"
+    },
+    {
+      "name": "too_early",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767218399,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1767218399000,
+      "in_time": false,
+      "why": "one second more"
+    },
+    {
+      "name": "at_the_deadline",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767398400,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1767398400000,
+      "in_time": true,
+      "why": "the deadline is inclusive"
+    },
+    {
+      "name": "too_late",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767398401,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1767398401000,
+      "in_time": false,
+      "why": "one second after the deadline"
+    },
+    {
+      "name": "completed_too_late",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767225900,
+          "value_sat": 75000
+        },
+        {
+          "block_timestamp": 1767399000,
+          "value_sat": 50000
+        }
+      ],
+      "paid_at_ms": 1767399000000,
+      "in_time": false,
+      "why": "the first payment is in time, the one that completes the amount isn't"
+    },
+    {
+      "name": "more_after_the_deadline",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1767225900,
+          "value_sat": 125000
+        },
+        {
+          "block_timestamp": 1767399000,
+          "value_sat": 50000
+        }
+      ],
+      "paid_at_ms": 1767225900000,
+      "in_time": true,
+      "why": "the amount was reached in time, and a later payment changes nothing"
+    },
+    {
+      "name": "address_used_before",
+      "request_created_at": "2026-01-01T00:00:00.000Z",
+      "payment_deadline": "2026-01-03T00:00:00.000Z",
+      "destination_expires_at": null,
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1766361600,
+          "value_sat": 125000
+        },
+        {
+          "block_timestamp": 1767225900,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1766361600000,
+      "in_time": false,
+      "why": "an address used before the request: the old payment counts first, and the new one can't be credited"
+    },
+    {
+      "name": "period_rates_start",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": {
+        "from": "2026-02-28T00:00:00.000Z",
+        "through": "2026-03-01T00:00:00.000Z"
+      },
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772236800,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772236800000,
+      "in_time": true,
+      "why": "the first second of the rates"
+    },
+    {
+      "name": "period_before_the_rates",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": {
+        "from": "2026-02-28T00:00:00.000Z",
+        "through": "2026-03-01T00:00:00.000Z"
+      },
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772236799,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772236799000,
+      "in_time": false,
+      "why": "the tolerance doesn't widen the rates"
+    },
+    {
+      "name": "period_rates_end",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": {
+        "from": "2026-02-28T00:00:00.000Z",
+        "through": "2026-03-01T00:00:00.000Z"
+      },
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323200,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323200000,
+      "in_time": true,
+      "why": "the last second of the rates"
+    },
+    {
+      "name": "period_after_the_rates",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": null,
+      "rates": {
+        "from": "2026-02-28T00:00:00.000Z",
+        "through": "2026-03-01T00:00:00.000Z"
+      },
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323201,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323201000,
+      "in_time": false,
+      "why": "one second after the rates"
+    },
+    {
+      "name": "period_destination_unexpired",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": "2026-03-01T00:00:00.000Z",
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323199,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323199000,
+      "in_time": true,
+      "why": "one second before the destination in the period's details expires"
+    },
+    {
+      "name": "period_destination_expired",
+      "request_created_at": "2026-01-31T00:00:00.000Z",
+      "payment_deadline": null,
+      "destination_expires_at": "2026-03-01T00:00:00.000Z",
+      "rates": null,
+      "expected_sat": 125000,
+      "received": [
+        {
+          "block_timestamp": 1772323200,
+          "value_sat": 125000
+        }
+      ],
+      "paid_at_ms": 1772323200000,
+      "in_time": false,
+      "why": "at its expiry the destination has expired, and the tolerance doesn't widen that"
+    }
+  ]
+}

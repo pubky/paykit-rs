@@ -782,8 +782,8 @@ pub struct Paykit {
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
-    /// Whether this load made the restore's identity-confirmed first read.
-    pub(crate) first_read_done: bool,
+    /// What this load's reads showed of the feed; judged through [`Paykit::feed_reads`].
+    pub(crate) feed_reads: crate::feed_reads::FeedReads,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -929,7 +929,7 @@ impl Paykit {
             resume_lookups: Default::default(),
             last_public_read: None,
             config,
-            first_read_done: false,
+            feed_reads: Default::default(),
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,
@@ -1715,6 +1715,8 @@ impl Paykit {
         }
         self.floor_seen_unsettled = true;
         self.sync_continuity();
+        // Until this read shows the end of the feed, one that fails or is dropped included.
+        self.feed_reads.at_end = false;
         let received = Box::pin(self.app.receive(wait)).await;
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
@@ -1755,8 +1757,24 @@ impl Paykit {
                 self.keep_settled_mark(claim_key).await?;
             }
         }
-        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
-        if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
+        // Taken at the generation the read ended at, which may be of a provider loss it
+        // followed (Dispatch spec 12.6). Its end is looked for only where something waits for
+        // it, since telling it reads the store.
+        self.feed_reads = self.feed_reads.at(report.cursor.generation);
+        self.feed_reads.key_awaited = report
+            .events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ListingWaitsForKey));
+        self.feed_reads.short = if report.held_cursor.is_none() || self.feed_reads.key_awaited {
+            self.feed_reads.short.saturating_add(1)
+        } else {
+            0
+        };
+        if (self.own_record_read_owed || self.app.reconcile_mode())
+            && self.read_to_feed_end(&report).await?
+        {
+            self.feed_reads.at_end = true;
+            // Such a read took any newer record of the app's (Dispatch spec 4.2).
             self.own_record_read_owed = false;
         }
         // Taken from the read itself, before any later step of this receive can finish the
@@ -1768,7 +1786,7 @@ impl Paykit {
         // A successful call can stop while keys or a listing wait, before any page.
         // Only a page's verdict under the confirmed current identity opens outgoing work.
         if report.held_cursor.is_some() && self.app.identity_confirmed_at().is_some() {
-            self.first_read_done = true;
+            self.feed_reads.first_read_done = true;
         }
         Ok(ReadResult {
             report,
@@ -2327,6 +2345,8 @@ mod tests {
         assert_send(&wallet.reject_request(&request, None));
         assert_send(&wallet.cancel_request(&request, None));
         assert_send(&wallet.pay_request(&request, PayOptions::default()));
+        assert_send(&wallet.request_destination_preview(&request, PayOptions::default()));
+        assert_send(&wallet.contact_destination_preview(&payment));
         assert_send(&wallet.pay_without_request(payment));
         assert_send(&wallet.payments());
         assert_send(&wallet.repair_activity_record(&attempt));

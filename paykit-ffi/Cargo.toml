@@ -31,21 +31,29 @@ paykit-sdk = { path = "../paykit-sdk" }
 paykit-lib = { workspace = true, features = ["signer"] }
 # The workspace dependency turns the client's default features off; this crate uses the native
 # HTTPS transport (`HttpTransport`), so it names `http` itself.
-pubky-dispatch-client = { workspace = true, features = ["http", "tokio"] }
+pubky-dispatch-client = { workspace = true, features = ["approval-inbox", "http", "tokio"] }
 pubky-dispatch-core.workspace = true
 pubky-dispatch-harness = { workspace = true, optional = true }
 pubky-dispatch-signer.workspace = true
 swap-protocol.workspace = true
+# `approval-inbox` takes requests built with reqwest 0.13, while the client's own transport is on
+# 0.12, so both are linked. The plain `rustls` feature would also link a second crypto provider
+# beside `ring`, which the transport uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time"] }
 uniffi = { version = "=0.29.5", features = ["tokio"] }
+webpki-roots = "1"
 zeroize = "1"
 
 [dev-dependencies]
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 base64 = "0.22"
+# A real sign-in relay, in memory on the loopback address, for the approval inbox.
+http-relay = { version = "0.8.1", default-features = false }
 pubky-dispatch.workspace = true
 pubky-dispatch-harness.workspace = true
 rusqlite = "0.32"

@@ -281,6 +281,9 @@ pub enum RefusalKind {
     },
     /// A value the protocol or the host gave breaks a rule: the text names it.
     Usage,
+    /// The message would be larger than its recipient takes, over 16 KiB: the values the host
+    /// gave are too long. Nothing was written or sent (Paykit wire 4.1).
+    MessageTooLarge,
     /// A payment action is held by its record. If the payer's payment history was lost to
     /// deletion, the obligation stays held and the user cannot confirm another payment.
     RecordHeld,
@@ -417,6 +420,7 @@ impl PaymentRefusal {
                 reason: reason.into(),
             },
             Refusal::Usage(_) => D::Usage,
+            Refusal::MessageTooLarge { .. } => D::MessageTooLarge,
             Refusal::RecordHeld(_) => D::RecordHeld,
             Refusal::CertificateRefused(_) => D::CertificateRefused,
             Refusal::DispatchUnavailable(_) => D::DispatchUnavailable,
@@ -607,6 +611,12 @@ pub enum HeldForUserKind {
     /// Read `payee_public_endpoints` again, show the current row and pay it only once the user
     /// chooses it.
     PublicEndpointChanged,
+    /// A payment, of a request or without one, named the destination its user was shown
+    /// (`request_destination_preview`, `contact_destination_preview`), and it would now use
+    /// another, or transfer another amount to it than the one shown: no attempt, activity
+    /// record or journal entry was made and nothing was paid. Preview again, show the
+    /// destination now chosen and pay it only once the user approves it.
+    DestinationChanged,
     /// A reason these bindings don't know.
     Unknown,
 }
@@ -673,6 +683,7 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::AllowanceLedgerFull => Self::AllowanceLedgerFull,
             R::AnswerOutcomeUnknown => Self::AnswerOutcomeUnknown,
             R::PublicEndpointChanged => Self::PublicEndpointChanged,
+            R::DestinationChanged => Self::DestinationChanged,
             _ => Self::Unknown,
         }
     }

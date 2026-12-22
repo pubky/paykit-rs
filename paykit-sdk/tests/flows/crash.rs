@@ -14,12 +14,15 @@ use std::sync::Arc;
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Rail, RequestStatus,
+    AppScopes, PayOptions, PayOutcome, PayeeActivity, PayeeStatus, Paykit, PaykitConfig,
+    PaymentReference, Rail, RequestStatus,
 };
+use pubky_dispatch_client::app::{AppEvent, KEPT_BATCH_ANSWER_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
-use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_client::testing::{Fault as DispatchFault, TestSigner};
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, EntryKind, Outcome};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 
 use crate::common::{draft, request_from, store, World};
@@ -321,13 +324,9 @@ async fn test_crash_receiving_a_receipt_settles_its_claim_once() {
     assert!(points > 1, "receiving commits at several points: {points}");
 }
 
-/// Bob's shop sends a request with its store stopping at `fault`, is reloaded and flushes.
-/// The request and its record were written together: either both or neither.
-async fn crash_sending_a_request(fault: Fault) -> bool {
-    let w = World::new();
-    // The entries alice's inbox accepted are counted after her wallet passed them.
-    w.alice.dispatch().keep_passed_entries();
-    let mut wallet = w.wallet("wallet").await;
+/// Bob's shop sends a request with its store stopping at `fault`, and is loaded again from
+/// what was committed. Returns it, and whether the fault was hit.
+async fn stop_sending(w: &World, fault: Fault) -> (Paykit, bool) {
     let base = store();
     let shop = w
         .join_with(
@@ -340,10 +339,9 @@ async fn crash_sending_a_request(fault: Fault) -> bool {
         .await;
     let shop_id = shop.app_id();
     drop(shop);
-
     let faulty = Arc::new(FaultStore::new(Arc::clone(&base), fault));
     let mut crashing = load(
-        &w,
+        w,
         &w.bob,
         Arc::clone(&faulty) as Arc<dyn StateStore>,
         shop_id,
@@ -357,23 +355,74 @@ async fn crash_sending_a_request(fault: Fault) -> bool {
     if !hit {
         assert!(first.is_ok(), "{fault:?}: {first:?}");
     }
+    (load(w, &w.bob, base, shop_id).await, hit)
+}
 
-    let mut shop = load(&w, &w.bob, Arc::clone(&base), shop_id).await;
+/// Receive to the end of the feed. Returns the events reported.
+async fn read_to_the_end(app: &mut Paykit) -> Vec<AppEvent> {
+    let mut events = Vec::new();
+    loop {
+        let report = app.receive(None).await.unwrap().report;
+        assert!(!report.stopped);
+        events.extend(report.events);
+        if !report.more {
+            return events;
+        }
+    }
+}
+
+/// The sales recorded for a request with the reference `draft` gives it.
+async fn sales_of_the_order(shop: &Paykit) -> Vec<PayeeActivity> {
+    let mut sales = shop.payee_activity().await.unwrap();
+    sales.retain(|sale| {
+        sale.payment_reference
+            .as_ref()
+            .map(PaymentReference::as_str)
+            == Some("order-1")
+    });
+    sales
+}
+
+/// How many requests alice's wallet holds once `shop` flushed and the wallet received.
+async fn requests_delivered(shop: &mut Paykit, wallet: &mut Paykit) -> usize {
     shop.flush().await.unwrap();
-    if shop.payee_activity().await.unwrap().is_empty() {
-        // Nothing was written: the request never went out, and is sent again.
-        wallet.receive(None).await.unwrap();
-        assert!(wallet.requests().await.unwrap().is_empty(), "{fault:?}");
+    wallet.receive(None).await.unwrap();
+    wallet.requests().await.unwrap().len()
+}
+
+fn keeps_waiting(events: &[AppEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, AppEvent::KeptBatchesWaiting { .. }))
+}
+
+/// Bob's shop sends a request with its store stopping at `fault`, is reloaded and receives.
+/// The request and its record were written together: either both or neither, and the record
+/// shows the request's reference.
+async fn crash_sending_a_request(fault: Fault) -> bool {
+    let w = World::new();
+    // The entries alice's inbox accepted are counted after her wallet passed them.
+    w.alice.dispatch().keep_passed_entries();
+    let mut wallet = w.wallet("wallet").await;
+    let (mut shop, hit) = stop_sending(&w, fault).await;
+    let events = read_to_the_end(&mut shop).await;
+    assert!(!keeps_waiting(&events), "{fault:?}");
+    if sales_of_the_order(&shop).await.is_empty() {
+        // Nothing was written: the request never goes out, and is sent again.
+        let delivered = requests_delivered(&mut shop, &mut wallet).await;
+        assert_eq!(delivered, 0, "{fault:?}");
         shop.send_request(w.alice_id(), draft("1", w.clock.now_ms()))
             .await
             .unwrap();
     }
-    wallet.receive(None).await.unwrap();
-    let sales = shop.payee_activity().await.unwrap();
+    let delivered = requests_delivered(&mut shop, &mut wallet).await;
+    assert_eq!(delivered, 1, "{fault:?}");
+    let sales = sales_of_the_order(&shop).await;
     assert_eq!(sales.len(), 1, "{fault:?}");
     assert_eq!(w.record_writes(&w.bob, &sales[0].record), 1, "{fault:?}");
+    let sent = draft("1", w.clock.now_ms());
+    assert_eq!(sales[0].destination, Some(sent.destination), "{fault:?}");
     let requests = wallet.requests().await.unwrap();
-    assert_eq!(requests.len(), 1, "{fault:?}");
     assert_eq!(
         Some(requests[0].request.request_hash),
         sales[0].request_hash
@@ -386,6 +435,105 @@ async fn crash_sending_a_request(fault: Fault) -> bool {
 async fn test_crash_sending_a_request_keeps_it_and_its_record_together() {
     let points = every_commit(crash_sending_a_request).await;
     assert!(points > 1, "sending commits at several points: {points}");
+}
+
+#[tokio::test]
+async fn test_crash_sending_a_request_reference_tells_whether_it_went_out() {
+    // The call's first commit keeps the batch, the second stamps its first send, and the
+    // third records the answer. Each stop, with the record writes bob's Dispatch applied by
+    // then, and whether a read then finds the request.
+    for (fault, applied, found) in [
+        (Fault::StopBefore(1), 0, false),
+        (Fault::StopAfter(1), 0, true),
+        (Fault::StopAfter(2), 0, true),
+        (Fault::StopBefore(3), 1, true),
+        (Fault::StopAfter(3), 1, true),
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let (mut shop, hit) = stop_sending(&w, fault).await;
+        assert!(hit, "{fault:?}");
+        assert_eq!(record_puts(&w), applied, "{fault:?}");
+        read_to_the_end(&mut shop).await;
+        let sales = sales_of_the_order(&shop).await.len();
+        assert_eq!(sales, usize::from(found), "{fault:?}");
+        let delivered = requests_delivered(&mut shop, &mut wallet).await;
+        assert_eq!(delivered, usize::from(found), "{fault:?}");
+    }
+}
+
+/// How many record writes bob's Dispatch applied.
+fn record_puts(w: &World) -> usize {
+    w.bob
+        .dispatch()
+        .applied()
+        .iter()
+        .filter(|op| matches!(op.body().kind, OpKind::RecordPut(_)))
+        .count()
+}
+
+#[tokio::test]
+async fn test_crash_sending_a_request_refused_when_sent_again_never_goes_out() {
+    // The shop stops with its batch kept, and the Dispatch refuses it for good when the read
+    // sends it: the batch is dropped, no record shows the reference, and no later read or
+    // flush sends the request.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (mut shop, _) = stop_sending(&w, Fault::StopAfter(1)).await;
+    w.bob.dispatch().fail_next(DispatchFault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    let events = read_to_the_end(&mut shop).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AppEvent::BatchRefused { .. })));
+    for _ in 0..2 {
+        assert!(sales_of_the_order(&shop).await.is_empty());
+        assert_eq!(requests_delivered(&mut shop, &mut wallet).await, 0);
+        read_to_the_end(&mut shop).await;
+    }
+    assert_eq!(record_puts(&w), 0);
+}
+
+#[tokio::test]
+async fn test_crash_sending_a_request_kept_through_a_read_is_not_shown_and_goes_later() {
+    // The read reaches the end of the feed though the kept batch can't be sent: no record
+    // shows the reference yet, and the request still goes out with the next read. The read
+    // says so with `KeptBatchesWaiting`.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (mut shop, _) = stop_sending(&w, Fault::StopAfter(1)).await;
+    w.bob.dispatch().fail_next(DispatchFault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let events = read_to_the_end(&mut shop).await;
+    assert!(keeps_waiting(&events));
+    assert!(sales_of_the_order(&shop).await.is_empty());
+    let events = read_to_the_end(&mut shop).await;
+    assert!(!keeps_waiting(&events));
+    assert_eq!(sales_of_the_order(&shop).await.len(), 1);
+    assert_eq!(requests_delivered(&mut shop, &mut wallet).await, 1);
+}
+
+#[tokio::test]
+async fn test_crash_sending_a_request_unanswered_past_the_window_is_shown_and_never_goes() {
+    // The batch was applied, its answer never recorded, and the shop comes back once no
+    // resend can tell: the client drops the batch with the message it would have queued. The
+    // feed still brings the record.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (mut shop, _) = stop_sending(&w, Fault::StopBefore(3)).await;
+    assert_eq!(record_puts(&w), 1);
+    w.clock.advance_ms(KEPT_BATCH_ANSWER_MS);
+    let events = read_to_the_end(&mut shop).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, AppEvent::KeptBatchDropped { .. })));
+    assert_eq!(sales_of_the_order(&shop).await.len(), 1);
+    assert_eq!(requests_delivered(&mut shop, &mut wallet).await, 0);
 }
 
 /// The wallet rejects bob's request with its store stopping at `fault`, is reloaded and
