@@ -1441,6 +1441,59 @@ async fn test_paid_after_failure_new_payment_asks_about_an_attempt_its_gone_clai
 }
 
 #[tokio::test]
+async fn test_paid_after_failure_payment_shown_running_before_is_asked_about_past_its_claim() {
+    // The method showed the first attempt running before it failed, its history is past its
+    // retention, so the recheck asks no more, and the claim is gone. The doubt kept still has
+    // a new payment ask about it: running again, it is what the user is shown, and nobody
+    // pays without that (Paykit spec 7.1, No automatic payment of doubtful claims).
+    for automatic in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (request, first) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+        wallet.resume_payments().await.unwrap();
+        w.rail.settle(&first, false);
+        wallet.resume_payments().await.unwrap();
+        let mut declaration = paykit_sdk::Rail::declaration(&*w.rail);
+        declaration.history_retention_ms = Some(DAY_MS);
+        w.rail.set_declaration(declaration);
+        w.clock.advance_ms(2 * DAY_MS);
+        wallet.resume_payments().await.unwrap();
+        let facts = format!("jf/{}", first.to_text());
+        let facts = crate::local_state::held_json(&wallet, &facts).await;
+        assert_eq!(facts["d"]["ask_again"], false, "{facts}");
+        assert!(!facts["d"]["running_seen"].is_null(), "{facts}");
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        // The certificates are renewed halfway, so nothing but the rule stops the payment.
+        let start = w.clock.now_ms();
+        w.clock.set_ms(start + 200 * DAY_MS);
+        renew_all(&w, &mut [("wallet", &mut wallet)], &mut shop).await;
+        w.clock
+            .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+        wallet.receive(None).await.unwrap();
+        let gone = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        assert!(gone.is_none());
+
+        w.rail.report_lookup_pending(&first);
+        let options = PayOptions::default();
+        let shown = if automatic {
+            wallet.pay_request_automatically(&request, options).await
+        } else {
+            wallet.pay_request(&request, options).await
+        };
+        let shown = shown.outcome.unwrap_err();
+        let Some(Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) = shown.refusal()
+        else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(doubt.pending_at_method, vec![first]);
+        assert_eq!(w.rail.all_pay_calls().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn test_paid_after_failure_attempt_its_gone_claim_held_found_paid_names_the_obligation() {
     // As above, but the method shows that attempt paid: the new payment is refused as paid,
     // and the attempt, failed on its claim, names the obligation paid, so the payee's receipt

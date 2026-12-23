@@ -50,6 +50,7 @@
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; one no `pl` covers leaves history unverified (`loss.rs`, Paykit spec 6, 7.3) | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
+//! | `pn/s/<obligation>` | the user confirmed the subscription after the kept loss, by paying one of its Billing Periods over the loss's doubt; named by the obligation its request would have without a period; a newer loss clears it with the statements (`loss.rs`, Paykit spec 7.3) | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
 //! | `mu` | set by a `missed` item whose end isn't known: every open request is held, as after a restore, until a read that completes bounds the hold by the service time verified then, into `mh`, and clears it (`hold.rs`) | |
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
@@ -1128,6 +1129,7 @@ impl Stored for bool {
             | StateKey::ExecutionApproval { .. }
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
+            | StateKey::SubscriptionConfirmed(_)
             | StateKey::FloorOpened(_)
             | StateKey::FloorHeld(_)
             | StateKey::LeftOut { .. }
@@ -3323,6 +3325,12 @@ pub(crate) mod key {
         format!("{NOT_PAID_BEFORE_LOSS}{}", b64(obligation))
     }
 
+    /// Under [`NOT_PAID_BEFORE_LOSS`], so a newer loss clears it with the statements, and a key
+    /// of its own, so no statement about an obligation is one about a subscription.
+    pub(crate) fn subscription_confirmed(subscription: &[u8; 32]) -> String {
+        format!("{NOT_PAID_BEFORE_LOSS}s/{}", b64(subscription))
+    }
+
     pub(crate) fn settled_obligation(obligation: &[u8; 32]) -> String {
         format!("{SETTLED_OBLIGATION}{}", b64(obligation))
     }
@@ -3424,6 +3432,8 @@ pub(crate) enum StateKey {
     LossBoundary,
     /// `pn/<obligation>`: not paid before the kept loss.
     NotPaidBeforeLoss([u8; 32]),
+    /// `pn/s/<obligation>`: the subscription confirmed after the kept loss.
+    SubscriptionConfirmed([u8; 32]),
     SettledObligation([u8; 32]),
     /// `ps/<obligation>`: the payments of an obligation seen made.
     ObligationPaidSeen([u8; 32]),
@@ -3917,7 +3927,10 @@ impl StateKey {
                             },
                         }
                     }
-                    "pn" => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    "pn" => match rest.strip_prefix("s/") {
+                        Some(subscription) => Self::SubscriptionConfirmed(b64_32(subscription)?),
+                        None => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    },
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
@@ -4375,9 +4388,13 @@ mod tests {
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(2, 9, 5)));
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(0, 5, 9)));
         assert!(!reads::<LossBoundary>(key::MISSED_HOLD, loss(2, 5, 9)));
-        let statement = key::not_paid_before_loss(&[2; 32]);
-        assert!(reads::<bool>(&statement, serde_json::json!(true)));
-        assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        for statement in [
+            key::not_paid_before_loss(&[2; 32]),
+            key::subscription_confirmed(&[2; 32]),
+        ] {
+            assert!(reads::<bool>(&statement, serde_json::json!(true)));
+            assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        }
     }
 
     #[test]
@@ -5260,6 +5277,10 @@ mod tests {
             (
                 key::not_paid_before_loss(&pubky),
                 StateKey::NotPaidBeforeLoss(pubky),
+            ),
+            (
+                key::subscription_confirmed(&pubky),
+                StateKey::SubscriptionConfirmed(pubky),
             ),
             (
                 key::settled_obligation(&pubky),
