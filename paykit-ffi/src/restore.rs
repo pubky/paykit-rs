@@ -213,6 +213,8 @@ impl NativeWallet {
     /// While it stands this wallet pays nothing, sends nothing and takes no backup: each call
     /// that would is refused with the code `paused` ([`WalletError::Recovery`]), and nothing it
     /// holds is lost. Lists such as `requests` and `payments` still answer what it held.
+    /// `requests`, `allowances`, `receipts` and `payee_activity` are refused with `paused` too in
+    /// a wallet that paused before it had listed its shared records once.
     ///
     /// Only the user ends it, by going on with this phone: the host then calls
     /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The
