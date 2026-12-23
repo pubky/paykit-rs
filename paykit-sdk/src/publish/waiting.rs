@@ -58,7 +58,7 @@ impl Paykit {
     /// `Requested` wait until fewer did (Paykit spec 8.4, "Answering a list request"). One
     /// whose Dispatch refuses every list can't either: after two in a row that didn't arrive,
     /// `NotDelivered` names it no more until one arrives. It comes back once it asks for a
-    /// list, or as its newest one nears its end.
+    /// list and names none or an expired one, or as its newest one nears its end.
     ///
     /// The SDK learns of a payment from the counterparty's proof or list request. An address
     /// paid without either shows only in the host's wallet, which then publishes a new set
