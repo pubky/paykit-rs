@@ -632,8 +632,8 @@ const QUEUED: MessageDelivery = MessageDelivery::Queued {
 };
 
 /// The entries of an activity collection this app holds, and how many of its records they
-/// leave out, both from one read: what [`Paykit::payee_activity`] and [`Paykit::requests`]
-/// return. It reads as the slice of its entries.
+/// leave out, both from one read: what [`Paykit::payee_activity`], [`Paykit::requests`] and,
+/// for the Allowances, [`Paykit::allowances`] return. It reads as the slice of its entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ActivityList<T> {

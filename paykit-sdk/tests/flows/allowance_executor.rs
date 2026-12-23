@@ -116,7 +116,7 @@ async fn first_grant_configured(
             .await
             .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     assert_eq!(offer.allowance_id, proposal.allowance_id);
     assert!(Box::pin(payer.resume_allowance_executor(&proposal.record))
         .await
@@ -125,7 +125,7 @@ async fn first_grant_configured(
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let accepted = payer.allowances().await.unwrap().pop().unwrap();
+    let accepted = payer.allowances().await.unwrap().entries.pop().unwrap();
     assert_eq!(accepted.allowance_id, proposal.allowance_id);
     assert_eq!(accepted.status, AllowanceStatus::Accepted);
     assert_eq!(accepted.record, proposal.record);
@@ -196,7 +196,14 @@ async fn first_grant_configured(
     let view = payer.allowance(&key).await.unwrap();
     assert_eq!(view.executor_app_id, Some(payer.app_id()));
     assert!(view.consented);
-    let shop_record = shop.allowances().await.unwrap().pop().unwrap().record;
+    let shop_record = shop
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     assert!(Box::pin(shop.confirm_allowance_executor(
         &shop.allowance(&shop_record).await.unwrap().hold,
         UserConfirmed::new()
@@ -2065,7 +2072,7 @@ async fn restore_grant_proof_order(installed_verified: bool, evidence: RestoredG
     .await
     .unwrap();
     shop.receive(None).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     shop.accept_allowance(&offer.record).await.unwrap();
     payer.receive(None).await.unwrap();
     let key = proposal.record;
@@ -6179,7 +6186,7 @@ async fn repeat_after(change: AllowanceChange) {
             );
         }
         AllowanceChange::End => {
-            let accepted = shop.allowances().await.unwrap().pop().unwrap();
+            let accepted = shop.allowances().await.unwrap().entries.pop().unwrap();
             Box::pin(shop.end_allowance(&accepted.record))
                 .await
                 .unwrap();
@@ -6329,7 +6336,7 @@ async fn test_payer_requires_combined_confirmation_before_proposing_or_accepting
             .await
             .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let offer = payer.allowances().await.unwrap().pop().unwrap();
+    let offer = payer.allowances().await.unwrap().entries.pop().unwrap();
     assert_eq!(offer.allowance_id, proposal.allowance_id);
     assert!(Box::pin(payer.accept_allowance(&offer.record))
         .await
@@ -6405,7 +6412,7 @@ async fn resume_seller_proposal(lose_answer: bool) {
             .await
             .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let offer = payer.allowances().await.unwrap().pop().unwrap();
+    let offer = payer.allowances().await.unwrap().entries.pop().unwrap();
     assert_eq!(offer.allowance_id, proposed.allowance_id);
     Box::pin(payer.accept_executable_allowance(&offer.record, UserConfirmed::new()))
         .await
@@ -6526,12 +6533,19 @@ async fn accepted_not_granted_with(
         .await
         .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     (world, payer, shop, key)
 }
 
@@ -6996,7 +7010,7 @@ async fn test_executor_end_seen_before_the_consent_is_kept_as_a_removal() {
     Box::pin(payer.resume_allowance_executor(&key))
         .await
         .expect_err("the grant's answer is lost");
-    let accepted = shop.allowances().await.unwrap().pop().unwrap();
+    let accepted = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.end_allowance(&accepted.record))
         .await
         .unwrap();
@@ -8041,7 +8055,7 @@ async fn test_executor_acceptance_applied_before_an_orderly_generation_change_is
         .await
         .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
@@ -8053,7 +8067,14 @@ async fn test_executor_acceptance_applied_before_an_orderly_generation_change_is
         &world, &mut payer,
     ))
     .await;
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     assert_eq!(
         payer.allowance(&key).await.unwrap().status,
         AllowanceStatus::Accepted
@@ -8097,7 +8118,7 @@ async fn test_executor_acceptance_kept_across_an_orderly_generation_change_is_ta
         .await
         .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
@@ -8110,7 +8131,14 @@ async fn test_executor_acceptance_kept_across_an_orderly_generation_change_is_ta
         &world, &mut payer,
     ))
     .await;
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     assert_eq!(
         payer.allowance(&key).await.unwrap().status,
         AllowanceStatus::Accepted
@@ -8332,7 +8360,7 @@ async fn test_executor_older_in_place_restore_keeps_a_kept_end_and_its_removal()
     .await;
     Box::pin(payer.receive(None)).await.unwrap();
     let backup = payer.backup().await.unwrap();
-    let accepted = shop.allowances().await.unwrap().pop().unwrap();
+    let accepted = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.end_allowance(&accepted.record))
         .await
         .unwrap();
@@ -8606,12 +8634,19 @@ async fn proposal_across_a_move(establish: bool) {
     ))
     .await;
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     if establish {
         Box::pin(payer.resume_allowance_executor(&key))
             .await

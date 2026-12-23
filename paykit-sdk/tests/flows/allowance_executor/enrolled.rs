@@ -458,7 +458,12 @@ async fn incoming_acceptance(world: &World) -> TestResult<IncomingAcceptance> {
     ))
     .await?;
     Box::pin(finish_listing(&mut seller)).await;
-    let peer = seller.allowances().await?.pop().expect("incoming proposal");
+    let peer = seller
+        .allowances()
+        .await?
+        .entries
+        .pop()
+        .expect("incoming proposal");
     Box::pin(seller.accept_allowance(&peer.record)).await?;
     storage.refuse_puts_as_too_large(Some(b"opq/"));
     assert!(Box::pin(payer.receive(None)).await.is_err());

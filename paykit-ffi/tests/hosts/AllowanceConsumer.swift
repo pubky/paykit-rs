@@ -58,7 +58,7 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
         throw error
     }
     try await restored.shutdown()
-    let before = try await wallet.allowances().map(\.allowanceId)
+    let before = try await wallet.allowances().entries.map(\.allowanceId)
     do {
         _ = try await wallet.proposeExecutableAllowance(to: peer, terms: terms, userConfirmed: false)
         preconditionFailure("proposed automatic payments without confirmation")
@@ -95,7 +95,7 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
             precondition(!view.consented && !view.confirmationNeeded && view.executorAppId == nil)
             precondition(view.blocked == false && view.hold.record() == sent.record)
         }
-        let listed = try await wallet.allowances().map(\.allowanceId)
+        let listed = try await wallet.allowances().entries.map(\.allowanceId)
         precondition(Set(listed) == Set(before + proposals.map(\.allowanceId)))
         try await pendingProposalsFull { _ = try await wallet.proposeAllowance(to: peer, role: .allowee, terms: terms) }
         try await pendingProposalsFull {
@@ -121,7 +121,7 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
     guard let withdrawn = proposals.first?.record else { preconditionFailure("missing withdrawal") }
     try await allowanceNotFound { _ = try await wallet.endAllowance(record: withdrawn) }
     try await allowanceNotFound { _ = try await wallet.allowance(record: withdrawn) }
-    let remaining = try await wallet.allowances().map(\.allowanceId)
+    let remaining = try await wallet.allowances().entries.map(\.allowanceId)
     precondition(Set(remaining) == Set(before))
 
     // The shop proposes in each role. The wallet accepts each and ends it, then rejects a third
@@ -129,7 +129,7 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
     func incoming(_ role: AllowanceRole) async throws -> Data {
         let id = try await fixture.proposeAllowance(role: role)
         try await wallet.finishReceive()
-        guard let view = try await wallet.allowances().first(where: { $0.allowanceId == id }) else {
+        guard let view = try await wallet.allowances().entries.first(where: { $0.allowanceId == id }) else {
             preconditionFailure("missing incoming proposal")
         }
         precondition(!view.proposedHere && view.role == role && view.status == .proposed)

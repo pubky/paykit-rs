@@ -164,7 +164,14 @@ async fn test_allowance_totals_are_unknown_without_a_ledger_that_reads() {
     assert!(paid.outcome.is_ok(), "{paid:?}");
     assert_eq!(totals(&payer, &key).await, Some(("2".into(), "0".into())));
     // The seller holds no ledger.
-    let theirs = shop.allowances().await.unwrap().pop().unwrap().record;
+    let theirs = shop
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     assert_eq!(totals(&shop, &theirs).await, None);
     // Nor does a proposal not answered yet.
     let to = payer.identity();

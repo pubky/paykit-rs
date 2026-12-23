@@ -834,6 +834,11 @@ current store.
 
 ## Request and Allowance status
 
+`allowances` returns the Allowances the app can show in `entries`. A record or
+pending proposal it can't read or verify doesn't fail the list: `left_out` counts
+those, so only while it is zero does an Allowance's absence show that there is
+none.
+
 The `record` returned by `propose_allowance`, `allowance` and `allowances`
 is the account’s permanent Allowance key. The pending proposal lives at its
 own ordinary key until answered or withdrawn. Pass the returned key to

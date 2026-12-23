@@ -706,7 +706,7 @@ async fn test_allowances_acceptance_generation_holds_a_future_peer_proposal() {
         .unwrap(),
     );
     payer.receive(None).await.unwrap();
-    let view = payer.allowances().await.unwrap().pop().unwrap();
+    let view = payer.allowances().await.unwrap().entries.pop().unwrap();
     assert_eq!(view.status, AllowanceStatus::Proposed);
     let error = payer
         .accept_executable_allowance(&view.record, UserConfirmed::new())
@@ -786,7 +786,7 @@ async fn test_allowances_view_carries_acceptance_created_at() {
     .await;
     other.receive(None).await.unwrap();
     let listed = other.allowances().await.unwrap();
-    let [seen] = listed.as_slice() else {
+    let [seen] = &listed[..] else {
         panic!("{listed:?}");
     };
     assert_eq!(seen.acceptance_created_at_ms, Some(signed));
@@ -3173,6 +3173,27 @@ async fn test_allowances_answer_over_a_sealed_record_refused_for_now() {
     assert!(is_not_now(&error), "{error:?}");
     let listed = wallet.allowances().await.unwrap_err();
     assert!(is_not_now(&listed), "{listed:?}");
+}
+
+#[tokio::test]
+async fn test_allowances_list_counts_a_record_that_does_not_read_beside_the_others() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (_, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let other = paykit_lib::AllowanceId::generate().unwrap();
+    let proposal = pending_target(&w.bob_id(), &other);
+    let permanent = allowances_target(&w.bob_id(), &other);
+    for (n, target) in [(1, &proposal), (2, &permanent)] {
+        // As a faulty own app could write it.
+        crate::common::inject_raw_value(&w.alice, "wallet", &mut wallet, target, b"{}").await;
+        wallet.app_mut().read_record_fresh(target).await.unwrap();
+        let listed = wallet.allowances().await.unwrap();
+        assert_eq!(listed.left_out, n);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].record, mine);
+        assert_eq!(wallet.allowance(&mine).await.unwrap(), listed[0]);
+    }
 }
 
 #[tokio::test]
@@ -12619,10 +12640,9 @@ async fn pending_replies_across_loss(another_loss: bool, journey: ReplyJourney) 
             && missing.not_taken
             && missing.content.value().is_none()
     );
-    assert!(matches!(
-        restored.allowances().await.unwrap_err().refusal(),
-        Some(Refusal::HeldForUser(_))
-    ));
+    let listed = restored.allowances().await.unwrap();
+    assert_eq!(listed.left_out, 1);
+    assert!(listed.iter().all(|view| view.allowance_id != earlier_id));
 
     assert_eq!(
         restored.app().received_order(q_pos, r_pos),
@@ -15458,7 +15478,7 @@ async fn counterparty_ends_its_acceptance(timing: EndTiming) {
         .unwrap();
     let before_answer = payer.backup().await.unwrap();
     seller.receive(None).await.unwrap();
-    let peer = seller.allowances().await.unwrap().pop().unwrap();
+    let peer = seller.allowances().await.unwrap().entries.pop().unwrap();
     let answer = seller.accept_allowance(&peer.record).await.unwrap();
     if placed {
         let first = payer.receive(None).await.unwrap();
@@ -15644,7 +15664,7 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
         .await
         .unwrap();
     seller.receive(None).await.unwrap();
-    let peer = seller.allowances().await.unwrap().pop().unwrap();
+    let peer = seller.allowances().await.unwrap().entries.pop().unwrap();
     seller.accept_allowance(&peer.record).await.unwrap();
 
     // Pause before native submission so the actual prepared approval sets the

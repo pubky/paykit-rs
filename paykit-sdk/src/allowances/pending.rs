@@ -99,7 +99,7 @@ pub(super) enum Acceptance {
 
 /// A pending proposal or Allowance that doesn't verify as current: a later read may show it,
 /// or a mismatch kept durably never clears, so it is shown.
-fn not_current() -> PaykitError {
+pub(super) fn not_current() -> PaykitError {
     Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
         "the current pending proposal and Allowance could not be verified",
     ))
@@ -357,13 +357,13 @@ impl Paykit {
     }
 
     /// Project a verified pending proposal at its canonical Allowance key. A retained
-    /// conflict still shows the original terms until its pending lifetime ends. Only the
-    /// resend inventory can use a partial list of already identified counterparties.
+    /// conflict still shows the original terms until its pending lifetime ends. With the
+    /// views, how many pending records held can't be read or verified as current, which no
+    /// view shows.
     pub(super) async fn pending_views(
         &self,
         wanted: Option<&[u8; 32]>,
-        allow_partial: bool,
-    ) -> Result<Vec<AllowanceView>> {
+    ) -> Result<(Vec<AllowanceView>, usize)> {
         let mut by_key = BTreeMap::new();
         for (_, stop) in self
             .local_scan::<PendingConflict>(key::PENDING_CONFLICTS)
@@ -377,7 +377,7 @@ impl Paykit {
             );
             by_key.insert(self.app.record_key(&target)?, (pending, true));
         }
-        let mut unresolved = false;
+        let mut left_out = 0;
         for held in self
             .app
             .records_of(Collection::AllowanceProposals.name())
@@ -391,7 +391,7 @@ impl Paykit {
                     let conflicted = pending.conflicted().is_some();
                     by_key.insert(held.key, (pending, conflicted));
                 }
-                Err(_) => unresolved = true,
+                Err(_) => left_out += 1,
             }
         }
         let mut out = Vec::new();
@@ -423,10 +423,7 @@ impl Paykit {
             let status = super::shown_status(status, unresolved);
             out.push(Box::pin(self.proposal_view(permanent, pending.proposal(), status)).await?);
         }
-        if !allow_partial && unresolved && (wanted.is_none() || out.is_empty()) {
-            return Err(not_current());
-        }
-        Ok(out)
+        Ok((out, left_out))
     }
 
     pub(super) async fn confirmed_pending_applications(

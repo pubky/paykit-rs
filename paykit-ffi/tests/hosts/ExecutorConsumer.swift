@@ -14,7 +14,7 @@ private func checkExecutorCheckout(
     precondition(alarm == nil)
     let id = try await fixture.proposeAllowance(role: .allower)
     try await wallet.finishReceive()
-    guard let offer = try await wallet.allowances().first(where: { $0.allowanceId == id }) else {
+    guard let offer = try await wallet.allowances().entries.first(where: { $0.allowanceId == id }) else {
         preconditionFailure("missing Allowance proposal")
     }
     precondition(offer.role == .allower && !offer.proposedHere && offer.status == .proposed)
