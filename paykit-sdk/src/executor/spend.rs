@@ -421,7 +421,7 @@ fn status_standing(status: AllowanceStatus, proposed_here: bool) -> Option<Stand
 pub(crate) const SET_UP_BEFORE_LOSS: &str = "the Allowance was set up before a provider loss and never granted here, so it can't be granted now: the user can end it and set up a new one";
 
 /// Why an Allowance granted before a provider loss waits before its user confirms a resume.
-pub(crate) const WAITS_FOR_RECORD_WRITE: &str = "the Allowance record is divergent or has messages to write first: the user confirms the record as shown, a newer write ends it, or the next receive writes the messages";
+pub(crate) const WAITS_FOR_RECORD_WRITE: &str = "the Allowance record was seen divergent or has messages to write first: the user confirms the record as shown, or the next receive writes the messages";
 
 /// Why a payment waits on usage that doesn't follow the Allowance's terms.
 const INCONSISTENT_USAGE: &str =

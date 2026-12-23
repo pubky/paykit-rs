@@ -288,8 +288,9 @@ impl Paykit {
     }
 
     /// The current write at `target`, whose key is `key`, read afresh to write over it:
-    /// refused for now while it isn't the write this app takes, or while a write over it
-    /// waits (Paykit spec 6).
+    /// refused for now while it isn't the write this app takes, while it is paused as divergent
+    /// until its user confirms it, also once its view has cleared, and while messages kept over
+    /// it wait to be written (Paykit spec 6, 8.3, After provider loss, Records).
     async fn read_to_write_over(
         &mut self,
         target: &RecordTarget,
@@ -306,7 +307,7 @@ impl Paykit {
             || held.not_taken
             || held.different_write_at_held_version
             || held.key != *key
-            || self.pause_at(key).await?.adds_no_stop_waits()
+            || self.pause_at(key).await?.blocks_by_hand()
         {
             return Err(record_waits());
         }

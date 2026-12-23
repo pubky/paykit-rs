@@ -554,9 +554,70 @@ async fn test_allowance_after_loss_divergent_ledger_waits_for_its_user() {
     Box::pin(crate::divergent::confirm(&mut payer, &ledger))
         .await
         .unwrap();
+    // Confirmed, it goes on over a view still divergent.
+    let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
+    assert!(held.divergent);
     Box::pin(resumed(&mut payer, &key)).await;
     Box::pin(past_the_loss(&w, &payer)).await;
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears() {
+    // The ledger is seen divergent, then a newer write of another own app, with more spent,
+    // clears the view. Its user hasn't confirmed the record, so nothing is offered or written,
+    // also for figures shown before; once confirmed, the resume is offered with the higher
+    // figures (Paykit spec 6; 8.3, After provider loss, Records).
+    let limit = limited_terms(Some("10"), json!([]));
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), limit)).await;
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut phone = Box::pin(w.join(&w.alice, "phone", scopes)).await;
+    w.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+    let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(crate::provider_loss::follow_loss(&mut phone)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    let early = Box::pin(offered(&mut payer, &key)).await;
+    assert_eq!(early.usage.lifetime().as_str(), "2");
+    let allowance = allowance_target(&payer, &key).await;
+    let target = ledger_target(&payer, &key).await;
+    let ledger = payer.app().record_key(&target).unwrap();
+    let mut more = Ledger::from_json(&held_value(&payer, &target).await).unwrap();
+    more.spent = Some(paykit_lib::Decimal::new("5").unwrap());
+    more.count = 1;
+    let more = more.to_json().unwrap();
+    service.make_divergent([0x5a; 16], ledger, [1; 32]).unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(phone.receive(None)).await.unwrap();
+    Box::pin(writes_under(&mut phone, &allowance, &target, &more)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
+    assert!(!held.divergent);
+    assert!(crate::divergent::shown_paused(&payer, &ledger).await);
+
+    let before = Box::pin(confirmed(&payer, &key)).await;
+    let resume = Box::pin(payer.allowance_resume(&key)).await;
+    let confirmation = confirm(&mut payer, &early).await;
+    for refusal in [refusal_of(resume), refusal_of(confirmation)] {
+        assert!(
+            matches!(
+                refusal,
+                Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld(_))
+            ),
+            "{refusal:?}"
+        );
+    }
+    assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
+    assert_eq!(held_value(&payer, &target).await, more);
+
+    Box::pin(crate::divergent::confirm(&mut payer, &ledger))
+        .await
+        .unwrap();
+    let offer = Box::pin(resumed(&mut payer, &key)).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "7");
+    let over = Box::pin(pays_under(&w, &mut shop, &mut payer, &key, "4")).await;
+    assert_over_the_limit(over);
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "3")).await;
 }
 
 #[tokio::test]
@@ -1118,12 +1179,13 @@ async fn test_allowance_after_loss_uploaded_totals_of_other_payments_take_no_att
     }
 }
 
-/// When another own app wrote the ledger that [`counts_beside_another_apps_ledger`] shows.
+/// When another own app wrote the ledger that [`counts_beside_another_apps_ledger`] shows:
+/// before the loss, after it, or after it and before a second one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Written {
-    BeforeTheLoss,
-    AfterTheLoss,
-    BeforeASecondLoss,
+    Before,
+    After,
+    BeforeASecond,
 }
 
 /// An attempt of 5 left open under a limit of 12, old enough to be compacted, and a ledger
@@ -1144,7 +1206,7 @@ async fn counts_beside_another_apps_ledger(written: Written) {
     others.count = 1;
     let others = others.to_json().unwrap();
     let (open, request) = Box::pin(open_attempt(&w, &mut payer, &mut shop, &key, "5")).await;
-    if written == Written::BeforeTheLoss {
+    if written == Written::Before {
         w.clock.advance_ms(HOUR_MS);
         Box::pin(phone.receive(None)).await.unwrap();
         Box::pin(writes_under(&mut phone, &allowance, &target, &others)).await;
@@ -1152,17 +1214,17 @@ async fn counts_beside_another_apps_ledger(written: Written) {
     }
     Box::pin(lost(&w, &mut payer, &mut shop)).await;
     Box::pin(crate::provider_loss::follow_loss(&mut phone)).await;
-    if written == Written::BeforeASecondLoss {
+    if written == Written::BeforeASecond {
         let offer = Box::pin(resumed(&mut payer, &key)).await;
         assert_eq!(offer.usage.lifetime().as_str(), "5");
     }
     Box::pin(past_the_loss(&w, &payer)).await;
-    if written != Written::BeforeTheLoss {
+    if written != Written::Before {
         Box::pin(phone.receive(None)).await.unwrap();
         Box::pin(writes_under(&mut phone, &allowance, &target, &others)).await;
         Box::pin(payer.receive(None)).await.unwrap();
     }
-    if written == Written::BeforeASecondLoss {
+    if written == Written::BeforeASecond {
         crate::provider_loss::declare_second_loss(&w);
         Box::pin(followed(&w, &mut payer, &mut shop)).await;
         Box::pin(past_the_loss(&w, &payer)).await;
@@ -1189,20 +1251,17 @@ async fn counts_beside_another_apps_ledger(written: Written) {
 
 #[tokio::test]
 async fn test_allowance_after_loss_another_apps_ledger_from_before_it_only_adds() {
-    Box::pin(counts_beside_another_apps_ledger(Written::BeforeTheLoss)).await;
+    Box::pin(counts_beside_another_apps_ledger(Written::Before)).await;
 }
 
 #[tokio::test]
 async fn test_allowance_after_loss_another_apps_ledger_from_after_it_only_adds() {
-    Box::pin(counts_beside_another_apps_ledger(Written::AfterTheLoss)).await;
+    Box::pin(counts_beside_another_apps_ledger(Written::After)).await;
 }
 
 #[tokio::test]
 async fn test_allowance_after_loss_another_apps_ledger_only_adds_after_a_second_loss() {
-    Box::pin(counts_beside_another_apps_ledger(
-        Written::BeforeASecondLoss,
-    ))
-    .await;
+    Box::pin(counts_beside_another_apps_ledger(Written::BeforeASecond)).await;
 }
 
 #[tokio::test]
@@ -1730,22 +1789,40 @@ async fn test_allowance_after_loss_a_known_wait_comes_before_the_approval() {
 async fn test_allowance_after_loss_divergent_record_waits_first() {
     // A divergent Allowance record waits, with no resume offered, since the approval writes
     // over it; once the user confirms the record, the resume is offered (Paykit spec 6, 8.3).
-    let disk = store();
-    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(Arc::clone(&disk), terms())).await;
-    Box::pin(lost(&w, &mut payer, &mut shop)).await;
-    crate::divergent::set_divergent(&disk, &payer, &key, true);
-    let waits = Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld("the Allowance record is divergent or has messages to write first: the user confirms the record as shown, a newer write ends it, or the next receive writes the messages"));
-    assert_eq!(
-        refusal_of(Box::pin(payer.resume_allowance_executor(&key)).await),
-        waits
-    );
-    assert!(Box::pin(payer.allowance_resume(&key)).await.is_err());
-    Box::pin(crate::divergent::confirm(&mut payer, &key))
-        .await
-        .unwrap();
-    let before = Box::pin(confirmed(&payer, &key)).await;
-    Box::pin(resumed(&mut payer, &key)).await;
-    assert_eq!(Box::pin(confirmed(&payer, &key)).await.1, before.1 + 1);
+    // So does one whose view has cleared since with no newer write, as once a conflicting
+    // upload is found older (Pubky Dispatch wire 7.4.14).
+    for cleared in [false, true] {
+        let disk = store();
+        let (w, mut payer, mut shop, key) =
+            Box::pin(first_grant_in(Arc::clone(&disk), terms())).await;
+        Box::pin(lost(&w, &mut payer, &mut shop)).await;
+        crate::divergent::set_divergent(&disk, &payer, &key, true);
+        if cleared {
+            // A load pauses each record it finds divergent.
+            let app_id = payer.app_id();
+            drop(payer);
+            payer = load(&w, Arc::clone(&disk), app_id).await;
+            crate::divergent::set_divergent(&disk, &payer, &key, false);
+            assert!(crate::divergent::shown_paused(&payer, &key).await);
+        }
+        let before = Box::pin(confirmed(&payer, &key)).await;
+        let waits = Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld("the Allowance record was seen divergent or has messages to write first: the user confirms the record as shown, or the next receive writes the messages"));
+        assert_eq!(
+            refusal_of(Box::pin(payer.allowance_resume(&key)).await),
+            waits,
+            "cleared: {cleared}"
+        );
+        assert_eq!(
+            refusal_of(Box::pin(payer.resume_allowance_executor(&key)).await),
+            waits
+        );
+        assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
+        Box::pin(crate::divergent::confirm(&mut payer, &key))
+            .await
+            .unwrap();
+        Box::pin(resumed(&mut payer, &key)).await;
+        assert_eq!(Box::pin(confirmed(&payer, &key)).await.1, before.1 + 1);
+    }
 }
 
 #[tokio::test]

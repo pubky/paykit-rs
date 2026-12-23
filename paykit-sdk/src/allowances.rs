@@ -209,9 +209,9 @@ pub struct AllowanceView {
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
-    /// Whether a write over its record waits, divergent and not confirmed by the user, or
-    /// behind messages kept over it (Paykit spec 6): the resume after a provider loss waits
-    /// with it.
+    /// Whether a write over its record waits for the user, who hasn't confirmed it since it
+    /// was seen divergent, or behind messages kept over it (Paykit spec 6): the resume after a
+    /// provider loss waits with it (Paykit spec 8.3, "After provider loss").
     pub(crate) record_write_waits: bool,
     /// Whether the counterparty is on the identity's deny list, as the app last read it
     /// (Paykit spec 8.1, "Blocked counterparties"): nothing new from it is taken, its
@@ -3116,9 +3116,7 @@ impl Paykit {
         view.granted_before_loss = confirmed
             .zip(self.app.own_identity().body().recovery_from)
             .is_some_and(|(confirmed, lost)| confirmed <= lost);
-        view.record_write_waits = Box::pin(self.pause_seen(&record))
-            .await?
-            .adds_no_stop_waits();
+        view.record_write_waits = Box::pin(self.pause_seen(&record)).await?.blocks_by_hand();
         let consent = Box::pin(self.consent_state(&record)).await?;
         view.consented = consent == ConsentState::Held;
         view.confirmation_needed = matches!(
