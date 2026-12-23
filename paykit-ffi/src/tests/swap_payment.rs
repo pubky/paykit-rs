@@ -1260,6 +1260,12 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         ended["refusal"] = json!({"message": ended["commit"], "request": null});
         held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
         assert!(needs_user(settled(&held)));
+        // So does a copy beside another write at its version.
+        held.divergent = false;
+        held.different_write_at_held_version = true;
+        assert!(needs_user(settled(&held)));
+        held.different_write_at_held_version = false;
+        held.divergent = true;
         // A newer write may still come to be taken.
         held.not_taken = true;
         assert!(waits(settled(&held)));

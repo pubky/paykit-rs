@@ -1113,6 +1113,20 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
             matches!(resolved, Err(WalletError::NeedsUser { .. })),
             "{resolved:?}"
         );
+        if matches!(end, End::Refused) {
+            // A contract recovered beside the refusal undoes that end, so its write goes through.
+            mine["user_resolved"] = json!(false);
+            contract(&mut mine);
+            mine["recovered"] = json!(true);
+            let recovered = write(&mine).await;
+            assert!(
+                matches!(recovered, Ok(SwapWrite::Written { .. })),
+                "{recovered:?}"
+            );
+            let after = read().await?.ok_or("no record")?;
+            assert!(!after.divergent);
+            assert!(serde_json::from_str::<SwapRecord>(&after.json)?.uploaded);
+        }
     } else {
         assert!(
             matches!(written, Ok(SwapWrite::Written { .. })),
