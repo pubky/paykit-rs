@@ -883,6 +883,9 @@ fn test_wallet_errors_match_the_host_guide_table() {
     for (category, code) in crate::error::UNBUILT {
         add(code.into(), category.case());
     }
+    for (category, code) in crate::error::OF_ONE_CALL {
+        add(code.into(), category.case());
+    }
     // `NotSent` promises no payment or message went out, so a host may redo the call: each of these is
     // refused before anything was written, sent or applied.
     let not_sent: Vec<_> = produced

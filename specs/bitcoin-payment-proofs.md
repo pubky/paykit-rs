@@ -323,9 +323,9 @@ one settlement. It belongs to one payee identity and one network.
 3. **An LNURL in a request, in period details or in a list is for one payer**, and is never
    also public. That payer can pay with it more than once, since its service issues an
    invoice for each payment.
-4. **The wallet records whom it gave each list invoice and each LNURL, and for what**, and
-   its LNURL service records which LNURL it issued each invoice for, before the invoice
-   goes out.
+4. **The wallet records whom it gives each list invoice and each LNURL, and for what**,
+   before it goes out. Its LNURL service records which LNURL it issued each invoice for,
+   before the invoice goes out.
    The records are kept for good, and the wallet's backup holds them. An invoice or an
    LNURL of a replaced list still counts for its payer.
 5. **A public invoice or LNURL credits no request.** One in an app record is the same for
