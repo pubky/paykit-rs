@@ -1042,6 +1042,15 @@ impl<'a> Installation<'a> {
         Ok(())
     }
 
+    /// Every record this device's signer holds, by its key.
+    fn signer_records(&self) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let db = connect(&self.root.path().join("wallet.sqlite"));
+        let mut rows =
+            db.prepare("SELECT k, v FROM wallet WHERE ns LIKE 'signer/%' ORDER BY ns, k")?;
+        let records = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(records.collect::<Result<_, _>>()?)
+    }
+
     /// Run `work` with this installation's signer, opened on its records.
     async fn with_signer<T>(
         &self,
@@ -1817,13 +1826,17 @@ async fn self_enrollment_newer_signer(world: &World) -> TestResult {
 
     publish(world, &id, SIGNER_BACKUP_PATH, backup).await?;
     first.set_state("$.v", "2")?;
+    let records = first.signer_records()?;
     let answers = vec![
+        first.restore(&saved).await.map(drop),
+        first.take_over().await.map(drop),
         first.approve(&asked).await.map(drop),
         first.host.apps(secret()).await.map(drop),
         first.host.revoke_app(secret(), app_id).await.map(drop),
         first.at_start().await.map(drop),
     ];
     unchanged(&files, answers).await?;
+    assert!(first.signer_records()? == records);
     Ok(())
 }
 
