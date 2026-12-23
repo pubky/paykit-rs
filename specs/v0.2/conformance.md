@@ -512,6 +512,10 @@ A resume makes no repeat of an automatic attempt's payment of a request whose re
 
 A payee's cancellation is kept as the stop at once, whatever the request record's value, never waiting for a scope key and never lifted by giving its entry up, and dropped once the record holds a cancellation; a stop for a request whose record the app doesn't hold is gated by the spam rule, kept at most 64 per sender identity and 128 in all, counted apart from kept replies, and may be dropped 30 days after its acceptance, but never while the copy may lack records or a stored message of the request waits to be written, when it counts outside the bounds and is never evicted (Section 8.1, Messages that cross).
 
+### Messages not judged yet
+
+A payer app makes no automatic payment to a payee, by its own policy or under an Allowance, and no repeat at a resume, while a message naming that payee as its sender waits on its feed, or is stored because its sender couldn't be checked (Section 8.1). Required cases: a payee's cancellation of a one-time request and of a subscription, and an Allowee's `allowance_end`, each waiting because the sender's Homeserver can't be read, which answers again before the payment: the automatic payment is refused as one to try again later, with nothing attempted and nothing handed off, while one the user starts goes; once the message is processed, the request shows cancelled or the Allowance ended. A repeat meanwhile is withheld and its attempt stays open. A waiting message of another identity holds back nothing, and neither does an entry already processed ahead of the cursor.
+
 ### One response per request
 
 A payer app sends at most one response, an acceptance or a rejection, to a request, and only while the request record holds neither a response nor a cancellation: after an acceptance it may cancel, after a rejection it neither accepts nor cancels, and after a cancellation it sends no response; it judges this from the request record, so a response another own app recorded counts, and sends none while its copy may lack that record or can't open it (Section 8.1, Rejecting and cancelling).
