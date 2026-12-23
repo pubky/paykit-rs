@@ -39,7 +39,6 @@ use pubky_dispatch_core::ops::{Condition, OpKind};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
-use crate::conversion::NO_PERIOD_RATE;
 use crate::destination::Clocks;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
@@ -216,6 +215,8 @@ struct PeriodPayment<'a> {
     /// Whether the period is paid to the endpoints of its own signed details
     /// ([`needs_period_destination`]).
     own_destination: bool,
+    /// Whether the subscription isn't accepted yet: only a preview goes on without.
+    unanswered: bool,
     by: Initiator,
 }
 
@@ -1614,10 +1615,13 @@ impl Paykit {
             period,
             stored: &stored,
             body: &body,
+            // None counts before the acceptance: the payee sends them only after it.
             details: held_period
                 .as_ref()
+                .filter(|_| !unanswered)
                 .map_or_else(Vec::new, |held| valid_details(held, &body)),
             own_destination,
+            unanswered,
             by,
         };
         let mut payee_identity = None;
@@ -1713,15 +1717,7 @@ impl Paykit {
                 public_failures,
             )
         })
-        .await
-        // Rates too come with period details, after the acceptance: with nothing to show that
-        // needs none, the user accepts first.
-        .map_err(|error| match error.refusal() {
-            Some(Refusal::UnsupportedEndpoint(why)) if unanswered && why == NO_PERIOD_RATE => {
-                Refusal::NotSubscribed.into()
-            }
-            _ => error,
-        });
+        .await;
         // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
         let mut found = match Named::judge(&options, shown_amount.as_ref(), chosen)? {
             Ok(found) => found,
@@ -1926,7 +1922,8 @@ impl Paykit {
             Some(paid.period),
             body.conversion.as_ref(),
             paid.by,
-        );
+        )
+        .unanswered(paid.unanswered);
         if !matches!(
             body.conversion,
             Some(paykit_lib::bodies::Conversion::PerPeriod)

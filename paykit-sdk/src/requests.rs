@@ -1525,7 +1525,8 @@ impl Paykit {
                     crate::conversion::Priced::ByRate { amount, .. } => {
                         (amount, source.and_then(crate::periods::rate_window))
                     }
-                    crate::conversion::Priced::Unusable(_) => return Ok(None),
+                    crate::conversion::Priced::Unusable(_)
+                    | crate::conversion::Priced::AwaitsPeriodRates => return Ok(None),
                 };
                 // The last payment time the occurrence allows, inclusive: a Billing Period's
                 // deadline, or a one-time request's payment deadline (Paykit spec 7.1). The

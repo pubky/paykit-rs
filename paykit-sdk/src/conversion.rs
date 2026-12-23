@@ -100,6 +100,9 @@ pub(crate) enum Priced {
     /// prices or of no asset that can be told; or of an endpoint whose smallest unit the
     /// method can't name; or an amount that doesn't fit.
     Unusable(&'static str),
+    /// Not usable yet: of another asset, for which only period details can give a rate, and
+    /// the payee sends them only once the subscription is accepted.
+    AwaitsPeriodRates,
 }
 
 /// The rule that a payment of a request without conversion terms to an endpoint of another
