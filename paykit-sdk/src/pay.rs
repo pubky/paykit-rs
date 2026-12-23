@@ -4909,10 +4909,8 @@ impl Paykit {
     /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
     /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
     /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
-    /// which counts the proof's: the client keeps the lost service's proof also once the
-    /// followed one showed the claim SETTLED at a lower step. A view or a mark without a proof
-    /// names no service, so it may be the followed one's, and its loss of the claim still
-    /// raises the alarm.
+    /// which counts the proof's. A view or a mark without a proof names no service, so it may
+    /// be the followed one's, and its loss of the claim still raises the alarm.
     async fn settled_before_a_loss(
         &self,
         kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
