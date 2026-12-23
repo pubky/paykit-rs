@@ -1369,11 +1369,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// Nothing ends while the floor can't be read or the asks can't be queued.
+    /// Nothing ends while the asks can't be queued.
     async fn before_reconcile_ends(&mut self) -> Result<()> {
-        if self.floor_write_is_kept().await? {
-            return Err(crate::floor::unreadable_floor());
-        }
         on_heap(|| self.restore_verdict_not_known_holds()).await?;
         let asks_owed = self
             .local_get::<RestoreHold>(key::RESTORE_HOLD)
@@ -1416,10 +1413,12 @@ impl Paykit {
     ///   and every other payment reads its own claim first. The first call after the key
     ///   came reconciles again, for a payment made after the backup that the record hid.
     ///   Payments resume once every protocol the app runs has finished.
-    /// - [`ReconcileFinish::Later`]: only this app's own next reads are missing: the
-    ///   restore's first read, a read to the end of the feed, the records still listing, or
-    ///   a provider loss's evidence upload. A call that finds one owed sends and changes
-    ///   nothing. Call again after the next receive and show nothing.
+    /// - [`ReconcileFinish::Later`]: only this app's own next receives are missing: the
+    ///   restore's first read, a read to the end of the feed, the records still listing, a
+    ///   provider loss's evidence upload, or a raise of the block floor to send again. Nothing
+    ///   ended. A call that finds a read owed at its start sends and changes nothing; one that
+    ///   finds the wait later has reconciled already, which is safe to run again. Call again
+    ///   after the next receive and show nothing.
     ///
     /// It asks the user nothing, also when the app can't verify its history, as after more
     /// than 30 days away: the end of the mode ends that too (Dispatch spec 8.3). The answer
@@ -1442,19 +1441,21 @@ impl Paykit {
     /// [`crate::Refusal::AppRemoved`] for one its signer removed. While the certificate held is
     /// one Paykit refuses, [`crate::Refusal::CertificateRefused`].
     ///
-    /// An error ends nothing, but the reconciliation and Paykit's own steps before the end may
-    /// have run by then: a restore with no verdict counts as not clean, and its re-send
-    /// requests are queued, once. They come before the end since a stop after an end without
-    /// them would lose the re-send requests, and each is safe to run again.
+    /// An error ends nothing, except a store failure right after the end: the payer pass's mark
+    /// stays then, and the next call runs the pass again and answers `Done`. The reconciliation
+    /// and Paykit's own steps before the end may have run by the time of an error: a restore
+    /// with no verdict counts as not clean, and its re-send requests are queued, once. They
+    /// come before the end since a stop after an end without them would lose the re-send
+    /// requests, and each is safe to run again.
     ///
-    /// [`crate::Refusal::NotNow`] where the next reads may not end the wait: once several
-    /// reads in a row stopped short of the feed, as while `identity.json` lists a renewed
-    /// certificate the app refused
-    /// ([`crate::NotNowReason::RecordsNotListed`], [`crate::NotNowReason::ReadAgain`]), and
-    /// while the current scope key isn't stored yet
-    /// ([`crate::NotNowReason::ScopeKeysAwaited`]). Nothing ended, payments stay refused, and
-    /// there is nothing to ask the user: call again after a later receive. It answers by
-    /// itself once what is missing is there.
+    /// [`crate::Refusal::NotNow`], or the client's [`ClientRefusal::NotNow`], where the next
+    /// reads may not end the wait: once several reads in a row stopped short of the feed, as
+    /// while `identity.json` lists a renewed certificate the app refused
+    /// ([`crate::NotNowReason::RecordsNotListed`], [`crate::NotNowReason::ReadAgain`]), while
+    /// the current scope key isn't stored yet ([`crate::NotNowReason::ScopeKeysAwaited`]), and
+    /// for any other refusal of the reconciliation that no read the app owes explains. Nothing
+    /// ended, payments stay refused, and there is nothing to ask the user: call again after a
+    /// later receive. It answers by itself once what is missing is there.
     pub async fn finish_reconcile(&mut self) -> Result<ReconcileFinish> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1474,10 +1475,7 @@ impl Paykit {
         }
         // Before a read is waited for: none ends a wait under a certificate Paykit refuses.
         self.refresh_own()?;
-        if self.reads_owed().await?
-            || self.app.listing_owed().await?
-            || self.unlisted().await?.is_some()
-        {
+        if self.reads_or_listing_owed().await? {
             self.refuse_while_reads_fall_short().await?;
             return Ok(ReconcileFinish::Later);
         }
@@ -1486,6 +1484,10 @@ impl Paykit {
             Err(error) => return self.later_or(error).await,
         };
         if self.reads_owed().await? {
+            return Ok(ReconcileFinish::Later);
+        }
+        // A raise of the block floor kept unanswered, which the next receive sends again.
+        if self.floor_write_is_kept().await? {
             return Ok(ReconcileFinish::Later);
         }
         if let Err(error) = on_heap(|| self.before_reconcile_ends()).await {
@@ -1501,7 +1503,7 @@ impl Paykit {
                 }
                 Ok(ReconcileFinish::Done(Some(report)))
             }
-            Err(error) => self.later_or(error.into()).await,
+            Err(error) => end_refused(error),
         }
     }
 
@@ -1572,20 +1574,26 @@ impl Paykit {
         Ok(upload_owed || self.first_read_pending() || !self.feed_reads().at_end)
     }
 
-    /// The answer to `error`, met while finishing: [`ReconcileFinish::Later`] for a refusal for
-    /// now that this app's next reads end, Paykit's own or the client's while a restore's checks
-    /// aren't done. Every other failure stays an error, and so does a refusal for a scope key
-    /// not stored yet, whose wait the signer ends, unless a read is owed too.
+    /// Whether a read of this app's own still has to come before Paykit's end: one that holds
+    /// any protocol's ([`Paykit::reads_owed`]), or the listing of the shared records.
+    async fn reads_or_listing_owed(&self) -> Result<bool> {
+        Ok(self.reads_owed().await?
+            || self.app.listing_owed().await?
+            || self.unlisted().await?.is_some())
+    }
+
+    /// The answer to `error`, met before the end: [`ReconcileFinish::Later`] for a refusal for
+    /// now, Paykit's own or the client's, while a read of this app's own is owed, which
+    /// explains it. Every other failure stays an error, and so does a refusal for now that no
+    /// owed read explains, such as one for a scope key the signer hasn't stored: more reads
+    /// alone may never end it, and `Later` would hide it.
     async fn later_or(&self, error: PaykitError) -> Result<ReconcileFinish> {
-        let later = match &error {
-            PaykitError::Refused(Refusal::NotNow(
-                crate::NotNowReason::ScopeKeysAwaited | crate::NotNowReason::ValueAwaitsKey,
-            )) => self.reads_owed().await?,
+        let for_now = matches!(
+            &error,
             PaykitError::Refused(Refusal::NotNow(_))
-            | PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_))) => true,
-            _ => false,
-        };
-        if later {
+                | PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
+        );
+        if for_now && self.reads_or_listing_owed().await? {
             Ok(ReconcileFinish::Later)
         } else {
             Err(error)
@@ -1640,8 +1648,18 @@ impl Paykit {
                 self.sync_continuity();
                 Ok(ReconcileFinish::Done(None))
             }
-            Err(error) => self.later_or(error.into()).await,
+            Err(error) => end_refused(error),
         }
+    }
+}
+
+/// The answer where the client refused the end of a protocol's part itself: its refusal for
+/// now is only for the restore's own checks or a provider loss's evidence upload, each of
+/// which a later read ends (Dispatch spec 12.4 step 2.4, 12.6 step 3).
+fn end_refused(error: AppError) -> Result<ReconcileFinish> {
+    match error {
+        AppError::Refused(ClientRefusal::NotNow(_)) => Ok(ReconcileFinish::Later),
+        error => Err(error.into()),
     }
 }
 
@@ -1654,8 +1672,8 @@ pub enum ReconcileFinish {
     /// on its own obligation, until the user decides it ([`Paykit::resolve_attempt`]); the
     /// host may show them, as information, and nothing asks for them now.
     Done(Option<ReconcileReport>),
-    /// Only this app's own next reads are missing. Nothing ended: call again after the next
-    /// receive, and show nothing. A wait those reads may not end is a refusal for now
-    /// instead ([`crate::Refusal::NotNow`]).
+    /// Only this app's own next receives are missing. Nothing ended: call again after the next
+    /// one, and show nothing. A wait those may not end is a refusal for now instead
+    /// ([`crate::Refusal::NotNow`]).
     Later,
 }

@@ -956,6 +956,38 @@ async fn renewed_as(w: &World, app: &mut Paykit, scopes: AppScopes) {
     assert_eq!(app.app().cert().hash(), next.hash());
 }
 
+#[tokio::test]
+async fn test_finish_reconcile_refusal_no_owed_read_explains_is_told() {
+    // The restored wallet read its feed to the end and listed its records. A read its host then
+    // began, as for a notification, and hasn't ended holds every request of the app: no read
+    // the app owes ends that, so the finish tells the refusal, ending nothing. Once the host
+    // ended its read, the finish ends the mode by itself.
+    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
+    let w = World::new();
+    let (_shop, _requests, backup, ..) = backed_up_with_requests(&w).await;
+    let mut app = restore_on(&w, &backup, store()).await;
+    crate::common::finish_listing(&mut app).await;
+    let read = app.app_mut().begin_display_read().await.unwrap();
+    for _ in 0..2 {
+        let refused = app.finish_reconcile().await;
+        assert!(
+            matches!(
+                refused,
+                Err(paykit_sdk::PaykitError::Client(AppError::Refused(
+                    ClientRefusal::NotNow(_)
+                )))
+            ),
+            "{refused:?}"
+        );
+        assert!(app.app().reconcile_mode());
+    }
+
+    let ended = read.receipt(None, w.clock.now_ms());
+    assert!(app.app_mut().finish_display_read(&ended).await.unwrap());
+    done(app.finish_reconcile().await.unwrap()).expect("a report");
+    assert!(!app.app().reconcile_mode());
+}
+
 /// Alice's wallet restored over `storage` more than 30 days behind a checkpoint, so its
 /// continuity can't be verified, and bob's request sent since (Dispatch spec 8.3).
 async fn restored_with_continuity_unverified(
