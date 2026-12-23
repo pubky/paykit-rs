@@ -1557,7 +1557,7 @@ Every later restore asks again; attempts counted spent before stay spent. After 
 When the Dispatch loses an account's data for good, or shows data that contradicts what it showed before, every app of the identity stops once it reads that, so that nothing is paid twice. No wait ends that: the user has the account start again, at a new generation, in the app that signs for the identity (Dispatch spec 12.6, 12.8). In the wallet bindings:
 
 1. After each `receive`, one that failed included, and after `load`, ask `accountLoss()`. It sends no request. It answers nothing while the Dispatch works, in an outage of any length, while the operator may still bring the data back, and in a wallet another copy took over from. Otherwise it answers an `AccountLoss`. In a wallet the user removed from the identity it fails with `app_removed`, as `receive` does.
-2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap, since a swap's timeout runs on whether the user taps or not. A claim or refund already sent never waits for the tap: go on raising its fee until it confirms (swap spec 6).
+2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap, and go on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
 3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
 5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
@@ -1581,14 +1581,14 @@ Its answers, beside those of the calls in "Replacing the signer":
 
 Where no copy of `identity.json` is left anywhere, not on the Homeserver, in the signer's backup or on the device, the identity key alone starts the account that the Dispatch says is lost. The new one then lists no app, and `cutOff` can't name them: the wallet itself enrolls again, as on a first use, and so does every other app.
 
-A wallet that enrolls again, here or because `cutOff` names it, may be the only one that holds its open swaps. Keep its old store until every open swap in its `swapRecords()` is final. Those that have a contract and that the new wallet's `swapRecords()` doesn't show, write there with `swapWriteRecord`: with `recovered: true`, and on a reverse swap without `funding_started`. Where the old store is gone, `swapRequestList` to the providers the user knows finds them (swap spec 9.3).
+A wallet that enrolls again, here or because `cutOff` names it, may be the only one that holds its open swaps. Keep its old store until every swap in its `swapRecords()` is final. In the new wallet, write each one that has a contract and that the new account lacks, with `swapWriteRecord` and `recovered: true`. Where the old store is gone, `swapRequestList` to the providers the wallet used finds them (swap spec 6, 9.3).
 
 Money, contacts and history stay. What changes for the user:
 
 - A payment from before the loss, or a period of an earlier subscription, is paid only by hand, after a warning, as the next section says.
 - A new request gets the same warning until about 40 minutes after the start, or after the wallet enrolled, if that was later, since an app that hadn't stopped yet may have paid it at the lost account. A later one is paid as ever.
 - An Allowance from before the loss pays nothing by itself. The user ends it and sets up a new one.
-- A claim or refund of a swap from before the loss waits for the user's confirmation, except to raise the fee of one already sent. A swap that wasn't funded before the loss never is (swap spec 6, 9.3).
+- After the start, an open swap from before the loss goes on under swap spec 6 and 9.3: the user confirms a new claim or refund first. One that wasn't funded yet never is.
 
 Recommended wording, for the host to adapt:
 
