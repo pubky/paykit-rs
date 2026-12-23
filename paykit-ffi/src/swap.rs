@@ -204,8 +204,8 @@ impl NativeWallet {
     /// `dispatch_client_hold` while the wallet reconciles, which the user ends
     /// (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
     /// exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
-    /// provider the user blocked; and with `NotNow` (`read_again`) while the wallet can't read
-    /// whether they did.
+    /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
+    /// read whether they did.
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
