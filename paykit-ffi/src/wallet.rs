@@ -249,11 +249,15 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
 
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
 /// which a payment finished by the user's word lacks; for a failed one, that the attempt no
-/// longer pays (Paykit spec 7.2).
-fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
+/// longer pays. An entry before its handoff holds no answer yet: a restore brought it back, and
+/// the resume couldn't look at it (Paykit spec 7.2).
+pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
     match answer {
         MethodOutcome::Paid { .. } => entry.paid_by_method,
-        _ => entry.stage != Stage::Paying,
+        _ => !matches!(
+            entry.stage,
+            Stage::Recorded | Stage::Attempted | Stage::Paying
+        ),
     }
 }
 

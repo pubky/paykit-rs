@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     flights::{AppId, Flights, Waited},
-    wallet::settle,
+    wallet::{journaled, settle},
     ConfirmedResolution, MethodError, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
     PaymentOutcome, PaymentStage, RuntimeTimer,
 };
@@ -548,6 +548,42 @@ async fn late_paid_past_its_window(world: &World) -> TestResult {
 #[test]
 fn test_late_answer_paid_past_its_window_goes_with_its_entry() {
     run(Backend::Scripted, late_paid_past_its_window);
+}
+
+/// A late "failed" is recorded once the journal shows the attempt over, never by an entry still
+/// at a stage before its handoff, as a restore brings one back.
+async fn late_failed_by_stage(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    let (_host, wallet, _id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    let payments = wallet.lend(async |sdk| sdk.payments().await).await??;
+    let [entry] = payments.as_slice() else {
+        return Err("expected one payment".into());
+    };
+    for (stage, over) in [
+        (Stage::Recorded, false),
+        (Stage::Attempted, false),
+        (Stage::Paying, false),
+        (Stage::RailFailed, true),
+        (Stage::Finished, true),
+        (Stage::Abandoned, true),
+    ] {
+        let mut entry = entry.clone();
+        entry.stage = stage;
+        let recorded = journaled(&MethodOutcome::Failed, &entry);
+        assert_eq!(recorded, over, "{stage:?}");
+    }
+    answer(&account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_failed_recorded_only_once_the_attempt_is_over() {
+    run(Backend::Scripted, late_failed_by_stage);
 }
 
 /// The user signs out while a late answer is kept: it goes with the wallet.
