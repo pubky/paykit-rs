@@ -1052,6 +1052,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
         R::FloorRaiseWaiting,
         R::EndpointChangeUntold,
         R::RecordReadOwed,
+        R::RecordRenewalRefused,
         R::NoServiceTime,
         R::ReadAgain,
         R::EarlierWriteUnresolved,
@@ -1071,6 +1072,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
             | R::FloorRaiseWaiting
             | R::EndpointChangeUntold
             | R::RecordReadOwed
+            | R::RecordRenewalRefused
             | R::NoServiceTime
             | R::ReadAgain
             | R::EarlierWriteUnresolved
@@ -1500,6 +1502,11 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
             Refusal::NotNow(paykit_sdk::NotNowReason::RecordReadOwed),
             "retry_later",
             "record_read_owed",
+        ),
+        (
+            Refusal::NotNow(paykit_sdk::NotNowReason::RecordRenewalRefused),
+            "retry_later",
+            "record_renewal_refused",
         ),
     ] {
         let (found, failure) = categorized(PaykitError::Refused(refusal).into()).unwrap();

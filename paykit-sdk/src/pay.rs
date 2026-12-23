@@ -4873,31 +4873,41 @@ impl Paykit {
         state::local_put(&slot, &mark)
     }
 
-    /// Whether the SETTLED claim `kept` shows belongs to the history the service followed now
-    /// answers for, so that a FREE view of it is that service's rollback (Dispatch spec 10.1).
-    /// After a provider loss only a proof signed since says so: the new service never held
-    /// what the lost one showed, and a kept view or mark doesn't tell which of them it came
-    /// from (Dispatch spec 12.6).
-    async fn settled_in_this_history(
+    /// Whether the SETTLED claim `kept` shows is known to come from a service lost since, so
+    /// that a FREE view of it isn't a rollback by the service followed now, which never held
+    /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
+    /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
+    /// kept beyond what that proof shows. A view or a mark without one names no service, so it
+    /// may be the followed one's, and its loss of the claim still raises the alarm.
+    async fn settled_before_a_loss(
         &self,
         kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
     ) -> Result<bool> {
-        let Some(loss) = self.settlement_loss().await? else {
-            return Ok(true);
+        let Some(kept) = kept else {
+            return Ok(false);
         };
-        Ok(kept
-            .and_then(|kept| kept.settled_proof.as_ref())
+        let Some(proof) = kept
+            .settled_proof
+            .as_ref()
             .and_then(|proof| pubky_dispatch_core::chain::TransitionProof::peek(proof).ok())
-            .is_some_and(|proof| proof.envelope().generation >= loss.generation()))
+        else {
+            return Ok(false);
+        };
+        let shown = ClaimView::from_value(&proof.body().state).ok();
+        Ok(shown.as_ref() == Some(&kept.view)
+            && self
+                .history_start()
+                .await?
+                .is_some_and(|start| proof.envelope().generation < start))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
     /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
-    /// bound in the same history ([`Paykit::settled_in_this_history`]); another open attempt
-    /// is another wallet's; a pinned deadline other than this app's may already be paid, with
-    /// no confirmation passing it. Otherwise the doubt,
+    /// bound, unless a service lost since settled it ([`Paykit::settled_before_a_loss`]);
+    /// another open attempt is another wallet's; a pinned deadline other than this app's may
+    /// already be paid, with no confirmation passing it. Otherwise the doubt,
     /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
     /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
     /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
@@ -4969,9 +4979,7 @@ impl Paykit {
             }
             if view.is_some()
                 && !settled.deletable(self.service_time())
-                && self
-                    .settled_in_this_history(before_evidence.as_ref())
-                    .await?
+                && !self.settled_before_a_loss(before_evidence.as_ref()).await?
             {
                 let alarm = self
                     .app
@@ -9505,7 +9513,11 @@ impl Paykit {
     /// Whether the call of the handoff of `attempt_id`, which the own app `maker` made, still
     /// runs, and the method's own answer to it. Asked in that order, so a call that ends in
     /// between shows either running or with its answer, never as over with none.
-    fn own_answer(&self, attempt_id: AttemptId, maker: [u8; 16]) -> (bool, Option<RailOutcome>) {
+    pub(crate) fn own_answer(
+        &self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+    ) -> (bool, Option<RailOutcome>) {
         let runs = self.rail.handoff_running(attempt_id);
         (runs, self.rail.handoff_answer(attempt_id, maker))
     }

@@ -374,20 +374,19 @@ pub enum Refusal {
     RecordHeld(String),
     /// The app's certificate fails Paykit's checks (Paykit wire 3.1), though the Dispatch took
     /// it: at a join, before anything is written, or after a renewal the client adopted. The
-    /// app takes no Paykit action under it until a certificate that passes replaces it. Also a
-    /// change of the app's record while the app refuses the renewed certificate it was given
-    /// (Dispatch spec 3.5, 4.2): only the record waits then. Nothing was written.
+    /// app takes no Paykit action under it until a certificate that passes replaces it.
+    /// Nothing was written.
     #[error("Paykit wire 3.1: the app's certificate fails Paykit's checks: {0}")]
     CertificateRefused(String),
     /// The app's own Dispatch doesn't answer: the network, a `503`, a `5xx` its key didn't sign,
     /// or, while the account may have been erased, the wait before the app takes it as gone
     /// (`AppError::NotAnsweringAsAccount`, Dispatch spec 12.7). Paykit spec 8.4 lets a payment
     /// without a request to a reusable public endpoint go ahead without it; this SDK doesn't
-    /// make one, and pays only attempt-first (Paykit spec 7.2). A credit answers it while the
-    /// settlement's bucket can't be read for now: nothing is credited, whatever the user
-    /// confirmed, and the same call decides again once the Dispatch answers (Paykit spec 8.1
-    /// step 4). Nothing was written or paid.
-    #[error("Paykit spec 8.4: the own Dispatch doesn't answer: {0}")]
+    /// make one, and pays only attempt-first (Paykit spec 7.2). Nothing was written or paid. A
+    /// credit answers it while the settlement's bucket can't be read for now: nothing is
+    /// credited, whatever the user confirmed, and the same call decides again once the Dispatch
+    /// answers (Paykit spec 8.1 step 4).
+    #[error("Paykit spec 8.1, 8.4: the own Dispatch doesn't answer: {0}")]
     DispatchUnavailable(String),
     /// The identity's deny list holds the payee: what is open with it is paused, and its
     /// request is paid only once the user confirms (Paykit spec 8.1, "Blocked

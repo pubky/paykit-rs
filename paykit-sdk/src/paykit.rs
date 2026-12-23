@@ -2137,8 +2137,11 @@ impl Paykit {
         self.refresh_own()?;
         on_heap(|| self.note_service_time()).await?;
         // A recovery notice holds own writes. Return the client's report before upkeep
-        // can try a held write. A restore or a kept floor batch also defers that work.
+        // can try a held write. A restore or a kept floor batch also defers that work. A
+        // paused app writes nothing more: the report of the read that found another copy of
+        // it is the one that tells the host (Dispatch spec 3.6).
         if self.app.recovery_required().is_some()
+            || self.app.pause().is_some()
             || self.first_read_pending()
             || self.floor_write_is_kept().await?
         {

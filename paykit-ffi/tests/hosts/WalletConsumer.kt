@@ -186,7 +186,11 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
     WalletHost(original, method, method, testDeclaration, testEndpoints).use { device ->
         device.load(app).use { wallet ->
             check(wallet.appId().contentEquals(app) && wallet.identity().contentEquals(identity))
-            check(wallet.backup().isNotEmpty())
+            // The first backup after a load reads the Dispatch, which this fixture closed.
+            try {
+                wallet.backup()
+                error("backed up without the Dispatch")
+            } catch (error: WalletException.RetryLater) { check(error.failure.code() == "transport") }
             val receipt = wallet.requestReceipts(request).single()
             val entry = wallet.payments().single()
             val periodUsage = AllowancePeriodUsage(entry.amount.value, 1uL)
