@@ -981,7 +981,6 @@ impl Paykit {
             .collect();
         // The window's clock, as the delivery hook judges it ([`held_past_window`]).
         let now = self.service_time().unwrap_or_else(|| self.now());
-        let restore_owed = self.local_holds(key::OWN_RESEND_OWED).await?;
         let mut reported: Option<std::collections::BTreeSet<String>> = None;
         let mut gone = Tx::default();
         // An exemption covers its acceptance's first delivery and the retries of it only:
@@ -1057,7 +1056,8 @@ impl Paykit {
                 // restore has looked at its records.
                 if cancelled
                     && stop.held == HeldKind::Stop
-                    && (restore_owed || !past_replay_window(stop.created_at_ms, now))
+                    && (!past_replay_window(stop.created_at_ms, now)
+                        || self.local_holds(key::OWN_RESEND_OWED).await?)
                 {
                     continue;
                 }
