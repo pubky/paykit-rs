@@ -80,6 +80,25 @@ impl Paykit {
         Box::pin(self.first_read_before_writing()).await
     }
 
+    /// The records of `collection`, of whichever protocol the app runs, as of the last read of
+    /// the feed this instance completed, with this app's later writes: `None` until such a read
+    /// covered them all, those another own app uploaded after a provider loss included
+    /// (Dispatch spec 8.3, 12.6). It sends nothing, but a `None` may make the next receive list
+    /// the collection anew.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn collection_as_of_last_read(
+        &mut self,
+        collection: &pubky_dispatch_client::app::Collection,
+    ) -> Result<Option<pubky_dispatch_client::app::CurrentCollection>> {
+        let Some(report) = &self.last_read else {
+            return Ok(None);
+        };
+        Ok(self.app.current_collection(collection, report).await?)
+    }
+
     /// Confirm that the user recognizes these post-backup registrations as this device's
     /// own (Dispatch spec 12.4). Pass the numbers from the current restore question.
     ///
