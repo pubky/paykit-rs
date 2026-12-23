@@ -239,6 +239,15 @@ enum Files {
     Another,
 }
 
+/// The Homeserver shows another body than the Dispatch, signed at the same version.
+async fn publish_another(world: &World, id: &TestIdentity) -> TestResult {
+    let mut body = at_dispatch(world, id).await?.body().clone();
+    body.record_max_age = Some(86_400);
+    let another = IdentityDoc::sign(id.key(), body)?;
+    let another = serde_json::to_vec(another.signed())?;
+    publish(world, id, IDENTITY_PATH, &another).await
+}
+
 /// `identity.json` is missing, doesn't read, or shows another body, which holds publication
 /// back until the user has seen it: on the device that signs, and on a new phone, from the
 /// signer's backup.
@@ -257,13 +266,7 @@ async fn without_the_public_copy(world: &World) -> TestResult {
         match file {
             Files::Missing => world.files().remove(id.public(), IDENTITY_PATH),
             Files::Unreadable => publish(world, &id, IDENTITY_PATH, b"{").await?,
-            Files::Another => {
-                let mut body = at_dispatch(world, &id).await?.body().clone();
-                body.record_max_age = Some(86_400);
-                let another = IdentityDoc::sign(id.key(), body)?;
-                let another = serde_json::to_vec(another.signed())?;
-                publish(world, &id, IDENTITY_PATH, &another).await?;
-            }
+            Files::Another => publish_another(world, &id).await?,
         }
         lose(world, &id, false).await?;
         let here = if new_phone {
@@ -444,19 +447,55 @@ fn test_start_account_again_past_a_start_that_cannot_end() {
     run(Backend::Service, past_a_start_that_cannot_end);
 }
 
-/// The Dispatch loses the account again before the wallet read the first start: that start is
-/// lost too, so the call makes another one instead of answering that it is done.
-async fn after_a_second_loss(world: &World) -> TestResult {
-    let [id] = identities(world, ["twice"]).await?;
+/// The signer stopped on another `identity.json` before the loss, and still holds that alarm:
+/// the tap clears it, so the new generation is published at once.
+async fn past_an_alarm_the_signer_holds(world: &World) -> TestResult {
+    let [id] = identities(world, ["alarmed"]).await?;
     let (own, wallet, saved) = joined(world, &id).await?;
+    publish_another(world, &id).await?;
+    let stopped = own.restore(&saved).await;
+    let code = stopped.as_ref().err().and_then(WalletError::failure);
+    assert_eq!(code.ok_or("the signer did not stop")?.code(), "stopped");
     lose(world, &id, false).await?;
-    own.start_again(&saved, FIRST).await?;
-    lose(world, &id, false).await?;
-    let phone = Installation::new(world, &id)?;
-    let first = phone.start_again(&saved, FIRST).await?;
-    started(world, &id, 3, &first.signer_id).await?;
-    goes_on(world, &wallet, 3).await?;
+    let first = own.start_again(&saved, FIRST).await?;
+    started(world, &id, 2, &first.signer_id).await?;
+    goes_on(world, &wallet, 2).await?;
     wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_past_an_alarm_the_signer_holds() {
+    run(Backend::Scripted, past_an_alarm_the_signer_holds);
+    run(Backend::Service, past_an_alarm_the_signer_holds);
+}
+
+/// The Dispatch loses the account again before the wallet read the first start: that start is
+/// lost too, so the call makes another one instead of answering that it is done. So it does
+/// where the Dispatch lost all it knew of the account, and then answers that it doesn't host it.
+async fn after_a_second_loss(world: &World) -> TestResult {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    let names = ["one", "two", "three", "four"];
+    for ((all, new_phone), id) in cases.into_iter().zip(identities(world, names).await?) {
+        let case = format!("all {all}, new phone {new_phone}");
+        let (own, wallet, saved) = joined(world, &id).await?;
+        lose(world, &id, false).await?;
+        own.start_again(&saved, FIRST).await?;
+        if all {
+            Box::pin(world.lose_mark(ORIGIN, &id)).await?;
+        }
+        lose(world, &id, false).await?;
+        let here = if new_phone {
+            Installation::new(world, &id)?
+        } else {
+            own
+        };
+        let first = here.start_again(&saved, FIRST).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        started(world, &id, 3, &first.signer_id).await?;
+        goes_on(world, &wallet, 3).await?;
+        wallet.shutdown().await?;
+    }
     Ok(())
 }
 
