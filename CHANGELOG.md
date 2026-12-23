@@ -7,6 +7,145 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc6] - 2026-12-23
+
+Sixth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+- An enrollment can ask for further Homeserver paths beside the app's own
+  record, such as the user's public profile, in one approval (Dispatch spec
+  3.4). They go into the `capabilities` of `prepare_enrollment`, as `path:rw`
+  or `path:r`. `AppReviewView::grant_paths` lists them for the user of a
+  reviewed app, each a `GrantPathView` with its `PathAccessKind`. The host
+  guide has examples, and says how to read what was granted.
+- `NativeWallet::leave_dispatch` takes the wallet's app off the Dispatch when
+  the user signs out (Dispatch spec 12.3). It answers `LeaveOutcome::Left` or
+  `Pending` within the limit it is given, 5 seconds at most. After any answer
+  the wallet is closed and its store released: the host calls it once and then
+  deletes the wallet's store, whatever it answered. After
+  `Pending` the app may stay listed until the user removes it.
+- Dispatch is pinned to its `main` at `d28009d`. The window after a provider
+  loss, in which an attempt may still have been authorized at the lost service,
+  is 35 minutes from the declaration for every app (Paykit spec 7.3; Dispatch
+  spec 12.6). It was 6 minutes plus an offset each app measured. So
+  `uncertain_until_ms` of a provider loss is 35 minutes after the declaration,
+  and a one-time request created up to 45 minutes after it is never paid
+  automatically. The approval link is less than half as long, and a link that
+  an earlier build made isn't read: update the wallet and the app that shows
+  the link together.
+- Specs: a USDT proof for an amount of 0 is refused, and a payer's app never pays 0
+  (`specs/usdt-payment-proofs.md`). Without a payload, the payee's method accepts only
+  an address its own app offered. The document says what a payer can still prove at an
+  address that was in use before, and that an app takes a request as paid once Paykit
+  has credited it.
+- Specs: an LNURL pays a request or a Billing Period only if the request, its period
+  details or the payer's list gave it, and the invoice was issued for that LNURL
+  (`specs/bitcoin-payment-proofs.md`). A public LNURL credits no request, since a node
+  that forwards the payment learns its preimage first. The document also defines the
+  payloads of BOLT11 invoices and LNURLs.
+- Specs: while an app or system of the payee counts USDT transfers to an address outside
+  Paykit v0.2, such as for its own checkout, v0.2 payers get a different address.
+  Afterwards the payee's apps refuse the transfers counted there
+  (`specs/usdt-payment-proofs.md`).
+- A wallet whose app the identity's signer removed says so with one answer,
+  `Refusal::AppRemoved` (bindings `RefusalKind::AppRemoved`, code `app_removed`,
+  case `NeedsUser`). `receive` gives it from the first read that finds the
+  removal in the identity's published `identity.json`, and so does every other
+  call that needs the approval, before it signs, sends or queues anything, also
+  after a restart and with no network. Calls that only read what the wallet
+  holds still answer. Breaking: such a wallet answered with
+  `dispatch_not_current`, a report with `stopped` set or `gone`, and `feed_wait`
+  with `ReadLater`. Those stay for a Dispatch that refuses the app without that
+  proof, and never mean a removal. `Paykit::app_removed`,
+  `Paykit::refuse_removed` and `Paykit::confirm_removed` are new. The
+  payment calls of the bindings give it inside their `PaymentResult`, like every
+  other refusal of a payment. When the
+  session is refused for a path under `/pub/`, a host's `WalletHomeserver::get`
+  has to read it publicly, the user's own identity included: a session revoked
+  with the app would hide the removal. The host guide's section
+  "After the signer removed this app" has the way back.
+- `Paykit::period_destination_preview` also answers for a subscription not accepted
+  yet (Paykit spec 8.1), so that one approval of the user accepts it and pays the
+  period: call `accept_subscription`, then `pay_period` naming what was shown. It is
+  refused where accepting would be. It leaves out what needs a rate from period
+  details, which arrive only after the acceptance, and is refused with
+  `Refusal::NotSubscribed` when nothing else is left or the period's destination
+  comes from them. Paying still needs the recorded acceptance.
+- `swap_payment_outcome` is new: a payment method that funds a swap answers from the
+  swap's record whether the payment completed. It says paid only on payment evidence,
+  failed only on proof that nothing was funded or that nothing can pay the payee any
+  more, and otherwise pending or not known now.
+- Breaking: `swap_records` returns `SwapRecords` instead of a list. It tells whether it
+  lists every record, and `unrecorded_attempts` names the attempts with a commit that no
+  record names. `SwapRecordRead` has `service_time_ms`.
+- `swap_write_record` takes the first contract of a lost record only with
+  `recovered: true`, and `swap_commit` refuses a second commit for an attempt whose
+  commit was already made. A swap record of another version answers `NeedsUser`.
+- `swap_write_record`, `swap_fund_payment` and `swap_fail_payment` answer `NeedsUser`
+  with the code `swap_copies_conflict` for a swap record whose conflicting copies no
+  write settles. They answered `RetryLater`, so a host retried for good.
+- Specs: a payer's app may show a subscription's first payment before the user accepts
+  the subscription, so that one approval accepts it and pays the period (Paykit spec
+  8.1).
+- Breaking: `Paykit::payee_activity` and `Paykit::requests` return an
+  `ActivityList`: the `entries`, and `left_out`, how many records the app holds
+  and can't open or bind, from the same read. `payee_activity_left_out` is
+  removed. In the bindings `payee_activity`, `requests` and
+  `recurring_requests` return `PayeeActivityList`, `OneTimeRequestList` and
+  `RecurringRequestList`.
+- `stopped_by` (`StoppedBy::Payer` or `Payee`) on `RequestView` and
+  `PayeeActivity`, and on `OneTimeRequest`, `RecurringRequest` and
+  `PayeeRequest` in the bindings, says which side rejected or cancelled a
+  request. It is absent where the record doesn't say.
+- Declining a request or an Allowance that an own app accepted is refused with
+  `Refusal::AlreadyAccepted` (code `already_accepted`), no longer `Usage`.
+- Breaking: the code `client_not_now` is now `RetryLater`, a wait the same call
+  passes later. What someone has to act on has its own code:
+  `push_not_registered`, `record_report_outdated`, `device_clock_off`,
+  `backup_outdated`, `own_record_held` (a change of the app's own record),
+  `swap_quote_used`, `swap_not_fundable`, `swap_resolved` and
+  `swap_record_unreadable`, and otherwise `dispatch_client_hold` and
+  `scope_missing`. `PaykitError::is_wait` follows; `resume_payments` still
+  returns the client's `NotNow`.
+- `send_request` fails with `PaykitError::MaybeSent` (`OutcomeUnknown`, code
+  `maybe_sent`) when the store fails and can't say whether the request is
+  recorded, so it may still go out. After
+  any other error no request exists and none goes out (host guide, "Selling
+  with a request"). A request that is queued is reported `Queued` also when the
+  store can't say how far its delivery got.
+- A rejection, a cancellation, a receipt, a re-send request, a private list or
+  its withdrawal, and a repeated Allowance answer that is recorded and queued is
+  no failure of its call when the first try to deliver it fails.
+- The bindings' `restore` refuses a backup that doesn't verify, doesn't read or
+  is of another version with the code `backup_unusable` (`NeedsUser`), no longer
+  `invalid_data`.
+- Breaking: the amount `select_endpoints` gets is named `requested_amount`
+  (Swift and Kotlin `requestedAmount`): what the payee asked for, in its own
+  asset, not what an endpoint gets. `SelectedEndpoints.failures` is now
+  `undecided`, of `UndecidedEndpoint` (was `EndpointFailure`): the candidates
+  the method can't judge now. One it doesn't pay is in neither list. In Rust,
+  `EndpointSelection::errors`, `CandidateError` and `with_error` are now
+  `undecided`, `UndecidedCandidate` and `with_undecided`.
+- A payment that names a destination a preview showed is refused with
+  `HeldForUserReason::DestinationChanged` (code `destination_changed`) also
+  when the payment method now pays nothing the payee offers, no longer with
+  `Refusal::UnsupportedEndpoint`.
+- Breaking: `allowances` returns the Allowances in `entries` and, in `left_out`,
+  how many records and pending proposals it couldn't read or verify
+  (`AllowanceList` in the bindings, `ActivityList<AllowanceView>` in Rust). One
+  that can't be read no longer makes the whole list fail. While one waits for
+  its scope key, the call is refused with `NotNow` (`ValueAwaitsKey`).
+- `lists_waiting_for_endpoints` names a counterparty that no list reaches as
+  `NotDelivered` for the first list only, no longer for each one, so it can't
+  use up the wallet's addresses. It comes back later as `Requested` or
+  `Expiring`.
+- A single-use list whose payment proof could only be written later is named
+  `Used`, so the wallet is asked for the next set.
+- A backup restored more than 30 days after a cancellation that was never sent
+  raises no notice that it may have been delivered.
+- The preview of a subscription's payment before its acceptance answers
+  `NotSubscribed` or `UnsupportedEndpoint` whatever the order of the endpoints,
+  and uses no period details held before the acceptance.
+
 ## [0.2.0-rc5] - 2026-12-22
 
 Fifth published build of Paykit v0.2, for integration work. It is not the launch build.
