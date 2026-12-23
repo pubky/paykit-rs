@@ -14002,7 +14002,7 @@ mod judged_plan_tests {
         let schedule = Recurrence::new(rule, START_MS, None).unwrap();
         let january = PeriodRef::from(schedule.periods(1).unwrap()[0]);
         for listed in [false, true] {
-            let mut r = Box::pin(requested(Some(schedule.clone()))).await;
+            let mut r = Box::pin(requested(Some(schedule))).await;
             r.wallet.accept_subscription(&r.request).await.unwrap();
             if listed {
                 r.rail.next(Behaviour::Fail);
