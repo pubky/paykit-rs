@@ -23,7 +23,7 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
             val reference = ByteArray(16) { 33 }
             val clientKey = ByteArray(32) { 8 }
             val signIn = ByteArray(32) { 9 }
-            WalletEnrollment(store).use { owner ->
+            val signerId = WalletEnrollment(store).use { owner ->
                 val paths = owner.beginEnrollment(reference).appRecordPath + ":rw," +
                     "/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
                 val request = owner.prepareEnrollment(reference, "wallet.example", clientKey, paths, signIn,
@@ -32,6 +32,7 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                     "wallet.example", clientKey, paths, signIn)
                 check(own.caps == paths)
                 owner.acceptApproval(reference, own.identity, own.claim)
+                own.signerId
             }
             host.completeEnrollment(reference).use { wallet ->
                 val link = owned.link()
@@ -51,6 +52,10 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                     val listed = host.apps(identity).single { it.appId.contentEquals(shown.appId) }
                     check(listed.standing == AppStandingView.Listed)
                 }
+                // This device signs already, so the restore changes nothing.
+                val restored = host.restoreOwnSigner(identity, signerId)
+                check(restored.signerId.contentEquals(signerId))
+                check(restored.cutOff.isEmpty() && !restored.recordsReplaced)
                 check(wallet.leaveDispatch(5_000uL) == LeaveOutcome.LEFT)
                 wallet.shutdown()
             }

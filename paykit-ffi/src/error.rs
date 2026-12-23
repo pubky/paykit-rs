@@ -28,10 +28,10 @@ pub enum WalletError {
     EnrollmentConflict,
     /// This installation holds no signer records for an identity that already has a Dispatch
     /// account, another installation finished the identity's first enrollment before this one,
-    /// or its records are behind a newer version it signed itself. A wallet that
-    /// holds the identity key calls `WalletHost::restore_own_signer`, whose docs say what
-    /// confirms it, and then approves again (Dispatch spec 12.8).
-    #[error("restore the signer from its homeserver backup before approving")]
+    /// or its records are behind a newer version it signed itself or no longer read or verify.
+    /// A wallet that holds the identity key calls `WalletHost::restore_own_signer` by itself,
+    /// whose docs say what confirms it, and then makes the call again (Dispatch spec 12.8).
+    #[error("restore the signer before this call")]
     SignerRestoreRequired,
     /// This device isn't the identity's signer (Dispatch spec 4.3). From an approval of the
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
@@ -42,6 +42,13 @@ pub enum WalletError {
     /// installation holds no signer records for the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
+    /// A newer version of the signer, in this app or another one, wrote this device's signer
+    /// records or what the call would build on, and this version would drop what it doesn't
+    /// read (Dispatch spec 12.8). Tell the user to update the app; the updated one makes the
+    /// same call. Nothing was changed, but for `WalletHost::revoke_app`: the Dispatch may have
+    /// stopped serving the app already, and `WalletHost::apps` shows whether it has.
+    #[error("a newer version of the signer wrote this: update the app")]
+    UpdateRequired,
     /// The approval failed verification against the chosen identity and authentication request,
     /// or the identity's signer refuses the app's request or this step. The causes aren't told
     /// apart: `ReviewedApp::approve` lists those of an approval.

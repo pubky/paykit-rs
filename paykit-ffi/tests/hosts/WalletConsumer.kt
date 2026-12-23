@@ -215,10 +215,11 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 AppReviewView(app, "wallet.example", listOf(AppScope.Pay), listOf(AppPermission.CLAIMS_READ, AppPermission.CLAIMS_WRITE),
                     "path:rw", listOf(), "https://dispatch.example", false) to "AppReviewView",
                 GrantPathView("/pub/path", PathAccessKind.READ, null) to "GrantPathView",
+                LocalSigner(ByteArray(16) { 97 }, listOf(), false) to "LocalSigner",
                 AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
                 RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
                 ResumedAppApproval(app, AppApprovalOutcome.PENDING) to "ResumedAppApproval",
-                ResumedAppApprovals(listOf(), walletError) to "ResumedAppApprovals",
+                ResumedAppApprovals(ByteArray(16) { 97 }, listOf(), walletError) to "ResumedAppApprovals",
             )
             for ((value, name) in descriptions) check(value.toString() == "$name(<redacted>)")
             check(entry.amount.value == "7" && entry.attemptId == values[4])

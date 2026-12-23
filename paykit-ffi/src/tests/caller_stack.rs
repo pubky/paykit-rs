@@ -319,6 +319,7 @@ async fn own_key(world: &World) -> TestResult {
     })
     .await?;
     assert!(resumed.approvals.is_empty() && resumed.periodic_work_error.is_none());
+    assert_eq!(resumed.signer_id, approved.signer_id);
     let (listing, key) = (signing.clone(), secret.clone());
     let apps = call("apps", move || block_on(listing.apps(key))).await?;
     assert_eq!(apps.len(), 2);

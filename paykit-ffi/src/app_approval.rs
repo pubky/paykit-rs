@@ -552,7 +552,8 @@ impl WalletHost {
     /// another identity, the wallet's own app, scopes that are unknown or break their
     /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
-    /// behind. An unfinished enrollment, a restore that takes over from another installation, a
+    /// behind, or no longer read or verify: call `WalletHost::restore_own_signer`, then this
+    /// again. An unfinished enrollment, a restore that takes over from another installation, a
     /// recovery, a hand-over and an erasure are refused too: an unfinished enrollment or such a
     /// restore as `RetryLater` with the code `dispatch_unavailable`, which calling this again
     /// doesn't finish. This reads the device's own
@@ -639,8 +640,8 @@ impl WalletHost {
     /// leave the grants alone because even a revocation kept here may not be in force and the
     /// current signer may still list the app. If this device doesn't sign (`NotSigner`),
     /// have the user remove the app where the identity signs, and if its signer records are
-    /// behind (`SignerRestoreRequired`), call `WalletHost::restore_own_signer` first, then
-    /// `WalletHost::revoke_app` again.
+    /// behind, or no longer read or verify (`SignerRestoreRequired`), call
+    /// `WalletHost::restore_own_signer` first, then `WalletHost::revoke_app` again.
     ///
     /// After any other error, look the app up in `WalletHost::apps` and revoke the grants
     /// naming its `app_record_path` at once unless it is still `Listed`. This call goes on

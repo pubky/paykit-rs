@@ -306,10 +306,11 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (AppReviewView(appId: app, clientId: "wallet.example", scopes: [.pay], permissions: [.claimsRead, .claimsWrite],
             capabilities: "path:rw", grantPaths: [], dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
         (GrantPathView(path: "/pub/path", access: .read, purpose: nil), "GrantPathView"),
+        (LocalSigner(signerId: Data(repeating: 97, count: 16), cutOff: [], recordsReplaced: false), "LocalSigner"),
         (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
         (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
         (ResumedAppApproval(appId: app, outcome: .pending), "ResumedAppApproval"),
-        (ResumedAppApprovals(approvals: [], periodicWorkError: .NotSigner), "ResumedAppApprovals"),
+        (ResumedAppApprovals(signerId: Data(repeating: 97, count: 16), approvals: [], periodicWorkError: .NotSigner), "ResumedAppApprovals"),
     ]
     for (value, name) in descriptions {
         let expected = "\(name)(<redacted>)"
