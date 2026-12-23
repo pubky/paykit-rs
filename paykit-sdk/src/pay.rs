@@ -9460,6 +9460,42 @@ impl Paykit {
         Ok(())
     }
 
+    /// End this app's own attempts on the Billing Periods of `request` that wait before their
+    /// handoff, once the payer's own cancellation is recorded: no payment of theirs started,
+    /// and none may any more (Paykit spec 8.1, "Messages that cross"; 8.2, "Ending"). Each is
+    /// resumed, which writes it `failed` and frees its Allowance reservation. An entry a
+    /// restore brought back is left to a resume: the original installation may have handed it
+    /// off since the backup. So is one handed off, and one whose batch the client still keeps,
+    /// which fails on the request record's version when it goes.
+    ///
+    /// # Errors
+    ///
+    /// A store failure or a wallet-wide stop. An attempt that can't be ended now is left to a
+    /// resume.
+    pub(crate) async fn end_attempts_before_handoff(&mut self, request: &RequestRef) -> Result<()> {
+        for listed in self.journal().await? {
+            let Some(entry) = on_heap(|| self.at_its_turn(listed)).await? else {
+                continue;
+            };
+            let waits = matches!(entry.stage, Stage::Recorded | Stage::Attempted)
+                && !entry.restored
+                && entry.billing_period.is_some()
+                && entry.payee == request.payee
+                && entry.request_hash()? == Some(request.request_hash);
+            if !waits {
+                continue;
+            }
+            // The outcome is kept with the entry, for [`Paykit::payment_outcomes`].
+            let (mut told, mut asked) = (Vec::new(), HashSet::new());
+            if let Err(error) =
+                on_heap(|| self.resume_entry(entry, false, &mut told, &mut asked)).await
+            {
+                unless_stop(error)?;
+            }
+        }
+        Ok(())
+    }
+
     /// An own attempt the claim shows resolved already, by the user in another app or by
     /// evidence. The acceptance goes only for a payment this app may have handed off
     /// ([`JournalEntry::may_have_handed_off`]): `done` then says it was made, the user's word

@@ -530,15 +530,26 @@ impl Paykit {
         stored: StoredMessage,
         conditions: Vec<Condition>,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
-        self.placed_write_with(target, counterparty, role, stored, conditions, false, false)
-            .await
+        self.placed_write_with(
+            target,
+            counterparty,
+            role,
+            stored,
+            conditions,
+            &[],
+            false,
+            false,
+        )
+        .await
     }
 
-    /// [`Paykit::placed_write`], setting `manual_only` (Paykit wire 5.3) on a record it opens
+    /// [`Paykit::placed_write`], dropping the Billing Periods `finished` from
+    /// `attempted_periods`, each of whose claims `conditions` name at the step read (Paykit
+    /// wire 5.3; [`Paykit::finished_periods`]); setting `manual_only` on a record it opens
     /// when `manual_only`: a one-time request that came back after the user's block
     /// (`receive.rs`); and, when `reflect_only`, the write that reflects `stored` by its
     /// `msg_id` alone, leaving every role as it is ([`activity::reflect`]).
-    #[allow(clippy::too_many_arguments)] // the write's target and message, and its two flags
+    #[allow(clippy::too_many_arguments)] // the write's target and message, and what it changes
     pub(crate) async fn placed_write_with(
         &mut self,
         target: &ActivityTarget,
@@ -546,6 +557,7 @@ impl Paykit {
         role: Role,
         stored: StoredMessage,
         conditions: Vec<Condition>,
+        finished: &[u64],
         manual_only: bool,
         reflect_only: bool,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
@@ -570,6 +582,9 @@ impl Paykit {
         if !placed {
             return Ok(None);
         }
+        record
+            .attempted_periods
+            .retain(|period| !finished.contains(period));
         if manual_only && opens {
             record.manual_only = true;
         }
@@ -693,7 +708,8 @@ impl Paykit {
     }
 
     /// Place `signed` in its `role` of the record at `target` and queue it, in one batch with
-    /// `conditions` on the record write and the local writes `local` (Dispatch spec 8.2): the
+    /// `conditions` on the record write, which drops the Billing Periods `finished`
+    /// ([`Paykit::placed_write_with`]), and the local writes `local` (Dispatch spec 8.2): the
     /// message goes out only if the record write is applied. Returns the `msg_id`. Nothing is
     /// sent: the caller flushes. The way an own message goes into a record: never stored
     /// without being queued, so one in a record is one to be sent (module docs).
@@ -708,12 +724,22 @@ impl Paykit {
         target: &ActivityTarget,
         role: Role,
         conditions: Vec<Condition>,
+        finished: &[u64],
         local: Vec<LocalWrite>,
     ) -> Result<String> {
         let stored = self.own_copy(&signed)?;
         refuse_unless_may_send(self.app.cert().scopes(), &stored, target)?;
         let write = self
-            .placed_write(target, signed.to(), role, stored, conditions)
+            .placed_write_with(
+                target,
+                signed.to(),
+                role,
+                stored,
+                conditions,
+                finished,
+                false,
+                false,
+            )
             .await?;
         self.queue_activity_write(signed, target, write, local)
             .await
@@ -756,7 +782,8 @@ impl Paykit {
 
     /// Place `signed`, a rejection or payer's cancellation to a payee whose sends are held,
     /// in its `role` of the record at `target` WITHOUT queuing it, in one batch with
-    /// `conditions` on the record write, the local writes `local`, and the held answer that
+    /// `conditions` on the record write, which drops the Billing Periods `finished`
+    /// ([`Paykit::placed_write_with`]), the local writes `local`, and the held answer that
     /// names it ([`crate::hold::HeldAnswer`]) for `request_hash` (Paykit spec 8.1, "Blocked
     /// counterparties"). The record then stops every own app from paying or accepting the
     /// request. The wallet that wrote the held answer can deliver it once sends to the
@@ -765,12 +792,14 @@ impl Paykit {
     /// # Errors
     ///
     /// As [`Paykit::send_with_record`].
+    #[allow(clippy::too_many_arguments)] // the write's target and message, and what goes with it
     pub(crate) async fn record_held(
         &mut self,
         signed: SignedMessage,
         target: &ActivityTarget,
         role: Role,
         conditions: Vec<Condition>,
+        finished: &[u64],
         mut local: Vec<LocalWrite>,
         request_hash: [u8; 32],
     ) -> Result<String> {
@@ -787,7 +816,9 @@ impl Paykit {
         )?);
         let stored = self.own_copy(&signed)?;
         let write = self
-            .placed_write(target, payee, role, stored, conditions)
+            .placed_write_with(
+                target, payee, role, stored, conditions, finished, false, false,
+            )
             .await?;
         let Some(entry) = write else {
             // The record reflects it already: the held answer alone, with the local writes.
@@ -1456,7 +1487,14 @@ mod send_tests {
             let bob_tip = w.bob.dispatch().tip_seq();
             let alice_tip = w.alice.dispatch().tip_seq();
             let refused = shop2
-                .send_with_record(signed, &target, Role::Cancellation, Vec::new(), Vec::new())
+                .send_with_record(
+                    signed,
+                    &target,
+                    Role::Cancellation,
+                    Vec::new(),
+                    &[],
+                    Vec::new(),
+                )
                 .await
                 .unwrap_err();
             assert!(

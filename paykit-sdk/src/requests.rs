@@ -463,9 +463,9 @@ pub enum RequestStatus {
     /// seen that ([`Paykit::confirm_divergent`], Paykit spec 6).
     Divergent,
     /// A recurring request this identity accepted, the subscription running: each Billing
-    /// Period is paid on its own (Paykit spec 8.2). Either side's cancellation ends it: the
-    /// payer's ([`Paykit::cancel_request`]) is refused only while a listed period has an open
-    /// or `unknown` attempt (Paykit spec 8.2, "Ending").
+    /// Period is paid on its own (Paykit spec 8.2). Either side's cancellation ends it, the
+    /// payer's ([`Paykit::cancel_request`]) also while a period's payment is under way
+    /// (Paykit spec 8.2, "Ending").
     Subscribed,
     /// An accepted recurring request whose last Billing Period has ended, on the highest
     /// service time verified: no period is left to come, though a payment of an earlier one
@@ -2293,6 +2293,7 @@ impl Paykit {
                     &target,
                     Role::Cancellation,
                     Vec::new(),
+                    &[],
                     tx.into_writes(),
                 )
             })
@@ -2745,7 +2746,15 @@ impl Paykit {
             let obligation = self.obligation(&payee, &hash, named.start_secs());
             let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
-            period.may_be_paid = Box::pin(status).await? == Some(RequestStatus::MayBePaid);
+            // An open attempt may still pay the period too, whichever own app made it.
+            period.may_be_paid = matches!(
+                Box::pin(status).await?,
+                Some(
+                    RequestStatus::MayBePaid
+                        | RequestStatus::BeingPaidHere
+                        | RequestStatus::BeingHandledByOtherWallet
+                )
+            );
         }
         periods.retain(|period| period.may_be_paid || recorded.contains(&period.record));
         periods.sort_by_key(|period| period.billing_period.starts_at);
@@ -3259,19 +3268,25 @@ impl Paykit {
     /// The payer cancels a request (Paykit spec 8.1, 8.2; Paykit wire 4.8), recorded and sent
     /// as a rejection is, and held as a rejection is: while sends to the payee are held it is
     /// recorded, and its message goes once they aren't. A one-time request's cancellation is
-    /// conditioned on its claim; a recurring request's, which ends the subscription, on the
-    /// claim of every Billing Period its record lists in `attempted_periods`, each at the
-    /// step read with no open or `unknown` attempt, and on the record's version: an attempt
-    /// on a period not listed writes the record, so an attempt and the cancellation can't
-    /// both succeed. Returns the cancellation's `msg_id`.
+    /// conditioned on its claim, and refused while a payment of it is under way. Returns the
+    /// cancellation's `msg_id`.
+    ///
+    /// A recurring request's cancellation, which ends the subscription, goes also while a
+    /// Billing Period's payment is under way: every attempt is conditioned on the version of
+    /// the request record its app read, so none starts after it (Paykit spec 8.2, "Ending").
+    /// An attempt handed off before it goes on to its outcome, and its proof counts; until
+    /// then the period's view says that it may still be paid
+    /// ([`crate::PeriodView::may_be_paid`]). An attempt of this app's own that still waits
+    /// before its handoff is written `failed` (Paykit spec 8.1, "Messages that cross"). When
+    /// the record or a claim the cancellation is conditioned on changed meanwhile, both are
+    /// read and it is tried again, 3 times in all.
     ///
     /// # Errors
     ///
     /// As [`Paykit::reject_request`], without [`Refusal::Subscribed`],
     /// [`Refusal::DeadlinePassed`] and [`Refusal::Usage`]: a request is cancelled whether it
-    /// is accepted or not, a recurring one past its proposal expiry too. For a recurring
-    /// request, [`Refusal::PaymentInProgress`] while a listed period's attempt is open, and
-    /// [`Refusal::MayBePaid`] while one's outcome is `unknown`.
+    /// is accepted or not, a recurring one past its proposal expiry too. A recurring request's
+    /// payments never refuse it.
     pub async fn cancel_request(
         &mut self,
         request: &RequestRef,
@@ -3283,18 +3298,46 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        // The answer's future goes on the heap, as `receive`'s does: it nests deep.
-        let (msg_id, _) = on_heap(|| {
-            self.answer_request(
-                request,
-                Answer::Cancel,
-                reason,
-                AcceptOptions::default(),
-                None,
-            )
-        })
-        .await?;
+        let mut tries = 0;
+        let msg_id = loop {
+            tries += 1;
+            // The answer's future goes on the heap, as `receive`'s does: it nests deep.
+            let answered = on_heap(|| {
+                self.answer_request(
+                    request,
+                    Answer::Cancel,
+                    reason.clone(),
+                    AcceptOptions::default(),
+                    None,
+                )
+            })
+            .await;
+            // The record, read again by then, or a dropped period's claim changed meanwhile:
+            // a subscription is cancelled whatever they hold now (Paykit spec 8.2, "Ending").
+            let again = matches!(answered, Err(PaykitError::Conflict(_)))
+                && tries < WRITE_TRIES
+                && self.held_as_recurring(request).await?;
+            if !again {
+                break answered?.0;
+            }
+        };
+        // The cancellation is recorded: whatever this meets isn't the call's error, and a
+        // resume writes what it leaves.
+        let _ = on_heap(|| self.end_attempts_before_handoff(request)).await;
         Ok(msg_id)
+    }
+
+    /// Whether the request record the app holds shows `request` as a recurring one.
+    async fn held_as_recurring(&self, request: &RequestRef) -> Result<bool> {
+        let target = ActivityTarget::payer(natural_key::request_record(
+            &request.payee,
+            &request.request_hash,
+        ));
+        let held = self.held_activity(&target).await?;
+        Ok(held
+            .as_ref()
+            .and_then(request_of)
+            .is_some_and(|(_, body)| body.is_recurring()))
     }
 
     /// The user accepts the subscription `request`, a recurring request (Paykit spec 8.2,
@@ -3565,11 +3608,15 @@ impl Paykit {
         // step read: an attempt meanwhile fails the batch, and the reply goes nowhere (Paykit
         // spec 8.1). A recurring request has no claim before it is accepted; its acceptance
         // and rejection are conditioned on the proposal not having expired, when it has an
-        // expiry, so the two can't both go out (Paykit spec 8.2). Its payer's cancellation is
-        // conditioned on the claims of the Billing Periods its record lists instead
-        // ([`Paykit::cancel_conditions`]).
+        // expiry, so the two can't both go out (Paykit spec 8.2). Its payer's cancellation
+        // drops every listed Billing Period whose claim has no open or `unknown` attempt, each
+        // conditioned on that claim, and leaves the others listed: none refuses it (Paykit
+        // spec 8.2, "Ending"; Paykit wire 5.3).
+        let mut finished = Vec::new();
         let conditions = if recurring && answer == Answer::Cancel {
-            self.cancel_conditions(&record, request).await?
+            let (periods, claims) = self.finished_periods(&record, request).await?;
+            finished = periods;
+            claims
         } else if recurring {
             acceptance_end
                 .map(|end| Condition::ServerTimeIn {
@@ -3609,14 +3656,24 @@ impl Paykit {
                     &target,
                     role,
                     conditions,
+                    &finished,
                     tx.into_writes(),
                     request.request_hash,
                 )
             })
             .await
         } else {
-            on_heap(|| self.send_with_record(signed, &target, role, conditions, tx.into_writes()))
-                .await
+            on_heap(|| {
+                self.send_with_record(
+                    signed,
+                    &target,
+                    role,
+                    conditions,
+                    &finished,
+                    tx.into_writes(),
+                )
+            })
+            .await
         };
         match written {
             Ok(_) => {}
@@ -3633,17 +3690,6 @@ impl Paykit {
                             refuse_on_claim(&view)?;
                         }
                     }
-                }
-                // A listed period's claim moved since it was read: the claims, read again,
-                // refuse the cancellation as the check before it does, an open attempt as in
-                // progress and an `unknown` one as may be paid; claims that show no open
-                // attempt leave a conflict, for the caller to read again (Paykit spec 8.2,
-                // "Ending").
-                if recurring
-                    && answer == Answer::Cancel
-                    && error.code() == Some(ErrorCode::Conflict)
-                {
-                    self.cancel_conditions(&record, request).await?;
                 }
                 // The proposal expired at the service: the answer's verified time says so.
                 // Only on `409 conflict`: any other failure is the error. The record the
@@ -3681,49 +3727,6 @@ impl Paykit {
             QUEUED
         };
         Ok((msg_id, Some(delivery)))
-    }
-}
-
-impl Paykit {
-    /// The conditions of a payer's cancellation of the recurring request in `record`
-    /// (Paykit spec 8.2, "Ending"): a `claim_step` on the claim of every Billing Period it
-    /// lists in `attempted_periods`, at the step read, none of which may have an open or
-    /// `unknown` attempt; the record's version is the write's own.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::PaymentInProgress`] for a listed period with an open attempt;
-    /// [`Refusal::MayBePaid`] for one whose attempt's outcome is `unknown`; the client's
-    /// errors.
-    async fn cancel_conditions(
-        &mut self,
-        record: &ActivityRecord,
-        request: &RequestRef,
-    ) -> Result<Vec<Condition>> {
-        let (finished, conditions) = self.finished_periods(record, request).await?;
-        for listed in &record.attempted_periods {
-            if finished.contains(listed) {
-                continue;
-            }
-            // An `unknown` attempt may have paid, whatever the claim's state: may be paid,
-            // until its owner reports it or another own app writes it `failed`.
-            let claim_key = self.obligation(&request.payee, &request.request_hash, *listed);
-            let unknown = self.app.read_claim(&claim_key).await?.is_some_and(|read| {
-                read.view
-                    .attempts
-                    .iter()
-                    .any(|a| a.outcome == Outcome::Unknown)
-            });
-            if unknown {
-                return Err(Refusal::MayBePaid {
-                    reason: "Paykit spec 8.2: a listed period's attempt is unknown".into(),
-                    doubt: None,
-                }
-                .into());
-            }
-            return Err(Refusal::PaymentInProgress.into());
-        }
-        Ok(conditions)
     }
 }
 

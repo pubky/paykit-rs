@@ -108,9 +108,12 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// The record holds a proof of the period's payment, credited or not.
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
-    /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
-    /// 7.3). Never set on the payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or
+    /// may still be: an own app's attempt is open, or its outcome isn't known, as a one-time
+    /// request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2, 7.3). It
+    /// stays set after a cancellation until the attempt's outcome (Paykit spec 8.2,
+    /// "Ending"), and for a `failed` attempt of another own app, whose own payment method
+    /// alone answers for it (Paykit spec 7.1). Never set on the payee's side.
     pub may_be_paid: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
@@ -950,7 +953,14 @@ impl Paykit {
                 )?,
             )?;
             match self
-                .send_with_record(signed, &into, Role::PeriodDetails, Vec::new(), vec![kept])
+                .send_with_record(
+                    signed,
+                    &into,
+                    Role::PeriodDetails,
+                    Vec::new(),
+                    &[],
+                    vec![kept],
+                )
                 .await
             {
                 Ok(_) => break msg_id,
