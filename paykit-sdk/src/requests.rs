@@ -3421,13 +3421,7 @@ impl Paykit {
                     options.possibly_cancelled_confirmed.as_ref(),
                 )
                 .await?;
-            let shown = BlockedPayment {
-                payee: request.payee,
-                request: Some(*request),
-                period: None,
-                amount: body.amount.clone(),
-            };
-            crate::pay::refuse_blocked(blocked, shown, options.blocked_confirmed.as_ref())?;
+            refuse_blocked_acceptance(blocked, request, body, options.blocked_confirmed.as_ref())?;
         }
         let expiry = expiry_deadline(&record, body);
         // Past its proposal expiry, a recurring request can't be accepted or rejected: the
@@ -3788,6 +3782,24 @@ pub(crate) fn expiry_deadline(record: &ActivityRecord, request: &PaymentRequest)
             .map(|expires_at| expires_at.saturating_add(1));
     }
     request.attempt_deadline(None).ok().flatten()
+}
+
+/// Refuse accepting the subscription `request`, whose signed body is `body`, of a payee the
+/// deny list holds, `blocked`, unless the user `confirmed` that acceptance (Paykit spec 8.1,
+/// 8.2).
+pub(crate) fn refuse_blocked_acceptance(
+    blocked: bool,
+    request: &RequestRef,
+    body: &PaymentRequest,
+    confirmed: Option<&BlockedPayment>,
+) -> Result<()> {
+    let shown = BlockedPayment {
+        payee: request.payee,
+        request: Some(*request),
+        period: None,
+        amount: body.amount.clone(),
+    };
+    crate::pay::refuse_blocked(blocked, shown, confirmed)
 }
 
 /// A rejection or cancellation is refused while the claim has an open or paid attempt
