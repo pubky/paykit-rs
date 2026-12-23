@@ -53,7 +53,7 @@ use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage};
 use crate::requests::{
-    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost,
+    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
     refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
 };
 
@@ -599,9 +599,9 @@ impl Paykit {
                 record: None,
             } => return Ok(None),
             RecordRead::Kept {
-                reason: KeptReason::Unreachable(why),
+                reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                 ..
-            } => return Err(Refusal::DispatchUnavailable(why).into()),
+            } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
             RecordRead::Kept {
                 record: Some(held), ..
             } if held.content == RecordContent::Deleted => {
@@ -866,9 +866,9 @@ impl Paykit {
                     ..
                 } => {}
                 RecordRead::Kept {
-                    reason: KeptReason::Unreachable(why),
+                    reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                     ..
-                } => return Err(Refusal::DispatchUnavailable(why).into()),
+                } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
                 _ => return Err(period_record_unread()),
             }
             let held = self.app.shared_record(&self.activity_key(&into)?).await?;
@@ -1147,8 +1147,13 @@ impl Paykit {
     ///   whatever the attempt's outcome. A record holding the mark already is only
     ///   conditioned on.
     /// - After payer-provider loss, a period of an earlier subscription may already have
-    ///   been paid early. It stays held while its payment history is incomplete, including
-    ///   when the user confirms paying it early (Paykit spec 7.3, 8.2).
+    ///   been paid, early too, or cancelled by the payee since. It is refused
+    ///   [`Refusal::MayBePaid`] until the user confirms that doubt
+    ///   ([`PayOptions::with_may_be_paid_confirmed`]); confirming to pay it early doesn't. The
+    ///   first period paid that way confirms the subscription after that loss: periods that
+    ///   start after the loss's window are ordinary from then on, automatic payments
+    ///   included, and one that started before its end keeps its own doubt (Paykit spec 7.3,
+    ///   Going on with a subscription).
     /// - A payee's cancellation prevents opening a new attempt. If it arrives after the
     ///   attempt batch succeeds, that attempt finishes and sends its proof (Paykit spec 8.1).
     ///
@@ -1838,6 +1843,19 @@ impl Paykit {
             user_resolved: None,
             billing_period: Some(KeptPeriod::of(&period)),
         };
+        // A payment by hand made over a provider loss's doubt goes on with the subscription
+        // (Paykit spec 7.3).
+        // Not while the history is unverified: no loss decides the doubt then, so none is
+        // confirmed (Paykit spec 6, "Continuous history"). Nor by a doubt passed for a period
+        // the loss doesn't leave in doubt, or no longer does.
+        let subscription_confirmed = by == Initiator::User
+            && options
+                .may_be_paid_confirmed
+                .is_some_and(|doubt| doubt.before_loss.is_some() && !doubt.unverified_history)
+            && self
+                .loss_doubt(&obligation, Some(&stored), Some(period), by)
+                .await?
+                .is_doubtful();
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -1852,6 +1870,7 @@ impl Paykit {
             blocked_confirmed: options.blocked_confirmed,
             doubt_confirmed,
             end_hold,
+            subscription_confirmed,
             conditions,
             record_writes,
             orphan_after_s: options.orphan_after_s,

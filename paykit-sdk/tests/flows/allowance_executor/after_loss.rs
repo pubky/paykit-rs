@@ -11,7 +11,7 @@ use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{
     AllowanceResume, AllowanceResumeOffer, AllowanceStatus, AppScopes, HeldForUserReason,
-    PayOutcome, Paykit, PaykitError, Refusal, RequestRef, RequestStatus, ResumeOutcome,
+    PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef, RequestStatus, ResumeOutcome,
     ResumeUnavailable,
 };
 use pubky_dispatch_client::app::{AppError, UserConfirmed, PROTOCOL_PREFIX};
@@ -316,6 +316,69 @@ async fn test_allowance_after_loss_older_subscription_stays_by_hand() {
     }
     assert!(w.rail.all_executions().is_empty());
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_older_subscription_goes_on_once_confirmed() {
+    // The user approves the Allowance, and confirms a subscription accepted under it before
+    // the loss by paying one of its periods by hand. Its later periods are then paid under the
+    // Allowance again, within what the spending before the loss leaves (Paykit spec 7.3, Going
+    // on with a subscription; 8.3, After provider loss).
+    let limit = limited_terms(Some("7"), json!([]));
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), limit)).await;
+    w.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "5")).await;
+    let (request, schedule) = Box::pin(subscription(&w, &mut shop, &mut payer)).await;
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    let offer = Box::pin(resumed(&mut payer, &key)).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "5");
+
+    let now = w.clock.now_ms();
+    let periods: Vec<_> = schedule
+        .periods(200)
+        .unwrap()
+        .into_iter()
+        .map(PeriodRef::from)
+        .skip_while(|period| period.ends_at <= now)
+        .take(4)
+        .collect();
+    let [current, later @ ..] = periods.as_slice() else {
+        panic!("no period is current");
+    };
+    let refused = Box::pin(payer.pay_period(&request, current, PayOptions::default())).await;
+    let Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    } = refusal_of(refused.outcome)
+    else {
+        panic!("the period's doubt isn't shown");
+    };
+    let over = PayOptions::default().with_may_be_paid_confirmed(*doubt);
+    let by_hand = Box::pin(payer.pay_period(&request, current, over)).await;
+    assert!(
+        matches!(by_hand.outcome, Ok(PayOutcome::Paid { .. })),
+        "{by_hand:?}"
+    );
+    assert_eq!(lifetime(&mut payer, &key).await, "5");
+    for (period, total) in later.iter().zip(["6", "7", "over"]) {
+        w.clock.set_ms(period.starts_at + 60_000);
+        Box::pin(payer.receive(None)).await.unwrap();
+        let paid = Box::pin(payer.pay_period_under_allowance(&request, period)).await;
+        if total == "over" {
+            assert_over_the_limit(paid);
+            break;
+        }
+        assert!(
+            matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+            "{paid:?}"
+        );
+        assert_eq!(lifetime(&mut payer, &key).await, total);
+    }
+    assert_eq!(lifetime(&mut payer, &key).await, "7");
 }
 
 #[tokio::test]

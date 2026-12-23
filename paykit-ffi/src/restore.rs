@@ -113,7 +113,8 @@ impl WalletHost {
     /// rejects reads and writes to any other app before an installation can change.
     ///
     /// Calling it again with the same backup, after a stop before the host noted the restore,
-    /// opens the wallet as `load` does, with what it did since.
+    /// opens a wallet that still runs as `load` does, with what it did since. One that paused,
+    /// stopped on an alarm, left or is gone, and a damaged store, are restored anew.
     ///
     /// Over an installed wallet, a backup from before the answers and list recovery that
     /// wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
@@ -212,6 +213,8 @@ impl NativeWallet {
     /// While it stands this wallet pays nothing, sends nothing and takes no backup: each call
     /// that would is refused with the code `paused` ([`WalletError::Recovery`]), and nothing it
     /// holds is lost. Lists such as `requests` and `payments` still answer what it held.
+    /// `requests`, `allowances`, `receipts` and `payee_activity` are refused with `paused` too in
+    /// a wallet that paused before it had listed its shared records once.
     ///
     /// Only the user ends it, by going on with this phone: the host then calls
     /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The
