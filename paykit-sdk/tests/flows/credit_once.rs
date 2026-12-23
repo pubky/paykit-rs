@@ -48,13 +48,13 @@ fn cant_name_first(w: &World, cant: bool) {
     w.rail.settlement_not_now_on(FIRST_ON, cant);
 }
 
-fn selling() -> paykit_sdk::RequestedScopes {
+pub(crate) fn selling() -> paykit_sdk::RequestedScopes {
     AppScopes::new().request().build().unwrap()
 }
 
 /// `shop` sends `payer` a request of 1 BTC on the endpoint `on`; `payer` pays it in
 /// `settlement`, and the shop takes the proof. Returns the request and the shop's record.
-async fn paid_request(
+pub(crate) async fn paid_request(
     w: &World,
     shop: &mut Paykit,
     payer: &mut Paykit,
@@ -204,7 +204,7 @@ async fn value_of(shop: &Paykit, record: &[u8; 32]) -> serde_json::Value {
     serde_json::from_slice(held.content.value().unwrap()).unwrap()
 }
 
-fn payee_target(collection: Collection, natural: &[u8]) -> RecordTarget {
+pub(crate) fn payee_target(collection: Collection, natural: &[u8]) -> RecordTarget {
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.fixed_policy()),
         natural,
@@ -238,7 +238,7 @@ fn bucket_out_of_reach(w: &World, shop: &Paykit, settlement: [u8; 32]) {
 }
 
 /// Every confirmation a user can give of a credit.
-fn all_confirmed() -> ReceiptDetails {
+pub(crate) fn all_confirmed() -> ReceiptDetails {
     ReceiptDetails::new()
         .with_maybe_credited_confirmed(UserConfirmed::new())
         .with_unmarked_credit_confirmed(UserConfirmed::new())

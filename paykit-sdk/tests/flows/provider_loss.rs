@@ -3,6 +3,7 @@
 //! and her apps follow the loss there.
 
 mod alarm_end;
+mod credit;
 mod floor_rewrite;
 mod notice;
 

@@ -194,18 +194,23 @@ impl Paykit {
         &self,
         held: &SharedRecord,
     ) -> Result<Option<(ActivityTarget, StoredMessage)>> {
+        // A write taken from a recovery upload counts too, though this service proves neither
+        // its version nor its time: the receipt is only noted as possibly delivered, never
+        // sent (Paykit spec 7.2, "What a restore loses"; Dispatch wire 7.4.14).
+        let current = match self.app.record_condition(&held.key).await? {
+            Condition::RecordVersion { version, .. } => {
+                held.authenticated && version == held.version
+            }
+            Condition::RecordCurrent { deleted, .. } => !deleted,
+            _ => false,
+        };
         if held.collection != Collection::PayeeActivity.name()
-            || !held.authenticated
+            || !current
             || held.flagged
             || held.not_taken
             || held.doubtful
             || held.different_write_at_held_version
             || held.divergent
-            || self.app.record_condition(&held.key).await?
-                != (Condition::RecordVersion {
-                    key: held.key,
-                    version: held.version,
-                })
         {
             return Ok(None);
         }
