@@ -44,6 +44,9 @@ pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
+    /// Set once the wallet was asked to leave or to shut down: a lookup ends then
+    /// ([`Self::look_up`]).
+    closing: watch::Sender<bool>,
     /// How the leave ended, set once the worker has stopped and released the store.
     pub(crate) left: watch::Receiver<Option<LeaveOutcome>>,
     rail: Arc<crate::HostRail>,
@@ -72,6 +75,7 @@ impl NativeWallet {
         Ok(Arc::new(Self {
             commands,
             leave_by,
+            closing: watch::Sender::new(false),
             left,
             rail,
             pace: Arc::default(),
@@ -126,17 +130,17 @@ impl NativeWallet {
     }
 
     /// Read what `lookup` holds while other wallet calls run. The read ends with a caller that
-    /// stops waiting, and with [`WalletError::Closed`] once the wallet leaves
-    /// ([`NativeWallet::leave_dispatch`]).
+    /// stops waiting, and with [`WalletError::Closed`] once the wallet is asked to leave or to
+    /// shut down ([`NativeWallet::leave_dispatch`], [`NativeWallet::shutdown`]).
     pub(crate) async fn look_up(
         &self,
         lookup: RecipientLookup,
     ) -> Result<RecipientCopies, WalletError> {
-        let mut leave = self.leave_by.subscribe();
+        let mut closing = self.closing.subscribe();
         runtime::run_while_waited(move || async move {
             tokio::select! {
                 biased;
-                _ = leave.wait_for(Option::is_some) => Err(WalletError::Closed),
+                _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
                 copies = lookup.read() => Ok(copies),
             }
         })
@@ -440,12 +444,14 @@ async fn serve(
 #[uniffi::export]
 impl NativeWallet {
     /// Finish the call in progress, refuse later calls and release writer ownership so
-    /// another handle can load. Dropping the last handle does the same without waiting.
-    /// Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns once that one
-    /// has released the store. It succeeds then: only the first shutdown reports a release that
-    /// failed.
+    /// another handle can load. A [`NativeWallet::flush`] that is looking up recipients on their
+    /// Homeservers stops at once, and what it would have sent stays queued. Dropping the last
+    /// handle does the same without waiting. Beside a [`NativeWallet::leave_dispatch`] or
+    /// another shutdown it returns once that one has released the store. It succeeds then: only
+    /// the first shutdown reports a release that failed.
     pub async fn shutdown(&self) -> Result<(), WalletError> {
         runtime::refuse_reentry()?;
+        self.closing.send_replace(true);
         let (done, stopped) = oneshot::channel();
         if self.commands.send(Command::Shutdown(done)).is_ok() {
             if let Ok(released) = stopped.await {
@@ -498,6 +504,7 @@ impl NativeWallet {
                 by.get_or_insert(cut);
                 first
             });
+            self.closing.send_replace(true);
             let _ = self.commands.send(Command::Leave);
             let mut left = self.left.clone();
             let ended = left.wait_for(Option::is_some);

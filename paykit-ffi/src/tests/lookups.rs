@@ -244,10 +244,11 @@ fn test_lookups_of_swap_providers_hold_up_no_call() {
     run(Backend::Service, provider_lookups_hold_up_no_call);
 }
 
-/// A lookup ends with the host that stops waiting for it, and with the wallet that leaves.
+/// A lookup ends with the host that stops waiting for it, and with the wallet that shuts down
+/// or leaves.
 async fn lookups_end_with_their_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, homes, _) = Box::pin(opened(world, root.path())).await?;
+    let (wallet, homes, host) = Box::pin(opened(world, root.path())).await?;
     let to = homes.silent[0].into();
     soon(wallet.publish_list_to(to, list("lno1example"))).await?;
     let flushing = flush(&wallet);
@@ -259,6 +260,15 @@ async fn lookups_end_with_their_call(world: &World) -> TestResult {
     // The list is still queued, and the next flush looks its recipient up again.
     let flushing = flush(&wallet);
     homes.asked(2).await;
+    let app_id = wallet.app_id().await?;
+    soon(wallet.shutdown()).await?;
+    let ended = soon(flushing).await?;
+    assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
+    homes.left().await;
+    // So it is once the wallet is opened again.
+    let wallet = host.load(app_id).await?;
+    let flushing = flush(&wallet);
+    homes.asked(3).await;
     soon(wallet.clone().leave_dispatch(1_000)).await?;
     let ended = soon(flushing).await?;
     assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
