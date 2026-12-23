@@ -40,7 +40,7 @@ After a provider loss the publisher waits for its own recovery upload before res
 
 ### Extension prefix
 
-An extension scope prefix starts with `paykit-`. Reject a prefix that lacks the hyphen (wire 3.1, 4.3 and A14).
+An extension scope prefix starts with `paykit-`. The signer refuses an app request naming a prefix that lacks the hyphen, and no extension kind has one; in a certificate such a scope is ignored and grants nothing (wire 3.1, 4.3 and A14).
 
 ### One app for a selling label
 
