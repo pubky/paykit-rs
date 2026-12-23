@@ -1054,6 +1054,18 @@ impl<'a> Installation<'a> {
         Ok(records.collect::<Result<_, _>>()?)
     }
 
+    /// Damage this device's signer records, and stop the restore at its delivery.
+    async fn stop_a_restore(&self, saved: &[u8]) -> TestResult {
+        self.damage()?;
+        self.world.unreachable("PUT", "/identity");
+        let stopped = self.restore(saved).await;
+        assert!(
+            stopped.is_err() && self.world.faults_left() == 0,
+            "{stopped:?}"
+        );
+        Ok(())
+    }
+
     /// Run `work` with this installation's signer, opened on its records.
     async fn with_signer<T>(
         &self,
@@ -1670,7 +1682,8 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
     assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
     assert!(published(world, &id).await? == files);
 
-    // The device can't note yet that this answer says so: the same call says it again.
+    // The device can't note yet that this answer says so: the same call says it again, also
+    // once the call at a start went on with the signer.
     DeviceStore::keep_records_replaced(first.root.path(), true);
     let refused = first.restored(&saved).await.map(drop);
     assert!(
@@ -1678,6 +1691,7 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
         "{refused:?}"
     );
     DeviceStore::keep_records_replaced(first.root.path(), false);
+    first.at_start().await?;
     let restored = first.restored(&saved).await?;
     assert!(restored.records_replaced && restored.cut_off.is_empty());
     assert_ne!(restored.signer_id, saved);
@@ -1690,13 +1704,22 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
     first.join(asked).await?.shutdown().await?;
 
     // An approval finishes a restore that stopped, and no later restore says what that one did.
-    first.damage()?;
-    world.unreachable("PUT", "/identity");
-    let stopped = first.restore(&restored.signer_id).await;
-    assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
+    first.stop_a_restore(&restored.signer_id).await?;
     first.join(first.ask(3).await?).await?.shutdown().await?;
     let later = first.restored(&restored.signer_id).await?;
     assert!(!later.records_replaced);
+
+    // An approval that fails after it finished the restore leaves that to the restore made again.
+    let asked = first.ask(4).await?;
+    first.stop_a_restore(&later.signer_id).await?;
+    world.unreachable_after("PUT", "/identity", 1);
+    let failed = first.approve(&asked).await.map(drop);
+    assert!(failed.is_err() && world.faults_left() == 0, "{failed:?}");
+    let told = first.restored(&later.signer_id).await?;
+    assert!(told.records_replaced);
+    let later = first.restored(&told.signer_id).await?;
+    assert!(!later.records_replaced);
+    first.join(asked).await?.shutdown().await?;
 
     let other = Installation::new(world, &id)?;
     let taken = other.take_over().await?;

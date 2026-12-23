@@ -1538,7 +1538,7 @@ Both calls return a `LocalSigner`:
 
 - `signerId`: save it in the wallet's backup as soon as the call returns, also when it is unchanged.
 - `cutOff`: the App IDs of the apps that were disconnected, because no copy of their certificate was left. Each has to connect again, this wallet's own app too if it is among them. Usually it is empty. Show it as a status in the list of apps, at once: no later call names these apps again.
-- `recordsReplaced`: this device's signer records no longer read or verified and were replaced. An app's removal or approval that wasn't finished may be lost with them. Show that as a status in the same list, never as a question.
+- `recordsReplaced`: this device's signer records no longer read or verified and were replaced, by this call or by an earlier one that failed. An app's removal or approval that wasn't finished may be lost with them. Show that as a status in the same list, never as a question.
 
 What the errors of the two calls mean:
 

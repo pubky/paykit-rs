@@ -49,9 +49,10 @@ pub struct LocalSigner {
     /// certificate was left. The host shows that each must connect again, at once: only this
     /// answer names them.
     pub cut_off: Vec<Vec<u8>>,
-    /// Whether this device's signer records no longer read or verified and were replaced. The
-    /// host shows that an app's removal or approval that wasn't finished may be lost with them,
-    /// so the user can look at the list and do it again.
+    /// Whether this device's signer records no longer read or verified and were replaced, by
+    /// this call or by an earlier one that failed. The host shows that an app's removal or
+    /// approval that wasn't finished may be lost with them, so the user can look at the list and
+    /// do it again.
     pub records_replaced: bool,
 }
 
@@ -405,22 +406,26 @@ impl WalletHost {
                     }
                 }
                 signer.resume().await.map_err(map_signer_error)?;
-                // Of a restore this call finished.
-                clear_records_replaced(&mut signer)
-                    .await
-                    .map_err(map_signer_error)?;
                 if let Some(existing_origin) = stored_origin(&signer).map_err(map_signer_error)? {
                     if existing_origin != dispatch_origin {
                         return Err(WalletError::EnrollmentConflict);
                     }
                 }
-                if let Some(existing) = signer.approved(&request_hash).map_err(map_signer_error)? {
-                    return Ok(existing);
-                }
-                let review = signer
-                    .review(&signed_doc, &auth)
+                let approved = match signer.approved(&request_hash).map_err(map_signer_error)? {
+                    Some(existing) => existing,
+                    None => {
+                        let review = signer
+                            .review(&signed_doc, &auth)
+                            .map_err(map_signer_error)?;
+                        signer.approve(review).await.map_err(map_signer_error)?
+                    }
+                };
+                // Of a restore this call finished. Only now: where the call fails, the restore
+                // made again still says it.
+                clear_records_replaced(&mut signer)
+                    .await
                     .map_err(map_signer_error)?;
-                signer.approve(review).await.map_err(map_signer_error)
+                Ok(approved)
             }
             .await;
             let signer_id = signer.install_id().to_vec();
