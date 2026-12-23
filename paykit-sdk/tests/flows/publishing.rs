@@ -3876,10 +3876,22 @@ pub(crate) fn proof_naming_at(
     version: Option<paykit_sdk::ListVersion>,
     tx: &str,
 ) -> String {
+    proof_on(w, service, shop, "btc-lightning-bolt12", version, tx)
+}
+
+/// [`proof_naming_at`] of a payment at the endpoint `on`.
+pub(crate) fn proof_on(
+    w: &World,
+    service: &pubky_dispatch_client::testing::ScriptedDispatch,
+    shop: [u8; 16],
+    on: &str,
+    version: Option<paykit_sdk::ListVersion>,
+    tx: &str,
+) -> String {
     let paid = paykit_lib::bodies::PaymentProof {
         attempt_id: paykit_lib::AttemptId::generate().unwrap(),
         billing_period: None,
-        payment_endpoint_identifier: crate::common::endpoint("btc-lightning-bolt12"),
+        payment_endpoint_identifier: crate::common::endpoint(on),
         payment_app_id: shop,
         list_version: version,
         amount: Some(btc("0.001")),
