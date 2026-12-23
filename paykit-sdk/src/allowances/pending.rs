@@ -1477,6 +1477,22 @@ mod tests {
     }
 
     #[test]
+    fn test_allowance_under_another_policy_waits_for_no_key() {
+        let sealed = SharedRecord {
+            collection: Collection::Allowances.name().into(),
+            policy: Collection::Allowances.fixed_policy(),
+            ..sealed_record()
+        };
+        assert!(super::super::waits_for_key(&sealed));
+        let mut policy = sealed.policy.clone();
+        policy.write_scopes.push("another_scope".into());
+        assert!(!super::super::waits_for_key(&SharedRecord {
+            policy,
+            ..sealed
+        }));
+    }
+
+    #[test]
     fn test_pending_awaits_its_key_only_when_the_current_write_needs_nothing_else() {
         let sealed = sealed_record();
         assert!(solely_awaits_key(&sealed));
