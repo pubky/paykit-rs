@@ -1340,7 +1340,9 @@ Repeating `withdraw_list_from` returns `Refusal::ListDeliveryUnknown` and sends 
 
 #### Single-use endpoints
 
-Mark an endpoint `single_use` when its payload is reserved for one payment by this counterparty, such as an on-chain address or an invoice. Leave a payload that can be paid again, such as a BOLT12 offer, unmarked. Paying a single-use endpoint uses up the whole list for the payer, even if the payment fails, so its next payment to this contact waits for a newer list (Paykit spec 8.4, "Reusable and single-use endpoints").
+Mark an endpoint `single_use` when its payload is reserved for one payment by this counterparty, such as an on-chain address or an invoice. Leave a payload that can be paid again, such as a BOLT12 offer, unmarked. Paying a single-use endpoint uses up the whole list for the payer, so its next payment to this contact waits for a newer list (Paykit spec 8.4, "Reusable and single-use endpoints").
+
+The list isn't used up by a payment that the payer's own payment method reported failed (`Failed`: no money moved, and none will). The user's Try again then pays the same list at once, a request, a Billing Period or a payment without a request, and the contact is asked for nothing. The wallet asks the method about the failed payment again first (`payment` in the bindings, `Rail::payment` in Rust), so keep that answer right. The list stays used up while the payment is open or in doubt, where only the user said it failed, where another of the user's apps made it, after a restore, and once the method shows it paid after all (Paykit spec 8.4, "After a definite failure").
 
 The SDK signs a set with a single-use endpoint once. No list request, restore, age or unknown delivery signs it again, because the counterparty may have paid it already. So the host replaces it:
 
@@ -1791,7 +1793,7 @@ The Kotlin and Swift wallets report a failed call as one of six cases, each carr
 | `NeedsUser` | Show a status on the affected item unless the host handles the code silently. Ask only if the instructions below for that code and call require a user decision. The bindings accept the same `failure.refusal` in `confirmedRefusals` only for `held_after_restore`, `blocked`, `may_be_paid`, `transfer` and `priced_by_rate`. For `attempt_failed` with one of those causes, the corresponding refusal is `attemptedFailure()`. |
 | `RetryLater` | Waiting, or a later call such as `receive`, changes it with no user action. Wait `retryAfterMs` when it is set. |
 | `OutcomeUnknown` | The call may have taken effect. Reconcile before trying again. |
-| `NotSent` | No payment was made and no message went out. Fix the cause, then make the call again. An attempt's own writes may have happened: a failed attempt is stored closed, and a single-use endpoint it used is left out of a retry. |
+| `NotSent` | No payment was made and no message went out. Fix the cause, then make the call again. An attempt's own writes may have happened: a failed attempt is stored closed, and a single-use endpoint it used is left out of a retry, unless the payment method itself reported the payment failed ("Single-use endpoints"). |
 | `Permanent` | Final: trying again gives the same answer. Never confirmed. |
 | `Recovery` | The wallet as a whole is stopped: an alarm, a recovery notice, its certificate or its authority. Stop Paykit actions and follow the recovery steps. A hold on one record is never `Recovery`. |
 
@@ -1825,7 +1827,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `scope_missing` | `Refusal::ScopeMissing` | `NeedsUser` | Ask the user to approve the missing scope in their signer. |
 | `not_subscribed` | `Refusal::NotSubscribed` | `NeedsUser` | The recurring request isn't accepted: the payer accepts it, and the payee waits for that. From `period_destination_preview`: what the period is paid to, or its rate, comes only after the user accepts. |
 | `allowance_confirmation_needed` | `Refusal::AllowanceConfirmationNeeded` | `NeedsUser` | Show the view from `allowance(record)`. Once the user confirms, pass its `hold` to `confirm_allowance_executor(hold, true)`. |
-| `waiting_for_list` | `Refusal::WaitingForList` | `RetryLater` | A newer Private Payment List was asked for: pay once it arrives ("When a contact's new list arrives"). Paying a public destination is a separate choice. |
+| `waiting_for_list` | `Refusal::WaitingForList` | `RetryLater` | No Private Payment List of the contact can be paid now, and a newer one was asked for: pay once it arrives ("When a contact's new list arrives"). Paying a public destination is a separate choice. |
 | `waiting_for_list_clock_behind` | `Refusal::WaitingForList` with `device_clock_behind` | `NeedsUser` | The payee's list expired by the service's time while the device clock is behind it: tell the user to correct the clock; a newer list from the payee also clears it. Paying a public destination is a separate choice. |
 | `payment_in_progress` | `Refusal::PaymentInProgress` | `RetryLater` | Wait for the open attempt, or `resumePayments`, then call again. |
 | `being_handled_by_other_wallet` | `Refusal::BeingHandledByOtherWallet` | `RetryLater` | Another own wallet holds the attempt; read again later. Once that attempt is orphaned, the payment comes as `may_be_paid_reconcile` instead, and the request shows `MayBePaid`. Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
