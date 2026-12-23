@@ -1232,25 +1232,8 @@ fn place_with(
 ) -> Result<(), Fail> {
     let seq = position.seq;
     wait_for_key(cx, target)?;
-    // A record the copy holds deleted, at an app that saw its messages: what it saw stays
-    // seen (Dispatch spec 8.2), so a message that may open it is one for the record it saw,
-    // taken with nothing written: a request sent again changes nothing, and a proof of a
-    // settlement it saw credited isn't credited again (Paykit spec 8.1, "Records not listed
-    // yet"). Only an app holding no seen state of it opens it again.
     let record_target = target.record_target();
     let held = cx.record(&record_target)?;
-    if held
-        .as_ref()
-        .is_some_and(|held| held.content == RecordContent::Deleted)
-        && {
-            let key = cx.record_key(&record_target)?;
-            cx.record_seen(&key)?.is_some()
-                || (target.side.side() == ActivitySide::Payee
-                    && crate::deletions::held_on_receive(cx, &key)?)
-        }
-    {
-        return Ok(());
-    }
     // A held live activity record that disappeared from the service with no delete and no
     // covering provider loss must not be rebuilt at `{0, 0}` from the stale local copy
     // (Paykit spec 6, "A record that disappears").
@@ -1264,7 +1247,10 @@ fn place_with(
         }
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
-    if read.is_none() && holds_record(held.as_ref().map(|held| &held.content)) {
+    // Whatever is held that doesn't read may have held this message or its answer: nothing is
+    // opened over it, a delete included, which never reads as never written (Paykit spec 6,
+    // "A delete is never taken").
+    if read.is_none() && held.is_some() {
         return hold_until_it_reads(cx, stored);
     }
     // A record that reads names its counterparty: a message about it from anyone else is

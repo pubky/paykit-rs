@@ -2033,22 +2033,9 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None | Some(RecordContent::Deleted) => {
+            None => {
                 if !creates {
                     return Ok(Placed::Not);
-                }
-                // Held deleted at an app that saw its messages, or a payee record whose delete
-                // holds its credit (`ch/`): the message is one for the record it saw, written
-                // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
-                // listed yet"; `receive::place`). The local writes the caller staged with it,
-                // a kept copy's drop among them, go all the same.
-                if content.is_some()
-                    && (self.app.record_seen(&key).await?.is_some()
-                        || (target.side.side() == paykit_lib::records::ActivitySide::Payee
-                            && self.payee_deletion_held(&key).await?))
-                {
-                    self.local_commit(locals).await?;
-                    return Ok(Placed::Done);
                 }
                 // A request that would open its payer's record is judged by the limit on
                 // requests not yet accepted, at its own times, once any kept batch of it is
@@ -2087,7 +2074,9 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            // A delete is never taken, so it never reads as a record never written (Paykit spec
+            // 6, "A delete is never taken").
+            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);

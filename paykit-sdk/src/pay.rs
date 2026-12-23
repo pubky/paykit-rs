@@ -7594,8 +7594,9 @@ impl Paykit {
                 activity::read(Some(value), &self.identity(), ActivitySide::Payer)
                     .is_some_and(|record| record.response.is_none())
             }
-            Some(RecordContent::Unreadable(_)) => false,
-            None | Some(RecordContent::Deleted) => true,
+            // A delete is never taken: it says nothing of the record (Paykit spec 6).
+            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => false,
+            None => true,
         })
     }
 
