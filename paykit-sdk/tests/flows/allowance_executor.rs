@@ -63,7 +63,7 @@ fn terms() -> AllowanceTerms {
     .unwrap()
 }
 
-async fn first_grant() -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+pub(crate) async fn first_grant() -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
     Box::pin(first_grant_in(crate::common::store(), terms())).await
 }
 

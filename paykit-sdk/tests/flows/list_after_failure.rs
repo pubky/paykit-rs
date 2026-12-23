@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::AttemptId;
-use paykit_sdk::rail::{Behaviour, EndpointSelection};
+use paykit_sdk::rail::{Behaviour, EndpointSelection, FakeRail, RailOutcome, RailPaid};
 use paykit_sdk::{
-    CommitOutcome, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail,
-    Refusal, RequestRef, Resolution, ShownDestination, UnrequestedPayment,
+    AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions, ListWaitReason, PayOptions,
+    PayOutcome, Paykit, PaykitConfig, PaykitError, Rail, Refusal, RequestRef, Resolution,
+    ShownDestination, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -21,9 +22,10 @@ use crate::common::{
 };
 use crate::destinations::list_requests_sent;
 use crate::finish_reconcile::finish_after_refusals;
+use crate::local_state::{held, held_json};
 use crate::period_payments::{by_policy, by_user, january, monthly, subscribed_to};
 use crate::request_destination::{naming, LIGHTNING, ONCHAIN};
-use crate::single_use_lists::reserved;
+use crate::single_use_lists::{reserved, single_use};
 
 type Paid = paykit_sdk::Result<PayOutcome>;
 
@@ -572,4 +574,335 @@ async fn test_list_after_failure_a_newer_list_is_paid_instead() {
         .await;
     wallet.receive(None).await.unwrap();
     paid(&w, pays(&w, &mut wallet).await, 2);
+}
+
+/// A list of bob's second app, which alice's `wallet` receives beside the shop's: one
+/// single-use endpoint the method pays, `bc1qtill`.
+async fn second_list(w: &World, wallet: &mut Paykit) -> Paykit {
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut till = w.join(&w.bob, "till", scopes).await;
+    till.app_mut().invite(&w.alice_id()).await.unwrap();
+    let endpoints = [(endpoint(ONCHAIN), single_use("bc1qtill"))];
+    till.publish_list_to(w.alice_id(), endpoints.into_iter().collect())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    till
+}
+
+/// The method corrects its failure of `attempt` while it is asked for the `nth` time from now
+/// on: the answers before it still say failed, that one and those after it paid.
+fn complete_at_lookup(rail: &Arc<FakeRail>, attempt: AttemptId, nth: usize) {
+    let next = Arc::clone(rail);
+    rail.during_next_lookup(move || match nth {
+        0 | 1 => next.complete_after_failure(&attempt),
+        _ => complete_at_lookup(&next, attempt, nth - 1),
+    });
+}
+
+/// The payment is refused as paid, nothing more went to the method, bob was asked for no
+/// list, and the resume reports `first` paid with its proof.
+async fn paid_by_the_first(w: &World, wallet: &mut Paykit, refused: Paid, first: AttemptId) {
+    let refused = refused.unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+    assert!(list_requests_sent(w, wallet).await.is_empty());
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(),
+            [PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == first),
+        "{resumed:?}"
+    );
+}
+
+/// What alice's wallet pays, and who starts it.
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    period: bool,
+    automatic: bool,
+}
+
+impl Asked {
+    /// The request, to any list of bob's, that `wallet` received, and accepted for a
+    /// subscription.
+    async fn request(self, w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> RequestRef {
+        if self.period {
+            let mut by_list = monthly();
+            by_list.destination = RequestDestination::Any;
+            return subscribed_to(w, shop, wallet, by_list).await.0;
+        }
+        let mut any = draft("1", w.clock.now_ms());
+        any.destination = RequestDestination::Any;
+        let request = request_from(shop, w.alice_id(), any).await;
+        wallet.receive(None).await.unwrap();
+        request
+    }
+
+    async fn pay(self, wallet: &mut Paykit, request: &RequestRef, options: PayOptions) -> Paid {
+        match (self.period, self.automatic) {
+            (true, true) => by_policy(wallet, request, january()).await,
+            (true, false) => by_user(wallet, request, january(), options).await,
+            (false, automatic) => by(wallet, request, options, automatic).await,
+        }
+    }
+}
+
+/// The method corrects its failure between the check of the obligation's earlier attempts and
+/// the choice of a list: what `asked` is paid, whether or not another app of bob's has a list
+/// to pay (`two_lists`).
+async fn found_paid_while_choosing(asked: Asked, two_lists: bool) {
+    let w = World::new();
+    let (mut wallet, mut shop) = listed(&w).await;
+    if two_lists {
+        second_list(&w, &mut wallet).await;
+    }
+    let request = asked.request(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Fail);
+    let first = failed(
+        asked
+            .pay(&mut wallet, &request, PayOptions::default())
+            .await,
+    );
+    complete_at_lookup(&w.rail, first, 2);
+    let refused = asked
+        .pay(&mut wallet, &request, PayOptions::default())
+        .await;
+    paid_by_the_first(&w, &mut wallet, refused, first).await;
+}
+
+#[tokio::test]
+async fn test_list_after_failure_request_found_paid_takes_no_other_list() {
+    for automatic in [false, true] {
+        let period = false;
+        found_paid_while_choosing(Asked { period, automatic }, true).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_after_failure_billing_period_found_paid_takes_no_other_list() {
+    for automatic in [false, true] {
+        let period = true;
+        found_paid_while_choosing(Asked { period, automatic }, true).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_after_failure_found_paid_asks_for_no_newer_list() {
+    for period in [false, true] {
+        let automatic = false;
+        found_paid_while_choosing(Asked { period, automatic }, false).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_after_failure_own_obligation_found_paid_when_read_again() {
+    // The method no longer takes the endpoint shown, so the lists are read again for what is
+    // offered now, and it corrects its failure only then: paid, not a changed destination.
+    for period in [false, true] {
+        let asked = Asked {
+            period,
+            automatic: false,
+        };
+        let w = World::new();
+        let (mut wallet, mut shop) = listed(&w).await;
+        let request = asked.request(&w, &mut shop, &mut wallet).await;
+        w.rail.next(Behaviour::Fail);
+        let first = failed(
+            asked
+                .pay(&mut wallet, &request, PayOptions::default())
+                .await,
+        );
+        let options = shown_again(if period {
+            Box::pin(wallet.period_destination_preview(&request, &january(), PayOptions::default()))
+                .await
+        } else {
+            wallet
+                .request_destination_preview(&request, PayOptions::default())
+                .await
+        });
+        second_list(&w, &mut wallet).await;
+        w.rail.set_selection(|candidates, _| {
+            let taken = candidates
+                .iter()
+                .filter(|candidate| candidate.payload.as_str() == "bc1qtill");
+            Ok(EndpointSelection::new(
+                taken.map(|candidate| candidate.id).collect(),
+            ))
+        });
+        complete_at_lookup(&w.rail, first, 3);
+        let refused = asked.pay(&mut wallet, &request, options).await;
+        paid_by_the_first(&w, &mut wallet, refused, first).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_after_failure_own_obligation_found_paid_after_the_executor_allowed_it() {
+    // Under an Allowance the lists are read before the host's own check and again after it,
+    // and the method corrects its failure in between.
+    let (w, mut wallet, mut shop, key) = Box::pin(crate::allowance_executor::first_grant()).await;
+    w.rail.set_history_payer(wallet.identity());
+    w.rail.set_endpoint_identifiers(vec![endpoint(ONCHAIN)]);
+    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+        .await;
+    wallet.receive(None).await.unwrap();
+    second_list(&w, &mut wallet).await;
+    let asked = Asked {
+        period: false,
+        automatic: true,
+    };
+    let request = asked.request(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Fail);
+    let first = failed(
+        Box::pin(wallet.pay_under_allowance(&request, &key))
+            .await
+            .outcome,
+    );
+    let rail = Arc::clone(&w.rail);
+    let refused = Box::pin(
+        wallet.pay_under_allowance_with(&request, &key, |_| async move {
+            rail.complete_after_failure(&first);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        }),
+    )
+    .await
+    .outcome;
+    paid_by_the_first(&w, &mut wallet, refused, first).await;
+}
+
+#[tokio::test]
+async fn test_list_after_failure_other_obligation_found_paid_pays_another_list() {
+    // The payment found made is another one: this one is still to pay, from the list the
+    // first didn't use.
+    let w = World::new();
+    let (mut wallet, _shop) = listed(&w).await;
+    second_list(&w, &mut wallet).await;
+    w.rail.next(Behaviour::Fail);
+    let first = failed(pays(&w, &mut wallet).await);
+    complete_at_lookup(&w.rail, first, 1);
+    let second = pays(&w, &mut wallet).await.unwrap();
+    assert!(matches!(second, PayOutcome::Paid { .. }), "{second:?}");
+    assert_ne!(
+        w.rail.paid_payload(&first),
+        w.rail.paid_payload(&second.attempt_id())
+    );
+    assert_eq!(w.rail.all_executions().len(), 2);
+}
+
+/// The user marks an orphaned attempt of the wallet's paid from the phone before the wallet
+/// wrote its failure on the claim: a failure the method reported or, with `refused`, a call
+/// it refused. The claim says the attempt was paid, so the list stays used up.
+async fn done_from_the_phone(refused: bool) {
+    let w = World::new();
+    let (mut wallet, _shop) = listed(&w).await;
+    if refused {
+        w.rail.next(Behaviour::Refuse);
+        // The attempt goes on its claim, and the failure doesn't.
+        w.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 1,
+        });
+    } else {
+        w.rail.next(Behaviour::Hang);
+    }
+    let _ = pays(&w, &mut wallet).await;
+    let payment = wallet.payments().await.unwrap().remove(0);
+    assert_ne!(payment.stage, paykit_sdk::Stage::Finished);
+
+    // Past the attempt's orphan window another own app may resolve it (Dispatch wire 6.8).
+    w.clock.advance_ms(4_201 * 1_000);
+    let mut phone = w.wallet("phone").await;
+    phone
+        .resolve_attempt(
+            &payment.obligation,
+            payment.attempt_id,
+            Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&payment.attempt_id, false);
+    wallet.resume_payments().await.unwrap();
+    let ended = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(ended.stage, paykit_sdk::Stage::Finished);
+
+    let unpaid = wallet
+        .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+        .await
+        .unwrap_err();
+    assert!(waits(&unpaid), "{unpaid:?}");
+    let unpaid = pays(&w, &mut wallet).await.unwrap_err();
+    assert!(waits(&unpaid), "{unpaid:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_list_after_failure_done_on_the_claim_of_a_failure_keeps_the_list_used() {
+    done_from_the_phone(false).await;
+}
+
+#[tokio::test]
+async fn test_list_after_failure_done_on_the_claim_of_a_refused_call_keeps_the_list_used() {
+    done_from_the_phone(true).await;
+}
+
+#[tokio::test]
+async fn test_list_after_failure_running_and_then_failed_shown_again() {
+    // The method showed the payment running before it failed, as a payment that takes a while
+    // does. That it was seen running stays kept, and the preview still shows the list.
+    let w = World::new();
+    let (mut wallet, shop) = listed(&w).await;
+    w.rail.next(Behaviour::Hang);
+    let first = pays(&w, &mut wallet).await.unwrap().attempt_id();
+    let running = wallet.resume_payments().await.unwrap().remove(0);
+    assert!(matches!(running, PayOutcome::Pending { .. }), "{running:?}");
+    w.rail.settle(&first, false);
+    let ended = wallet.resume_payments().await.unwrap().remove(0);
+    assert_eq!(failed(Ok(ended)), first);
+    let facts = held_json(&wallet, &format!("jf/{}", first.to_text())).await;
+    assert!(!facts["d"]["running_seen"].is_null(), "{facts}");
+
+    let options = shown_again(
+        wallet
+            .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+            .await,
+    );
+    let again = wallet.pay_without_request(to_bob(&w, options)).await;
+    let second = paid(&w, again.outcome, 1);
+    assert_eq!(
+        used_by(&w, &wallet, &shop).await,
+        [first.to_text(), second.to_text()]
+    );
+    assert!(list_requests_sent(&w, &wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_list_after_failure_late_answer_paid_names_the_obligation_paid() {
+    // A method that keeps no history isn't asked about its failure any more, and then its own
+    // late answer says paid. The claim shows the attempt failed, so its obligation is named
+    // paid with the proof, as for any payment found made after its failure.
+    let w = World::new();
+    let (mut wallet, _shop) = listed(&w).await;
+    let mut declaration = Rail::declaration(&*w.rail);
+    declaration.history = false;
+    w.rail.set_declaration(declaration);
+    w.rail.next(Behaviour::Fail);
+    let first = failed(pays(&w, &mut wallet).await);
+    wallet.resume_payments().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let named = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(held(&wallet, &named).await.is_none());
+
+    let mut proof = serde_json::Map::new();
+    proof.insert("tx".into(), "late".into());
+    w.rail
+        .keep_handoff_answer(&first, RailOutcome::Paid(RailPaid::new(proof)));
+    let refused = pays(&w, &mut wallet).await.unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
+    assert!(held(&wallet, &named).await.is_some());
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
