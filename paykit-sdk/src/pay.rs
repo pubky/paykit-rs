@@ -7718,10 +7718,10 @@ impl Paykit {
         Ok(Some(signed))
     }
 
-    /// A released payment acceptance has no Dispatch record job. Withdrawing its held
-    /// delivery removes the outbox and batch entries. The give-up mark prevents replay
-    /// of that ID and is not a delivery (Dispatch spec 11). Resume signs again only while
-    /// the payer record still lacks the acceptance (Paykit spec 7.2).
+    /// Withdrawing a held payment acceptance removes its outbox and batch entries. The
+    /// give-up mark prevents replay of that ID and is not a delivery (Dispatch spec 11).
+    /// Resume signs again only while the payer record still lacks the acceptance (Paykit
+    /// spec 7.2).
     async fn restored_acceptance_lost(&self, entry: &JournalEntry) -> Result<bool> {
         // One a restore held and withdrew was told as unknown: it is never replaced.
         if !entry.restored || entry.acceptance_withdrawn {
