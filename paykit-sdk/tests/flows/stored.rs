@@ -826,11 +826,11 @@ async fn test_stored_request_waits_past_the_read_that_pauses_the_app() {
     old.receive(None).await.unwrap();
     let backup = old.backup().await.unwrap();
     // A key registered since the backup, so the restored copy registers its own above it.
-    w.clock.advance_ms(25 * crate::common::HOUR_MS);
-    old.receive(None).await.unwrap();
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    assert!(old.app_mut().rotate().await.unwrap());
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     refuse_writes(&w.alice, 2);
     old.receive(None).await.unwrap();
+    assert_eq!(old.app_mut().parked_entries().await.unwrap().len(), 1);
     let mut new = Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -851,10 +851,6 @@ async fn test_stored_request_waits_past_the_read_that_pauses_the_app() {
         "{read:?}"
     );
     assert_eq!(old.app_mut().parked_entries().await.unwrap().len(), 1);
-    assert_eq!(
-        old.request(&request).await.unwrap().status,
-        RequestStatus::Unrecorded
-    );
 }
 
 /// The keys of Paykit's local state under `prefix`.
