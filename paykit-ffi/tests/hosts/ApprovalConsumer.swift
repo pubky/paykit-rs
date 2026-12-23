@@ -56,6 +56,18 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     // This device signs already, so the restore changes nothing.
     let restored = try await host.restoreOwnSigner(identitySecret: identity, signerId: own.signerId)
     precondition(restored.signerId == own.signerId && restored.cutOff.isEmpty && !restored.recordsReplaced)
+    // The Dispatch serves the account, so there is nothing to start again.
+    let loss = try await wallet.accountLoss()
+    precondition(loss == nil)
+    let elsewhere = AccountLoss(
+        dispatchOrigin: "http://not-https.example", generation: 1, reason: .dataLost)
+    do {
+        _ = try await host.startAccountAgain(
+            identitySecret: identity, signerId: own.signerId, loss: elsewhere)
+        preconditionFailure("an unusable origin was taken")
+    } catch WalletError.InvalidInput(let field) {
+        precondition(field == "dispatch origin")
+    }
     let left = try await wallet.leaveDispatch(limitMs: 5_000)
     precondition(left == .left)
     try await wallet.shutdown()

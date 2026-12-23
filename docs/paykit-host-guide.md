@@ -1545,6 +1545,44 @@ In the wallet bindings, `allowanceResume(record)` answers `AllowanceResume.Offer
 
 Every later restore asks again; attempts counted spent before stay spent. After the resume, another installation of the same App ID can still write: an attempt it makes stays reserved until it is `done`. If it moves the ledger on by more than one write before this app reads it, the payment is refused with `AllowanceNotResumedAfterRestore` again and a new resume is offered. This release offers a resume only while the Allowance record is the exact write the backup kept: any later write of it answers `GrantChanged`.
 
+### Starting the account again after a provider loss
+
+When the Dispatch loses an account's data for good, or shows data that contradicts what it showed before, every app of the identity stops, so nothing is paid twice. No wait ends that: the user has the account start again, at a new generation, in the app that signs for the identity (Dispatch spec 12.6, 12.8). In the wallet bindings:
+
+1. After each `receive`, one that failed included, and after `load`, ask `accountLoss()`. It sends no request. It answers nothing while the Dispatch works, in an outage of any length, while the operator may still bring the data back, and in a wallet another copy took over from. Otherwise it answers an `AccountLoss`.
+2. While it answers a loss, and only then, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing.
+3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, loss)`, with the signer ID saved in the wallet's backup and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
+4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
+5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
+
+It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone, restore the wallet first, so that `accountLoss()` can answer.
+
+An app that doesn't hold the identity key can't make the call. While `accountLoss()` answers a loss there, show a status that points the user to the app that signs for the identity.
+
+Its answers, beside those of the calls in "Replacing the signer":
+
+- `RetryLater`, or `OutcomeUnknown`: show that it didn't work yet, with a button to try again. The same call finishes what it began. It doesn't start the account twice.
+- `NotSigner`: another app signs for the identity, such as Pubky Ring. Nothing changed. Point the user to that app, which offers the same start, and leave out the button here.
+
+Where no copy of `identity.json` is left anywhere, not on the Homeserver, in the signer's backup or on the device, the identity key alone starts the account. The new one then lists no app, and `cutOff` can't name them: the wallet itself enrolls again, as on a first use, and so does every other app.
+
+Money, contacts and history stay. What changes for the user:
+
+- A payment from before the loss, or a period of an earlier subscription, is paid only by hand, after a warning, as the next section says.
+- A new request gets the same warning until about 40 minutes after the start, since an app that hadn't stopped yet may have paid it at the lost account. A later one is paid as ever.
+- An Allowance from before the loss pays nothing by itself. The user ends it and sets up a new one.
+
+Recommended wording, for the host to adapt:
+
+- The pop-up, and the entry in the settings: "Your payment service lost your account's data. Your money, contacts and history are safe. Start your account again to go on paying and being paid." Buttons: "Start again", "Later". For `DataContradicts`, the first sentence can be "Your payment service shows wrong data for your account, so payments are paused."
+- While it runs: "Starting your account again..."
+- Afterwards: "Your account works again. Automatic payments are off until you set them up again."
+- On a payment from before the loss: "This may already be paid, or cancelled since. Check before you pay it again." Buttons: "Pay anyway", "Cancel".
+- On `NotSigner`: "Another app manages your account, such as Pubky Ring. Open it to start your account again."
+- On a failure: "This didn't work yet. Nothing is lost. Try again."
+
+A Rust host does the same with the Dispatch's signer: `Signer::survey_provider_loss_with_key`, then `Signer::declare_provider_loss_with_key`.
+
 ### Possible payment before a provider loss
 
 After the identity's provider is lost, a one-time request that was payable before the loss may have been paid by another own app at the old provider. An empty claim at the new provider doesn't show it wasn't.
@@ -1582,6 +1620,7 @@ What the errors of the two calls mean:
 - `RetryLater` with the code `homeserver`: the Homeserver couldn't be read or written. Try again later.
 - `RetryLater` with the code `dispatch_unavailable`: the service gave no usable answer about the account, its answers changed while they were read, or an earlier step of the signer isn't finished, such as a first enrollment, which `approveOwnEnrollment` goes on with. Try again later. The signer can't tell a service that fails for now from one that no longer serves the account, so this can also last.
 - `OutcomeUnknown`: a request went out and no usable answer came back, so the service may have taken it. Make the same call again, with the saved ID: it goes on from what the service holds.
+- `Recovery` with the code `dispatch_recovery_required`: the service lost the account's data. Neither call helps while it says so. The account starts again as "Starting the account again after a provider loss" says, once `accountLoss()` answers a loss.
 - `UpdateRequired`: a newer version of the signer, in this app or another one, wrote what this version would build on. Nothing was changed. Tell the user to update the app; the updated one makes the same call. `approveOwnEnrollment` and the calls for the identity's other apps answer it too, also where this device's own signer records are a newer version's. From `revokeApp` it can come once the Dispatch has stopped serving the app: `apps` shows whether it has.
 - `Recovery` with the code `stopped`: trying again doesn't help. One cause is that neither the Homeserver nor this device has a copy of the `identity.json` that the identity signed: such an identity needs `approveOwnEnrollment`, which sets it up, also over records of an earlier set-up here that no longer read. That call stops the same way at a signer's file on the Homeserver that doesn't read, since it can be another installation's: it goes on once the user, sure that no other installation signs, had `identity.json` and the signer backup removed there. Another is that the service holds an older version than the one seen elsewhere, and building on it would undo what came after. Show that signing can't be restored here now, keep the saved ID, and let the user go on: an app enrolled here goes on working.
 
@@ -1929,14 +1968,14 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `usage` | `Refusal::Usage` | `NotSent` | Provisional. A value given breaks a Paykit rule: fix the call. |
 | `message_too_large` | `Refusal::MessageTooLarge` | `NotSent` | The message would be over the 16 KiB its recipient takes: shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request. |
 | `not_automatic` | `Refusal::NotAutomatic` | `Permanent` | Provisional. Not paid or accepted automatically: the user can still pay or accept it by hand. |
-| `stopped` | `AppRefusal::Stopped`, from a payment too | `Recovery` | The wallet stopped on an alarm: show `restoreState().alarm`, and keep calling `receive`, which ends it once the signer publishes a later generation. |
+| `stopped` | `AppRefusal::Stopped`, from a payment too | `Recovery` | The wallet stopped on an alarm: show `restoreState().alarm`, and offer what `accountLoss()` answers ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). `receive` ends the alarm once the signer publishes a later generation. |
 | `left` | `AppRefusal::Left`, from a payment too | `Recovery` | The app left its identity: enroll again. |
 | `paused` | `AppRefusal::Paused`, from a payment too | `Recovery` | Another copy of this app took over, such as one restored on another device (Dispatch spec 3.6): this one pays, sends, reads and backs up nothing until it is restored on this device. Show it as a status ("When another copy of this app takes over"). |
 | `gone` | `AppRefusal::Gone` | `Recovery` | The app isn't current or its account is gone, and no removal is proven. Delete nothing and call `receive` again: it returns `app_removed` once a removal is published ("After the signer removed this app"). Where the account is gone, enroll again. |
-| `recovery_required` | `AppRefusal::RecoveryRequired`, from a payment too | `Recovery` | A recovery notice holds writes. `receive` clears a notice that isn't permanent; one that stays needs the recovery to the next generation. |
-| `alarm` | `AppError::Alarm` | `Recovery` | Show the alarm and recover. |
+| `recovery_required` | `AppRefusal::RecoveryRequired`, from a payment too | `Recovery` | A recovery notice holds writes. `receive` clears a notice that isn't permanent; for one that is, offer what `accountLoss()` answers ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). |
+| `alarm` | `AppError::Alarm` | `Recovery` | Show the alarm, and offer what `accountLoss()` answers ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). |
 | `chain` | `ClientError::Chain` | `Recovery` | The service signed a head that doesn't verify: handled as a rollback alarm. |
-| `own_recovery_required` | `ClientError::OwnRecoveryRequired` | `Recovery` | A recovery notice holds writes to this service. `receive` clears one that isn't permanent; one that stays needs the recovery. |
+| `own_recovery_required` | `ClientError::OwnRecoveryRequired` | `Recovery` | A recovery notice holds writes to this service. `receive` clears one that isn't permanent; for one that is, offer what `accountLoss()` answers ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). |
 | `approval_refused` | `AppRefusal::Approval` | `Permanent` | The approval doesn't pass its checks: ask for a new one. |
 | `backup_naming_key` | `AppRefusal::BackupNamingKey` | `Recovery` | The backup's naming key couldn't be authenticated (Dispatch spec 12.4): restore from a backup carrying a signed part, ask the signer for a fresh key bundle, or recover with the identity key and approve the app again. |
 | `client_not_now` | `AppRefusal::NotNow`: a read or an answer still owed, a counterparty's `identity.json` not read, a push registration that kept changing | `RetryLater` | The Dispatch client waits: `receive`, then call again. The client gives its reason as text only, and one comes back until someone acts: a counterparty whose `identity.json` equivocated, which `AccountEvent.PeerEquivocation` reported. If the code keeps coming after a `receive`, show it instead of calling on. |
@@ -2003,7 +2042,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `dispatch_quota_exceeded` | Dispatch answer `quota_exceeded` naming a limit the bindings don't know, or none | `NeedsUser` | Show it to the user; it is never retried by itself. |
 | `dispatch_staged` | Dispatch answer `staged` | `RetryLater` | Call again later. |
 | `dispatch_unavailable` | `Refusal::DispatchUnavailable`, Dispatch answer `unavailable` | `RetryLater` | The own Dispatch is unavailable: the call paid and credited nothing. Call again once it answers. |
-| `dispatch_recovery_required` | Dispatch answer `recovery_required` | `Recovery` | The account awaits a recovery. `receive` clears a notice that isn't permanent; one that stays needs the recovery to the next generation. |
+| `dispatch_recovery_required` | Dispatch answer `recovery_required` | `Recovery` | The account awaits a recovery. `receive` clears a notice that isn't permanent; for one that is, offer what `accountLoss()` answers ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). |
 | `public_endpoint_change_pending` | `PaykitError::PublicEndpointChangePending`, a refusal of the Dispatch client | as its cause | The edit is saved, and is published once what stopped its signing clears. It comes as `Recovery` when the client stopped for a recovery. While only an answer of the Dispatch is awaited, it comes as `RetryLater`. Otherwise it comes as `NeedsUser`: the user or another own app acts first, such as renewing a sibling's record whose policy expired; for the client's `NotNow`, call `receive` first, since a later read may settle it. |
 | `method_unknown` | `RailError::Unavailable` from a lookup or endpoint selection | `RetryLater` | The method couldn't answer now: call again later. |
 | `method_not_submitted` | `RailError::Refused` | `NotSent` | The method refused the call. |

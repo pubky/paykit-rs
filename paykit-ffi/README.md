@@ -64,6 +64,10 @@ Ask the user nothing for it, and show a failed restore as a failure with a retry
 
 `identitySecret` follows the same rules as above in both calls.
 
+### When the Dispatch lost the account's data
+
+`NativeWallet.accountLoss()` answers whether the identity's account has to start again: the Dispatch said that its data stays lost, or the wallet stopped over data that contradicts its own. It sends no request; ask it after `load` and after each `receive`. An outage is never a loss. While it answers one, the app that signs offers the start, and the user's tap calls `startAccountAgain(identitySecret, signerId, loss)`, which returns a `LocalSigner` as the two calls above do. Called again after a failure, it finishes what it began. `NotSigner` means that another installation signs: the user starts the account again there. The [host guide](../docs/paykit-host-guide.md#starting-the-account-again-after-a-provider-loss) has the steps, the recommended wording and what the user can do with payments from before the loss.
+
 ### The Homeserver session
 
 The `WalletHomeserver` given to that `WalletHost` must act with a session of the identity. That session must read and write `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/signer-backup.json`. An app's grant never covers `identity.json` or the signer backup (Dispatch spec 3.4, Dispatch wire 3.9 step 3), so this is the identity's own session. Creating and keeping that session is the host's duty.
@@ -140,7 +144,7 @@ Catch what the Pubky client throws and choose the case. Paykit takes anything el
 
 A Homeserver failure reaches the wallet's caller in one of four ways. None of them is a `transport` code of the "Wallet errors" table in the [host guide](../docs/paykit-host-guide.md#wallet-errors): those codes come from the wallet's own HTTPS transport.
 
-- From `approveOwnEnrollment`, `restoreOwnSigner` and `takeOverSigning`, a Homeserver failure, `Refused` included, comes as `RetryLater` with code `homeserver`. A `homeserver` failure there that persists can mean that the session lacks the paths in "The Homeserver session" above.
+- From `approveOwnEnrollment`, `restoreOwnSigner`, `takeOverSigning` and `startAccountAgain`, a Homeserver failure, `Refused` included, comes as `RetryLater` with code `homeserver`. A `homeserver` failure there that persists can mean that the session lacks the paths in "The Homeserver session" above.
 - In a public-mode payment, a failed read of a payee app's record is that app's failure only. The app comes in the result's `publicFailures` with kind `Homeserver`, and the payment can still use the other apps' endpoints. When no app is usable, the payment fails as `NotSent` with code `no_destination` (Paykit spec 4).
 - A failed read or write while publishing the wallet's own app record fails no call. `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` return `PublicationState.Owed` when the write failed, or when the read that checks the Homeserver copy failed while a write was owed. They return `PublicationState.Unchecked` when only that read failed. Its `error` is `connect` for `Unavailable`, `refused` for `Refused`, `timeout` for `Timeout` and `too_large` for `TooLarge`. `Owed` also comes as the event `AccountEvent.RecordPublishFailed`. A `receive` that meets such a failure goes on. The next `receive` or `updateOwnRecord` tries the write again.
 - A failed read of an `identity.json` fails a call only where the call needs that copy:
