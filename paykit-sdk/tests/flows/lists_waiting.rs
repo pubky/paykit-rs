@@ -292,6 +292,7 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
             // The second in a row that may not have arrived waits for the day to end.
             assert_eq!(waiting(&w, &shop).await, []);
             w.clock.advance_ms(24 * HOUR_MS);
+            shop.receive(None).await.unwrap();
             assert_eq!(waiting(&w, &shop).await.len(), 1);
             proof_naming(&w, shop.app_id(), Some(version(2)), "t1");
             shop.receive(None).await.unwrap();
