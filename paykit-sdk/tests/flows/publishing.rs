@@ -2253,7 +2253,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
         seller.app_mut().follow_provider().await.unwrap();
     }
     rotate(&middle, 2);
-    store_bundle_at(&w, &middle, other.app_id(), other.app().cert(), 1);
+    store_bundle_at(&w.alice, &middle, other.app_id(), other.app().cert(), 1);
     shop.app_mut().refresh_identity().await.unwrap();
     other.receive(None).await.unwrap();
     other.receive(None).await.unwrap();
@@ -2277,7 +2277,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     shop.app_mut().refresh_identity().await.unwrap();
     shop.app_mut().follow_provider().await.unwrap();
     rotate(&latest, 3);
-    store_bundle_at(&w, &latest, publisher, shop.app().cert(), 3);
+    store_bundle_at(&w.alice, &latest, publisher, shop.app().cert(), 3);
     let family = Collection::with_permanent_generations(
         "paykit.private_list_publications",
         "paykit_request",
@@ -2308,7 +2308,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     assert_eq!(published(&shop, &wallet).await, expected);
 
     // The missing key identifies the counter as another app's publication.
-    store_bundle_at(&w, &latest, publisher, shop.app().cert(), 1);
+    store_bundle_at(&w.alice, &latest, publisher, shop.app().cert(), 1);
     for _ in 0..3 {
         shop.receive(None).await.unwrap();
     }

@@ -163,8 +163,7 @@ async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() 
     // Dated past the loss's window and the floor rewritten to the loss bound, so neither
     // holds it (Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor).
     let loss = crate::provider_loss::kept_loss(&payer).await;
-    let bound = (loss.uncertain_until_ms() + CLOCK_TOLERANCE_MS)
-        .max(loss.declared_at_ms() + 120_000 + 5 * CLOCK_TOLERANCE_MS);
+    let bound = loss.uncertain_until_ms() + CLOCK_TOLERANCE_MS;
     w.clock
         .advance_ms((bound + 2 * CLOCK_TOLERANCE_MS).saturating_sub(w.clock.now_ms()));
     let one_time = |w: &World| draft("1", w.clock.now_ms());

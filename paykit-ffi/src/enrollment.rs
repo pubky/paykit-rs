@@ -202,8 +202,11 @@ impl WalletEnrollment {
                         req
                     }
                     None => {
-                        check_caps(&auth.caps, &id, &[])
+                        let further = check_caps(&auth.caps, &id)
                             .map_err(|_| WalletError::invalid("capabilities"))?;
+                        if !further.is_empty() {
+                            return Err(WalletError::invalid("capabilities"));
+                        }
                         let body = AppRequestBody::new(&keys, scopes, &auth);
                         let req = AppRequest::sign(&keys, body)
                             .map_err(|_| WalletError::invalid("app request"))?;

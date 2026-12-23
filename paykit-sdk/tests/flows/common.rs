@@ -1830,6 +1830,7 @@ pub struct FailNextKeep {
     outbox_read: std::sync::atomic::AtomicBool,
     pending_unread: std::sync::atomic::AtomicBool,
     pending_down: std::sync::atomic::AtomicBool,
+    keep_after_settle: std::sync::atomic::AtomicBool,
 }
 
 impl pubky_dispatch_client::store::StateStore for FailNextKeep {
@@ -1903,6 +1904,12 @@ impl FailNextKeep {
     /// commit applied, and the client can't tell.
     pub fn lose_settle_answer(&self) {
         self.settled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Once the client's next commit that removes a kept batch applied, fail its next commit
+    /// that keeps one, once: the batch that takes the removed one's place is never kept.
+    pub fn fail_keep_after_settle(&self) {
+        self.keep_after_settle
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     /// With the lost answer, fail every read of a kept batch after it, until
@@ -2001,6 +2008,9 @@ impl FailNextKeep {
         }
         if queues && self.outbox_once.swap(false, Ordering::SeqCst) {
             self.outbox_read.store(true, Ordering::SeqCst);
+        }
+        if settles && self.keep_after_settle.swap(false, Ordering::SeqCst) {
+            self.before.store(true, Ordering::SeqCst);
         }
         if settles && self.settled.swap(false, Ordering::SeqCst) {
             return Err(pubky_dispatch_client::error::StoreError::Unknown);
