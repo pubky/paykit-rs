@@ -50,9 +50,9 @@ pub struct LocalSigner {
     /// answer names them.
     pub cut_off: Vec<Vec<u8>>,
     /// Whether this device's signer records no longer read or verified and were replaced, by
-    /// this call or by an earlier one that failed. The host shows that an app's removal or
-    /// approval that wasn't finished may be lost with them, so the user can look at the list and
-    /// do it again.
+    /// this call or by an earlier one that failed; a later answer can say it once more. The host
+    /// shows that an app's removal or approval that wasn't finished may be lost with them, so
+    /// the user can look at the list and do it again.
     pub records_replaced: bool,
 }
 
@@ -424,11 +424,9 @@ impl WalletHost {
                         signer.approve(review).await.map_err(map_signer_error)?
                     }
                 };
-                // Of a restore this call finished. Only now: where the call fails, the restore
-                // made again still says it.
-                clear_records_replaced(&mut signer)
-                    .await
-                    .map_err(map_signer_error)?;
+                // Of a restore this call finished. Only now: where the approval fails, the
+                // restore made again still says it.
+                clear_records_replaced(&mut signer).await;
                 Ok(approved)
             }
             .await;
@@ -513,16 +511,15 @@ impl WalletHost {
     }
 }
 
-/// The answer of a restore says that records were replaced. An alert that stayed would make the
-/// answer of a later restore say it again, so a failure here fails the call, and the same call
-/// made again says it.
-async fn clear_records_replaced(signer: &mut Signer) -> Result<(), SignerError> {
+/// The answer of a restore says that records were replaced, so a later one needn't. An alert
+/// that can't be cleared only makes the later one say it again. It never fails the call, whose
+/// answer alone names the apps that were disconnected.
+async fn clear_records_replaced(signer: &mut Signer) {
     for told in signer.alert_occurrences() {
         if told.alert == Alert::RecordsReplaced {
-            signer.clear_alert(&told).await?;
+            let _ = signer.clear_alert(&told).await;
         }
     }
-    Ok(())
 }
 
 impl WalletHost {
@@ -546,16 +543,15 @@ impl WalletHost {
             let answer = match restored {
                 Ok(restored) => {
                     let mut signer = restored.signer;
-                    let told = clear_records_replaced(&mut signer).await;
+                    clear_records_replaced(&mut signer).await;
                     let signer_id = signer.install_id().into();
                     // The signer is restored whether or not its records close in time.
                     let _ = signer.close().await;
-                    told.map(|()| LocalSigner {
+                    Ok(LocalSigner {
                         signer_id,
                         cut_off: restored.cut_off.into_iter().map(Vec::from).collect(),
                         records_replaced: restored.records_replaced,
                     })
-                    .map_err(map_signer_error)
                 }
                 Err(error) => Err(map_restore_error(error)),
             };

@@ -1637,7 +1637,23 @@ async fn self_enrollment_restore_with_the_key_alone(world: &World) -> TestResult
     let again = fresh.restored(&saved).await?;
     assert_eq!(again.signer_id, restored.signer_id);
     assert!(again.cut_off.is_empty());
-    fresh.join(fresh.ask(2).await?).await?.shutdown().await?;
+    let wallet = fresh.join(fresh.ask(2).await?).await?;
+    let app_id: [u8; 16] = wallet.app_id().await?.try_into().unwrap();
+    wallet.shutdown().await?;
+
+    // The same where this device's own records are damaged too, and it can't note yet that the
+    // answer said so: the answer still names the app, which no later one does.
+    fresh.damage()?;
+    let backup = SIGNER_BACKUP_PATH.to_owned();
+    HomeserverWriter::delete(world.files().as_ref(), id.public(), backup).await?;
+    DeviceStore::keep_records_replaced(fresh.root.path(), true);
+    let told = fresh.restored(&again.signer_id).await?;
+    assert!(told.records_replaced);
+    assert_eq!(told.cut_off, [app_id]);
+    DeviceStore::keep_records_replaced(fresh.root.path(), false);
+    let later = fresh.restored(&told.signer_id).await?;
+    assert!(later.records_replaced && later.cut_off.is_empty());
+    fresh.join(fresh.ask(3).await?).await?.shutdown().await?;
     Ok(())
 }
 
@@ -1685,19 +1701,16 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
     // The device can't note yet that this answer says so: the same call says it again, also
     // once the call at a start went on with the signer.
     DeviceStore::keep_records_replaced(first.root.path(), true);
-    let refused = first.restored(&saved).await.map(drop);
-    assert!(
-        matches!(refused, Err(WalletError::Storage { .. })),
-        "{refused:?}"
-    );
-    DeviceStore::keep_records_replaced(first.root.path(), false);
-    first.at_start().await?;
     let restored = first.restored(&saved).await?;
     assert!(restored.records_replaced && restored.cut_off.is_empty());
     assert_ne!(restored.signer_id, saved);
-    let again = first.restored(&saved).await?;
-    assert_eq!(again.signer_id, restored.signer_id);
-    assert!(!again.records_replaced);
+    DeviceStore::keep_records_replaced(first.root.path(), false);
+    first.at_start().await?;
+    for replaced in [true, false] {
+        let again = first.restored(&saved).await?;
+        assert_eq!(again.signer_id, restored.signer_id);
+        assert_eq!(again.records_replaced, replaced);
+    }
     let wallet = first.host.load(app_id).await?;
     wallet.receive().await?;
     wallet.shutdown().await?;

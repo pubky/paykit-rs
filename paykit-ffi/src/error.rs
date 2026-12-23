@@ -45,8 +45,8 @@ pub enum WalletError {
     /// A newer version of the signer, in this app or another one, wrote this device's signer
     /// records or what the call would build on, and this version would drop what it doesn't
     /// read (Dispatch spec 12.8). Tell the user to update the app; the updated one makes the
-    /// same call. Nothing was changed, but for `WalletHost::revoke_app`: the Dispatch may have
-    /// stopped serving the app already, and `WalletHost::apps` shows whether it has.
+    /// same call. Nothing it wrote was changed, but for `WalletHost::revoke_app`: the Dispatch
+    /// may have stopped serving the app already, and `WalletHost::apps` shows whether it has.
     #[error("a newer version of the signer wrote this: update the app")]
     UpdateRequired,
     /// The approval failed verification against the chosen identity and authentication request,
