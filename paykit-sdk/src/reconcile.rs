@@ -97,8 +97,10 @@ pub struct Doubtful {
     /// loss"): a one-time request, or a Billing Period, payable before the loss, whose claim at
     /// the new service isn't SETTLED, so another own app, or this one, may have paid it at
     /// the old service. It is listed as [`crate::RequestStatus::MayBePaid`] shows the
-    /// request, until its claim shows it SETTLED or the user states that a one-time request
-    /// wasn't paid before the loss. The host shows the user that it may already be paid, or
+    /// request, until its claim shows it SETTLED, the user states that a one-time request
+    /// wasn't paid before the loss, or, for a Billing Period that starts at or after the end of
+    /// the loss's window, the user confirms the subscription by paying one of its periods over
+    /// the doubt. The host shows the user that it may already be paid, or
     /// cancelled by the payee since; the user pays it by hand over the doubt
     /// ([`crate::PayOptions::with_may_be_paid_confirmed`], with the doubt
     /// [`Paykit::pay_request`] or [`Paykit::pay_period`] refuses it with) or states that a

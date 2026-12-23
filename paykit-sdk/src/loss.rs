@@ -34,8 +34,8 @@
 //! subscription after that loss ([`Paykit::subscription_confirmed`]): a later period, one
 //! that starts at or after the end of the window, is then in no doubt from the loss, for an
 //! automatic payment too. An earlier one keeps its doubt, whatever was confirmed. The
-//! confirmation is kept as a statement under the obligation the request would have were it a
-//! one-time one, so a newer loss drops it with the others.
+//! confirmation is kept beside the statements, so a newer loss drops it with them, and under a
+//! key of its own, so no statement confirms a subscription.
 //! An obligation the app can't place before or after the loss, such as one whose request it
 //! can't date, is in doubt.
 //!
@@ -784,17 +784,15 @@ impl Paykit {
                 if !loss.boundary.uncertain(request) {
                     return Ok(LossDoubt::None);
                 }
-                let stated = match period {
-                    None => {
-                        (by == pubky_dispatch_client::app::Initiator::User).then_some(*obligation)
-                    }
+                let answer = match period {
+                    None => (by == pubky_dispatch_client::app::Initiator::User)
+                        .then(|| key::not_paid_before_loss(obligation)),
                     Some(period) => request
                         .filter(|_| loss.boundary.before_period(&period))
-                        .map(|request| self.obligation(&request.sender(), &request.hash(), 0)),
+                        .map(|request| self.subscription_key(&request.sender(), &request.hash())),
                 };
-                if let Some(stated) = stated.filter(|_| loss.statements_count) {
-                    let statement = key::not_paid_before_loss(&stated);
-                    if self.local_get::<bool>(&statement).await?.is_some() {
+                if let Some(answer) = answer.filter(|_| loss.statements_count) {
+                    if self.local_get::<bool>(&answer).await?.is_some() {
                         return Ok(LossDoubt::None);
                     }
                 }
@@ -863,8 +861,15 @@ impl Paykit {
     /// other statements ([`writes_over`]).
     pub(crate) fn subscription_confirmed(&self, entry: &JournalEntry) -> Result<LocalWrite> {
         let request = entry.request_hash()?.ok_or_else(PaykitError::corrupt)?;
-        let subscription = self.obligation(&entry.payee, &request, 0);
-        state::local_put(&key::not_paid_before_loss(&subscription), &true)
+        state::local_put(&self.subscription_key(&entry.payee, &request), &true)
+    }
+
+    /// Where the confirmation of the subscription `payee` requested in `request_hash` is kept.
+    /// No statement of the user's is ([`Paykit::confirm_not_paid_before_loss`]), whatever
+    /// obligation it names: a Billing Period that starts at the Unix epoch has the obligation
+    /// the key is named by.
+    fn subscription_key(&self, payee: &[u8; 32], request_hash: &[u8; 32]) -> String {
+        key::subscription_confirmed(&self.obligation(payee, request_hash, 0))
     }
 
     /// Whether `entry`'s handoff was made before a provider loss the app follows or followed:

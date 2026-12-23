@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use paykit_lib::periods::PeriodRef;
+use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
@@ -14,6 +14,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
 use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::testing::START_MS;
 
 use super::floor_rewrite::allowance;
 use super::{
@@ -429,6 +430,46 @@ async fn test_billing_periods_after_a_loss_wait_for_a_confirmed_payment_that_was
     let by_hand = doubt(&mut wallet, &request, february(), PayOptions::default()).await;
     assert!(by_hand.before_loss.is_some());
     assert_eq!(executions(&w), 0);
+}
+
+#[tokio::test]
+async fn test_billing_periods_after_a_loss_are_confirmed_by_no_statement() {
+    // The user states that a Billing Period wasn't paid before the loss, which counts for no
+    // period, and least for the later ones: not for one that starts at the Unix epoch either,
+    // whose obligation is the one the request would have without a period.
+    for from in [0, START_MS] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet("wallet").await;
+        let recurrence =
+            Recurrence::new(AnchoredRule::new(from, 1, Unit::Month).unwrap(), from, None).unwrap();
+        let first = PeriodRef::from(recurrence.first().unwrap());
+        let next = recurrence.lookup(START_MS + 40 * 86_400_000).unwrap();
+        let next = PeriodRef::from(next.unwrap());
+        let draft = monthly().with_recurrence(recurrence);
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, draft).await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        assert!(follow_loss(&mut wallet).await < next.starts_at);
+        let loss = kept_loss(&wallet).await;
+        for period in [first, next] {
+            let shown = doubt(&mut wallet, &request, period, early()).await;
+            wallet
+                .confirm_not_paid_before_loss(&shown.obligation, &loss, UserConfirmed::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                doubt(&mut wallet, &request, period, early()).await,
+                shown,
+                "from {from}"
+            );
+        }
+        into(&w, next);
+        wallet.receive(None).await.unwrap();
+        let automatic = by_policy(&mut wallet, &request, next).await;
+        assert_eq!(doubt_of(&automatic).before_loss, Some(loss), "from {from}");
+        assert_eq!(executions(&w), 0, "from {from}");
+    }
 }
 
 #[tokio::test]
