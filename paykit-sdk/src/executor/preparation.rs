@@ -135,8 +135,13 @@ pub(super) struct AppliedProposals {
 impl Paykit {
     /// The ledger of every write this app prepared for the Allowance at `record` that may have
     /// applied: each one submitted that wasn't definitively refused, and wasn't dropped before
-    /// any of it was sent (Paykit spec 8.3, After provider loss, Figures).
-    pub(super) async fn undecided_ledgers(&self, record: &[u8; 32]) -> Result<Vec<Ledger>> {
+    /// any of it was sent (Paykit spec 8.3, After provider loss, Figures); with whether it was
+    /// prepared on the ledger `accepted` last.
+    pub(super) async fn undecided_ledgers(
+        &self,
+        record: &[u8; 32],
+        accepted: &AcceptedLedger,
+    ) -> Result<Vec<(Ledger, bool)>> {
         let prefix = format!("{}{}/", key::LEDGER_PROPOSALS, b64(record));
         let markers: std::collections::HashMap<_, _> = self
             .local_scan::<state::LedgerBatchIds>(&key::ledger_batches(record))
@@ -154,7 +159,12 @@ impl Paykit {
                         ..
                     })
                 ) {
-                    undecided.push(Ledger::from_json(&proposal.result)?);
+                    let ledger = Ledger::from_json(&proposal.result)?;
+                    let target = ledger_target(&ledger.counterparty, &ledger.allowance_id);
+                    let on_accepted =
+                        AppliedRecord::established(&self.app, &target, &proposal.before)
+                            .is_some_and(|base| base.revision == accepted.application.revision);
+                    undecided.push((ledger, on_accepted));
                     break;
                 }
             }

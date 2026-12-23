@@ -535,6 +535,52 @@ impl Paykit {
         .await
     }
 
+    /// `copy` with its grant read back, where the last provider loss ended the history the
+    /// grant applied in. The service that applied it is gone, and no read of the new one shows
+    /// when it did. The write this app holds does, with the proof of its application: the one
+    /// of the exact value the grant's batch wrote, and for a grant written again after an
+    /// earlier loss also the ledger of that batch. [`Self::finish_executor_grant`] checks both
+    /// as any grant kept. `None` for a grant no loss ended, and for one this app holds no such
+    /// write of, which nothing then shows to have applied.
+    pub(super) async fn grant_before_loss(
+        &self,
+        copy: &ExecutorCheckpoint,
+    ) -> Result<Option<ExecutorCheckpoint>> {
+        let mut copy = copy.clone();
+        if let GrantEvidence::AwaitingProof { value_hash } = &copy.grant {
+            if self.app.own_identity().body().recovery_from.is_none() {
+                return Ok(None);
+            }
+            let id = paykit_lib::AllowanceId::parse(&copy.allowance_id)?;
+            let writes = self.app.shared_evidence().await?.ops;
+            let held = |target: &RecordTarget, wanted: &dyn Fn(&AppliedRecord) -> bool| {
+                writes.iter().find_map(|write| {
+                    let applied = AppliedRecord::established(&self.app, target, write)?;
+                    wanted(&applied).then(|| (applied, write.clone()))
+                })
+            };
+            let allowance = allowance_target(&copy.counterparty, &id);
+            let Some((grant, write)) = held(&allowance, &|write| hash(&write.value) == *value_hash)
+            else {
+                return Ok(None);
+            };
+            if copy.resumed.is_some() {
+                let ledger = ledger_target(&copy.counterparty, &id);
+                let Some((_, ledger)) = held(&ledger, &|write| write.in_batch_of(&grant)) else {
+                    return Ok(None);
+                };
+                copy.later = Some(ledger);
+            }
+            copy.grant = GrantEvidence::Verified { write };
+        }
+        Ok(copy.lost(&self.app).then_some(copy))
+    }
+
+    /// `checkpoint` with its grant read back, and verified again with its ledger.
+    ///
+    /// # Errors
+    ///
+    /// [`held`] while the grant can't be shown to have applied, or doesn't verify.
     pub(super) async fn finish_executor_grant(
         &mut self,
         record: &[u8; 32],
@@ -547,19 +593,24 @@ impl Paykit {
                 .ok_or_else(held)?;
             return Ok(checkpoint);
         };
-        let id = paykit_lib::AllowanceId::parse(&checkpoint.allowance_id)?;
-        let target = allowance_target(&checkpoint.counterparty, &id);
-        // One written again after a provider loss came with its ledger, on a confirmed resume.
-        let again = checkpoint.resumed.is_some();
-        let (grant, write) = self.current_executor_record(&target).await?;
-        if !(again || grant.follows(&opening.permanent)) || &hash(&grant.value) != value_hash {
-            return Err(held().into());
+        if let Some(lost) = self.grant_before_loss(&checkpoint).await? {
+            checkpoint = lost;
+        } else {
+            let id = paykit_lib::AllowanceId::parse(&checkpoint.allowance_id)?;
+            let target = allowance_target(&checkpoint.counterparty, &id);
+            // One written again after a provider loss came with its ledger, on a confirmed
+            // resume.
+            let again = checkpoint.resumed.is_some();
+            let (grant, write) = self.current_executor_record(&target).await?;
+            if !(again || grant.follows(&opening.permanent)) || &hash(&grant.value) != value_hash {
+                return Err(held().into());
+            }
+            if again {
+                let ledger = ledger_target(&checkpoint.counterparty, &id);
+                checkpoint.later = Some(self.current_executor_record(&ledger).await?.1);
+            }
+            checkpoint.grant = GrantEvidence::Verified { write };
         }
-        if again {
-            let ledger = ledger_target(&checkpoint.counterparty, &id);
-            checkpoint.later = Some(self.current_executor_record(&ledger).await?.1);
-        }
-        checkpoint.grant = GrantEvidence::Verified { write };
         checkpoint
             .accepted(&self.app, record, opening)
             .ok_or_else(held)?;

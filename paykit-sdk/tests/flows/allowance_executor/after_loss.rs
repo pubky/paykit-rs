@@ -117,6 +117,7 @@ async fn confirm(
 
 /// The one approval after a loss: the figures shown, confirmed.
 pub(super) async fn resumed(payer: &mut Paykit, key: &[u8; 32]) -> AllowanceResumeOffer {
+    assert!(payer.allowance(key).await.unwrap().resume_needed);
     let offer = Box::pin(offered(payer, key)).await;
     assert_eq!(
         confirm(payer, &offer).await.unwrap(),
@@ -773,6 +774,91 @@ async fn test_allowance_after_loss_confirmation_crashes_anywhere_and_writes_one_
     }
 }
 
+/// A grant stopped at `fault` of the store, the first one or, when `again`, the one a
+/// confirmation after a loss writes, and the service lost before the app went on. Whether
+/// the fault was reached, and whether the app holds the grant.
+async fn crash_and_lose(fault: StoreFault, again: bool) -> (bool, bool) {
+    let base = store();
+    let (w, mut payer, mut shop, key) = if again {
+        Box::pin(first_grant_in(Arc::clone(&base), terms())).await
+    } else {
+        Box::pin(super::accepted_not_granted(Arc::clone(&base))).await
+    };
+    w.rail.set_history_payer(payer.identity());
+    let mut shown = None;
+    if again {
+        Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "7")).await;
+        Box::pin(lost(&w, &mut payer, &mut shop)).await;
+        shown = Some(Box::pin(offered(&mut payer, &key)).await);
+    }
+    let grants = record(&payer, &key).await.grants.len();
+    let app_id = payer.app_id();
+    drop(payer);
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&base), fault));
+    let mut crashing = load(&w, Arc::clone(&faulty) as Arc<dyn StateStore>, app_id).await;
+    let _ = match &shown {
+        Some(offer) => confirm(&mut crashing, offer).await.map(drop),
+        None => Box::pin(crashing.resume_allowance_executor(&key)).await,
+    };
+    let hit = faulty.stopped();
+    drop(crashing);
+
+    let mut payer = load(&w, Arc::clone(&base), app_id).await;
+    let applied = record(&payer, &key).await.grants.len() > grants;
+    if again {
+        crate::provider_loss::declare_second_loss(&w);
+    } else {
+        crate::provider_loss::declare_loss(&w);
+    }
+    Box::pin(followed(&w, &mut payer, &mut shop)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    let needed = payer.allowance(&key).await.unwrap().resume_needed;
+    let resume = Box::pin(payer.allowance_resume(&key)).await.unwrap();
+    assert_eq!(
+        needed,
+        matches!(resume, AllowanceResume::Offered(_)),
+        "{fault:?}, again {again}: {resume:?}"
+    );
+    assert_eq!(
+        needed,
+        again || applied,
+        "{fault:?}, again {again}: {resume:?}"
+    );
+    if needed {
+        let offer = Box::pin(resumed(&mut payer, &key)).await;
+        let spent = if again { "7" } else { "0" };
+        assert_eq!(offer.usage.lifetime().as_str(), spent, "{fault:?}");
+        Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+    }
+    (hit, applied)
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_grant_stopped_anywhere_before_it_goes_on() {
+    // The app stopped after any write of the store while it granted the Allowance, and the
+    // service was lost before it went on. Where the grant had applied, read back or not, the
+    // app's own copy of the write shows it, and the resume is offered and pays; where it
+    // hadn't, the view names no resume and none is offered (Paykit spec 8.3, After provider
+    // loss).
+    for again in [false, true] {
+        let (mut writes, mut held) = (1, 0);
+        loop {
+            let (hit, applied) =
+                Box::pin(crash_and_lose(StoreFault::StopAfter(writes), again)).await;
+            if !hit {
+                break;
+            }
+            held += usize::from(applied);
+            writes += 1;
+        }
+        assert!(
+            held > 0,
+            "the grant was read back in the write it applied in"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_allowance_after_loss_second_copy_is_refused() {
     // Two copies of the app's store were shown the figures. The first one's confirmation
@@ -883,6 +969,7 @@ async fn test_allowance_after_loss_record_written_since_is_not_offered() {
         Box::pin(not_offered(&mut payer, &key)).await,
         ResumeUnavailable::GrantChanged
     );
+    assert!(!payer.allowance(&key).await.unwrap().resume_needed);
     assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
 }
 
@@ -899,6 +986,104 @@ async fn test_allowance_after_loss_another_own_app_uploads_first() {
     Box::pin(resumed(&mut payer, &key)).await;
     Box::pin(past_the_loss(&w, &payer)).await;
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+}
+
+/// Leave of the last attempt app `app_id` made only its journal entry in `installed`: the
+/// executor's state is back at `checkpoint`, and no prepared ledger write is kept.
+fn only_journaled(installed: &Arc<dyn StateStore>, app_id: [u8; 16], checkpoint: Vec<KeyValue>) {
+    assert_eq!(checkpoint.len(), 1);
+    let ns = client_namespace(&app_id);
+    let mut batch = WriteBatch::new();
+    for prefix in ["lw/", "lb/"] {
+        for (at, _) in paykit_state(installed, app_id, prefix) {
+            batch.delete(&ns, at).unwrap();
+        }
+    }
+    for (at, value) in checkpoint {
+        batch.put(&ns, at, value).unwrap();
+    }
+    installed.commit(batch).unwrap();
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_uploaded_totals_of_other_payments_take_no_attempt_away() {
+    // Another own app brings a ledger this app never held, whose totals are of payments this
+    // app knows nothing of. An attempt old enough to be compacted, in this app's ledger or in
+    // its journal alone, isn't taken to be in those totals: both count (Paykit spec 8.3, After
+    // provider loss, Figures: never less).
+    for journal_only in [false, true] {
+        let limit = limited_terms(Some("12"), json!([]));
+        let installed = store();
+        let (w, mut payer, mut shop, key) =
+            Box::pin(first_grant_in(Arc::clone(&installed), limit)).await;
+        let scopes = AppScopes::new().allowance_execute().build().unwrap();
+        let mut phone = Box::pin(w.join(&w.alice, "phone", scopes)).await;
+        w.rail.set_history_payer(payer.identity());
+        let app_id = payer.app_id();
+        let allowance = allowance_target(&payer, &key).await;
+        let target = ledger_target(&payer, &key).await;
+        let mut others = Ledger::from_json(&held_value(&payer, &target).await).unwrap();
+        others.spent = Some(paykit_lib::Decimal::new("5").unwrap());
+        others.count = 1;
+        let checkpoint = paykit_state(&installed, app_id, "lv/");
+        Box::pin(open_attempt(&w, &mut payer, &mut shop, &key, "5")).await;
+        drop(payer);
+        if journal_only {
+            only_journaled(&installed, app_id, checkpoint);
+        }
+        Box::pin(phone.receive(None)).await.unwrap();
+        let others = others.to_json().unwrap();
+        Box::pin(writes_under(&mut phone, &allowance, &target, &others)).await;
+        let mut payer = load(&w, installed, app_id).await;
+        crate::provider_loss::declare_loss(&w);
+        Box::pin(crate::provider_loss::follow_loss(&mut phone)).await;
+        Box::pin(followed(&w, &mut payer, &mut shop)).await;
+        Box::pin(past_the_loss(&w, &payer)).await;
+        let ledger = payer.app().record_key(&target).unwrap();
+        let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
+        assert!(!held.authenticated);
+        assert_eq!(held_value(&payer, &target).await, others);
+        let offer = Box::pin(resumed(&mut payer, &key)).await;
+        assert_eq!(
+            offer.usage.lifetime().as_str(),
+            "10",
+            "in the journal alone: {journal_only}"
+        );
+        let over = Box::pin(pays_under(&w, &mut shop, &mut payer, &key, "3")).await;
+        assert_over_the_limit(over);
+        Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_prepared_compaction_counts_nothing_twice() {
+    // The ledger write sent before the loss, its answer lost, had compacted an earlier payment
+    // into its totals and listed a new attempt. This app wrote it on the ledger it accepted
+    // last, which its own upload brings to the new service: the payment counts once (Paykit
+    // wire 5.5, After a provider loss).
+    let limit = limited_terms(Some("10"), json!([]));
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), limit)).await;
+    w.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+    w.clock.advance_ms(HOUR_MS);
+    assert_eq!(lifetime(&mut payer, &key).await, "2");
+    let request = Box::pin(requested(&w, &mut payer, &mut shop, "5")).await;
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let result = paykit_sdk::with_early_ledger_compaction(Box::pin(
+        payer.pay_under_allowance(&request, &key),
+    ))
+    .await;
+    assert!(result.outcome.is_err(), "{result:?}");
+    Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    let offer = Box::pin(resumed(&mut payer, &key)).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "7");
+    let target = ledger_target(&payer, &key).await;
+    let written = Ledger::from_json(&held_value(&payer, &target).await).unwrap();
+    assert_eq!((written.count, written.entries.len()), (1, 1));
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "3")).await;
 }
 
 #[tokio::test]
@@ -919,21 +1104,9 @@ async fn test_allowance_after_loss_counts_a_journaled_attempt_no_ledger_lists() 
     let target = ledger_target(&payer, &key).await;
     let without = held_value(&payer, &target).await;
     let checkpoint = paykit_state(&installed, app_id, "lv/");
-    assert_eq!(checkpoint.len(), 1);
     Box::pin(open_attempt(&w, &mut payer, &mut shop, &key, "5")).await;
     drop(payer);
-    // Only the journal is left of the attempt.
-    let ns = client_namespace(&app_id);
-    let mut batch = WriteBatch::new();
-    for prefix in ["lw/", "lb/"] {
-        for (at, _) in paykit_state(&installed, app_id, prefix) {
-            batch.delete(&ns, at).unwrap();
-        }
-    }
-    for (at, value) in checkpoint {
-        batch.put(&ns, at, value).unwrap();
-    }
-    installed.commit(batch).unwrap();
+    only_journaled(&installed, app_id, checkpoint);
     let mut payer = load(&w, installed, app_id).await;
     Box::pin(lost(&w, &mut payer, &mut shop)).await;
     Box::pin(crate::provider_loss::follow_loss(&mut phone)).await;
@@ -1109,6 +1282,7 @@ async fn test_allowance_after_loss_expiry_crossed_by_the_read_writes_nothing() {
         confirm(&mut payer, &offer).await.unwrap(),
         ResumeOutcome::Changed(AllowanceResume::NotOffered(ResumeUnavailable::Inactive))
     );
+    assert!(!payer.allowance(&key).await.unwrap().resume_needed);
     assert_eq!(Box::pin(confirmed(&payer, &key)).await, before);
 }
 
@@ -1195,6 +1369,80 @@ async fn test_allowance_after_loss_restored_after_the_approval() {
     let result = Box::pin(pays_under(&w, &mut shop, &mut older, &key, "1")).await;
     assert!(result.outcome.is_err(), "{result:?}");
     assert_eq!(w.rail.all_executions(), paid);
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_restored_without_lasting_lookups_is_not_offered() {
+    // Resumed after a loss, then restored from a backup taken since, with a method that keeps
+    // its history for a time only: the wallet's complete history isn't used under the
+    // Allowance again, so nothing can answer. The view names no resume, none is offered, and
+    // the user can end the Allowance (Paykit spec 8.3, After provider loss, Afterwards).
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(resumed(&mut payer, &key)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    super::history_without_answer(&w);
+    let mut restored = Box::pin(restored_from(&w, &backup)).await;
+    assert!(!restored.allowance(&key).await.unwrap().resume_needed);
+    assert_eq!(
+        Box::pin(not_offered(&mut restored, &key)).await,
+        ResumeUnavailable::NoLastingLookups
+    );
+    assert!(!restored.allowance(&key).await.unwrap().resume_needed);
+    Box::pin(restored.end_allowance(&key)).await.unwrap();
+    assert_eq!(
+        restored.allowance(&key).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_restored_in_place_from_before_it_ends_here() {
+    // A backup from before the loss is restored in place over the app that was resumed after
+    // it: the state it brings is of the grant the loss ended, so nothing is paid and no resume
+    // is named or offered. The user ends the Allowance, and a new one pays, on the lookups of a
+    // method that gives no complete history.
+    let installed = store();
+    let (w, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(Arc::clone(&installed), terms())).await;
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "7")).await;
+    let before = Box::pin(payer.backup()).await.unwrap();
+    Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(resumed(&mut payer, &key)).await;
+    Box::pin(past_the_loss(&w, &payer)).await;
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+    drop(payer);
+    let before = crate::common::taken_again(&before);
+    let mut older = Box::pin(super::restore_funded_wallet(&w, installed, &before)).await;
+    Box::pin(super::finish_restored_reconciliation(&mut older)).await;
+    let view = older.allowance(&key).await.unwrap();
+    assert!(view.confirmation_needed && !view.resume_needed, "{view:?}");
+    assert_eq!(
+        Box::pin(not_offered(&mut older, &key)).await,
+        ResumeUnavailable::ProviderLoss
+    );
+    // The confirmation every restore asks for is refused too. The requests from here on are
+    // made after the restore, so it holds none of them.
+    let confirmed = older.confirm_allowance_executor(&view.hold, UserConfirmed::new());
+    assert!(matches!(
+        refusal_of(Box::pin(confirmed).await),
+        Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld(_))
+    ));
+    w.clock.advance_ms(HOUR_MS);
+    let paid = w.rail.all_executions();
+    let result = Box::pin(pays_under(&w, &mut shop, &mut older, &key, "1")).await;
+    assert!(matches!(
+        refusal_of(result.outcome),
+        Refusal::AllowanceConfirmationNeeded { .. }
+    ));
+    assert_eq!(w.rail.all_executions(), paid);
+    Box::pin(older.end_allowance(&key)).await.unwrap();
+    let fresh = Box::pin(set_up_again(&mut older, &mut shop, &key)).await;
+    Box::pin(assert_pays_under(&w, &mut shop, &mut older, &fresh, "1")).await;
 }
 
 #[tokio::test]
@@ -1395,11 +1643,8 @@ async fn test_allowance_after_loss_landed_under_a_newer_hold_asks_again() {
     Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
 }
 
-#[tokio::test]
-async fn test_allowance_after_loss_new_allowance_pays_its_periods() {
-    // An Allowance proposed and accepted after the loss is no pre-loss one: it asks no
-    // confirmation and pays its Billing Periods automatically.
-    let (w, mut payer, mut shop, key) = Box::pin(granted_then_lost()).await;
+/// A new Allowance beside the one at `old`, proposed, accepted and granted.
+async fn set_up_again(payer: &mut Paykit, shop: &mut Paykit, old: &[u8; 32]) -> [u8; 32] {
     Box::pin(payer.propose_executable_allowance(shop.identity(), terms(), UserConfirmed::new()))
         .await
         .unwrap();
@@ -1420,12 +1665,21 @@ async fn test_allowance_after_loss_new_allowance_pays_its_periods() {
         .await
         .unwrap()
         .into_iter()
-        .find(|view| view.record != key && view.status == AllowanceStatus::Accepted)
+        .find(|view| view.record != *old && view.status == AllowanceStatus::Accepted)
         .unwrap()
         .record;
     Box::pin(payer.resume_allowance_executor(&fresh))
         .await
         .unwrap();
+    fresh
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_new_allowance_pays_its_periods() {
+    // An Allowance proposed and accepted after the loss is no pre-loss one: it asks no
+    // confirmation and pays its Billing Periods automatically.
+    let (w, mut payer, mut shop, key) = Box::pin(granted_then_lost()).await;
+    let fresh = Box::pin(set_up_again(&mut payer, &mut shop, &key)).await;
     let view = payer.allowance(&fresh).await.unwrap();
     assert!(view.consented && !view.confirmation_needed, "{view:?}");
     let (request, schedule) = Box::pin(subscription(&w, &mut shop, &mut payer)).await;

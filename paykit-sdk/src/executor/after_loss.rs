@@ -13,13 +13,14 @@ use paykit_lib::allowances::{
 };
 use paykit_lib::grant::{grant_fields, EXECUTOR_GRANT_LABEL};
 use paykit_lib::records::{bind_ledger, AllowanceRecord, GrantEntry, Origin};
-use paykit_lib::{AllowanceId, AttemptId, Body, ExecutorGrant};
+use paykit_lib::{AllowanceId, AttemptId, Body, ExecutorGrant, PaymentAmount};
 use pubky_dispatch_client::app::{
     LocalWrite, OpBatch, RecordApplication, RecordContent, RecordTarget,
 };
 use pubky_dispatch_core::enc::{b64, hash};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::time::MAX_TIME_MS;
 
 use super::checkpoint::{
     ledger_target, AcceptedLedger, ConfirmedResume, ConfirmedTotals, ExecutorCheckpoint,
@@ -91,12 +92,6 @@ impl Paykit {
         if !own.followed() {
             return no(Why::ProviderLoss);
         }
-        // Another copy was resumed after an earlier loss. Its grant is signed, so it says so
-        // whatever else the record waits for.
-        let confirmed = Box::pin(self.confirmed_generation(record)).await?;
-        if confirmed.is_some_and(|generation| own.granted_before(generation)) {
-            return no(Why::GrantChanged);
-        }
         // A grant whose reading back the loss interrupted is read back first.
         let own = match Box::pin(self.finish_executor_grant(record, own, &opening)).await {
             Err(error) if matches!(error.refusal(), Some(Refusal::HeldForUser(_))) => {
@@ -104,6 +99,12 @@ impl Paykit {
             }
             read => read?,
         };
+        // Another copy was resumed after an earlier loss. Its grant is signed, so it says so
+        // whatever else the record waits for.
+        let confirmed = Box::pin(self.confirmed_generation(record)).await?;
+        if confirmed.is_some_and(|generation| own.granted_before(generation)) {
+            return no(Why::GrantChanged);
+        }
         let Some(accepted) = own.accepted(&self.app, record, &opening) else {
             return no(Why::NoExecutorState);
         };
@@ -150,8 +151,8 @@ impl Paykit {
         if outside_window(&terms, at).is_some() {
             return no(Why::Inactive);
         }
-        let Some(before) = self
-            .ledger_before_loss(record, &view, (&own, &accepted), &terms, at)
+        let Some((known, unlisted)) = self
+            .usage_before_loss(record, &view, (&own, &accepted), &terms, at)
             .await?
         else {
             return no(Why::UsageNotEstablished);
@@ -170,11 +171,11 @@ impl Paykit {
         }) else {
             return no(Why::LedgerNotAccepted);
         };
-        let held_at = shown.record.written_at_ms.unwrap_or(at);
-        let Some(ledger) = joined(
+        let Some(ledger) = with_shown(
             &terms,
-            (&before, accepted.application.at_ms),
-            (&held, held_at),
+            (&accepted.ledger, accepted.application.at_ms),
+            (&known, &unlisted),
+            (&held, shown.record.written_at_ms),
             at,
         ) else {
             return no(Why::LedgerNotAccepted);
@@ -221,9 +222,40 @@ impl Paykit {
         Ok((AllowanceResume::Offered(Box::new(offer)), Some(resume)))
     }
 
+    /// [`Paykit::resume_needed`] for the Allowance `view` shows, granted before the last
+    /// provider loss, with this app's own state `history` for it: not where that state and the
+    /// record this app holds already say that [`Self::loss_resume_read`] offers none for good.
+    pub(super) async fn loss_resume_needed(
+        &self,
+        view: &AllowanceView,
+        history: &ExecutorHistory,
+    ) -> Result<bool> {
+        let record = &view.record;
+        let consent = Box::pin(self.consent_state(record)).await?;
+        if matches!(standing(self, view, consent), Standing::Final(_)) {
+            return Ok(false);
+        }
+        let confirmed = Box::pin(self.confirmed_generation(record)).await?;
+        let shown = Box::pin(self.app.shared_record(record)).await?;
+        for copy in &history.0 {
+            let Some(copy) = Box::pin(self.grant_before_loss(copy)).await? else {
+                continue;
+            };
+            // The grant in force is another copy's, or its record was written again since.
+            let replaced = confirmed.is_some_and(|generation| copy.granted_before(generation))
+                || shown.as_ref().is_some_and(|shown| {
+                    shown.authenticated && copy.grant_version() != Some(shown.version)
+                });
+            if copy.followed() && !replaced {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The generation the grant in force on the Allowance at `record`, as this app holds it,
     /// was confirmed in.
-    pub(super) async fn confirmed_generation(&self, record: &[u8; 32]) -> Result<Option<u64>> {
+    async fn confirmed_generation(&self, record: &[u8; 32]) -> Result<Option<u64>> {
         let held = Box::pin(self.held_allowance(record)).await?;
         Ok(held.and_then(|held| {
             let (grant, _) = held.current_grant(&self.identity())?;
@@ -274,45 +306,38 @@ impl Paykit {
         Ok(read)
     }
 
-    /// The ledger this app's own state gives for the Allowance `view` shows at service time
-    /// `at`: the one it accepted last, every write it prepared since that may have applied,
-    /// and every attempt its journal shows it may have handed off that these don't list
-    /// (Paykit spec 8.3, After provider loss, Figures). `None` where an attempt's amount
-    /// isn't known.
-    async fn ledger_before_loss(
+    /// The usage this app's own state gives for the Allowance `view` shows at service time
+    /// `at` (Paykit spec 8.3, After provider loss, Figures): the ledger it accepted last with
+    /// every write it prepared since that may have applied, and every attempt its journal shows
+    /// it may have handed off that none of these lists. `None` where it can't be told.
+    async fn usage_before_loss(
         &self,
         record: &[u8; 32],
         view: &AllowanceView,
         (own, accepted): (&ExecutorCheckpoint, &AcceptedLedger),
         terms: &AllowanceTerms,
         at: u64,
-    ) -> Result<Option<Ledger>> {
-        let mut known = accepted.ledger.clone();
-        let known_at = accepted.application.at_ms;
-        for prepared in self.undecided_ledgers(record).await? {
-            let Some(next) = joined(terms, (&known, known_at), (&prepared, at), at) else {
-                return Ok(None);
-            };
-            known = next;
-        }
+    ) -> Result<Option<(Ledger, Vec<LedgerEntry>)>> {
+        let prepared = self.undecided_ledgers(record, accepted).await?;
+        let base = (&accepted.ledger, accepted.application.at_ms);
+        let Some(known) = with_prepared(terms, base, &prepared, at) else {
+            return Ok(None);
+        };
         // What an earlier confirmation counted spent is in the ledger it wrote, and once
         // compacted in the totals alone.
         let counted = match &own.resumed {
             Some(resumed) => resumed.attempts().ok_or_else(PaykitError::corrupt)?,
             None => Vec::new(),
         };
-        let accounted = super::restore::ledger_attempts(&known)
-            .into_iter()
+        let accounted = std::iter::once(&accepted.ledger)
+            .chain(prepared.iter().map(|(ledger, _)| ledger))
+            .flat_map(super::restore::ledger_attempts)
             .chain(counted)
             .map(|(attempt, _)| attempt)
             .collect();
         let journal = self.journal().await?;
-        let Some(unlisted) =
-            unlisted_handoffs(&journal, &view.counterparty, &view.allowance_id, &accounted)?
-        else {
-            return Ok(None);
-        };
-        Ok(merge_for_repair(terms, &known, None, &unlisted, &[], at).ok())
+        let of = (&view.counterparty, &view.allowance_id, terms);
+        Ok(unlisted_handoffs(&journal, of, &accounted)?.map(|unlisted| (known, unlisted)))
     }
 
     /// The user's confirmation of `offer`: write the grant at the current generation and
@@ -486,25 +511,64 @@ impl Paykit {
     }
 }
 
-/// One ledger for `known` and `other`, each with the service time it stood at, of which
-/// neither need be the later: the one that follows the other, or else both merged, which may
-/// count an attempt twice, never less (Paykit wire 5.5). `None` where they can't be merged.
-fn joined(
+/// The ledger `accepted` last, with the service time of its write, and each ledger write
+/// `prepared` since that may have applied taken in, `true` for one prepared on that ledger
+/// (Paykit wire 5.5, After a provider loss). That one is a later version of it, whenever it
+/// applied, and takes its place. Any other has no time that says so and is merged in, which
+/// may count an attempt twice, never less. `None` where one can't be.
+fn with_prepared(
     terms: &AllowanceTerms,
-    known: (&Ledger, u64),
-    other: (&Ledger, u64),
+    accepted: (&Ledger, u64),
+    prepared: &[(Ledger, bool)],
     at: u64,
 ) -> Option<Ledger> {
-    let follows = |held: (&Ledger, u64), newer: &Ledger| {
-        check_successor(terms, held.0, held.1, newer, at).is_ok()
+    let mut known = accepted.0.clone();
+    for (ledger, on_accepted) in prepared {
+        let later = *on_accepted
+            && known == *accepted.0
+            && check_successor(terms, accepted.0, accepted.1, ledger, at).is_ok();
+        known = match later {
+            true => ledger.clone(),
+            false => merge_for_repair(terms, &known, Some(ledger), &[], &[], at).ok()?,
+        };
+    }
+    Some(known)
+}
+
+/// `known`, made from the ledger `accepted` last, with the journal's `unlisted` attempts and
+/// the ledger `shown` at the new service taken in (Paykit wire 5.5, After a provider loss).
+/// `accepted` and `shown` come with the service time that dates their own write. `None` where
+/// they can't be merged.
+///
+/// Only a later version takes an attempt another ledger lists into its totals. Of these two,
+/// one is that only where both are dated, it isn't the earlier, and it passes the checks from
+/// one version to the next at these times. Otherwise both count, the attempt and the totals.
+/// An `unlisted` attempt was in no ledger, so it is in no totals and stays an entry.
+fn with_shown(
+    terms: &AllowanceTerms,
+    accepted: (&Ledger, u64),
+    (known, unlisted): (&Ledger, &[LedgerEntry]),
+    shown: (&Ledger, Option<u64>),
+    at: u64,
+) -> Option<Ledger> {
+    let later = |newer: (&Ledger, u64), held: (&Ledger, u64)| {
+        held.1 <= newer.1 && check_successor(terms, held.0, held.1, newer.0, newer.1).is_ok()
     };
-    if follows(other, known.0) {
-        return Some(known.0.clone());
-    }
-    if follows(known, other.0) {
-        return Some(other.0.clone());
-    }
-    merge_for_repair(terms, known.0, Some(other.0), &[], &[], at).ok()
+    let (shown, dated) = (shown.0, shown.1.map(|time| (shown.0, time)));
+    // `known` was made from the ledger accepted, and counts no less than it.
+    let (kept, taken) = if dated.is_some_and(|shown| later(accepted, shown)) {
+        (known, None)
+    } else if known == accepted.0
+        && dated.is_some_and(|shown| later(shown, accepted))
+        && !super::restore::ledger_attempts(shown)
+            .iter()
+            .any(|(attempt, _)| unlisted.iter().any(|entry| entry.attempt_id == *attempt))
+    {
+        (shown, None)
+    } else {
+        (known, Some(shown))
+    };
+    merge_for_repair(terms, kept, taken, unlisted, &[], at).ok()
 }
 
 /// `ledger`, made from the ledger `accepted` last, as the confirmation writes it: every
@@ -531,13 +595,13 @@ fn closed(terms: &AllowanceTerms, accepted: &Ledger, ledger: Ledger) -> paykit_l
     Ok(record_outcomes(terms, &ledger, &spent)?.unwrap_or(ledger))
 }
 
-/// The attempts under the Allowance `id` with `counterparty` that `journal` shows may have
-/// moved money and that aren't `accounted` for, as entries. One finished and not listed was
-/// compacted into the totals. `None` where the amount transferred isn't known.
+/// The attempts under the Allowance `id` with `counterparty` on `terms` that `journal` shows
+/// may have moved money and that aren't `accounted` for, as entries. One finished and not
+/// listed was compacted into the totals. `None` where the amount transferred isn't known, or
+/// the attempt can't be one of these terms.
 fn unlisted_handoffs(
     journal: &[JournalEntry],
-    counterparty: &[u8; 32],
-    id: &AllowanceId,
+    (counterparty, id, terms): (&[u8; 32], &AllowanceId, &AllowanceTerms),
     accounted: &std::collections::HashSet<AttemptId>,
 ) -> Result<Option<Vec<LedgerEntry>>> {
     let mut unlisted = Vec::new();
@@ -556,7 +620,10 @@ fn unlisted_handoffs(
         {
             continue;
         }
-        let Some(amount) = entry.paid_amount()? else {
+        let of_the_terms = |amount: &PaymentAmount| {
+            amount.asset == terms.asset && entry.journaled_at_ms <= MAX_TIME_MS
+        };
+        let Some(amount) = entry.paid_amount()?.filter(of_the_terms) else {
             return Ok(None);
         };
         unlisted.push(LedgerEntry {
@@ -618,29 +685,150 @@ mod tests {
         usage.lifetime().as_str().to_string()
     }
 
+    /// A ledger that lists nothing and holds the totals of one payment of `value`.
+    fn totals(value: &str) -> Ledger {
+        Ledger {
+            spent: Some(Decimal::new(value).unwrap()),
+            count: 1,
+            ..ledger(&[])
+        }
+    }
+
+    /// An open attempt of 5 made at `at`.
+    fn open_at(at: u64) -> Ledger {
+        let mut ledger = ledger(&[(2, "5", None)]);
+        ledger.entries[0].at = at;
+        ledger
+    }
+
     #[test]
-    fn test_joined_ledger_counts_no_less_than_either() {
+    fn test_shown_ledger_counts_no_less_than_either() {
         // The later of the two is taken, whichever side it comes from, and two that went
         // apart are merged (Paykit spec 8.3, After provider loss, Figures).
         let done = Some(EntryOutcome::Done);
         let base = ledger(&[(1, "2", done)]);
         let more = ledger(&[(1, "2", done), (2, "3", None)]);
         let other = ledger(&[(1, "2", done), (5, "4", None)]);
-        let at = |ledger| (ledger, NOW);
+        // An attempt failed on one side stays counted.
+        let failed = ledger(&[(1, "2", done), (2, "3", Some(EntryOutcome::Failed))]);
         for (known, shown, counted) in [
             (&base, &base, "2"),
             (&base, &more, "5"),
             (&more, &base, "5"),
             (&more, &other, "9"),
             (&other, &more, "9"),
+            (&more, &failed, "5"),
         ] {
-            let joined = joined(&terms(), at(known), at(shown), NOW).unwrap();
-            assert_eq!(lifetime(&joined), counted);
+            for dated in [Some(NOW), None] {
+                let accepted = (known, NOW);
+                let made = with_shown(&terms(), accepted, (known, &[]), (shown, dated), NOW);
+                assert_eq!(lifetime(&made.unwrap()), counted);
+            }
         }
-        // An attempt failed on one side stays counted.
-        let failed = ledger(&[(1, "2", done), (2, "3", Some(EntryOutcome::Failed))]);
-        let joined = joined(&terms(), at(&more), at(&failed), NOW).unwrap();
-        assert_eq!(lifetime(&joined), "5");
+    }
+
+    #[test]
+    fn test_shown_ledger_takes_an_attempt_into_totals_only_at_its_own_time() {
+        // An attempt of 5 on one side, and the total of another payment of 5 on the other. Only
+        // a ledger dated after the one that lists the attempt, and written once the attempt was
+        // old enough to compact, can hold it in its totals. Everywhere else both count, whatever
+        // the time of the resume (Paykit wire 5.5, From one version to the next, After a
+        // provider loss).
+        let (open, paid) = (open_at(90_000), totals("5"));
+        let at = |time| Some(time);
+        for (accepted, shown, counted) in [
+            // The attempt in the ledger shown, too new for either ledger's time to compact it.
+            ((&paid, 100_000), (&open, at(105_000)), "10"),
+            // The same, the ledger accepted last dated once it was old enough.
+            ((&paid, 160_000), (&open, at(105_000)), "5"),
+            // Shown as written after the ledger accepted last, which so isn't a version after it.
+            ((&paid, 160_000), (&open, at(170_000)), "10"),
+            // The attempt in the ledger accepted last.
+            ((&open, 100_000), (&paid, at(105_000)), "10"),
+            ((&open, 100_000), (&paid, at(160_000)), "5"),
+            // A ledger from before the attempt was accepted, which nothing brought into it.
+            ((&open, 200_000), (&paid, at(160_000)), "10"),
+            // Nothing dates the ledger shown.
+            ((&paid, 160_000), (&open, None), "10"),
+            ((&open, 100_000), (&paid, None), "10"),
+        ] {
+            let made = with_shown(&terms(), accepted, (accepted.0, &[]), shown, NOW).unwrap();
+            assert_eq!(lifetime(&made), counted, "{accepted:?} {shown:?}");
+        }
+    }
+
+    #[test]
+    fn test_shown_ledger_takes_no_journaled_attempt_into_its_totals() {
+        // An attempt only the journal shows was in no ledger, so it is in no totals, however old
+        // it is and whatever dates the ledger shown (Paykit wire 5.5, The journal's attempts).
+        let (accepted, shown) = (ledger(&[]), totals("5"));
+        let unlisted = open_at(90_000).entries;
+        for dated in [Some(105_000), Some(NOW), None] {
+            let made = with_shown(
+                &terms(),
+                (&accepted, 100_000),
+                (&accepted, &unlisted),
+                (&shown, dated),
+                NOW,
+            );
+            assert_eq!(lifetime(&made.unwrap()), "10", "{dated:?}");
+        }
+        // Beside a later version of the ledger accepted, which compacted a payment of 2, that
+        // payment counts once and the attempt stays an entry.
+        let accepted = ledger(&[(1, "2", Some(EntryOutcome::Done))]);
+        let base = (&accepted, 100_000);
+        let shown = (&totals("2"), Some(NOW));
+        let made = with_shown(&terms(), base, (&accepted, &unlisted), shown, NOW).unwrap();
+        assert_eq!((lifetime(&made).as_str(), made.entries.len()), ("7", 1));
+        // Listed by the ledger shown too, it counts once, at the larger of the two amounts.
+        let accepted = ledger(&[]);
+        for (shown, counted) in [("4", "5"), ("6", "6")] {
+            let listed = ledger(&[(2, shown, None)]);
+            for dated in [Some(NOW), None] {
+                let made = with_shown(
+                    &terms(),
+                    (&accepted, 100_000),
+                    (&accepted, &unlisted),
+                    (&listed, dated),
+                    NOW,
+                );
+                assert_eq!(lifetime(&made.unwrap()), counted);
+            }
+        }
+    }
+
+    #[test]
+    fn test_prepared_ledger_replaces_only_the_one_it_was_prepared_on() {
+        // The ledger accepted last lists a payment, and a write whose result is unknown holds a
+        // total of the same amount. Prepared on that ledger, it compacted that payment, which
+        // counts once, also beside the accepted ledger the new service shows again. Prepared on
+        // any other, both count (Paykit wire 5.5, After a provider loss).
+        let done = Some(EntryOutcome::Done);
+        let accepted = ledger(&[(1, "5", done)]);
+        let compacted = totals("5");
+        let base = (&accepted, 100_000);
+        for (on_accepted, counted) in [(true, "5"), (false, "10")] {
+            let prepared = [(compacted.clone(), on_accepted)];
+            let known = with_prepared(&terms(), base, &prepared, NOW).unwrap();
+            assert_eq!(lifetime(&known), counted);
+            let shown = (&accepted, Some(100_000));
+            let made = with_shown(&terms(), base, (&known, &[]), shown, NOW);
+            assert_eq!(lifetime(&made.unwrap()), counted);
+        }
+        // Two prepared on it are no versions of each other, and either may have applied: both
+        // count.
+        let empty = ledger(&[]);
+        let base = (&empty, 100_000);
+        let prepared = [(2, "5"), (3, "4")].map(|(n, value)| (ledger(&[(n, value, None)]), true));
+        let known = with_prepared(&terms(), base, &prepared, NOW).unwrap();
+        assert_eq!(lifetime(&known), "9");
+        // Prepared on one ledger, it is no later version of another: what the ledger shown lists
+        // counts beside its totals.
+        let known = with_prepared(&terms(), base, &[(totals("5"), true)], NOW).unwrap();
+        let open = open_at(90_000);
+        let shown = (&open, Some(105_000));
+        let made = with_shown(&terms(), base, (&known, &[]), shown, NOW).unwrap();
+        assert_eq!(lifetime(&made), "10");
     }
 
     #[test]
@@ -689,7 +877,8 @@ mod tests {
     #[test]
     fn test_unlisted_handoffs_are_the_ones_that_may_have_paid() {
         // Every attempt of this Allowance recorded before the method's call and not finished
-        // counts, unless it is accounted for; one the amount isn't known of refuses.
+        // counts, unless it is accounted for; one the amount isn't known of refuses, and so
+        // does one of another asset or at a time no ledger can hold.
         let under = |id: &AllowanceId| {
             JournalAllowance::new(
                 id,
@@ -711,7 +900,7 @@ mod tests {
         };
         let accounted = [AttemptId::from_bytes([1; 16])].into();
         let found = |journal: &[JournalEntry]| {
-            unlisted_handoffs(journal, &SHOP, &id(), &accounted)
+            unlisted_handoffs(journal, (&SHOP, &id(), &terms()), &accounted)
                 .unwrap()
                 .map(|found| {
                     found
@@ -751,5 +940,18 @@ mod tests {
             ..entry(2, Stage::Paying)
         };
         assert_eq!(found(&[unknown]), None);
+        // Nor does one these terms can't have made: it never passes as nothing spent.
+        let late = JournalEntry {
+            journaled_at_ms: MAX_TIME_MS + 1,
+            ..entry(2, Stage::Paying)
+        };
+        assert_eq!(found(&[late]), None);
+        let dollars = AllowanceTerms {
+            asset: Asset::new("usd").unwrap(),
+            ..terms()
+        };
+        let of = (&SHOP, &id(), &dollars);
+        let other = unlisted_handoffs(&[entry(2, Stage::Paying)], of, &accounted).unwrap();
+        assert_eq!(other, None);
     }
 }

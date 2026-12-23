@@ -427,18 +427,25 @@ impl Paykit {
         else {
             return Ok(false);
         };
+        if view.granted_before_loss {
+            return Box::pin(self.loss_resume_needed(view, &history)).await;
+        }
         // Another copy of this app was resumed after a loss, so this one is offered none.
-        let confirmed = match view.granted_before_loss {
-            true => Box::pin(self.confirmed_generation(&view.record)).await?,
-            false if history.lost(&self.app) => return Ok(false),
-            false => None,
-        };
+        if history.lost(&self.app) {
+            return Ok(false);
+        }
+        // No complete history is used under an Allowance resumed after a loss
+        // ([`super::checkpoint::AcceptedLedger::granted_again`]).
+        if !resume_possible(&declaration, false)
+            && Box::pin(self.held_allowance(&view.record))
+                .await?
+                .is_some_and(|held| held.grants.len() > 1)
+        {
+            return Ok(false);
+        }
         // Resuming the same executor, kept by the read that verified it, holds only while
         // the wallet gives a complete history (`wallet_history`).
         Ok(history.0.iter().any(|c| {
-            if view.granted_before_loss {
-                return c.followed() && !confirmed.is_some_and(|g| c.granted_before(g));
-            }
             // Locally, a resume confirmed since the restore, or Resuming the same
             // executor kept by the read that verified it, still continues.
             let continues = c.same_executor || c.resumed.as_ref().is_some_and(|r| r.current);

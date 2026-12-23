@@ -5,8 +5,9 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::AllowanceRecord;
 use paykit_lib::{AllowanceId, AttemptId, Body, Collection};
 use pubky_dispatch_client::app::{App, KeptOp, RecordTarget};
+use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{hash, serde_b64};
-use pubky_dispatch_core::ops::{Condition, SignedOp};
+use pubky_dispatch_core::ops::{Condition, RecordVersion, SignedOp};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -301,8 +302,7 @@ impl ExecutorHistory {
                         binder.identity(),
                     )
                     .ok()?;
-                    let p = pubky_dispatch_core::chain::TransitionProof::peek(kept.proof.as_ref()?)
-                        .ok()?;
+                    let p = TransitionProof::peek(kept.proof.as_ref()?).ok()?;
                     p.check_binds(&op).ok()?;
                     p.record_revision().ok()?;
                     let pubky_dispatch_core::ops::OpKind::RecordPut(put) = &op.body().kind else {
@@ -486,6 +486,17 @@ impl ExecutorCheckpoint {
             return false;
         };
         SignedOp::peek(&write.op).is_ok_and(|op| op.body().generation < generation)
+    }
+
+    /// The version its proof gives the write this copy's grant applied in; `None` for a grant
+    /// not read back yet.
+    pub(super) fn grant_version(&self) -> Option<RecordVersion> {
+        let GrantEvidence::Verified { write } = &self.grant else {
+            return None;
+        };
+        let proof = TransitionProof::peek(write.proof.as_ref()?).ok()?;
+        let applied = proof.record_revision().ok()?;
+        Some(RecordVersion::new(applied.generation, applied.seq))
     }
 
     /// Whether the last provider loss ended the history this copy's grant applied in: no
