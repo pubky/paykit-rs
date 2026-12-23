@@ -153,7 +153,7 @@ pub(crate) fn deny_decision(delivery: &DeliveryView<'_>) -> Result<DenyDecision>
 ///   each payment reported by its proof.
 pub(crate) fn may_deliver(delivery: &DeliveryView<'_>, kind: Kind) -> Result<bool> {
     let cert = delivery.cert();
-    if paykit_lib::scopes::check_certificate(cert).is_err()
+    if paykit_lib::scopes::check_own_certificate(cert).is_err()
         || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
     {
         return Ok(false);

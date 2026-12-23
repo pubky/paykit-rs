@@ -165,7 +165,7 @@ pub(crate) fn check_before_effect(
     // No Paykit effect under an own certificate Paykit refuses, such as a renewal's the
     // Dispatch took (Paykit wire 3.1): the entry is held, never consumed, and tried again at
     // later reads, once a certificate that passes replaces it.
-    if paykit_lib::scopes::check_certificate(cx.cert()).is_err() {
+    if paykit_lib::scopes::check_own_certificate(cx.cert()).is_err() {
         return Err(Fail::wait_for("Paykit certificate refused"));
     }
     let pay = cx

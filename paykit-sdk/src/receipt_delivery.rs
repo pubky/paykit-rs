@@ -69,7 +69,6 @@ impl ReceiptApplication {
                 .write_scopes
                 .iter()
                 .any(|scope| cert.holds_scope(scope))
-            || paykit_lib::scopes::check_certificate(&cert).is_err()
         {
             return None;
         }

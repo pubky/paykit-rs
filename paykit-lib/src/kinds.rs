@@ -651,21 +651,17 @@ impl KindRules for PaykitKindRules {
         Kind::from_kind(kind).is_some_and(Kind::sent_between_own_apps)
     }
 
-    /// Check 8, after Paykit's verifiers' checks of the sender's certificate (Paykit wire
-    /// 3.1): its scope rules and permissions; then [`check_kind_scopes`]. An
-    /// `executor_notice` from another identity is refused: it goes only between own apps.
+    /// Check 8 ([`check_kind_scopes`]): the sender's certificate, which the Dispatch's checks
+    /// took, holds every scope that sends the kind, and nothing else of it counts (Paykit wire
+    /// 3.1). An `executor_notice` from another identity is refused: it goes only between own
+    /// apps.
     fn check_scopes(&self, message: &Message, sender: &AppCert) -> pubky_dispatch_core::Result<()> {
-        let result = scopes::check_certificate(sender)
-            .and_then(|()| {
-                if message.kind == Kind::ExecutorNotice.as_str() && !message.is_from_own_app() {
-                    return invalid(
-                        "Paykit wire 4.3: executor_notice goes only between apps of one identity",
-                    );
-                }
-                Ok(())
-            })
-            .and_then(|()| check_kind_scopes(message, sender.scopes(), &self.own_scopes));
-        result.map_err(to_dispatch)
+        if message.kind == Kind::ExecutorNotice.as_str() && !message.is_from_own_app() {
+            return Err(pubky_dispatch_core::Error::Invalid(
+                "Paykit wire 4.3: executor_notice goes only between apps of one identity".into(),
+            ));
+        }
+        check_kind_scopes(message, sender.scopes(), &self.own_scopes).map_err(to_dispatch)
     }
 }
 
@@ -1046,10 +1042,9 @@ mod tests {
     #[test]
     fn test_kinds_rules_drop_paykit_kinds_from_another_protocol_only() {
         let identity = IdentityKey::from_secret([6; 32]);
-        // A chat-only certificate is valid at Paykit's verifiers, but authorizes no Paykit
-        // kind: its payment_request and its resend_request are dropped at check 8.
+        // A chat-only certificate is valid, but authorizes no Paykit kind: its payment_request and its resend_request are dropped at check 8.
         let chat = issued(&identity, &["chat"], &[Permission::ListsRead]);
-        crate::scopes::check_certificate(&chat).unwrap();
+        crate::scopes::check_own_certificate(&chat).unwrap();
         let wallet = PaykitKindRules::new(owned(&["paykit_pay", "paykit_contacts"]));
         let request = message(
             "paykit.payment_request",
@@ -1093,7 +1088,7 @@ mod tests {
         let json = serde_json::to_vec(&resend.body).unwrap();
         crate::bodies::check_body(&resend, &json).unwrap();
         let check = |cert: &AppCert, own: &[&str]| {
-            crate::scopes::check_certificate(cert).unwrap();
+            crate::scopes::check_own_certificate(cert).unwrap();
             let scopes = cert.scopes();
             let sends = may_send(Kind::ResendRequest, Side::Payer, scopes, None);
             assert_eq!(
@@ -1144,6 +1139,81 @@ mod tests {
         assert!(check(&allowance, &["paykit_pay", "paykit_contacts"]));
     }
 
+    /// Check 8 at an app holding `own` for a message of `kind` whose sender's certificate
+    /// holds `named` beside what a later signer may add or leave out: scopes nothing reads,
+    /// every permission, and no required scope (Paykit wire 3.1).
+    fn taken_from(kind: &str, body: Value, named: &[&str], own: &[&str]) -> bool {
+        let identity = IdentityKey::from_secret([6; 32]);
+        let mut scopes = named.to_vec();
+        scopes.extend(["paykit_future", "paykit_ext:cap", crate::scopes::PRUNE]);
+        let sender = issued(&identity, &scopes, &Permission::ALL);
+        PaykitKindRules::new(owned(own))
+            .check_scopes(&message(kind, body), &sender)
+            .is_ok()
+    }
+
+    #[test]
+    fn test_kinds_one_scope_kind_needs_that_scope_alone() {
+        const PAYER: [&str; 2] = ["paykit_pay", "paykit_contacts"];
+        const PAYEE: [&str; 3] = ["paykit_request", "paykit_settlements", "paykit_contacts"];
+        for (kind, scope, own) in [
+            ("paykit.payment_request", "paykit_request", &PAYER[..]),
+            ("paykit.private_payment_list", "paykit_request", &PAYER),
+            ("paykit.payment_proof", "paykit_pay", &PAYEE),
+        ] {
+            assert!(taken_from(kind, json!({}), &[scope], own), "{kind}");
+            // Every other scope and permission doesn't stand in for the one it names.
+            for other in [&["paykit_contacts"][..], &["paykit_settlements", "chat"]] {
+                assert!(!taken_from(kind, json!({}), other, own), "{kind}");
+            }
+        }
+        // A labelled selling scope publishes no list (Paykit spec 3.4).
+        let list = "paykit.private_payment_list";
+        assert!(!taken_from(
+            list,
+            json!({}),
+            &["paykit_request:shop1"],
+            &PAYER
+        ));
+    }
+
+    #[test]
+    fn test_kinds_two_scope_kinds_refused_without_sender_contacts() {
+        for (kind, scope, own) in [
+            (
+                "paykit-cap.offer",
+                "paykit_ext:paykit-cap",
+                "paykit_ext:paykit-cap",
+            ),
+            (
+                "paykit.allowance_proposal",
+                "paykit_allowance",
+                "paykit_allowance",
+            ),
+            (
+                "paykit.allowance_acceptance",
+                "paykit_allowance",
+                "paykit_allowance",
+            ),
+            (
+                "paykit.allowance_rejection",
+                "paykit_allowance",
+                "paykit_allowance",
+            ),
+        ] {
+            let own = &[own, "paykit_contacts"];
+            assert!(
+                taken_from(kind, json!({}), &[scope, "paykit_contacts"], own),
+                "{kind}"
+            );
+            assert!(!taken_from(kind, json!({}), &[scope], own), "{kind}");
+            assert!(
+                !taken_from(kind, json!({}), &["paykit_contacts"], own),
+                "{kind}"
+            );
+        }
+    }
+
     #[test]
     fn test_kinds_rules_check_the_sender_certificate_and_own_app_kinds() {
         let identity = IdentityKey::from_secret([6; 32]);
@@ -1179,10 +1249,8 @@ mod tests {
                 Permission::ReplyAdd,
             ],
         );
-        assert!(
-            rules.check_scopes(&notice, &extra).is_err(),
-            "permissions aren't Paykit's list"
-        );
+        // More permissions than its scopes need say nothing of the kind (Paykit wire 3.1).
+        rules.check_scopes(&notice, &extra).unwrap();
         assert_eq!(rules.opaque_members(), OPAQUE_MEMBERS);
     }
 

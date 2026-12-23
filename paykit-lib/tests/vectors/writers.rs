@@ -544,15 +544,16 @@ fn writers_refuse_every_rejection_case() {
         assert!(terms.to_json().is_err(), "{name}");
     }
     // documents.json: the scopes and permissions Paykit gives the signer never make a
-    // certificate its verifiers refuse: the signer runs the Dispatch's scope rule and Paykit's,
+    // certificate the app refuses, or one with more than Paykit's table gives: the signer runs the Dispatch's scope rule and Paykit's,
     // and signs the permissions Paykit's scopes need, beside another protocol's.
     let d = paykit("documents.json");
-    let cases = arr(&d["certificate_rejections"], "cases")
+    let cases = arr(&d["certificate_checks"], "cases")
         .iter()
         .chain(arr(&d["labelled_scope_rejections"], "cases"))
         .chain(arr(&d["multi_protocol_certificates"], "refused"))
         .chain(arr(&d["executor_certificates"], "refused"))
-        .chain(arr(&d["payer_certificates"], "refused"));
+        .chain(arr(&d["payer_certificates"], "refused"))
+        .chain(arr(&d["payee_certificates"], "refused"));
     for case in cases {
         let name = st(case, "name");
         let scopes: Vec<String> = serde_json::from_value(case["scopes"].clone()).unwrap();

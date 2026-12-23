@@ -7,6 +7,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- An app reads another app's certificate by the scopes the use in question
+  names, and nothing else (Paykit wire 3.1). A certificate a later version
+  issues, with a scope or a permission this version doesn't know, no longer
+  stops its messages, records, grants or payment destinations. An app still
+  refuses its own certificate when a required scope or a permission its scopes
+  need is missing, and now takes one with more. What a signer issues, and what
+  a wallet takes at enrollment, stay exact.
+- `paykit_lib::scopes::check_certificate` is now `check_own_certificate`, for the
+  app whose certificate it is. `verify_certificate` runs the Dispatch's checks
+  only, so its only error is `Error::Dispatch`; ask for the scope the use names
+  after it.
+- A record held as deleted in a payment or Allowance activity collection never
+  reads as one that was never written (Paykit spec 6). No app or service deletes
+  one.
+
 ## [0.2.0-rc6] - 2026-12-23
 
 Sixth published build of Paykit v0.2, for integration work. It is not the launch build.
