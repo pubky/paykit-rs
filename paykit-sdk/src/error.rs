@@ -321,6 +321,14 @@ pub enum Refusal {
     /// service followed, or else "may be paid".
     #[error("not current here: {0}")]
     NotCurrent(String),
+    /// The identity's signer removed this app: the identity's newest `identity.json`, verified,
+    /// no longer lists it (Dispatch spec 12.2). It is final: the App ID never comes back, and the
+    /// user goes on with a new approval, which makes a new app. The call went no further, and no
+    /// later one signs, pays or sends. What it finished before it met the removal stands, such as
+    /// a payment that [`crate::Paykit::resume_payments`] settled first. A Dispatch that only
+    /// refuses the app, or can't be reached, never gives this ([`crate::Paykit::app_removed`]).
+    #[error("Dispatch spec 12.2: the identity's signer removed this app")]
+    AppRemoved,
     /// The call waits: a later call, a read or a wait clears it, as the reason names.
     #[error("not now: {0}")]
     NotNow(crate::NotNowReason),

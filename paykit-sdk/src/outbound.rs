@@ -72,8 +72,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The first read's failure, the Dispatch client's `NotNow` refusal while the read
-    /// can't settle yet, or a store failure or alarm while applying the verdict.
+    /// [`crate::Refusal::AppRemoved`] in a removed app; the first read's failure, the Dispatch
+    /// client's `NotNow` refusal while the read can't settle yet, or a store failure or alarm
+    /// while applying the verdict.
     pub async fn read_first_after_restore(&mut self) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -146,7 +147,9 @@ impl Paykit {
 
     /// Read before preparing a public operation's effects. The host receives the summary
     /// with its next receive; durable duty events remain the client's (Dispatch spec 12.4).
+    /// A removed app is refused first ([`Paykit::refuse_removed`]).
     pub(crate) async fn first_read_before_writing(&mut self) -> Result<()> {
+        self.refuse_removed()?;
         if self.first_read_pending() {
             // Allow one listing page per registered Paykit collection. A larger listing
             // keeps its continuation; an unavailable key, identity or feed still holds.
@@ -216,6 +219,10 @@ impl Paykit {
         };
         kept.await.map_err(|error| match error {
             crate::error::PaykitError::Client(error) => error,
+            // The client's own word for an app that isn't current any more.
+            crate::error::PaykitError::Refused(crate::error::Refusal::AppRemoved) => {
+                AppError::Refused(Refusal::Gone)
+            }
             _ => AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt),
         })
     }

@@ -1414,8 +1414,10 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
 /// pruned.
 pub(crate) fn stops_resume(error: &PaykitError) -> bool {
     use pubky_dispatch_core::http::ErrorCode as E;
-    let PaykitError::Client(client) = error else {
-        return false;
+    let client = match error {
+        PaykitError::Client(client) => client,
+        PaykitError::Refused(Refusal::AppRemoved) => return true,
+        _ => return false,
     };
     if matches!(
         error.code(),
@@ -1569,6 +1571,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::IdentityUnconfirmed
         | Refusal::PaymentInProgress
         | Refusal::NotCurrent(_)
+        | Refusal::AppRemoved
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
         | Refusal::Usage(_)
@@ -12686,10 +12689,11 @@ mod tests {
     #[test]
     fn test_pay_no_wallet_wide_stop_is_told_once_the_method_was_called() {
         use pubky_dispatch_client::app::StoreFailure;
-        // Every kind of wallet-wide stop a host is told of: a recovery, the store, an open
-        // restore question, and a protocol's store failing behind a kept batch.
+        // Every kind of wallet-wide stop a host is told of: a removed app, a recovery, the
+        // store, an open restore question, and a protocol's store failing behind a kept batch.
         let stops = || {
             vec![
+                Refusal::AppRemoved.into(),
                 PaykitError::Client(AppError::Refused(ClientRefusal::Stopped)),
                 PaykitError::Client(AppError::Alarm(
                     pubky_dispatch_client::app::Alarm::Rollback {
@@ -12775,6 +12779,7 @@ mod tests {
         assert!(stops_resume(&PaykitError::Client(AppError::Store(
             StoreError::Unavailable
         ))));
+        assert!(stops_resume(&Refusal::AppRemoved.into()));
         let answer = |code: pubky_dispatch_core::http::ErrorCode| {
             PaykitError::Client(AppError::Dispatch(ClientError::Dispatch {
                 status: code.status(),

@@ -427,7 +427,7 @@ impl NativeWallet {
     /// for it (`specs/swap/spec.md` Section 6, "What the owner keeps from its inbox"). A slot
     /// the host has taken is left out.
     pub async fn swap_held(&self) -> Result<Vec<SwapHeld>, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
@@ -516,7 +516,7 @@ impl NativeWallet {
     /// withdrawn.
     pub async fn swap_release(&self, hash: String) -> Result<(), WalletError> {
         let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
@@ -531,7 +531,7 @@ impl NativeWallet {
     /// [`SwapRecords::complete`]; [`Self::swap_read_record`] refuses such a record, with
     /// `RetryLater` while it can't be opened yet.
     pub async fn swap_records(&self) -> Result<SwapRecords, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
@@ -926,7 +926,7 @@ impl NativeWallet {
     /// Commit `writes` to swap's local state; with `held`, only while that hash is held, so a
     /// take leaves no slot for a hash nothing holds.
     async fn swap_local(&self, hash: [u8; 32], writes: Vec<LocalWrite>) -> Result<(), WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;

@@ -1185,7 +1185,9 @@ project_event_families! {
             /// milliseconds.
             updated_at_ms: u64 => updated_at,
         } as (Source::OwnRecordConflict { updated_at, .. }),
-        /// This app was removed from the identity.
+        /// The Dispatch no longer takes this app. This alone is no proof that the signer
+        /// removed it: a Dispatch that lost its data gives it too. Only the code `app_removed`
+        /// says so.
         Removed,
         /// The app left its account.
         Left,

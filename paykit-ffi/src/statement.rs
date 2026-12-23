@@ -40,9 +40,8 @@ impl NativeWallet {
     /// hasn't expired, then this signature, the certificate's scopes and the fields, and only
     /// then that the identity's current `identity.json` lists the certificate (Dispatch wire
     /// 3.8), so nobody makes it fetch that document with a statement no app signed. A removed
-    /// app still signs until a `receive` returns a report with `stopped` set, which can take
-    /// more than one call: on `Recovery` with the code `dispatch_not_current` the host calls
-    /// `receive` again.
+    /// app still signs until a call finds the removal, as every `receive` does that reaches the
+    /// Homeserver after the removal was published (`app_removed`).
     ///
     /// Any app of the identity can sign a statement, a hosted selling server included, so the
     /// verifier requires a scope that only the intended app holds. For a wallet that sells,
@@ -55,8 +54,9 @@ impl NativeWallet {
     /// Fails with `InvalidInput`, and signs nothing, for a `label` that is empty or starts
     /// with `pubky-dispatch/`, `paykit/` or `swap/`, whose formats only those protocols sign,
     /// and for a `label` or `fields` that make the signed bytes longer than 16 KiB. An app
-    /// that stopped, left or was removed fails with `Recovery`, also when the write that
-    /// recorded it answered with an unknown outcome: the stored state is read again first.
+    /// that stopped or left fails with `Recovery`, also when the write that recorded it
+    /// answered with an unknown outcome: the stored state is read again first. A removed app
+    /// fails with `NeedsUser` and the code `app_removed`.
     pub async fn sign_statement(
         &self,
         label: String,
@@ -68,6 +68,7 @@ impl NativeWallet {
                 // Reload what a failed commit may have left stale: the alarm, the removal and
                 // the certificate read below.
                 app.app_mut().pending_duty_events().await?;
+                app.refuse_removed()?;
                 let app = app.app();
                 let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
                 let signature = app.sign_protocol(&label, &fields)?;

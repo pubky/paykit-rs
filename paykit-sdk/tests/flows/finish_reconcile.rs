@@ -1014,10 +1014,10 @@ async fn test_finish_reconcile_later_answers_no_payer_pass() {
 }
 
 #[tokio::test]
-async fn test_finish_reconcile_stopped_wallet_returns_the_clients_refusal() {
+async fn test_finish_reconcile_removed_or_stopped_wallet_is_refused() {
     // No read ends the wait of an app removed from its identity, or of one whose provider
-    // requires a recovery: the finish and the judge of another protocol's end return the
-    // client's own refusal, never `Later` (Dispatch spec 12.2, 12.7).
+    // requires a recovery: the finish and the judge of another protocol's end tell the removal
+    // or return the client's own refusal, never `Later` (Dispatch spec 12.2, 12.7).
     use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
     use pubky_dispatch_core::http::ErrorCode;
     for removed in [true, false] {
@@ -1051,12 +1051,10 @@ async fn test_finish_reconcile_stopped_wallet_returns_the_clients_refusal() {
         let _ = app.receive(None).await;
         assert_eq!(app.app().recovery_required().is_some(), !removed);
         let refused = |error: paykit_sdk::PaykitError| match error {
-            paykit_sdk::PaykitError::Client(AppError::Refused(refusal)) if removed => {
-                assert!(matches!(refusal, ClientRefusal::Gone), "{refusal:?}");
-            }
+            paykit_sdk::PaykitError::Refused(Refusal::AppRemoved) if removed => {}
             paykit_sdk::PaykitError::Client(AppError::Refused(
                 ClientRefusal::RecoveryRequired { .. },
-            )) => {}
+            )) if !removed => {}
             other => panic!("{removed}: {other:?}"),
         };
         for _ in 0..2 {

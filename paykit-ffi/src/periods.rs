@@ -413,7 +413,7 @@ impl NativeWallet {
     /// the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
     /// or bind isn't in the entries; `left_out` counts those, from the same read.
     pub async fn recurring_requests(&self) -> Result<RecurringRequestList, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let requests = app.requests().await?;
                 Ok(RecurringRequestList {
@@ -550,7 +550,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -574,7 +574,7 @@ impl NativeWallet {
         // The host's choice is checked before anything else (Paykit spec 7.2).
         price.price()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -601,7 +601,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let route = crate::executor::allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);

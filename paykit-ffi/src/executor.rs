@@ -177,7 +177,7 @@ impl NativeWallet {
         let allowance = fixed(allowance, "allowance")?;
         let route = allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -284,7 +284,7 @@ impl NativeWallet {
     /// The alarm survives reopening. Show that payments are paused and why. Don't offer
     /// a provider move (Paykit spec 8.3, Dispatch spec 10.1).
     pub async fn ledger_alarm(&self) -> Result<Option<DispatchAlarm>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 // Local inspection reloads a failed commit without handing duties to the host.
                 app.app_mut().pending_duty_events().await?;

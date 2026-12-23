@@ -3654,10 +3654,10 @@ async fn test_restore_held_stopped_read_gives_up_expired_and_shows_notice_in_sam
 }
 
 #[tokio::test]
-async fn test_restore_held_removed_app_stopped_read_keeps_held_and_returns_report() {
+async fn test_restore_held_removed_app_is_told_and_keeps_held() {
     // Contrast with an early stop for an owed call: when a read stops because the app itself
-    // was removed, `receive` returns the report with `stopped: true` rather than failing on
-    // `give_up_expired_held`, and gives up nothing (Paykit spec 7.2, 9).
+    // was removed, `receive` says so rather than failing on `give_up_expired_held`, and gives
+    // up nothing (Paykit spec 7.2, 9; Dispatch spec 12.2).
     let w = World::new();
     let (mut wallet, _storage, stop, past) = Box::pin(rejection_before_dispatch_deadline(&w)).await;
     let wallet_id = wallet.app_id();
@@ -3672,7 +3672,11 @@ async fn test_restore_held_removed_app_stopped_read_keeps_held_and_returns_repor
         })
         .unwrap();
     w.clock.set_ms(past);
-    let read = Box::pin(wallet.receive(None)).await.unwrap();
-    assert!(read.report.stopped, "{:?}", read.report);
+    let told = Box::pin(wallet.receive(None)).await.unwrap_err();
+    assert_eq!(
+        told.refusal(),
+        Some(&paykit_sdk::Refusal::AppRemoved),
+        "{told:?}"
+    );
     assert!(held(&wallet, &stop).await);
 }

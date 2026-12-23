@@ -4957,11 +4957,12 @@ async fn test_final_check_payee_copy_aged_at_the_fence_read_again_with_the_own_a
     })
     .await;
     let refused = outcome.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(paykit_sdk::Refusal::NotCurrent(_))),
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AppRemoved),
         "{refused:?}"
     );
-    // Returned as it is: nothing was submitted, and the entry stays `Attempted`.
+    // The removal is told: nothing was submitted, and the entry stays `Attempted`.
     assert!(w.rail.all_executions().is_empty());
     let payment = wallet.payments().await.unwrap().remove(0);
     assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);

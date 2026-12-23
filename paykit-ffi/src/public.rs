@@ -234,7 +234,7 @@ fn signed(
 impl NativeWallet {
     /// List the latest signed public Payment Endpoints in identifier order (Paykit spec 4).
     pub async fn own_public_endpoints(&self) -> Result<Vec<PublicEndpoint>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .own_public_endpoints()?
@@ -328,7 +328,7 @@ impl NativeWallet {
         &self,
         msg_id: String,
     ) -> Result<Option<MessageDelivery>, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.message_delivery(&msg_id).await?.map(Into::into)) })
         })
         .await

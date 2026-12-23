@@ -512,7 +512,7 @@ impl NativeWallet {
     /// or pending proposal that can't be read or verified isn't in the entries; `left_out`
     /// counts those, from the same read.
     pub async fn allowances(&self) -> Result<AllowanceList, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let allowances = app.allowances().await?;
                 Ok(AllowanceList {
@@ -527,7 +527,7 @@ impl NativeWallet {
     /// Read one Allowance as the list shows it. An absent record is refused (Paykit spec 6, 8.3).
     pub async fn allowance(&self, record: Vec<u8>) -> Result<AllowanceView, WalletError> {
         let record = fixed(record, "record")?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.allowance(&record).await?.into()) })
         })
         .await

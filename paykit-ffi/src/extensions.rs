@@ -69,13 +69,13 @@ impl NativeWallet {
     /// Read the number of messages suppressed by the spam rule for this sender (Paykit wire 4.1).
     pub async fn spam_count(&self, sender: Vec<u8>) -> Result<u64, WalletError> {
         let sender = fixed(sender, "sender")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.spam_count(&sender).await?) }))
+        self.read_wallet(move |app| Box::pin(async move { Ok(app.spam_count(&sender).await?) }))
             .await
     }
 
     /// List the received extension messages still kept for the host (Paykit spec 3.3).
     pub async fn extension_messages(&self) -> Result<Vec<ExtensionMessage>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .extension_messages()
@@ -96,7 +96,7 @@ impl NativeWallet {
         msg_id: String,
     ) -> Result<(), WalletError> {
         let sender = fixed(sender, "sender")?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_extension_message(&sender, &msg_id).await?) })
         })
         .await

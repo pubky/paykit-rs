@@ -1,5 +1,5 @@
 use crate::flights::{AppId, Flights, Wake};
-use crate::{fixed, runtime, WalletError, WalletHost};
+use crate::{fixed, runtime, PaymentDecision, PaymentResult, WalletError, WalletHost};
 use paykit_sdk::Stage;
 use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol};
 use pubky_dispatch_client::app::{
@@ -82,8 +82,47 @@ impl NativeWallet {
     }
 
     /// Run `call` on the wallet's worker and wait for its answer. The call runs to its end
-    /// whether or not the caller still waits.
+    /// whether or not the caller still waits. In a removed app it doesn't run: it answers
+    /// `app_removed` (`Paykit::refuse_removed`), as does a call the Dispatch or its client
+    /// refused because the signer removed this app (`Paykit::confirm_removed`), also one made
+    /// on the client itself. A call that needs no approval is a [`Self::read_wallet`].
     pub(crate) async fn with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.run(call, true).await
+    }
+
+    /// [`Self::with_wallet`] for a payment. The refusal of a removed app is the payment's
+    /// answer, as every refusal of the SDK is, whether this call found the removal or an
+    /// earlier one did.
+    pub(crate) async fn pay_with_wallet<F>(&self, call: F) -> Result<PaymentResult, WalletError>
+    where
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Send
+            + 'static,
+    {
+        match self.with_wallet(call).await {
+            Err(error) if error.is_app_removed() => Ok(PaymentResult {
+                decision: PaymentDecision::Error { error },
+                public_failures: Vec::new(),
+            }),
+            told => told,
+        }
+    }
+
+    /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
+    /// neither signs nor sends: it runs in a removed app too.
+    pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.run(call, false).await
+    }
+
+    async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
@@ -92,7 +131,18 @@ impl NativeWallet {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |app| {
             Box::pin(async move {
-                let _ = answer.send(call(app).await);
+                let mut told = match app.refuse_removed() {
+                    Err(removed) if needs_approval => Err(removed.into()),
+                    _ => call(app).await,
+                };
+                if told.as_ref().is_err_and(WalletError::refuses_app) {
+                    // A mark that couldn't be kept stays owed: each refused call tries again.
+                    let _ = app.confirm_removed().await;
+                    if let Err(removed) = app.refuse_removed() {
+                        told = Err(removed.into());
+                    }
+                }
+                let _ = answer.send(told);
             })
         });
         self.commands
@@ -152,8 +202,12 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// spec 7.2). A kept answer is let go once the journal no longer shows its attempt paying,
 /// and a kept `Failed` also when the attempt is handed off again (a kept `Paid` answers that
 /// handoff and stays); a resume that stops early, on a lookup or a store write, leaves it kept
-/// and is retried, with or without kept answers. Returns whether the settle is done.
-async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
+/// and is retried, with or without kept answers. Returns whether the settle is done. In a
+/// removed app it is: every later resume is refused, so none records an answer.
+pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
+    if app.app_removed() {
+        return true;
+    }
     let kept = flights.late_of(id);
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
@@ -375,17 +429,17 @@ impl NativeWallet {
     }
     /// Read this installation's App ID.
     pub async fn app_id(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.app_id().into()) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.app_id().into()) }))
             .await
     }
     /// Read the identity key that approved this wallet.
     pub async fn identity(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
             .await
     }
     /// Produce the SDK backup for explicit protected storage by the host.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
             .await
     }
 }

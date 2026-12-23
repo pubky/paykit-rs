@@ -182,6 +182,11 @@ fn test_wallet_errors_categorize_each_failure_with_a_stable_code() {
             "not_current",
         ),
         (
+            PaykitError::Refused(Refusal::AppRemoved),
+            "needs_user",
+            "app_removed",
+        ),
+        (
             PaykitError::Client(AppError::Transport(TransportError::Connect(reason()))),
             "retry_later",
             "transport",
@@ -548,6 +553,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::IdentityUnconfirmed,
         RefusalKind::PaymentInProgress,
         RefusalKind::NotCurrent,
+        RefusalKind::AppRemoved,
         RefusalKind::HeldForUser {
             reason: HeldForUserKind::CounterpartyBlocked,
         },
@@ -667,6 +673,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::IdentityUnconfirmed
             | K::PaymentInProgress
             | K::NotCurrent
+            | K::AppRemoved
             | K::NotNow { .. }
             | K::HeldForUser { .. }
             | K::RecoveryNeeded { .. }

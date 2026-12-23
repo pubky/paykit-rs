@@ -120,7 +120,7 @@ impl NativeWallet {
 
     /// List the observed divergent records, including those whose held messages still await receive.
     pub async fn divergent_records(&self) -> Result<Vec<crate::Divergence>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .divergent_records()

@@ -2,6 +2,7 @@
 
 use super::{
     method::Account,
+    removed_app::told,
     wallet::{enrolled_wallet, run},
 };
 use crate::{
@@ -212,6 +213,64 @@ async fn leave_gives_up_a_failed_release(world: &World) -> TestResult {
     drop((wallet, host));
     unused(&store).await;
     Ok(())
+}
+
+/// The user signs out of a wallet that says its app was removed. The leave isn't refused as
+/// removed: it answers as for any wallet, closes it and releases its store.
+async fn leave_in_a_removed_app(world: &World, reached: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let wallet = Box::pin(enrolled_wallet(world, root.path(), account, scopes, None));
+    let (host, wallet, app, mut signer) = wallet.await?;
+    let store = Arc::downgrade(&host.store);
+    wallet.receive().await?;
+    let confirmed = pubky_dispatch_signer::UserConfirmed::shown_and_confirmed();
+    let app_id: [u8; 16] = app.clone().try_into().unwrap();
+    signer.revoke(app_id, None, confirmed).await?;
+    let peer = world.identity("blocked-peer")?.public();
+    let removed = wallet.block(peer.into()).await;
+    told(removed, "needs_user", "app_removed");
+    told(wallet.feed_wait(1).await, "needs_user", "app_removed");
+
+    if !reached {
+        world.unreachable("POST", LEAVE);
+    }
+    let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+    let expected = if reached {
+        LeaveOutcome::Left
+    } else {
+        LeaveOutcome::Pending
+    };
+    assert_eq!(answer, expected);
+    assert_closed(wallet.feed_wait(1)).await;
+    assert_closed(wallet.payments()).await;
+    if reached {
+        assert!(left_for_good(host.load(app).await));
+    }
+    drop((wallet, host));
+    unused(&store).await;
+    Ok(())
+}
+
+#[test]
+fn test_leave_signs_out_of_a_removed_app() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, async |world: &World| {
+            leave_in_a_removed_app(world, true).await
+        });
+    }
+}
+
+#[test]
+fn test_leave_unreached_signs_out_of_a_removed_app() {
+    run(Backend::Scripted, async |world: &World| {
+        leave_in_a_removed_app(world, false).await
+    });
 }
 
 #[test]

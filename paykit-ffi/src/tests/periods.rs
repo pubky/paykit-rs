@@ -27,6 +27,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::{app, store::MemoryStore};
 use pubky_dispatch_core::{json::check_uuid_v4, time::MAX_TIME_MS};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
+use pubky_dispatch_signer::Signer;
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -87,7 +88,8 @@ pub(super) struct Wallets {
     pub(super) app_id: Vec<u8>,
     pub(super) payer: Arc<NativeWallet>,
     pub(super) seller: Arc<NativeWallet>,
-    account: Arc<Account>,
+    pub(super) account: Arc<Account>,
+    pub(super) signer: Signer,
     buyer: [u8; 32],
     schedule: Recurrence,
 }
@@ -107,7 +109,7 @@ impl Wallets {
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(open_account(directory.path(), world.clock().clone()));
-        let (host, payer, app_id, _) = Box::pin(enrolled_wallet(
+        let (host, payer, app_id, signer) = Box::pin(enrolled_wallet(
             world,
             directory.path(),
             account.clone(),
@@ -160,12 +162,13 @@ impl Wallets {
             payer,
             seller,
             account,
+            signer,
             buyer,
             schedule,
         })
     }
 
-    fn first(&self) -> TestResult<BillingPeriod> {
+    pub(super) fn first(&self) -> TestResult<BillingPeriod> {
         Ok(PeriodRef::from(self.schedule.first()?).into())
     }
 
@@ -205,6 +208,50 @@ impl Wallets {
         Ok(sent.request.ok_or("missing signed request")?.into())
     }
 
+    /// An Allowance the payer accepted for the seller, for 7 btc in all, which this wallet
+    /// executes. Returns its record.
+    pub(super) async fn allowance(&self) -> TestResult<[u8; 32]> {
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "7", "period_limits": [],
+            "per_payment_amount": null, "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))?;
+        // Admit the shop for its Allowance proposal (Dispatch spec 7).
+        self.payer
+            .allow_connect(self.seller.identity().await?)
+            .await?;
+        let buyer = self.buyer;
+        let proposal = self
+            .seller
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    Ok(app
+                        .propose_allowance(buyer, AllowanceRole::Allowee, terms)
+                        .await?)
+                })
+            })
+            .await?;
+        receive(&self.payer).await?;
+        let key = self
+            .payer
+            .lend(async |app| app.allowances().await)
+            .await??
+            .into_iter()
+            .find(|offer| offer.allowance_id == proposal.allowance_id)
+            .ok_or("missing Allowance proposal")?
+            .record;
+        self.payer
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    app.accept_executable_allowance(&key, UserConfirmed::new())
+                        .await?;
+                    Ok(app.resume_allowance_executor(&key).await?)
+                })
+            })
+            .await?;
+        Ok(key)
+    }
+
     async fn sale(&self, id: &RequestId) -> TestResult<paykit_sdk::PayeeActivity> {
         receive(&self.seller).await?;
         self.seller
@@ -228,7 +275,7 @@ impl Wallets {
         Ok(view)
     }
 
-    async fn close(self) -> TestResult {
+    pub(super) async fn close(self) -> TestResult {
         self.seller.shutdown().await?;
         self.payer.shutdown().await?;
         Ok(())
@@ -544,42 +591,7 @@ async fn funded_period(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, true)).await?;
     let id = w.send_request("btc", true).await?;
     let period = w.first()?;
-    let terms = AllowanceTerms::from_json(&serde_json::json!({
-        "asset": "btc", "lifetime_amount_limit": "7", "period_limits": [],
-        "per_payment_amount": null, "active_from": null, "expires_at": null,
-        "allowed_payment_endpoint_identifiers": null
-    }))?;
-    // Admit the shop for its Allowance proposal (Dispatch spec 7).
-    w.payer.allow_connect(w.seller.identity().await?).await?;
-    let buyer = w.buyer;
-    let proposal = w
-        .seller
-        .with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .propose_allowance(buyer, AllowanceRole::Allowee, terms)
-                    .await?)
-            })
-        })
-        .await?;
-    receive(&w.payer).await?;
-    let key = w
-        .payer
-        .lend(async |app| app.allowances().await)
-        .await??
-        .into_iter()
-        .find(|offer| offer.allowance_id == proposal.allowance_id)
-        .ok_or("missing Allowance proposal")?
-        .record;
-    w.payer
-        .with_wallet(move |app| {
-            Box::pin(async move {
-                app.accept_executable_allowance(&key, UserConfirmed::new())
-                    .await?;
-                Ok(app.resume_allowance_executor(&key).await?)
-            })
-        })
-        .await?;
+    let key = w.allowance().await?;
     refusal(
         w.payer
             .accept_subscription_under_allowance(id.clone(), vec![0; 32])

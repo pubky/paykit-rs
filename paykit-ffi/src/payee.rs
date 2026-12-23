@@ -811,7 +811,7 @@ impl NativeWallet {
     /// `records_not_listed` (`RetryLater`). A record the wallet can't open or bind isn't in
     /// the entries; `left_out` counts those, from the same read.
     pub async fn payee_activity(&self) -> Result<PayeeActivityList, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let activity = app.payee_activity().await?;
                 Ok(PayeeActivityList {
@@ -904,7 +904,7 @@ impl NativeWallet {
     /// Return each retained signed receipt once, including restored receipts, at the record it
     /// was credited in, whatever the payment method can say now (Paykit spec 6).
     pub async fn retained_payee_receipts(&self) -> Result<Vec<RetainedReceipt>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .retained_payee_receipts()

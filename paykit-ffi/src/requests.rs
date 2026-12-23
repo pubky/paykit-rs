@@ -449,7 +449,7 @@ impl NativeWallet {
     /// List one-time payment requests and their verified current status. A record the wallet
     /// can't open or bind isn't in the entries; `left_out` counts those, from the same read.
     pub async fn requests(&self) -> Result<OneTimeRequestList, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let requests = app.requests().await?;
                 let left_out = crate::payee::count(requests.left_out);
@@ -585,7 +585,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
