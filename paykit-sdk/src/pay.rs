@@ -1604,14 +1604,16 @@ fn judged_at_resume(error: &PaykitError) -> bool {
 ///   replaces;
 /// - a Dispatch answer whose Retry column (Dispatch spec 6.4) lets the same request pass as it
 ///   is, after `Retry-After`, with a new timestamp or after a fresh read;
+/// - a Dispatch answer with a code the pinned client doesn't know, where its status asks for a
+///   later try (Dispatch wire 7.6);
 /// - a write behind batches the client keeps.
 ///
 /// A failure inside a kept or ahead batch (`Kept`, `Ahead`) is judged as the same failure
 /// bare: the client keeps a batch after failures that need the host too.
 ///
 /// No wait: a Dispatch answer that needs a key bundle, a new signature or seal, the sender's
-/// `identity.json`, another service or a freed quota first, or none passes; an answer that
-/// doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
+/// `identity.json`, another service or a freed quota first, or none passes; one with an unknown
+/// code under any other status; an answer that doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
 /// which the client handles as a rollback; a refused origin, an answer too large, a request
 /// that can't be built; a body over its cap, no pinned
 /// key, a client usage error; data that doesn't verify or read; a display read the host owes
@@ -1637,6 +1639,7 @@ pub(crate) fn client_waits(error: &AppError) -> bool {
                 code.retry(),
                 Retry::Yes | Retry::AfterRetryAfter | Retry::WithNewTimestamp | Retry::AfterReread
             ),
+            C::UnknownCode { .. } => dispatch.retry().is_some(),
             C::BadServiceSignature { status } => *status >= 500,
             // Before the body was read only a `429` passes by itself: a `413` or a `404` comes
             // again for the same bytes.
@@ -11809,8 +11812,9 @@ impl Paykit {
 
 /// Whether `error` says the own Dispatch doesn't answer now: the request or its answer was
 /// lost, the Dispatch answered `503` (`unavailable`, or `staged` while its account is set
-/// up), or an answer with a `5xx` status came without the service's signature, as from a
-/// proxy in front of it; or the account may have been erased, and the app's wait before it
+/// up) or with a code the pinned client doesn't know under a status that asks for a later try
+/// but a `429` (Dispatch wire 7.6), or an answer with a `5xx` status came without the service's
+/// signature, as from a proxy in front of it; or the account may have been erased, and the app's wait before it
 /// takes it as gone goes on (Dispatch spec 12.7).
 pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
     match error.unkept() {
@@ -11819,6 +11823,9 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
         AppError::Dispatch(pubky_dispatch_client::error::ClientError::BadServiceSignature {
             status,
         }) => *status >= 500,
+        AppError::Dispatch(
+            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { .. },
+        ) => answer.retry() == Some(pubky_dispatch_core::http::Retry::Yes),
         other => matches!(
             other.code(),
             Some(ErrorCode::Unavailable | ErrorCode::Staged)
@@ -12895,7 +12902,20 @@ mod tests {
             }))
         };
         let transport = |error| PaykitError::Client(AppError::Transport(error));
+        // A code the client doesn't know, read by its status (Dispatch wire 7.6).
+        let unknown_code = |status| {
+            PaykitError::Client(AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: None,
+            }))
+        };
         for waits in [
+            unknown_code(408),
+            unknown_code(425),
+            unknown_code(429),
+            unknown_code(500),
+            unknown_code(503),
             answer(E::Conflict),
             answer(E::Unavailable),
             answer(E::RateLimited),
@@ -12954,6 +12974,10 @@ mod tests {
             answer(E::PermissionMissing),
             answer(E::NotFound),
             answer(E::QuotaExceeded),
+            unknown_code(400),
+            unknown_code(403),
+            unknown_code(404),
+            unknown_code(409),
             unsigned(404),
             answer(E::Moved),
             PaykitError::Client(AppError::Dispatch(ClientError::InvalidResponse(
@@ -13381,6 +13405,35 @@ mod tests {
         assert!(dispatch_unavailable(&AppError::Dispatch(
             ClientError::BadServiceSignature { status: 503 }
         )));
+    }
+
+    #[test]
+    fn test_dispatch_unavailable_for_an_unknown_code_by_its_status() {
+        // As `503 unavailable` where the status asks for a later try, but a `429`, a limit as
+        // `rate_limited` is; a refusal otherwise (Dispatch wire 7.6).
+        for (status, unavailable) in [
+            (400, false),
+            (403, false),
+            (404, false),
+            (409, false),
+            (429, false),
+            (408, true),
+            (425, true),
+            (500, true),
+            (503, true),
+        ] {
+            let bare = AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: Some(1),
+            });
+            assert_eq!(dispatch_unavailable(&bare), unavailable, "{status}");
+            let kept = AppError::Kept {
+                batch_id: [1; 16],
+                error: Box::new(bare),
+            };
+            assert_eq!(dispatch_unavailable(&kept), unavailable, "{status} kept");
+        }
     }
 
     #[test]

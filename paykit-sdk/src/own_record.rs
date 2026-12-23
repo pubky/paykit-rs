@@ -1766,6 +1766,15 @@ mod upkeep_tests {
         })
     }
 
+    /// An answer with `status` and a code the client doesn't know.
+    fn unknown_code(status: u16) -> ClientError {
+        ClientError::UnknownCode {
+            status,
+            code: "a_later_code".into(),
+            retry_after: None,
+        }
+    }
+
     fn kept(error: AppError) -> AppError {
         AppError::Kept {
             batch_id: [7; 16],
@@ -1843,6 +1852,12 @@ mod upkeep_tests {
                 },
                 false,
             ),
+            // A code the client doesn't know, by its status (Dispatch wire 7.6): as `503`, as
+            // `429`, and a refusal.
+            (unknown_code(503), true),
+            (unknown_code(408), true),
+            (unknown_code(429), false),
+            (unknown_code(403), false),
             (ClientError::BodyOverCap { cap: 1 }, false),
             (ClientError::Unpinned, false),
             (ClientError::InvalidResponse("member".into()), false),

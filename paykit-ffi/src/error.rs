@@ -170,7 +170,8 @@ impl WalletFailure {
     pub fn context(&self) -> String {
         self.context.clone()
     }
-    /// The Dispatch service's error code, when it answered with one.
+    /// The Dispatch service's error code, when it answered with one, also one this version
+    /// doesn't know (Dispatch wire 7.6): for logs and support, never a case to branch on.
     pub fn service_code(&self) -> Option<String> {
         self.service_code.clone()
     }
@@ -659,6 +660,12 @@ fn dispatch_client_category(e: &pubky_dispatch_client::error::ClientError) -> (C
             ..
         } => return quota_category(current.get("limit").and_then(|limit| limit.as_str())),
         C::Dispatch { code, .. } => return service_category(*code),
+        // A verified refusal with a code the pinned client doesn't know, read by its status
+        // (Dispatch wire 7.6). One that asks for a later try is a wait in the SDK's table too
+        // (`PaykitError::is_wait`). Any other is final for nothing: the request went out, so it
+        // is never `NotSent`, which says that nothing was paid.
+        C::UnknownCode { .. } if e.retry().is_some() => (RetryLater, "dispatch_unknown_wait"),
+        C::UnknownCode { .. } => (OutcomeUnknown, "dispatch_unknown_refusal"),
         C::OwnRecoveryRequired { .. } => (Recovery, "own_recovery_required"),
         // Signed by the service and not verifying: evidence handled as a rollback.
         C::Chain(_) => CHAIN,
@@ -796,6 +803,7 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             let (category, code) = dispatch_client_category(dispatch);
             let (category, mut failure) = failure(category, &code);
             if let ClientError::Dispatch { retry_after, .. }
+            | ClientError::UnknownCode { retry_after, .. }
             | ClientError::BodyUnread { retry_after, .. } = dispatch
             {
                 failure.retry_after_ms = retry_after.map(|s| s.saturating_mul(1000));
@@ -846,7 +854,9 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
         }
         _ => failure(CLIENT_UNCLASSIFIED.0, CLIENT_UNCLASSIFIED.1),
     };
-    failure.service_code = e.code().map(|code| code.as_str().into());
+    // Of a code the pinned client doesn't know, the text as it came: the client takes only 1 to
+    // 64 characters `a` to `z`, `0` to `9` and `_` as one (Dispatch wire 7.6).
+    failure.service_code = e.code_text().map(Into::into);
     failure.kept_batch = e.kept_batch().map(Vec::from);
     failure.dispatch_refusal = crate::DispatchRefusal::from_error(e);
     // A batch kept for this call may have applied: reconcile before trying again.
