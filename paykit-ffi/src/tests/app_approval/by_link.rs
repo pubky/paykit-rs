@@ -216,7 +216,7 @@ async fn interrupted_after_each_step(world: &World) -> TestResult {
     let mut seen = Vec::new();
     for commits in 0.. {
         let name = format!("books-{commits}");
-        let books = asking(world, &rig.own.id, &name, LABELLED, 21)?;
+        let books = shop(world, &rig.own.id, &name, 21)?;
         let app_id = books.keys.app_id_bytes();
         let link = rig.relay.link(&books)?;
         let app = rig.reviewed(&link).await?;
@@ -282,7 +282,7 @@ async fn finished_later(world: &World) -> TestResult {
     ];
     let rig = Rig::start(world).await?;
     for (name, arrange, grants) in cases {
-        let app = asking(world, &rig.own.id, name, LABELLED, 21)?;
+        let app = shop(world, &rig.own.id, name, 21)?;
         let app_id = app.keys.app_id_bytes();
         let reviewed = rig.reviewed(&rig.relay.link(&app)?).await?;
         let before = rig.grants.count();
@@ -298,7 +298,7 @@ async fn finished_later(world: &World) -> TestResult {
     }
 
     // The user's yes stands for one hour.
-    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let films = shop(world, &rig.own.id, "films", 22)?;
     let app = rig.reviewed(&rig.relay.link(&films)?).await?;
     rig.grants.answer(|| Err(GrantError::NotSent));
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Pending);
@@ -371,7 +371,7 @@ async fn one_yes(world: &World) -> TestResult {
     ));
 
     // Two taps at once approve once.
-    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let films = shop(world, &rig.own.id, "films", 22)?;
     let app = rig.reviewed(&rig.relay.link(&films)?).await?;
     let (one, other) = tokio::join!(rig.approve(&app), rig.approve(&app));
     let (done, refused) = if one.is_ok() {
@@ -411,7 +411,7 @@ async fn own_app(world: &World) -> TestResult {
 /// the periodic work. An app can still be revoked.
 async fn refused_on_alarm(world: &World) -> TestResult {
     let rig = Rig::start(world).await?;
-    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let films = shop(world, &rig.own.id, "films", 22)?;
     let app = rig.reviewed(&rig.relay.link(&films)?).await?;
     assert_eq!(rig.approve(&app).await?, AppApprovalOutcome::Completed);
     joins(world, &rig, &films).await?;
@@ -475,11 +475,11 @@ async fn unknown_grant(world: &World) -> TestResult {
     joins(world, &rig, &books).await?;
 
     // An approval of an app revoked since the review ends at once, and nothing of it is kept.
-    let films = asking(world, &rig.own.id, "films", LABELLED, 22)?;
+    let films = shop(world, &rig.own.id, "films", 22)?;
     let film_id = films.keys.app_id_bytes();
     let first = rig.reviewed(&rig.relay.link(&films)?).await?;
     rig.approve(&first).await?;
-    let later = asking(world, &rig.own.id, "films", LABELLED, 23)?;
+    let later = shop(world, &rig.own.id, "films", 23)?;
     let later = rig.reviewed(&rig.relay.link(&later)?).await?;
     let (secret, posts) = (rig.own.secret(), rig.relay.posts());
     rig.own.host.revoke_app(secret, film_id.into()).await?;
@@ -487,6 +487,113 @@ async fn unknown_grant(world: &World) -> TestResult {
     assert_eq!(rig.resumed(film_id).await?, []);
     assert_eq!((rig.relay.posts(), rig.grants.count()), (posts, 2));
     Ok(())
+}
+
+/// Review and approve the app, all the way to its grant.
+async fn connect(rig: &Rig, app: &Asking) -> TestResult {
+    let reviewed = rig.reviewed(&rig.relay.link(app)?).await?;
+    let outcome = rig.approve(&reviewed).await?;
+    assert_eq!(outcome, AppApprovalOutcome::Completed);
+    Ok(())
+}
+
+/// Whether the answer refuses the label of [`LABELLED`] and names `holder` as the app that has it.
+fn label_taken<T>(answer: Result<T, WalletError>, holder: &Asking) -> bool {
+    let (label, app_id) = ("books".into(), holder.keys.app_id_bytes().into());
+    let taken = Some(TakenLabel { label, app_id });
+    matches!(
+        answer,
+        Err(WalletError::Permanent { failure })
+            if failure.code() == "label_taken" && failure.taken_label() == taken
+    )
+}
+
+/// Another app isn't shown to the user with a label that a connected app holds (Paykit spec
+/// 3.1), also when it is the same shop with new keys.
+async fn label_taken_at_the_review(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    connect(&rig, &books).await?;
+    let again = asking(world, &rig.own.id, "books-again", LABELLED, 22)?;
+    let link = rig.relay.link(&again)?;
+    assert!(label_taken(rig.reviewed(&link).await, &books));
+    // With a label of its own it is approved.
+    connect(&rig, &shop(world, &rig.own.id, "films", 23)?).await
+}
+
+/// Of two apps reviewed for one label, the first approved gets it.
+async fn label_taken_at_the_approval(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    let other = asking(world, &rig.own.id, "other", LABELLED, 22)?;
+    let app_id = other.keys.app_id_bytes();
+    let reviewed = rig.reviewed(&rig.relay.link(&other)?).await?;
+    connect(&rig, &books).await?;
+    let before = (rig.relay.posts(), rig.grants.count());
+    assert!(label_taken(rig.approve(&reviewed).await, &books));
+    // Nothing of it is kept, sent or granted.
+    assert_eq!(rig.own.standing(&app_id).await?, None);
+    assert_eq!(rig.resumed(app_id).await?, []);
+    assert_eq!((rig.relay.posts(), rig.grants.count()), before);
+    Ok(())
+}
+
+/// An approval that waits for the Dispatch ends when another app is given its label first.
+async fn label_taken_while_an_approval_waits(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    let other = asking(world, &rig.own.id, "other", LABELLED, 22)?;
+    // The version of an earlier approval is still to deliver, so nothing is signed for the next.
+    for app in [&shop(world, &rig.own.id, "films", 23)?, &other] {
+        let reviewed = rig.reviewed(&rig.relay.link(app)?).await?;
+        world.unreachable("PUT", "/identity");
+        let outcome = rig.approve(&reviewed).await?;
+        assert_eq!(outcome, AppApprovalOutcome::Pending);
+    }
+    connect(&rig, &books).await?;
+    let app_id = other.keys.app_id_bytes();
+    assert_eq!(rig.resumed(app_id).await?, [AppApprovalOutcome::Dropped]);
+    assert_eq!(rig.own.standing(&app_id).await?, None);
+    Ok(())
+}
+
+/// The app that holds a label renews with it.
+async fn label_kept_at_a_renewal(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    connect(&rig, &books).await?;
+    joins(world, &rig, &books).await?;
+    let again = asking(world, &rig.own.id, "books", LABELLED, 22)?;
+    let reviewed = rig.reviewed(&rig.relay.link(&again)?).await?;
+    assert!(reviewed.summary().renews);
+    let outcome = rig.approve(&reviewed).await?;
+    assert_eq!(outcome, AppApprovalOutcome::Completed);
+    Ok(())
+}
+
+/// A label is free again once the app that held it is disconnected.
+async fn label_free_once_its_app_is_revoked(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let books = asking(world, &rig.own.id, "books", LABELLED, 21)?;
+    connect(&rig, &books).await?;
+    let again = asking(world, &rig.own.id, "books-again", LABELLED, 22)?;
+    assert!(label_taken(
+        rig.reviewed(&rig.relay.link(&again)?).await,
+        &books
+    ));
+    let app_id = books.keys.app_id_bytes().into();
+    let revoked = rig.own.host.revoke_app(rig.own.secret(), app_id).await?;
+    assert_eq!(revoked.standing, AppStandingView::Removed);
+    connect(&rig, &again).await
+}
+
+/// Plain `paykit_request` isn't a label: several apps hold it, beside one that holds a label.
+async fn plain_selling_scope_for_several_apps(world: &World) -> TestResult {
+    let rig = Rig::start(world).await?;
+    let plain = ["paykit_request", "paykit_settlements", "paykit_contacts"];
+    connect(&rig, &asking(world, &rig.own.id, "books", LABELLED, 21)?).await?;
+    connect(&rig, &asking(world, &rig.own.id, "till", &plain, 22)?).await?;
+    connect(&rig, &asking(world, &rig.own.id, "desk", &plain, 23)?).await
 }
 
 /// A Homeserver's reads, counted.
@@ -683,6 +790,36 @@ fn test_app_approval_by_link_is_refused_while_an_alarm_is_held() {
 #[test]
 fn test_app_approval_by_link_never_repeats_an_unknown_grant() {
     run(Backend::Scripted, unknown_grant);
+}
+
+#[test]
+fn test_app_approval_review_refuses_a_label_another_app_holds() {
+    run(Backend::Scripted, label_taken_at_the_review);
+}
+
+#[test]
+fn test_app_approval_refuses_a_label_given_since_the_review() {
+    run(Backend::Scripted, label_taken_at_the_approval);
+}
+
+#[test]
+fn test_app_approval_ends_when_its_label_is_given_away() {
+    run(Backend::Scripted, label_taken_while_an_approval_waits);
+}
+
+#[test]
+fn test_app_approval_renews_the_app_that_holds_the_label() {
+    run(Backend::Scripted, label_kept_at_a_renewal);
+}
+
+#[test]
+fn test_app_approval_takes_a_label_freed_by_a_revocation() {
+    run(Backend::Scripted, label_free_once_its_app_is_revoked);
+}
+
+#[test]
+fn test_app_approval_takes_the_plain_selling_scope_for_several_apps() {
+    run(Backend::Scripted, plain_selling_scope_for_several_apps);
 }
 
 #[test]

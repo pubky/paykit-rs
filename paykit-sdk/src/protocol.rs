@@ -1498,7 +1498,7 @@ pub(crate) fn restore_paykit_layer(
                 loss_recorded = loss_recorded.max(Some(backup));
                 continue;
             }
-            StateKey::NotPaidBeforeLoss(_) => {
+            StateKey::NotPaidBeforeLoss(_) | StateKey::SubscriptionConfirmed(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
                 statements.push(LocalWrite::Put { key, value });
                 continue;
