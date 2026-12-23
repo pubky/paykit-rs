@@ -101,9 +101,11 @@ impl Paykit {
         let number = settlement_bucket(&tag);
         let target = crate::settlement_marks::target(number);
         let key = self.app.record_key(&target)?;
-        let seen = self.known_marks(number, &key).await?;
-
         let read = self.read_settlement_bucket(number, &target, &key).await?;
+        // After the read, so the marks of the write it took count as seen, also those of a
+        // divergent bucket: a settlement marked anywhere is credited, whatever the user
+        // confirms (Paykit spec 8.1 step 4; Paykit wire 5.7, Reading).
+        let seen = self.known_marks(number, &key).await?;
         let version = match &read {
             RecordRead::Fresh(record) => Some(record.version),
             _ => None,
