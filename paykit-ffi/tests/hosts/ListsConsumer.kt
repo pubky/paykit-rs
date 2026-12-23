@@ -61,4 +61,11 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
         check(received.size == 2 && received.first() == original && received.last() != original)
         seller.shutdown()
     }
+    // The restored copy took over: the first copy pauses at its next read (Dispatch spec 3.6).
+    try {
+        fixture.proposeAllowance(AllowanceRole.ALLOWEE)
+        error("the shop's first copy went on after its restore")
+    } catch (error: WalletException.Recovery) {
+        error.failure.use { check(it.code() == "paused") }
+    }
 }

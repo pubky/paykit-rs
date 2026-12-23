@@ -25,11 +25,12 @@ func driveConsumers() async throws {
     try await checkInbox(fixture: fixture, wallet: wallet)
     try await checkPayer(fixture: fixture, wallet: wallet)
     try await checkPayee(fixture: fixture, wallet: wallet)
-    try await checkLists(fixture: fixture, wallet: wallet)
     try await checkPublic(fixture: fixture, wallet: wallet)
     try await checkPeriods(fixture: fixture, wallet: wallet, method: method)
     try await checkAllowances(fixture: fixture, wallet: wallet)
     try await checkExecutor(fixture: fixture, wallet: wallet)
+    // Restores the shop, whose first copy pauses: every other use of the shop comes before.
+    try await checkLists(fixture: fixture, wallet: wallet)
     try await checkPush(wallet: wallet)
     try await wallet.shutdown()
     try await checkClosedInbox(wallet: wallet, peer: fixture.payee())
