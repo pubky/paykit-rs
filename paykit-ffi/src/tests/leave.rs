@@ -12,6 +12,7 @@ use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{AppStanding, Signer};
 use std::{
     error::Error,
+    future::Future,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -58,7 +59,7 @@ async fn leave_unlists_the_app(world: &World) -> TestResult {
     }
     assert!(record().is_none());
     // The leave closed the wallet and released its store: another handle opens it at once.
-    assert!(matches!(wallet.app_id().await, Err(WalletError::Closed)));
+    assert_closed(wallet.app_id()).await;
     assert!(left_for_good(host.load(app).await));
 
     signer.run_due().await?;
@@ -98,6 +99,13 @@ fn standing(signer: &Signer, app_id: [u8; 16]) -> Option<AppStanding> {
     app.map(|app| app.standing)
 }
 
+/// The wallet refuses `call` as closed. A wallet that isn't closed could hold it forever.
+async fn assert_closed<T>(call: impl Future<Output = Result<T, WalletError>>) {
+    let answer = tokio::time::timeout(Duration::from_secs(30), Box::pin(call)).await;
+    let answer = answer.expect("the wallet still holds the call");
+    assert!(matches!(answer, Err(WalletError::Closed)));
+}
+
 /// Wait until nothing in the process holds the wallet's store, so nothing can write to it. The
 /// thread that released it may take a moment to let go of it.
 async fn unused(store: &Weak<dyn WalletStore>) {
@@ -127,7 +135,7 @@ async fn leave_stops_at_its_limit(world: &World, asked: u64, limit: Duration) ->
     assert_eq!(world.held_back_now(), 1);
     let expected = limit / 2..limit + Duration::from_secs(2);
     assert!(expected.contains(&waited), "{waited:?}");
-    assert!(matches!(wallet.app_id().await, Err(WalletError::Closed)));
+    assert_closed(wallet.app_id()).await;
 
     // The request is still held back, and the store is free already.
     drop((wallet, host));
@@ -159,8 +167,7 @@ async fn leave_stops_a_busy_wallet(world: &World) -> TestResult {
         }
         wallet.clone().leave_dispatch(100).await
     };
-    let (read, answer) = tokio::join!(Box::pin(wallet.receive()), leaving);
-    assert!(matches!(read, Err(WalletError::Closed)));
+    let ((), answer) = tokio::join!(assert_closed(wallet.receive()), leaving);
     assert_eq!(answer?, LeaveOutcome::Pending);
     drop((wallet, host));
     unused(&store).await;
@@ -186,8 +193,7 @@ async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
         }
         wallet.clone().leave_dispatch(1_000).await
     };
-    let (waited, answer) = tokio::join!(Box::pin(wallet.feed_wait(25)), leaving);
-    assert!(matches!(waited, Err(WalletError::Closed)));
+    let ((), answer) = tokio::join!(assert_closed(wallet.feed_wait(25)), leaving);
     assert_eq!(answer?, LeaveOutcome::Pending);
     Ok(())
 }
