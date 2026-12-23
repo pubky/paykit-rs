@@ -192,7 +192,7 @@ After an interrupted payment, shut down the old handle, reopen the same App ID a
 
 ## Sell and credit a payment
 
-A selling app holds `request` or `requestLabels` in its `WalletScopes`. An app that holds more than one label, and not `request`, sets `sellingLabel` in `WalletConfig` to the label it sends under; otherwise `sendRequest` fails with `label`.
+A selling app holds `request` or `requestLabels` in its `WalletScopes`. An app that holds more than one label, and not `request`, sets `sellingLabel` in `WalletConfig` to the label it sends under; otherwise `sendRequest` fails with `label`. A label belongs to one app of the identity at a time: while another connected app holds it, the identity's signer refuses it, in these bindings with the code `label_taken`.
 
 Write the order to the host's own store, then call `sendRequest` with the payer and a `RequestDraft`. It signs the request, writes its record in the batch that queues it, and returns a `SentRequest`: store its `request?.requestHash` on the order (`request` is optional, though `sendRequest` always sets it). `payeeActivity` answers `entries`, each a `PayeeRequest` with its `record`, payer, request hash, Payment Reference, destination, amount, label and `status`, and the request's other signed terms: its creation time, proposal expiry, payment deadline, accepted endpoint identifiers, conversion terms, recurrence and `metadataJson`. `acceptanceCreatedAtMs` is when the payer accepted it, by the payer app's clock. `stopReason` is the reason the payer gave when it rejected or cancelled the request, if any: free text from the payer, never proof of a payment. A recurring request lists its Billing Periods in `periods`, each with its own `record`.
 
