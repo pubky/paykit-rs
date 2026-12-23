@@ -10046,7 +10046,15 @@ impl Paykit {
                 }
                 continue;
             }
-            if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
+            if entry.stage != Stage::Finished {
+                continue;
+            }
+            let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
+            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
+            // Not asked about any more, unless the method's own answer says it was paid and the
+            // entry holds no proof of it: that answer needs no history, whenever it comes.
+            let unproved = own_paid && entry.rail_proof.is_none();
+            if !entry.failed_by_method && !entry.ask_method && !unproved {
                 continue;
             }
             let kept = declaration.history
@@ -10063,8 +10071,6 @@ impl Paykit {
             // sends its proof"). The question also stays while the call itself is still
             // running, whose answer may yet be `Paid`. Any other own answer lets it go, as the
             // window does.
-            let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
-            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
             let running = call_runs || matches!(own, Some(RailOutcome::Pending));
             if !kept && !own_paid && !running {
                 // The recheck's own flag, which only it clears; the method's word stays.
