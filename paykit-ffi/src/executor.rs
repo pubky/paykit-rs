@@ -281,8 +281,9 @@ impl NativeWallet {
     }
 
     /// Return the Dispatch alarm that stopped this wallet after an Allowance ledger rollback.
-    /// The alarm survives reopening. Show that payments are paused and why. Don't offer
-    /// a provider move (Paykit spec 8.3, Dispatch spec 10.1).
+    /// Show that payments are paused and why (Paykit spec 8.3, Dispatch spec 10.1). The alarm
+    /// survives reopening, and ends in the receive that follows the later generation the
+    /// signer publishes (`AccountEvent::AlarmEnded`).
     pub async fn ledger_alarm(&self) -> Result<Option<DispatchAlarm>, WalletError> {
         self.read_wallet(|app| {
             Box::pin(async move {

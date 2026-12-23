@@ -100,55 +100,22 @@ impl Paykit {
         Ok(self.app.current_collection(collection, report).await?)
     }
 
-    /// Confirm that the user recognizes these post-backup registrations as this device's
-    /// own (Dispatch spec 12.4). Pass the numbers from the current restore question.
-    ///
-    /// # Errors
-    ///
-    /// The first read's failure, a changed or empty question, or a store failure.
-    pub async fn confirm_restored_registrations(
-        &mut self,
-        registrations: &[u64],
-        confirmed: crate::UserConfirmed,
-    ) -> Result<()> {
-        // A delivery operation for the whole call (Paykit spec 8.1).
-        let _delivery = self.delivery_operation();
-        self.check_restore_question(registrations).await?;
-        Ok(self.app.confirm_restored_registrations(confirmed).await?)
-    }
-
-    /// Report that the user cannot account for these post-backup registrations (Dispatch
-    /// spec 12.4). The client raises its compromise alarm and requests revocation.
-    ///
-    /// # Errors
-    ///
-    /// The first read's failure, a changed or empty question, or the client's alarm.
-    pub async fn refuse_restored_registrations(&mut self, registrations: &[u64]) -> Result<()> {
-        // A delivery operation for the whole call (Paykit spec 8.1).
-        let _delivery = self.delivery_operation();
-        self.check_restore_question(registrations).await?;
-        Ok(self.app.refuse_restored_registrations().await?)
-    }
-
-    async fn check_restore_question(&mut self, registrations: &[u64]) -> Result<()> {
-        // Compare the answer with the durable registrations even after a lost commit reply.
-        self.app.pending_duty_events().await?;
-        if let Some(alarm) = self.app.alarm() {
-            return Err(AppError::Alarm(alarm.clone()).into());
-        }
-        self.refresh_own()?;
-        Box::pin(self.first_read_before_writing()).await?;
-        self.refresh_own()?;
-        if registrations.is_empty() || self.app.restore_question() != registrations {
-            return Err(crate::Refusal::Usage("read the current restore question".into()).into());
-        }
-        Ok(())
-    }
-
     /// Read before preparing a public operation's effects. The host receives the summary
     /// with its next receive; durable duty events remain the client's (Dispatch spec 12.4).
     /// A removed app is refused first ([`Paykit::refuse_removed`]).
     pub(crate) async fn first_read_before_writing(&mut self) -> Result<()> {
+        self.make_first_read().await?;
+        self.require_first_read()?;
+        // A host can read through the App, or reload between its commit and Paykit's.
+        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
+            Box::pin(self.refresh_lists_when_due()).await?;
+        }
+        Ok(())
+    }
+
+    /// The reads of [`Paykit::first_read_before_writing`], which can end with the first read
+    /// still pending.
+    pub(crate) async fn make_first_read(&mut self) -> Result<()> {
         self.refuse_removed()?;
         if self.first_read_pending() {
             // Allow one listing page per registered Paykit collection. A larger listing
@@ -166,11 +133,6 @@ impl Paykit {
                     break;
                 }
             }
-        }
-        self.require_first_read()?;
-        // A host can read through the App, or reload between its commit and Paykit's.
-        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
-            Box::pin(self.refresh_lists_when_due()).await?;
         }
         Ok(())
     }

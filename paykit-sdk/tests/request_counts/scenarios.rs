@@ -145,7 +145,7 @@ async fn test_request_counts_receive_after_load_matches_observed() -> TestResult
 }
 
 #[tokio::test]
-async fn test_request_counts_unanswered_directory_after_load_leaves_record_owed() -> TestResult {
+async fn test_request_counts_unanswered_directory_after_load_is_read_again() -> TestResult {
     on_both_backends(directory_unanswered_after_load).await
 }
 
@@ -277,8 +277,7 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
         action.name
     );
     // The counts pinned are those of an upkeep of the app record that went through: an
-    // upkeep that fails leaves the receive standing and only reports the record owed
-    // ([`directory_unanswered_after_load`]).
+    // upkeep that fails leaves the receive standing and only reports the record owed.
     assert_eq!(read.app_record_owed, None, "{}: {read:?}", action.name);
 
     // The directory read after a load is made once (Dispatch spec 4.2, "The base after a
@@ -307,28 +306,22 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
     Ok(())
 }
 
-/// The own Dispatch doesn't answer the directory read of the first receive after a load
-/// (Dispatch spec 4.2, "The base after a load"): that receive still takes the request
-/// waiting and reports the app record owed, and the next receive reads the directory again
-/// and brings the record up to date.
+/// The own Dispatch doesn't answer the directory read before the first write after a load
+/// (Dispatch spec 3.6, "Another copy of the app"): that receive writes nothing and fails with
+/// the read, and the next one reads the directory again, takes everything waiting and brings
+/// the record up to date.
 async fn directory_unanswered_after_load(lab: &Lab) -> TestResult {
-    let (mut wallet, mut shop, sent) =
+    let (mut wallet, mut shop, first) =
         Box::pin(loaded_with_request_waiting(lab, PaykitConfig::default())).await?;
     let payer_id = wallet.identity();
     lab.world.unreachable("GET", "/directory");
-    let read = Box::pin(wallet.receive(None)).await?;
+    let read = Box::pin(wallet.receive(None)).await;
     assert_eq!(
         lab.world.faults_left(),
         0,
         "the first receive after a load read no directory"
     );
-    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
-    assert!(
-        read.app_record_owed
-            .as_deref()
-            .is_some_and(|owed| owed.contains("didn't answer")),
-        "{read:?}"
-    );
+    assert!(read.is_err(), "{read:?}");
 
     let draft = invoice("0.0003", "order-3", "lnbc-order-3")?;
     let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
@@ -338,7 +331,9 @@ async fn directory_unanswered_after_load(lab: &Lab) -> TestResult {
         }),
     )
     .await?;
-    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    for sent in [&first, &sent] {
+        assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    }
     assert_eq!(read.app_record_owed, None, "{read:?}");
     assert!(
         net_requests(&calls).contains(&(Callee::OwnDispatch, "GET", "directory")),

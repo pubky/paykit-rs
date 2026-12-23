@@ -287,9 +287,8 @@ async fn test_restore_hold_bound_after_a_reload_is_the_time_of_the_next_read() {
 #[tokio::test]
 async fn test_restore_hold_bound_waits_for_a_read_that_reaches_the_feed() {
     // A listing of many collections takes the whole of a restore's first reads: they end
-    // well, and verify a service time, but read no feed page. The user has ended reconcile
-    // mode, so no first read is waited for any more. They still set no bound for the hold the
-    // backup carries; the first read with a page does.
+    // well, and verify a service time, but read no feed page. They set no bound for the hold
+    // the backup carries; the first read with a page does.
     let w = World::new();
     let mut wallet = w
         .join_with(
@@ -321,10 +320,6 @@ async fn test_restore_hold_bound_waits_for_a_read_that_reaches_the_feed() {
     hold["d"]["earlier"] = json!(true);
     put_hold(&mut app, &hold).await;
     let mut app = reloaded(&w, app, storage).await;
-    app.end_reconcile_every_protocol(UserConfirmed::new())
-        .await
-        .unwrap();
-    assert!(!app.app().reconcile_mode());
     let mut listing_only = 0;
     for _ in 0..8 {
         w.clock.advance_ms(HOUR_MS);

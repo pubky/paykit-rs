@@ -8,21 +8,21 @@ what: as receive_after_load, but the wallet publishes its app record on its Home
 latency: 80 ms per request
 
 totals
-  requests: 4
-  requests by callee: own-dispatch 3, peer-dispatch 0, own-homeserver 1, peer-homeserver 0
+  requests: 5
+  requests by callee: own-dispatch 4, peer-dispatch 0, own-homeserver 1, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 320 ms
-  rounds: 4
-  wire bytes: up 4637, down 15177
-  store calls: get 146, scan 88, commit 5, commit_if 0, acquire 0
-  store bytes: read 47552, scanned 2084, written 28898
+  virtual time: 400 ms
+  rounds: 5
+  wire bytes: up 4637, down 18479
+  store calls: get 148, scan 88, commit 6, commit_if 0, acquire 0
+  store bytes: read 47582, scanned 2084, written 29279
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 320 ms, rounds 4, requests 4
-  background_done: 320 ms, rounds 4, requests 4
+  user_sees_result: 400 ms, rounds 5, requests 5
+  background_done: 400 ms, rounds 5, requests 5
 
 store bytes scanned by key family
   chain/: 0
@@ -80,8 +80,9 @@ store bytes scanned by key family
 calls in order
   0 ms | mark start
   round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 8699
-  round 2, 80 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1215
-  round 3, 160 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/apps/{payer/wallet}.json -> found, up 0, down 1961
-  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
-  320 ms | mark user_sees_result
-  320 ms | mark background_done
+  round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
+  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1215
+  round 4, 240 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/apps/{payer/wallet}.json -> found, up 0, down 1961
+  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
+  400 ms | mark user_sees_result
+  400 ms | mark background_done

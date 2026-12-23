@@ -1404,6 +1404,7 @@ async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_kept_with_entry
         .delete(&ns, format!("p/paykit/jf/{}", attempt_id.to_text()))
         .unwrap();
     storage.commit(batch).unwrap();
+    let backup = crate::common::taken_again(&backup);
     let wallet = restored_in_place(&w, storage, &backup).await;
     let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
     assert!(held.iter().all(|(k, _)| k != &key), "{held:?}");

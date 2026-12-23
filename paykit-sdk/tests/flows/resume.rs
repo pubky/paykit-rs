@@ -1075,8 +1075,8 @@ async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() 
     else {
         panic!("expected an open attempt");
     };
-    let unanswered = || {
-        for _ in 0..4 {
+    let unanswered = |batches: usize| {
+        for _ in 0..batches {
             w.alice.dispatch().fail_next(Fault::Unanswered {
                 path: "/ops".into(),
                 after: 0,
@@ -1084,7 +1084,7 @@ async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() 
         }
     };
     w.rail.settle(&attempt_id, true);
-    unanswered();
+    unanswered(2);
     wallet.resume_payments().await.unwrap();
     assert_eq!(stage(&wallet, &attempt_id).await, Stage::RailPaid);
     w.rail.set_declaration(
@@ -1107,7 +1107,7 @@ async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() 
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
-    unanswered();
+    unanswered(4);
 
     let report = restored.reconcile().await.unwrap();
     assert!(
@@ -3873,7 +3873,7 @@ async fn test_resume_restore_admits_a_paid_attempt_owing_its_outcome_beside_its_
     let w = World::new();
     let (mut wallet, _, first, retry) = failed_then_retried(&w, store()).await;
     w.rail.complete_after_failure(&first);
-    for _ in 0..4 {
+    for _ in 0..2 {
         w.alice.dispatch().fail_next(Fault::Unanswered {
             path: "/ops".into(),
             after: 0,

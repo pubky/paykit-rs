@@ -137,11 +137,11 @@ struct Own {
 /// client.
 pub struct PaykitProtocol {
     own: RwLock<Option<Own>>,
-    /// A copy of the client's continuity state (`identity.json`'s `recovery_from` and
-    /// whether the client holds an alarm), which the receive step reads to judge whether the
-    /// history is continuous (Paykit spec 6, "Continuous history"). [`crate::Paykit`] copies
-    /// it in around its own calls (`Paykit::sync_continuity`); a protocol a host registers
-    /// itself keeps the default: no `recovery_from` and no alarm.
+    /// A copy of the client's continuity state (`identity.json`'s `recovery_from`), which the
+    /// receive step reads to judge whether the history is continuous (Paykit spec 6,
+    /// "Continuous history"). [`crate::Paykit`] copies it in around its own calls
+    /// (`Paykit::sync_continuity`); a protocol a host registers itself keeps the default: no
+    /// `recovery_from`.
     continuity: RwLock<crate::loss::Continuity>,
     /// Whether the app publishes its record, which decides whether it holds public
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors

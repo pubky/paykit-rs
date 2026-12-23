@@ -355,6 +355,11 @@ async fn test_unanswered_owner_resolution_advances_the_reserved_ledger_once() {
     ))
     .await
     .unwrap();
+    // Not clean, since the backup was restored elsewhere before it: a request created less
+    // than the clock tolerance after it is held (Paykit spec 7.2).
+    world
+        .clock
+        .advance_ms(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS);
     let next_id = Box::pin(open_funded_request(
         &world,
         &mut second,
@@ -407,6 +412,7 @@ async fn test_unanswered_owner_resolution_advances_the_reserved_ledger_once() {
     );
     assert_eq!(world.record_writes(&world.alice, &ledger.key), writes + 2);
     assert_eq!(world.rail.pay_calls(&next_id), 1);
+    Box::pin(crate::common::share_keys(&mut second, &combined)).await;
     drop(combined);
 
     // The other installed store accepted the same resolution, but is now missing
@@ -429,6 +435,7 @@ async fn test_unanswered_owner_resolution_advances_the_reserved_ledger_once() {
     .await
     .unwrap();
     drop(second);
+    let backup = crate::common::taken_again(&backup);
     let mut gap = Box::pin(restore_funded_wallet(&world, older_store, &backup)).await;
     let behind = Box::pin(gap.reconcile_allowance(&key)).await.unwrap_err();
     assert_eq!(
@@ -1845,6 +1852,9 @@ async fn finish_restored_reconciliation(restored: &mut paykit_sdk::Paykit) {
         match Box::pin(restored.reconcile()).await {
             Ok(report) => {
                 assert!(!report.payer_skipped);
+                if restored.app().reconcile_mode() {
+                    Box::pin(restored.receive(None)).await.unwrap();
+                }
                 Box::pin(restored.end_reconcile(UserConfirmed::new()))
                     .await
                     .unwrap();
@@ -6448,6 +6458,7 @@ async fn resume_seller_proposal(lose_answer: bool) {
         .await
         .unwrap();
         Box::pin(crate::common::finish_listing(&mut older)).await;
+        Box::pin(crate::common::share_keys(&mut payer, &older)).await;
         assert_eq!(older.app_id(), payer.app_id());
         assert_eq!(
             older.allowance(&key).await.unwrap().status,
@@ -6853,6 +6864,7 @@ async fn test_executor_restored_approval_dropped_by_a_missed_item_before_the_ver
     let mut restored = Box::pin(restored_clean(&world, &backup)).await;
     Box::pin(missed_item(&world, &mut restored)).await;
     Box::pin(reconciled(&mut restored)).await;
+    Box::pin(restored.receive(None)).await.unwrap();
     Box::pin(restored.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -7052,6 +7064,7 @@ async fn restored_approval(clean: bool) -> bool {
         crate::common::restore_with_unknown_cursor(&mut restored).await;
     }
     Box::pin(restored.reconcile()).await.unwrap();
+    Box::pin(restored.receive(None)).await.unwrap();
     Box::pin(restored.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -9269,6 +9282,12 @@ async fn settled_tombstone_seen_paid_before(later: LaterRead) {
             Box::pin(crate::common::finish_listing(&mut restored)).await;
             let usage = Box::pin(restored.reconcile_allowance(&key)).await.unwrap();
             assert!(usage.is_none(), "counts {usage:?}");
+            // The shop can't verify the answer that names the restored app's new key until
+            // it reads the changed `identity.json`, at most once in this time (Dispatch spec
+            // 4.3).
+            world
+                .clock
+                .advance_ms(pubky_dispatch_client::app::SENDER_REREAD_MS);
             assert!(
                 Box::pin(pays_under(&world, &mut shop, &mut restored, &key, "1"))
                     .await

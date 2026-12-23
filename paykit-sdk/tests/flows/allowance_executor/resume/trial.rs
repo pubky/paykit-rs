@@ -15,7 +15,7 @@ use super::{
     lifetime, not_offered, obligation_of, offered, paid_and_open, restore_funded_wallet,
     restored_from, restored_with_offer, shown_resume_needed, terms, terms_with,
 };
-use crate::common::{store, World};
+use crate::common::{share_keys, store, World};
 
 /// A transport that, once armed, holds the next `GET` whose path holds a part it was given
 /// until it is released; every request goes through the world's router.
@@ -181,6 +181,7 @@ async fn test_allowance_resume_trial_keeps_nothing_and_waits_for_the_payer_proof
     Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
     let backup = Box::pin(payer.backup()).await.unwrap();
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     assert_eq!(lifetime(&mut restored, &key).await, "7");
     Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
     assert_held_for_resume(&mut restored, &key).await;
@@ -229,6 +230,7 @@ async fn test_allowance_resume_trial_offers_only_what_the_read_after_the_confirm
     Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
     let backup = Box::pin(payer.backup()).await.unwrap();
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     assert_eq!(lifetime(&mut restored, &key).await, "7");
     Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
     assert_held_for_resume(&mut restored, &key).await;
@@ -1184,6 +1186,7 @@ async fn test_allowance_resume_confirmation_keeps_the_doubt_of_an_attempt_past_t
     ))
     .await;
     Box::pin(finish_restored_reconciliation(&mut restored)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
     world.clock.advance_ms(60_001);
     let (open, _) = Box::pin(super::open_attempt(

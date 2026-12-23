@@ -137,59 +137,42 @@ private func restoreCheckout(
     let restoredId = try await restored.appId()
     let initial = try await restored.restoreState()
     precondition(restoredId == app && initial.reconciling)
-    var asked = false
-    for _ in 0..<8 where !asked {
+    // The first copy registered a key since the backup. The wallet takes it as its own, tells
+    // of the other device and asks nothing.
+    var told = false
+    for _ in 0..<8 where !told {
         let report = try await restored.receive()
-        asked = report.events.contains {
-            if case let .recovery(.restoreQuestion(numbers)) = $0.data { return numbers == [1] }
+        told = report.events.contains {
+            if case let .account(.registeredElsewhere(n, _)) = $0.data { return n == 1 }
             return false
         }
     }
     let shown = try await restored.restoreState()
-    precondition(asked && shown.registrations == [1])
+    precondition(told && shown.registrations.isEmpty)
     try await restored.shutdown()
 
     let reopen = try await host.load(appId: app)
     let state = try await reopen.restoreState()
-    precondition(state.reconciling && state.cursor != nil && state.registrations == [1])
+    precondition(state.reconciling && state.cursor != nil && state.registrations.isEmpty)
     precondition(String(describing: state) == "WalletRestoreState(<redacted>)")
     precondition(String(reflecting: state) == "WalletRestoreState(<redacted>)" && Mirror(reflecting: state).children.isEmpty)
-    do {
-        try await reopen.confirmRestoredRegistrations(registrations: [])
-        preconditionFailure("the stale restore question was accepted")
-    } catch let WalletError.NotSent(failure) {
-        guard case .usage? = failure.refusal()?.kind() else { preconditionFailure("unexpected restore refusal") }
-    }
-    let stillPending = try await reopen.restoreState()
-    precondition(stillPending.registrations == state.registrations)
-    if action == "refuse" {
-        do {
-            try await reopen.refuseRestoredRegistrations(registrations: state.registrations)
-            preconditionFailure("the unrecognized registration did not stop the wallet")
-        } catch WalletError.Recovery {}
-        let stopped = try await reopen.restoreState()
-        guard case let .compromise(n, _)? = stopped.alarm else { preconditionFailure("missing compromise alarm") }
-        precondition(n == 1 && method.calls == 0)
+    try await reopen.finishReceive()
+    let report = try await reopen.reconcile()
+    let checked = try await reopen.restoreState()
+    precondition(!report.payerSkipped && checked.alarm == nil)
+    if action == "doubt" {
+        let charged = try method.chargedAttempt()
+        let attempts = report.doubtful.flatMap(\.attempts).filter { $0.attemptId() == charged }
+        guard attempts.count == 1, let attempt = attempts.first else { preconditionFailure("missing charged attempt") }
+        try await reopen.resolveConfirmedAttempt(attempt: attempt, resolution: .paid)
+        let reviewed = try await reopen.reconcile()
+        precondition(reviewed.doubtful.isEmpty && method.calls == 1)
     } else {
-        try await reopen.confirmRestoredRegistrations(registrations: state.registrations)
-        try await reopen.finishReceive()
-        let report = try await reopen.reconcile()
-        let answered = try await reopen.restoreState()
-        precondition(!report.payerSkipped && answered.registrations.isEmpty)
-        if action == "doubt" {
-            let charged = try method.chargedAttempt()
-            let attempts = report.doubtful.flatMap(\.attempts).filter { $0.attemptId() == charged }
-            guard attempts.count == 1, let attempt = attempts.first else { preconditionFailure("missing charged attempt") }
-            try await reopen.resolveConfirmedAttempt(attempt: attempt, resolution: .paid)
-            let reviewed = try await reopen.reconcile()
-            precondition(reviewed.doubtful.isEmpty && method.calls == 1)
-        } else {
-            precondition(report.doubtful.isEmpty && method.calls == 0)
-        }
-        try await reopen.endConfirmedReconciliation()
-        let finished = try await reopen.restoreState()
-        precondition(!finished.reconciling)
+        precondition(report.doubtful.isEmpty && method.calls == 0)
     }
+    try await reopen.endConfirmedReconciliation()
+    let ended = try await reopen.restoreState()
+    precondition(!ended.reconciling)
     try await reopen.shutdown()
     if action == "confirm" {
         let payer = try await host.load(appId: app)

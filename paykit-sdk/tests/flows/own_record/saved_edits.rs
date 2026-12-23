@@ -15,8 +15,8 @@ use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_client::TransportError;
 use serde_json::Value;
 
-use super::{payload, publishing};
-use crate::common::{endpoint, store, World};
+use super::{payload, publishing, receive_first};
+use crate::common::{endpoint, share_keys, store, World};
 
 /// Every request body sent.
 struct Recorded {
@@ -478,6 +478,7 @@ async fn shop_on_two_devices(w: &World, pay: bool, kept: Arc<dyn StateStore>) ->
     .await
     .unwrap();
     second.receive(None).await.unwrap();
+    share_keys(&mut first, &second).await;
     (first, second)
 }
 
@@ -647,6 +648,51 @@ async fn test_own_record_edit_after_a_reload_reads_another_devices_record_first(
 }
 
 #[tokio::test]
+async fn test_own_record_edit_after_the_same_backup_is_restored_again_reads_first() {
+    // A backup restored again into its store opens as a load does (Dispatch spec 12.4), so the
+    // first edit reads the feed before it signs, as another device may have changed the record.
+    let w = World::new();
+    let mut shop = super::publishing_shop(&w).await;
+    shop.set_public_endpoint(a(), payload("lno1tips"))
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let kept = store();
+    let restore = || {
+        Paykit::restore(
+            w.env(&w.bob, Arc::clone(&kept)),
+            publishing(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+    };
+    let mut first = restore().await.unwrap();
+    first.receive(None).await.unwrap();
+    first.finish_reconcile().await.unwrap();
+    assert!(!first.app().reconcile_mode());
+    drop(first);
+
+    let mut again = restore().await.unwrap();
+    assert!(again.app().already_restored());
+    let before = w.router.log().len();
+    again
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    let log = w.router.log().split_off(before);
+    let first = |path: &str| log.iter().position(|line| line.contains(path));
+    assert!(first("/feed").is_some(), "{log:?}");
+    assert!(first("/feed") < first("/ops"), "{log:?}");
+    let want = vec![
+        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(&again), want);
+}
+
+#[tokio::test]
 async fn test_own_record_update_after_a_reload_reads_another_devices_record_first() {
     // An update of the record after a reload reads the feed first too: the capabilities it
     // signs go with the other device's newer B, never the B this device held (Dispatch spec
@@ -735,19 +781,6 @@ async fn reloaded_behind_reads(w: &World, reads: u32) -> (Paykit, Arc<Recorded>)
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let first = load_recorded(w, kept, app_id, config, &recorded).await;
     (first, recorded)
-}
-
-/// `error` asks the host to receive, then edit again.
-fn receive_first(error: &paykit_sdk::PaykitError) {
-    assert!(
-        matches!(
-            error,
-            paykit_sdk::PaykitError::Refused(paykit_sdk::Refusal::NotNow(
-                paykit_sdk::NotNowReason::RecordReadOwed
-            ))
-        ),
-        "{error:?}"
-    );
 }
 
 /// `first` receives until its read reaches the end of the feed.

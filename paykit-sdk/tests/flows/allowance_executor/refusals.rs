@@ -707,6 +707,7 @@ async fn test_allowance_refusals_confirmation_needed_after_restore_until_confirm
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
     Box::pin(payer.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -1145,6 +1146,7 @@ async fn test_allowance_refusals_restore_after_a_payment_is_confirmed() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
     Box::pin(payer.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -1600,6 +1602,7 @@ async fn test_allowance_refusals_grant_after_the_backup_asks_no_confirmation() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
     Box::pin(payer.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -1716,6 +1719,7 @@ async fn test_allowance_refusals_restore_before_the_acceptance_asks_no_confirmat
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
     Box::pin(payer.end_reconcile(UserConfirmed::new()))
         .await
         .unwrap();
@@ -1905,6 +1909,7 @@ async fn allowance_accepted_after(lost: Lost) {
             .unwrap();
             crate::common::restore_with_unknown_cursor(&mut payer).await;
             Box::pin(payer.reconcile()).await.unwrap();
+            Box::pin(payer.receive(None)).await.unwrap();
             Box::pin(payer.end_reconcile(UserConfirmed::new()))
                 .await
                 .unwrap();

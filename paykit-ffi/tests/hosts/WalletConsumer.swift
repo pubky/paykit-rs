@@ -274,8 +274,12 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let reopened = try await sameDevice.load(appId: app)
     let checkedId = try await reopened.appId()
     let checkedIdentity = try await reopened.identity()
-    let backup = try await reopened.backup()
-    precondition(checkedId == app && checkedIdentity == bytes(1) && !backup.isEmpty)
+    precondition(checkedId == app && checkedIdentity == bytes(1))
+    // The first backup after a load reads the Dispatch, which this fixture closed.
+    do {
+        _ = try await reopened.backup()
+        preconditionFailure("backed up without the Dispatch")
+    } catch let WalletError.RetryLater(failure) { precondition(failure.code() == "transport") }
     let receipts = try await reopened.requestReceipts(id: id)
     let journal = try await reopened.payments()
     precondition(journal.count == 1 && journal[0].receipt?.messageId == receipts.first?.messageId)

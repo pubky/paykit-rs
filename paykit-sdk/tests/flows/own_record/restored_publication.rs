@@ -18,7 +18,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_harness::{Backend, World};
 use serde::Deserialize;
 
-use super::{payload, publishing};
+use super::{payload, publishing, receive_first};
 use crate::common::{btc, endpoint, enrolled_wallet, finish_listing, store, TestTimer};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -218,9 +218,8 @@ async fn restore_shop(world: &World, copy: RestoredCopy) -> TestResult {
     }
     if copy == RestoredCopy::BeforeOffer {
         let publication = match restored.update_own_record().await {
-            Err(PaykitError::Client(AppError::Refused(
-                pubky_dispatch_client::app::Refusal::NotNow(_),
-            ))) if restored.app().restore_held_cursor().is_none() => {
+            Err(error) if restored.app().restore_held_cursor().is_none() => {
+                receive_first(&error);
                 assert!(observer.writes.lock().unwrap().is_empty());
                 finish_listing(&mut restored).await;
                 restored.update_own_record().await?

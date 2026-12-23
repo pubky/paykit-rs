@@ -198,6 +198,15 @@ pub async fn receive_two_payer_requests(
     )
 }
 
+/// `backup` as the app takes it a moment later, having done nothing between: another backup of
+/// the same state. Restored over a store restored from `backup`, it restores again, where
+/// `backup` itself only opens the store (Dispatch spec 12.4).
+pub fn taken_again(backup: &paykit_sdk::PaykitBackup) -> paykit_sdk::PaykitBackup {
+    let mut later: serde_json::Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    later["taken_ms"] = (later["taken_ms"].as_u64().unwrap() + 1).into();
+    paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&later).unwrap()).unwrap()
+}
+
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
     use pubky_dispatch_client::app::{Protocol, LISTING_PAGES_PER_READ};
@@ -215,6 +224,24 @@ pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
                 forked: false,
             });
     }
+}
+
+/// Let `first` work on beside `second`, a copy of the same app restored from its backup: it
+/// takes `second`'s receive keys, as the devices of one app share them (Dispatch spec 3.1,
+/// 3.6), so it doesn't pause for a copy that took over. Called once `second` has read, before
+/// `first` reads again.
+pub async fn share_keys(first: &mut Paykit, second: &Paykit) {
+    let keys = second.app().device_keys();
+    first.app_mut().take_device_keys(keys).await.unwrap();
+}
+
+/// The client's own first read after a restore: it registers the restored app's receive key,
+/// settles its check of the held cursor and moves that cursor (Dispatch spec 12.4). A fault
+/// scripted after it meets Paykit's own writes.
+pub async fn first_client_read(app: &mut Paykit) {
+    app.app_mut().refresh_identity().await.unwrap();
+    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().flush_cursor().await.unwrap();
 }
 
 /// Complete the bounded client and wallet listings used by these small fixtures.
@@ -1819,9 +1846,22 @@ pub async fn send_request_again(w: &World, shop: &mut Paykit, request: &RequestR
     shop.app_mut().resend(&msg_id).await.unwrap();
 }
 
-/// Moving the cursor before the first restored page gives the client an unknown verdict.
+/// Give the restore an unknown verdict (Dispatch spec 12.4, "The held cursor"): before its
+/// `identity.json` is confirmed, `app` reads past the backup's position, which the
+/// registration of the restore's own key is after, and moves its cursor there.
 pub async fn restore_with_unknown_cursor(app: &mut Paykit) {
-    app.app_mut().flush_cursor().await.unwrap();
+    // A wallet with many records lists them in its first reads, before it gets to the feed.
+    for _ in 0..8 {
+        app.app_mut().receive(None).await.unwrap();
+        app.app_mut().flush_cursor().await.unwrap();
+        if app.app().restore_held_cursor().is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        app.app().restore_held_cursor(),
+        Some(pubky_dispatch_client::app::HeldCursor::Unknown)
+    );
 }
 
 /// The current hold of a readable request, as shown to the user.

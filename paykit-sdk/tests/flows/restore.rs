@@ -9,8 +9,9 @@ use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
     RequestStatus,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{draft, list_version, request_from, store, World};
 
@@ -26,6 +27,165 @@ async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     .unwrap();
     app.receive(None).await.unwrap();
     app
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_shows_the_report_of_the_read_that_pauses_the_old_copy() {
+    // A restored shop still owes the listing of its Private Payment Lists when it is restored
+    // again elsewhere: the read that finds the other copy returns its report, whatever Paykit
+    // had left to do after it, and the listing stays owed (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    shop.receive(None).await.unwrap();
+    let copy = async |backup: &PaykitBackup| {
+        Paykit::restore(
+            w.env(&w.bob, store()),
+            PaykitConfig::default(),
+            backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap()
+    };
+    let mut old = copy(&shop.backup().await.unwrap()).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "records?collection=".into(),
+        after: 0,
+    });
+    old.receive(None).await.unwrap_err();
+    let owed = old.app().protocol_scan("paykit", b"ld").await.unwrap();
+    assert_eq!(owed.len(), 1);
+    let backup = old.backup().await.unwrap();
+    // A key registered since the backup, so the other copy registers its own above it.
+    assert!(old.app_mut().rotate().await.unwrap());
+    copy(&backup).await.receive(None).await.unwrap();
+
+    let read = old.receive(None).await.unwrap();
+    assert!(read.report.stopped, "{read:?}");
+    let told = |event: &&AppEvent| matches!(event, AppEvent::RegisteredElsewhere { .. });
+    assert_eq!(
+        read.report.events.iter().filter(told).count(),
+        1,
+        "{read:?}"
+    );
+    assert!(old.app().pause().is_some());
+    assert_eq!(
+        old.app().protocol_scan("paykit", b"ld").await.unwrap(),
+        owed
+    );
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_pauses_the_old_copy_and_its_payments() {
+    // The wallet is restored on another device while the old one still runs: the old copy
+    // pauses at the read that meets the restored one's key, and from then on neither a payment
+    // nor a resume of it goes, and after a load no read either, each refused as the pause
+    // (Dispatch spec 3.6, 12.4).
+    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
+    let paused = |error: paykit_sdk::PaykitError| {
+        assert!(
+            matches!(
+                error,
+                paykit_sdk::PaykitError::Client(AppError::Refused(ClientRefusal::Paused))
+            ),
+            "{error:?}"
+        );
+    };
+    let w = World::new();
+    let storage = store();
+    let mut old = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    old.receive(None).await.unwrap();
+    let backup = old.backup().await.unwrap();
+    // The old copy registered a new receive key since the backup, so the restored one
+    // registers its own above it.
+    w.clock.advance_ms(25 * crate::common::HOUR_MS);
+    old.receive(None).await.unwrap();
+    let _restored = restored(&w, &backup).await;
+    let read = old.receive(None).await.unwrap();
+    assert!(read.report.stopped, "{read:?}");
+    assert!(
+        read.report.events.iter().any(|event| matches!(
+            event,
+            pubky_dispatch_client::app::AppEvent::RegisteredElsewhere { .. }
+        )),
+        "{read:?}"
+    );
+    assert!(old.app().pause().is_some());
+    paused(
+        old.pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err(),
+    );
+    paused(old.resume_payments().await.unwrap_err());
+    let app_id = old.app_id();
+    drop(old);
+    let mut old = w
+        .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+        .await;
+    paused(old.receive(None).await.unwrap_err());
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_restore_same_backup_again_keeps_the_payment_made_since() {
+    // The host stops before it noted that its restore was done, and restores the same backup
+    // again over the store. The wallet opens as it was (Dispatch spec 12.4): the payment made
+    // in between is on record and never made again, the other request open at the backup is
+    // paid with no confirmation, and nothing reconciles anew.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let first = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let second = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let storage = store();
+    let restore = || {
+        Paykit::restore(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+    };
+    let paid = |outcome: PayOutcome| {
+        let PayOutcome::Paid { attempt_id, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        attempt_id
+    };
+    let mut app = restore().await.unwrap();
+    app.receive(None).await.unwrap();
+    app.reconcile().await.unwrap();
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let told = app.pay_request(&first, PayOptions::default()).await;
+    let attempt = paid(told.outcome.unwrap());
+    let payments = app.payments().await.unwrap();
+    drop(app);
+
+    let mut again = restore().await.unwrap();
+    assert!(again.app().already_restored());
+    assert!(!again.app().reconcile_mode());
+    assert_eq!(again.payments().await.unwrap(), payments);
+    let status = again.request(&first).await.unwrap().status;
+    assert_eq!(status, RequestStatus::Paid);
+    let refused = again.pay_request(&first, PayOptions::default()).await;
+    assert_eq!(
+        refused.outcome.unwrap_err().refusal(),
+        Some(&Refusal::AlreadyPaid)
+    );
+    let told = again.pay_request(&second, PayOptions::default()).await;
+    let other = paid(told.outcome.unwrap());
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.executions(&other), 1);
+    assert_eq!(w.rail.all_executions().len(), 2);
 }
 
 #[tokio::test]
@@ -5730,11 +5890,11 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
     let backup =
         PaykitBackup::from_bytes(&serde_json::to_vec(&with_layer(&taken, layer)).unwrap()).unwrap();
     let storage = store();
-    let restore = async || {
+    let restore = async |backup: &PaykitBackup| {
         let mut app = Paykit::restore(
             w.env(&w.alice, Arc::clone(&storage)),
             PaykitConfig::default(),
-            &backup,
+            backup,
             Arc::clone(&w.rail) as Arc<dyn Rail>,
             w.timer(),
         )
@@ -5747,7 +5907,7 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
     };
     // The installation: the same attempt resolved by the user as paid, with no proof and no
     // message that sent one.
-    let mut app = restore().await;
+    let mut app = restore(&backup).await;
     let read = async |app: &Paykit, key: &[u8]| -> serde_json::Value {
         serde_json::from_slice(
             &app.app()
@@ -5786,7 +5946,7 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
         .await
         .unwrap();
     drop(app);
-    let mut again = restore().await;
+    let mut again = restore(&crate::common::taken_again(&backup)).await;
     let outcomes = again.resume_payments().await.unwrap();
     // Reported again at most with the proof it sent, never with another.
     assert!(

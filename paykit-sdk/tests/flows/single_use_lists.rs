@@ -584,9 +584,10 @@ async fn test_single_use_list_carried_by_a_restore_asks_for_no_confirmation() {
         .await
         .unwrap();
         // The withdrawal the restore owes, which replaces the carried list, doesn't go yet.
+        // The restored app registers its own key and moves its cursor before it.
         w.bob.dispatch().fail_next(Fault::Unanswered {
             path: "/ops".into(),
-            after: 0,
+            after: 2,
         });
         restored.receive(None).await.unwrap();
         assert_eq!(list_notices(&restored).await.len(), notices);

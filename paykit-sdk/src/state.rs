@@ -1166,11 +1166,18 @@ pub(crate) struct SettledObligation {
     /// SETTLED tombstone (`None` for a proofless pin-to-"none" tombstone view).
     #[serde(default)]
     pub(crate) deletable_from_ms: Option<u64>,
+    /// The highest service generation the app saw the claim SETTLED at, or wrote its `done`
+    /// at; `None` while nothing it saw names one.
+    #[serde(default)]
+    pub(crate) settled_at_generation: Option<u64>,
 }
 
 impl SettledObligation {
-    /// Record a SETTLED claim view returned directly by the service.
-    pub(crate) fn from_view(view: &pubky_dispatch_core::claims::ClaimView) -> Option<Self> {
+    /// Record a SETTLED claim view returned directly by the service at `generation`.
+    pub(crate) fn from_view(
+        view: &pubky_dispatch_core::claims::ClaimView,
+        generation: u64,
+    ) -> Option<Self> {
         if view.status != pubky_dispatch_core::claims::ClaimStatus::Settled {
             return None;
         }
@@ -1178,10 +1185,12 @@ impl SettledObligation {
             deletable_from_ms: view.deadline.map(|pinned| {
                 pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
             }),
+            settled_at_generation: Some(generation),
         })
     }
 
-    /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof.
+    /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof,
+    /// which alone names the generation it is from.
     pub(crate) fn from_evidence(
         evidence: &pubky_dispatch_client::app::ClaimEvidence,
     ) -> Option<Self> {
@@ -1197,10 +1206,14 @@ impl SettledObligation {
             .and_then(|proof| {
                 let state =
                     pubky_dispatch_core::claims::ClaimView::from_value(&proof.body().state).ok()?;
-                Some((state, proof.envelope().server_time))
+                Some((
+                    state,
+                    proof.envelope().server_time,
+                    proof.envelope().generation,
+                ))
             });
         let deletable_from_ms = match &proof_state {
-            Some((settled_view, proof_time)) => match settled_view.deadline {
+            Some((settled_view, proof_time, _)) => match settled_view.deadline {
                 Some(pinned) => {
                     Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
                 }
@@ -1212,16 +1225,23 @@ impl SettledObligation {
                 pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
             }),
         };
-        Some(Self { deletable_from_ms })
+        Some(Self {
+            deletable_from_ms,
+            settled_at_generation: proof_state.map(|(_, _, generation)| generation),
+        })
     }
 
-    /// Record the SETTLED claim the owner's `done` leaves, before the Dispatch's answer to
-    /// it: a claim pinned to `deadline` is deletable from that deadline plus the
+    /// Record the SETTLED claim the owner's `done` leaves at `generation`, before the Dispatch's
+    /// answer to it: a claim pinned to `deadline` is deletable from that deadline plus the
     /// reconciliation window, as its proof will say; one pinned to "none", from the verified
     /// service time `service_now` plus the longest a claim lives, which is never later than
     /// the proof's own time gives, so the mark never raises a rollback alarm the proof
     /// wouldn't. Without a verified service time it gives no bound, and raises none.
-    pub(crate) fn at_done(deadline: Option<u64>, service_now: Option<u64>) -> Self {
+    pub(crate) fn at_done(
+        deadline: Option<u64>,
+        service_now: Option<u64>,
+        generation: u64,
+    ) -> Self {
         let deletable_from_ms = match deadline {
             Some(pinned) => {
                 Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
@@ -1229,17 +1249,24 @@ impl SettledObligation {
             None => service_now
                 .map(|now| now.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS)),
         };
-        Self { deletable_from_ms }
+        Self {
+            deletable_from_ms,
+            settled_at_generation: Some(generation),
+        }
     }
 
-    /// Merge two records of the same settled obligation, keeping the stricter bound.
+    /// Merge two records of the same settled obligation, keeping the stricter bound and the
+    /// highest generation.
     pub(crate) fn merge(self, other: Self) -> Self {
         let deletable_from_ms = match (self.deletable_from_ms, other.deletable_from_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        Self { deletable_from_ms }
+        Self {
+            deletable_from_ms,
+            settled_at_generation: self.settled_at_generation.max(other.settled_at_generation),
+        }
     }
 
     /// Merge two optional records of the same settled obligation.
@@ -5683,19 +5710,39 @@ mod tests {
     #[test]
     fn test_settled_obligation_at_done_never_later_than_its_proof() {
         use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
-        let pinned = SettledObligation::at_done(Some(1_000), Some(5));
+        let pinned = SettledObligation::at_done(Some(1_000), Some(5), 1);
         assert_eq!(pinned.deletable_from_ms, Some(1_000 + RECONCILIATION_MS));
-        let unpinned = SettledObligation::at_done(None, Some(5));
+        let unpinned = SettledObligation::at_done(None, Some(5), 1);
         assert_eq!(unpinned.deletable_from_ms, Some(5 + MAX_CLAIM_AGE_MS));
         assert_eq!(
-            SettledObligation::at_done(None, None).deletable_from_ms,
+            SettledObligation::at_done(None, None, 1).deletable_from_ms,
             None
         );
         // The answer's proof, dated after the `done` was built, only raises the bound.
         let proved = SettledObligation {
             deletable_from_ms: Some(7 + MAX_CLAIM_AGE_MS),
+            settled_at_generation: Some(1),
         };
         assert_eq!(unpinned.merge(proved), proved);
-        assert_eq!(SettledObligation::at_done(None, None).merge(proved), proved);
+        assert_eq!(
+            SettledObligation::at_done(None, None, 1).merge(proved),
+            proved
+        );
+    }
+
+    #[test]
+    fn test_settled_obligation_merge_keeps_the_highest_generation() {
+        let at = |generation| SettledObligation {
+            deletable_from_ms: None,
+            settled_at_generation: generation,
+        };
+        for (one, other, kept) in [
+            (Some(1), Some(2), Some(2)),
+            (None, Some(1), Some(1)),
+            (None, None, None),
+        ] {
+            assert_eq!(at(one).merge(at(other)), at(kept));
+            assert_eq!(at(other).merge(at(one)), at(kept));
+        }
     }
 }

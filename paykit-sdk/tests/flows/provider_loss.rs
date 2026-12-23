@@ -2,6 +2,7 @@
 //! signer declares alice's generation lost at a new service, the old one stops answering,
 //! and her apps follow the loss there.
 
+mod alarm_end;
 mod floor_rewrite;
 mod notice;
 
@@ -9,8 +10,9 @@ use std::sync::Arc;
 
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    Doubtful, LossBoundary, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig,
-    PaykitError, PaymentDoubt, Rail, RailDeclaration, Refusal, RequestRef, RequestStatus,
+    Doubtful, HeldForUserReason, LossBoundary, PayOptions, PayOutcome, Paykit, PaykitBackup,
+    PaykitConfig, PaykitError, PaymentDoubt, Rail, RailDeclaration, Refusal, RequestRef,
+    RequestStatus,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -110,8 +112,8 @@ pub(super) async fn follow_generation(app: &mut Paykit) -> u64 {
 }
 
 /// Recover at the new service and complete payment reconciliation. Returns the end of the
-/// loss's window the app keeps, never before the declaration plus the residual window and
-/// the clock tolerance (Paykit spec 7.3).
+/// loss's window the app keeps, never before the declaration plus the residual window
+/// (Paykit spec 7.3).
 pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
     follow_generation(app).await;
     // Reconciliation requests a fresh listing, even when receive finished its own listing.
@@ -681,14 +683,14 @@ async fn test_provider_loss_restore_first_reads_the_current_activity() {
         .iter()
         .any(|r| r.record == key && r.paused));
     assert_eq!(executions(&w), 0);
-    // The user answers the restore's question, confirms the restore's hold and what the
+    // The user ends the restore's reconciliation, confirms the restore's hold and what the
     // paused record shows (Dispatch spec 12.4; Paykit spec 6). A payment by hand then still
     // waits on the loss's doubt (Paykit spec 7.3): nothing is paid.
     let (doubt, passed) = pay_until_the_loss_doubt(&mut wallet, &request).await;
     assert_eq!(
         passed,
         [
-            Passed::RestoreQuestion,
+            Passed::Reconciliation,
             Passed::Divergent,
             Passed::RestoreHold
         ]
@@ -890,13 +892,13 @@ enum Passed {
     Divergent,
     /// A restore's hold, handed back.
     RestoreHold,
-    /// The restore's question, answered, and its reconciliation ended.
-    RestoreQuestion,
+    /// The restore's reconciliation, ended.
+    Reconciliation,
 }
 
 /// Pay `request` by hand as a host does after a provider loss, through each refusal the
 /// user is shown and decides on: it confirms what a divergent refusal shows and reads again,
-/// hands back the hold a restore set, and answers the restore's question. It stops at the
+/// hands back the hold a restore set, and ends the restore's reconciliation. It stops at the
 /// loss's own doubt (Paykit spec 7.3): whatever the user confirmed before, the payment
 /// doesn't go while the obligation may have been paid before the loss. Returns that doubt and
 /// what the payment passed through, in order.
@@ -904,7 +906,6 @@ async fn pay_until_the_loss_doubt(
     app: &mut Paykit,
     request: &paykit_sdk::RequestRef,
 ) -> (PaymentDoubt, Vec<Passed>) {
-    use pubky_dispatch_client::app::Refusal as ClientRefusal;
     let mut options = PayOptions::default();
     let mut passed = Vec::new();
     for _ in 0..8 {
@@ -925,18 +926,8 @@ async fn pay_until_the_loss_doubt(
             Some(Refusal::MayBePaid {
                 doubt: Some(doubt), ..
             }) if doubt.before_loss.is_some() => return ((**doubt).clone(), passed),
-            _ if matches!(
-                refused,
-                PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                    ClientRefusal::RestoreQuestionOpen
-                ))
-            ) =>
-            {
-                passed.push(Passed::RestoreQuestion);
-                app.app_mut()
-                    .confirm_restored_registrations(UserConfirmed::new())
-                    .await
-                    .unwrap();
+            Some(Refusal::HeldForUser(HeldForUserReason::DispatchClient(_))) => {
+                passed.push(Passed::Reconciliation);
                 app.reconcile().await.unwrap();
                 app.end_reconcile(UserConfirmed::new()).await.unwrap();
                 app.receive(None).await.unwrap();
@@ -3637,7 +3628,7 @@ async fn test_provider_loss_older_backup_keeps_restored_doubt_beside_installatio
     let again = Paykit::restore(
         w.env(&w.alice, storage),
         PaykitConfig::default(),
-        &older,
+        &crate::common::taken_again(&older),
         Arc::clone(&w.rail) as Arc<dyn Rail>,
         w.timer(),
     )

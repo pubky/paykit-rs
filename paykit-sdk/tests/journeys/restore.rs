@@ -65,8 +65,8 @@ pub(super) async fn reconciled(app: &mut Paykit, payer: bool) -> TestResult {
     Ok(())
 }
 
-/// Back `app` up at its latest state, drop it, and restore it: the restore is clean, the
-/// user has no registrations to account for, and it reconciles.
+/// Back `app` up at its latest state, drop it, and restore it: the restore is clean and
+/// it reconciles.
 async fn restored_clean(
     world: &World,
     mut app: Paykit,
@@ -82,7 +82,6 @@ async fn restored_clean(
         restored.app().restore_held_cursor(),
         Some(HeldCursor::Clean)
     );
-    assert!(restored.app().restore_question().is_empty());
     Box::pin(reconciled(&mut restored, payer)).await?;
     Ok(restored)
 }

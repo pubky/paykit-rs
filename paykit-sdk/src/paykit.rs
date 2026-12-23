@@ -753,7 +753,7 @@ fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
                         | ClientRefusal::Left
                         | ClientRefusal::Gone
                         | ClientRefusal::RecoveryRequired { .. }
-                        | ClientRefusal::RestoreQuestionOpen
+                        | ClientRefusal::Paused
                 )
             )
     )
@@ -1174,7 +1174,7 @@ impl Paykit {
     /// as one an earlier development build or release candidate wrote: refused before
     /// Paykit interprets any record's contents or writes any of its own state, and with
     /// nothing sent. The client's load runs first, and its own load housekeeping, such as
-    /// checking stored deletions, noting a lost go-ahead or settling saved record edits,
+    /// checking stored deletions or settling saved record edits,
     /// may have written to the client's own state by then. No earlier format is read:
     /// discard the store and start from an empty one, or restore a backup this version made
     /// into an empty store. Ordinary corruption gives the same answer, so a host can restore
@@ -1213,16 +1213,27 @@ impl Paykit {
             check_orphan_window(&config, rail.as_ref())?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
             let app = App::load(env, protocols, config.app.clone(), app_id).await?;
-            let (identity, cert) = (app.identity(), app.cert().clone());
-            let paykit = Self::assemble(app, Arc::clone(&protocol), config, rail, timer);
-            // State an earlier build wrote is refused before any record of it is interpreted
-            // or anything of Paykit's is written, and before the protocol is bound
-            // (`state::LOCAL_VERSION`).
-            paykit.refuse_other_version().await?;
-            protocol.set_own(identity, cert);
-            paykit.finish_load().await
+            Self::open_loaded(app, protocol, config, rail, timer).await
         })
         .await
+    }
+
+    /// Open the wallet on `app` as the store holds it.
+    async fn open_loaded(
+        app: App,
+        protocol: Arc<PaykitProtocol>,
+        config: PaykitConfig,
+        rail: Arc<dyn Rail>,
+        timer: Arc<dyn Timer>,
+    ) -> Result<Self> {
+        let (identity, cert) = (app.identity(), app.cert().clone());
+        let paykit = Self::assemble(app, Arc::clone(&protocol), config, rail, timer);
+        // State an earlier build wrote is refused before any record of it is interpreted
+        // or anything of Paykit's is written, and before the protocol is bound
+        // (`state::LOCAL_VERSION`).
+        paykit.refuse_other_version().await?;
+        protocol.set_own(identity, cert);
+        paykit.finish_load().await
     }
 
     /// Take ownership of a host-built Dispatch app immediately after [`App::join`] or
@@ -1339,6 +1350,10 @@ impl Paykit {
     /// key. On an error, neither layer is in the store. The app is in reconcile mode until
     /// [`Paykit::reconcile`] and [`Paykit::end_reconcile`].
     ///
+    /// The host may call it again with the same backup, such as after a crash before it noted
+    /// that the restore was done: over an app that still runs, the wallet then opens as
+    /// [`Paykit::load`] opens it, with what it did since, and nothing is held anew.
+    ///
     /// This convenience constructor registers only Paykit. Use [`Paykit::restore_with_protocols`]
     /// to restore an app with other protocols (Paykit spec 3.2).
     ///
@@ -1416,6 +1431,12 @@ impl Paykit {
                 }
                 (restored, _) => restored?,
             };
+            if app.already_restored() {
+                // The store holds this very backup restored and what the app did since:
+                // nothing was restored now, so the wallet opens as a load opens it, with no
+                // new hold and no new restore mark (Dispatch spec 12.4).
+                return Self::open_loaded(app, protocol, config, rail, timer).await;
+            }
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
             // The continuity copy starts from what the restore wrote.
@@ -1676,16 +1697,14 @@ impl Paykit {
     }
 
     /// Tell the continuity copy what the client holds now: the loss the newest own
-    /// `identity.json` names and the alarm, and no floor verdict outside a read. What the app
+    /// `identity.json` names, and no floor verdict outside a read. What the app
     /// has seen of the floor has its one owner there and is left as it is
     /// ([`PaykitProtocol::keep_floor_seen`]).
     pub(crate) fn sync_continuity(&self) {
         let recovery_from = self.app.own_identity().body().recovery_from;
-        let alarm = self.app.alarm().is_some();
         self.protocol
             .sync_continuity(|kept| crate::loss::Continuity {
                 recovery_from,
-                alarm,
                 floor_verdict: None,
                 ..kept
             });
@@ -1932,7 +1951,7 @@ impl Paykit {
         // this would lose the mark for good.
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
-                self.keep_settled_mark(claim_key).await?;
+                self.keep_settled_mark(claim_key, None).await?;
             }
         }
         // Taken at the generation the read ended at, which may be of a provider loss it
@@ -2118,8 +2137,11 @@ impl Paykit {
         self.refresh_own()?;
         on_heap(|| self.note_service_time()).await?;
         // A recovery notice holds own writes. Return the client's report before upkeep
-        // can try a held write. A restore or a kept floor batch also defers that work.
+        // can try a held write. A restore or a kept floor batch also defers that work. A
+        // paused app writes nothing more: the report of the read that found another copy of
+        // it is the one that tells the host (Dispatch spec 3.6).
         if self.app.recovery_required().is_some()
+            || self.app.pause().is_some()
             || self.first_read_pending()
             || self.floor_write_is_kept().await?
         {

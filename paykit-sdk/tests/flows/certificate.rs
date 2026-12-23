@@ -848,16 +848,6 @@ async fn test_certificate_restored_non_surviving_paid_history_waits_without_pay(
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
     let resumed = restored.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -920,18 +910,8 @@ async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay(
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
-    // The scope reduction rotated the receive key after the backup was taken (Dispatch spec 3.2,
-    // 3.6); confirm that registration so the restored app can proceed.
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
+    // The scope reduction rotated the receive key after the backup was taken; the restore took
+    // that registration as its own (Dispatch spec 3.2, 12.4).
     for _ in 0..2 {
         let resumed = restored.resume_payments().await.unwrap();
         assert!(
@@ -1037,16 +1017,6 @@ async fn reduced_scope_restored_open_attempt_with_history(
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
     (w, restored, attempt_id)
 }
 
@@ -1460,18 +1430,8 @@ async fn certificate_restore_without_pay_reconciles_paid_history(history_survive
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
-    // The scope reduction rotated the receive key after the backup was taken (Dispatch spec 3.2,
-    // 3.6); confirm that registration before ending reconcile mode.
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
+    // The scope reduction rotated the receive key after the backup was taken; the restore took
+    // that registration as its own (Dispatch spec 3.2, 12.4).
     let report = restored.reconcile().await.unwrap();
     assert!(report.payer_skipped, "{report:?}");
     restored
@@ -3111,19 +3071,18 @@ async fn test_certificate_payee_side_widening_with_a_data_epoch_rotation_writes_
     assert!(w.rail.all_executions().is_empty());
 }
 
-/// A transport to alice's Dispatch that applies `op`, signed by `keys`, just before the
+/// A transport to alice's Dispatch that makes `record` divergent there just before the
 /// listing request after the first `skip`: so the SDK's own listing, after the client's,
-/// is what takes that write.
-struct WriteBeforeSdkListing {
+/// is what first shows it.
+struct DivergentBeforeSdkListing {
     inner: Arc<pubky_dispatch_client::testing::Router>,
     dispatch: Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
-    keys: pubky_dispatch_core::keys::AppKeys,
-    op: std::sync::Mutex<Option<OpKind>>,
+    record: std::sync::Mutex<Option<[u8; 32]>>,
     skip: usize,
     listed: std::sync::atomic::AtomicUsize,
 }
 
-impl pubky_dispatch_client::transport::Transport for WriteBeforeSdkListing {
+impl pubky_dispatch_client::transport::Transport for DivergentBeforeSdkListing {
     fn send(
         &self,
         request: pubky_dispatch_client::transport::Request,
@@ -3137,8 +3096,10 @@ impl pubky_dispatch_client::transport::Transport for WriteBeforeSdkListing {
         use std::sync::atomic::Ordering;
         let path = request.path_and_query.split('?').next().unwrap_or_default();
         if path.ends_with("/records") && self.listed.fetch_add(1, Ordering::SeqCst) == self.skip {
-            if let Some(op) = self.op.lock().unwrap().take() {
-                self.dispatch.app_op(&self.keys, op).unwrap();
+            if let Some(record) = self.record.lock().unwrap().take() {
+                self.dispatch
+                    .make_divergent([0x5a; 16], record, [1; 32])
+                    .unwrap();
             }
         }
         Box::pin(async move { self.inner.send(request).await })
@@ -3147,12 +3108,12 @@ impl pubky_dispatch_client::transport::Transport for WriteBeforeSdkListing {
 
 #[tokio::test]
 async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report() {
-    // The seller wallet rewrites its request record with a member it doesn't know, over the bound on
-    // what a reader keeps of a record it has seen: a reader that takes the write raises
-    // `RecordUncheckable`, a duty event. The SDK's listing after the read takes it.
+    // The seller wallet's request record turns divergent at the Dispatch: a reader raises
+    // `RecordDivergent`, a duty event, when a view first shows it. The SDK's listing after the
+    // read is the first.
     let w = World::new();
     let base = store();
-    let (wallet, wider, mut seller_wallet) =
+    let (wallet, wider, seller_wallet) =
         renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base)).await;
     let me = wallet.app_id();
     drop(wallet);
@@ -3162,55 +3123,10 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
         .unwrap()
         .entries
         .remove(0);
-    let held = seller_wallet
-        .app()
-        .shared_record(&sale.record)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut value: serde_json::Value =
-        serde_json::from_slice(held.content.value().unwrap()).unwrap();
-    value["padding"] = json!("x".repeat(pubky_dispatch_client::app::MAX_SEEN_MARK_BYTES + 1));
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            paykit_lib::collections::Collection::PayeeActivity.name(),
-            paykit_lib::collections::Collection::PayeeActivity.policy(None),
-        ),
-        &paykit_lib::derive::natural_key::request_record(
-            &w.alice_id(),
-            &sale.request_hash.unwrap(),
-        ),
-    );
-    assert_eq!(
-        seller_wallet.app().record_key(&target).unwrap(),
-        sale.record
-    );
-    // The seller wallet's own client refuses a write over the bound, so the write is built small and
-    // sealed again with the large value, as another writer would send it.
-    let (_, mut op) = seller_wallet
-        .app_mut()
-        .record_op(&target, held.content.value(), Vec::new())
-        .await
-        .unwrap();
-    let OpKind::RecordPut(put) = &mut op else {
-        panic!("a record put");
-    };
-    let epoch = seller_wallet.app().data_epoch();
-    let scope = &target.collection.policy.read_scope;
-    put.value_sealed = pubky_dispatch_core::sealed::SealedValue::seal(
-        &seller_wallet.app().scope_key(epoch, scope).unwrap(),
-        &w.alice_id(),
-        epoch,
-        scope,
-        &sale.record,
-        &serde_json::to_vec(&value).unwrap(),
-    )
-    .unwrap();
-    let transport = Arc::new(WriteBeforeSdkListing {
+    let transport = Arc::new(DivergentBeforeSdkListing {
         inner: Arc::clone(&w.router),
         dispatch: Arc::clone(w.alice.dispatch()),
-        keys: w.alice.identity().app_keys("seller-wallet"),
-        op: std::sync::Mutex::new(Some(op)),
+        record: std::sync::Mutex::new(Some(sale.record)),
         skip: client_listing_requests(&wider),
         listed: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -3219,7 +3135,7 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
         .await;
     // The post-load base read takes the wider certificate and the receive lists the first
     // pages of the client's owed listing. The following SDK reads finish that listing, then
-    // run Paykit's own listing under the new certificate, which takes the oversized write.
+    // run Paykit's own listing under the new certificate, which shows the record divergent.
     let first = wallet.receive(None).await.unwrap();
     assert_eq!(wallet.app().cert().hash(), wider.hash());
     assert!(first.report.more);
@@ -3228,7 +3144,7 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
         .report
         .events
         .iter()
-        .any(|e| matches!(e, AppEvent::RecordUncheckable { .. })));
+        .any(|e| matches!(e, AppEvent::RecordDivergent { .. })));
     let mut events = first.report.events;
     for _ in 0..3 {
         events.extend(wallet.receive(None).await.unwrap().report.events);
@@ -3236,7 +3152,7 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, AppEvent::RecordUncheckable { .. })),
+            .any(|e| matches!(e, AppEvent::RecordDivergent { .. })),
         "{events:?}"
     );
 }
@@ -4320,16 +4236,6 @@ async fn restored_unknown_held_without_pay(history_paid: bool) {
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
     restored.resume_payments().await.unwrap();
     let regranted = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 2_000);
     let _ = restored.receive(None).await;
@@ -4416,16 +4322,6 @@ async fn test_certificate_restored_kept_pending_answer_reads_paid_history_withou
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
     let resumed = restored.resume_payments().await.unwrap();
     assert!(
         matches!(

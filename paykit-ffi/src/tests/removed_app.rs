@@ -249,7 +249,6 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
         reregister_push(relay()),
         rotate_push_key(relay()),
         unregister_push(),
-        build_on_held_record(vec![0; 24]),
         resume_payments(),
         reconcile(),
         finish_reconciliation(),
@@ -292,7 +291,6 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         recovery_required(),
         unacknowledged_events(),
         swap_records(),
-        backup(),
         identity(),
     ];
     assert!(wallet.swap_held().await.is_ok_and(|held| held.is_empty()));
@@ -334,11 +332,19 @@ async fn acts_no_more(world: &World) -> TestResult {
             .lend(async |app| app.app().own_identity().listed_cert(&id).is_some())
             .await?;
         assert!(listed);
+        // The first backup after a load looks whether another copy of the app took over, so it
+        // waits for the network (Dispatch spec 3.6).
+        let backup = code(Box::pin(wallet.backup()).await);
+        assert_eq!(backup.as_deref(), restarted.then_some("transport"));
         let sent = line.sent.load(Ordering::SeqCst);
         refuses_acting(&wallet, peer).await;
         reads_what_it_holds(&wallet, peer).await;
         assert_eq!(line.sent.load(Ordering::SeqCst), sent);
     }
+    // Its answer, that the app isn't current, is enough: nothing takes over from such an app.
+    line.cut.store(false, Ordering::SeqCst);
+    let backup = Box::pin(wallet.backup()).await?;
+    assert!(paykit_sdk::PaykitBackup::from_bytes(&backup).is_ok());
     wallet.shutdown().await?;
     Ok(())
 }

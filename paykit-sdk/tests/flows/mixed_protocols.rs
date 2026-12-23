@@ -752,6 +752,7 @@ async fn test_mixed_protocols_member_expiry_repair_survives_reload_and_final_wit
     .await
     .unwrap();
     second.receive(None).await.unwrap();
+    crate::common::share_keys(&mut first, &second).await;
     second.reconcile().await.unwrap();
     second.end_reconcile(UserConfirmed::new()).await.unwrap();
     let recovered = second.app_mut().end_reconcile_for("chat").await.unwrap();
@@ -1496,23 +1497,13 @@ async fn test_mixed_protocols_confirmed_end_before_the_restore_checks() {
     app.app().may_attempt(false).unwrap();
 }
 
-/// Whether `error` is the client's refusal while the restore question is open.
-fn question_open(error: &paykit_sdk::PaykitError) -> bool {
-    matches!(
-        error,
-        paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen))
-    )
-}
-
 #[tokio::test]
-async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_opens() {
+async fn test_mixed_protocols_confirmed_end_waits_for_the_last_page() {
     // Backed up at key 0, then three rotations, each after own writes on the feed, and
-    // restored to read one item a page: the key check asks about key 3 at the first read,
-    // and the registrations of keys 1 and 2 come pages later. The user confirms the end
-    // before the feed reaches them, so reconcile mode ends with the restore's checks still
-    // to run; the later page opens the restore question outside reconcile mode. Every
-    // confirmed end then refuses with the question open, as an attempt does, until the user
-    // answers it (Dispatch spec 12.4 step 2.4). Paykit alone, then beside `chat`.
+    // restored to read one item a page. The restore's checks end with the last page, so a
+    // confirmed end is refused for now while more follows. By then the restore has taken the
+    // registrations of keys 1 and 2 as its own: nothing holds the end, a payment or a finish
+    // (Dispatch spec 12.4 step 2.4). Paykit alone, then beside `chat`.
     use pubky_dispatch_client::app::AppConfig;
     for with_chat in [false, true] {
         let w = world();
@@ -1553,76 +1544,39 @@ async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_open
         )
         .await
         .unwrap();
-        assert!(app.receive(None).await.unwrap().report.more);
-        assert_eq!(app.app().restore_question(), vec![3]);
-        app.app_mut()
-            .confirm_restored_registrations(UserConfirmed::new())
-            .await
-            .unwrap();
+        let mut more = app.receive(None).await.unwrap().report.more;
+        assert!(more);
+        for _ in 0..12 {
+            if !more {
+                break;
+            }
+            let ended = if with_chat {
+                end_both(&mut app).await
+            } else {
+                app.end_reconcile(UserConfirmed::new()).await
+            };
+            let refused = ended.unwrap_err();
+            assert!(
+                matches!(&refused, paykit_sdk::PaykitError::Client(error) if not_now(error)),
+                "{refused:?}"
+            );
+            assert!(app.app().reconcile_mode());
+            more = app.receive(None).await.unwrap().report.more;
+        }
+        assert!(!more, "the restored app never read to the end of its feed");
         if with_chat {
             end_both(&mut app).await.unwrap();
         } else {
             app.end_reconcile(UserConfirmed::new()).await.unwrap();
         }
         assert!(!app.app().reconcile_mode());
-        // The payer pass ran, so only the question holds a payment, and the finish, from here
-        // on. Nothing holds either before a page opens it.
+        // The payer pass ran, so nothing holds a payment from here on.
         app.reconcile().await.unwrap();
+        app.app().may_attempt(false).unwrap();
         assert_eq!(
             app.finish_reconcile().await.unwrap(),
             paykit_sdk::ReconcileFinish::Done(None)
         );
-        for _ in 0..12 {
-            if !app.app().restore_question().is_empty() {
-                break;
-            }
-            app.receive(None).await.unwrap();
-        }
-        assert!(!app.app().restore_question().is_empty());
-        assert!(!app.app().reconcile_mode());
-        assert!(matches!(
-            app.app().may_attempt(false),
-            Err(Refusal::RestoreQuestionOpen)
-        ));
-        for refused in [
-            app.end_reconcile(UserConfirmed::new()).await.unwrap_err(),
-            app.end_reconcile_every_protocol(UserConfirmed::new())
-                .await
-                .unwrap_err(),
-        ] {
-            assert!(question_open(&refused), "{with_chat}: {refused:?}");
-        }
-        let paykit = app.finish_reconcile().await.unwrap();
-        let other = app
-            .protocol_reconcile_held("chat", "chat.items")
-            .await
-            .unwrap();
-        // The other protocol's own end asks too, though the client's answers success here.
-        let ended = app.end_protocol_reconcile("paykit").await.unwrap();
-        for finish in [Some(paykit), other, Some(ended)] {
-            assert!(
-                matches!(
-                    &finish,
-                    Some(paykit_sdk::ReconcileFinish::NeedsUser(asked)) if asked.restore_question
-                ),
-                "{with_chat}: {finish:?}"
-            );
-        }
-        // Answered, to the end of the feed: the confirmed ends go through again.
-        for _ in 0..12 {
-            if !app.app().restore_question().is_empty() {
-                app.app_mut()
-                    .confirm_restored_registrations(UserConfirmed::new())
-                    .await
-                    .unwrap();
-            }
-            if !app.receive(None).await.unwrap().report.more
-                && app.app().restore_question().is_empty()
-            {
-                break;
-            }
-        }
-        assert!(app.app().restore_question().is_empty());
         app.end_reconcile(UserConfirmed::new()).await.unwrap();
         end_both(&mut app).await.unwrap();
         app.app().may_attempt(false).unwrap();
@@ -1631,10 +1585,9 @@ async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_open
 
 #[tokio::test]
 async fn test_mixed_protocols_confirmed_end_with_continuity_unverified() {
-    // More than 30 days behind a checkpoint the app continues unverified: neither
-    // protocol's own end ends reconcile mode, nor does Paykit's confirmed end on its own
-    // while another protocol runs. The confirmed end for both, its steps run twice, ends it
-    // (Dispatch spec 8.3).
+    // More than 30 days behind a checkpoint the app continues unverified: Paykit's own end
+    // ends its part only, and the gap and reconcile mode end with the other protocol's
+    // (Dispatch spec 8.3, 12.4 step 2.4).
     use pubky_dispatch_client::testing::Retention;
     let w = world();
     let mut wallet = mixed(&w, "mixed", store()).await;
@@ -1665,68 +1618,14 @@ async fn test_mixed_protocols_confirmed_end_with_continuity_unverified() {
         }
     }
     assert!(wallet.app().chain_gap());
-    for protocol in ["paykit", "chat"] {
-        let refused = wallet
-            .app_mut()
-            .end_reconcile_for(protocol)
-            .await
-            .unwrap_err();
-        assert!(not_now(&refused), "{protocol}: {refused:?}");
-    }
     wallet.reconcile().await.unwrap();
-    let refused = wallet
-        .end_reconcile(UserConfirmed::new())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, paykit_sdk::PaykitError::Client(error) if not_now(error)),
-        "{refused:?}"
-    );
+    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
     assert!(wallet.app().reconcile_mode());
-    wallet.prepare_end_reconcile().await.unwrap();
-    end_both(&mut wallet).await.unwrap();
+    assert!(wallet.app().chain_gap());
+    assert!(wallet.app_mut().end_reconcile_for("chat").await.unwrap());
     assert!(!wallet.app().reconcile_mode());
     assert!(!wallet.app().chain_gap());
     wallet.app().may_attempt(false).unwrap();
-}
-
-#[tokio::test]
-async fn test_mixed_protocols_confirmed_end_with_the_restore_question_open() {
-    // The original device registered a receive key after the backup: the restore question
-    // stays open, and each confirmed end passes the client's refusal on and ends nothing,
-    // until the user answers it (Dispatch spec 12.4).
-    let w = world();
-    let mut original = mixed(&w, "mixed", store()).await;
-    original.receive(None).await.unwrap();
-    let backup = original.backup().await.unwrap();
-    assert!(original.app_mut().rotate().await.unwrap());
-    drop(original);
-    let mut app = restored_mixed(&w, &backup).await;
-    app.receive(None).await.unwrap();
-    assert!(!app.app().restore_question().is_empty());
-    for refused in [
-        app.end_reconcile(UserConfirmed::new()).await.unwrap_err(),
-        app.end_reconcile_every_protocol(UserConfirmed::new())
-            .await
-            .unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                refused,
-                paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen))
-            ),
-            "{refused:?}"
-        );
-    }
-    assert!(app.app().reconcile_mode());
-    app.app_mut()
-        .confirm_restored_registrations(UserConfirmed::new())
-        .await
-        .unwrap();
-    app.receive(None).await.unwrap();
-    app.reconcile().await.unwrap();
-    end_both(&mut app).await.unwrap();
-    assert!(!app.app().reconcile_mode());
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 
 use super::{
     method::Account,
-    payee::{invalid, refused},
+    payee::refused,
     refusal::categorized,
     signer,
     wallet::{configured_host, enrolled_payer, host, run},
@@ -18,7 +18,7 @@ use paykit_lib::{
 };
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::{Publication, EVENT_ID_LEN},
+    app::Publication,
     store::MemoryStore,
     testing::Seeds,
     transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
@@ -30,12 +30,7 @@ use pubky_dispatch_core::{
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc};
 
 const IDENTIFIER: &str = "btc-lightning-bolt11";
 const UNKNOWN_ID: &str = "00000000-0000-4000-8000-000000000000";
@@ -159,96 +154,14 @@ async fn base_unread_reports(
         .collect())
 }
 
-/// Whether the wallet holds an unacknowledged report of a record base left unread.
-async fn base_unread_told(wallet: &NativeWallet) -> Result<bool, Box<dyn Error>> {
-    Ok(!base_unread_reports(wallet).await?.is_empty())
-}
-
-/// Going on from the record held is the user's choice over an entry at the Dispatch that
-/// doesn't verify (Dispatch spec 4.2). With no base left unread the call changes nothing,
-/// and after a restore it waits for the first read, which here takes the base. Bytes that
-/// are not an event ID are refused before the wallet looks at anything.
-async fn build_on_held_record(world: &World) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let fresh = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let scopes = crate::WalletScopes {
-        request: true,
-        ..Default::default()
-    };
-    let config = crate::WalletConfig {
-        publishes_record: Some(true),
-        ..Default::default()
-    };
-    let (_, wallet, app_id, _) = Box::pin(super::wallet::enrolled_wallet(
-        world,
-        root.path(),
-        account.clone(),
-        scopes,
-        Some(config.clone()),
-    ))
-    .await?;
-    // No base is unread anywhere in this journey, so the client never looks at the event
-    // ID it is given: any well-formed one will do.
-    let told = || vec![0; EVENT_ID_LEN];
-    invalid(wallet.build_on_held_record(vec![0; 3]).await, "event id");
-    // No restore: no base is unread, and nothing changes.
-    wallet.build_on_held_record(told()).await?;
-    let offer = endpoint(IDENTIFIER, "lnbc1public");
-    assert_eq!(
-        wallet
-            .set_public_endpoint(offer.identifier.clone(), offer.payload.clone())
-            .await?,
-        PublicationState::Published
-    );
-    read_through(&wallet).await?;
-    let backup = wallet.backup().await?;
-    wallet.shutdown().await?;
-
-    let restored = configured_host(world, fresh.path(), account, Some(config))
-        .restore(app_id, backup)
-        .await?;
-    // Before the restore's first read, that read comes first.
-    refused(
-        restored.build_on_held_record(told()).await,
-        "needs_user",
-        "record_report_outdated",
-    )?;
-    // The read takes the record the Dispatch holds as the base: none is left unread, the
-    // call changes nothing, and the record changes as before.
-    read_through(&restored).await?;
-    assert!(!base_unread_told(&restored).await?);
-    restored.build_on_held_record(told()).await?;
-    assert_eq!(restored.own_public_endpoints().await?, [offer]);
-    assert_eq!(
-        restored.remove_public_endpoint(IDENTIFIER.into()).await?,
-        PublicationState::Published
-    );
-    assert!(restored.own_public_endpoints().await?.is_empty());
-    restored.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_build_on_held_record_waits_for_a_restore_first_read() {
-    run(Backend::Scripted, build_on_held_record);
-    run(Backend::Service, build_on_held_record);
-}
-
 /// A receive key record that doesn't verify: the entry it is shown in doesn't either
 /// (Dispatch spec 8.1).
-fn unverifiable_key_a() -> Value {
+fn unverifiable_key() -> Value {
     json!({ "body": "e30", "sig": "AA" })
 }
 
-/// Another receive key record that doesn't verify, so the entry it is shown in is another
-/// one than [`unverifiable_key_a`]'s.
-fn unverifiable_key_b() -> Value {
-    json!({ "body": "e30", "sig": "AQ" })
-}
-
 /// A transport that shows the wallet's entry in its own identity's directory with
-/// `receive_key` in place of the receive key record the Dispatch holds, and signs that
+/// [`unverifiable_key`] in place of the receive key record the Dispatch holds, and signs that
 /// answer again with the service key, as an authentic answer of the Dispatch would be
 /// (Dispatch wire 7.4.10). The client reads every entry of its own app through that one
 /// call, so this one change is what each read sees.
@@ -258,17 +171,11 @@ struct UnverifiableEntry {
     origin: String,
     directory_path: String,
     app_id: String,
-    receive_key: Mutex<Value>,
 }
 
 impl UnverifiableEntry {
-    /// Show `receive_key` from the next read on.
-    fn show(&self, receive_key: Value) {
-        *self.receive_key.lock().unwrap() = receive_key;
-    }
-
-    /// Show the wallet's entry in `response` to `request` with the receive key record set,
-    /// and sign the answer again.
+    /// Show the wallet's entry in `response` to `request` with the receive key record that
+    /// doesn't verify, and sign the answer again.
     fn rewrite(&self, request: &Request, response: &mut Response) {
         let mut answer: Value = serde_json::from_slice(&response.body).unwrap();
         let entry = answer["apps"]
@@ -277,39 +184,45 @@ impl UnverifiableEntry {
             .iter_mut()
             .find(|entry| entry["app_id"] == self.app_id.as_str())
             .unwrap();
-        entry["receive_key"] = self.receive_key.lock().unwrap().clone();
+        entry["receive_key"] = unverifiable_key();
         response.body = serde_json::to_vec(&answer).unwrap();
-        let headers = ReceivedHeaders::of(
-            request
-                .headers
-                .iter()
-                .map(|h| (h.name.as_str(), h.value.as_bytes())),
-        );
-        let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
-        let head = response.header(header::HEAD).map(str::to_owned);
-        let sig = sign_response(
-            &IdentityKey::from_secret(self.service_secret),
-            &ResponseParts {
-                status: response.status,
-                request: ReceivedRequest {
-                    method: &request.method,
-                    path_and_query: &request.path_and_query,
-                    body: BodyField::read(&request.body),
-                    origin: &request.origin,
-                    headers: &headers,
-                },
-                server_time: &server_time,
-                head: head.as_deref(),
-                body: &response.body,
-            },
-        );
-        let signature = response
-            .headers
-            .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
-            .unwrap();
-        signature.value = b64(&sig);
+        sign_again(self.service_secret, request, response);
     }
+}
+
+/// Sign `response` to `request` again with the service key `service_secret` makes, after a
+/// test changed it, as an authentic answer of the Dispatch would be.
+pub(super) fn sign_again(service_secret: [u8; 32], request: &Request, response: &mut Response) {
+    let headers = ReceivedHeaders::of(
+        request
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_bytes())),
+    );
+    let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
+    let head = response.header(header::HEAD).map(str::to_owned);
+    let sig = sign_response(
+        &IdentityKey::from_secret(service_secret),
+        &ResponseParts {
+            status: response.status,
+            request: ReceivedRequest {
+                method: &request.method,
+                path_and_query: &request.path_and_query,
+                body: BodyField::read(&request.body),
+                origin: &request.origin,
+                headers: &headers,
+            },
+            server_time: &server_time,
+            head: head.as_deref(),
+            body: &response.body,
+        },
+    );
+    let signature = response
+        .headers
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
+        .unwrap();
+    signature.value = b64(&sig);
 }
 
 impl Transport for UnverifiableEntry {
@@ -339,14 +252,13 @@ impl Transport for UnverifiableEntry {
 }
 
 /// A publishing wallet with an endpoint published, backed up and shut down, then restored on
-/// the device at `fresh` through a transport that shows its entry with
-/// [`unverifiable_key_a`], and read until the restore's first read is done. Returns the
-/// restored wallet, that transport, and the ID of the one event that reported the entry.
+/// the device at `fresh` through an [`UnverifiableEntry`], and read until the restore's first
+/// read is done.
 async fn restored_over_unverifiable_entry(
     world: &World,
     root: &Path,
     fresh: &Path,
-) -> Result<(Arc<NativeWallet>, Arc<UnverifiableEntry>, Vec<u8>), Box<dyn Error>> {
+) -> Result<Arc<NativeWallet>, Box<dyn Error>> {
     let account = Arc::new(Account::open(root, world.clock().clone()));
     let scopes = crate::WalletScopes {
         request: true,
@@ -386,20 +298,16 @@ async fn restored_over_unverifiable_entry(
 
     let mut host = Arc::into_inner(configured_host(world, fresh, account, Some(config)))
         .ok_or("unique host handle")?;
-    let entry = Arc::new(UnverifiableEntry {
+    host.transport = Arc::new(UnverifiableEntry {
         inner: host.transport.clone(),
         service_secret,
         directory_path: format!("/v1/{}/directory", zbase32_encode(&identity)),
         origin: inbox.url,
         app_id: zbase32_encode(&app_id),
-        receive_key: Mutex::new(unverifiable_key_a()),
     });
-    host.transport = entry.clone();
     let restored = Arc::new(host).restore(app_id, backup).await?;
     read_restored(world, &restored).await?;
-    let mut told = entry_unverified_told(&restored).await?;
-    assert_eq!(told.len(), 1, "{told:?}");
-    Ok((restored, entry, told.remove(0)))
+    Ok(restored)
 }
 
 /// Receive until the restore's first read is done: the restore reads the feed and the
@@ -420,110 +328,39 @@ async fn read_restored(world: &World, wallet: &NativeWallet) -> TestResult {
     Err("the restore's first read isn't done".into())
 }
 
-/// The IDs the wallet reported for `RecordBaseUnread` with `EntryUnverified` among its
-/// unacknowledged events, oldest first. Like a host, the test handles an event without an
-/// ID before it passes the bytes on.
-async fn entry_unverified_told(wallet: &NativeWallet) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
-    base_unread_reports(wallet)
-        .await?
-        .into_iter()
-        .filter(|(cause, _)| matches!(cause, RecordBaseCause::EntryUnverified))
-        .map(|(_, id)| id.ok_or_else(|| "a report without an event ID".into()))
-        .collect()
-}
-
-/// Change the wallet's public endpoint: a change of its record.
-async fn change_endpoint(wallet: &NativeWallet) -> Result<PublicationState, WalletError> {
-    wallet
-        .set_public_endpoint(IDENTIFIER.into(), "lnbc1changed".into())
-        .await
-}
-
-/// The restore's read can't take the entry the Dispatch shows as the base: the event that
-/// reports it is the one the user answers, and the ID the bindings reported for it is the
-/// one they take back to let the next change replace the entry (Dispatch spec 4.2, 12.4).
-async fn reported_event_id(world: &World) -> TestResult {
+/// The restore's read can't take the entry the Dispatch shows as the base: the wallet reports
+/// it, asks nothing, and goes on by itself from the record it holds, so the next change of the
+/// public endpoints is published though the entry never verifies (Dispatch spec 4.2, 12.4).
+async fn base_unread_goes_on(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
-    let (restored, _entry, told) = Box::pin(restored_over_unverifiable_entry(
+    let restored = Box::pin(restored_over_unverifiable_entry(
         world,
         root.path(),
         fresh.path(),
     ))
     .await?;
-    refused(
-        change_endpoint(&restored).await,
-        "needs_user",
-        "own_record_held",
-    )?;
-
-    restored.build_on_held_record(told).await?;
+    let told = base_unread_reports(&restored).await?;
+    let [(RecordBaseCause::EntryUnverified, Some(id))] = told.as_slice() else {
+        return Err(format!("{} reports", told.len()).into());
+    };
+    restored.acknowledge_events(id.clone()).await?;
     assert_eq!(
-        change_endpoint(&restored).await?,
+        restored
+            .set_public_endpoint(IDENTIFIER.into(), "lnbc1changed".into())
+            .await?,
         PublicationState::Published
     );
+    read_restored(world, &restored).await?;
+    assert!(base_unread_reports(&restored).await?.is_empty());
     restored.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_build_on_held_record_takes_the_reported_event_id() {
-    run(Backend::Scripted, reported_event_id);
-    run(Backend::Service, reported_event_id);
-}
-
-/// The go-ahead was for the first entry. A read then shows another entry that doesn't
-/// verify: the go-ahead ends, a new event reports that entry, and only its ID opens the way
-/// again. The first event's ID is refused (Dispatch spec 4.2, 12.4).
-async fn another_event_id(world: &World) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let fresh = tempfile::tempdir()?;
-    let (restored, entry, first) = Box::pin(restored_over_unverifiable_entry(
-        world,
-        root.path(),
-        fresh.path(),
-    ))
-    .await?;
-    restored.build_on_held_record(first.clone()).await?;
-
-    entry.show(unverifiable_key_b());
-    // Each receive reads the own entry again while the base is unread: one reports the new entry.
-    Box::pin(restored.receive()).await?;
-    // The first event stays unacknowledged; the newest one reports the entry shown now.
-    let told = entry_unverified_told(&restored).await?;
-    assert_eq!(told.len(), 2, "{told:?}");
-    assert_eq!(told[0], first);
-    let second = told[1].clone();
-    assert_ne!(second, first);
-    refused(
-        change_endpoint(&restored).await,
-        "needs_user",
-        "own_record_held",
-    )?;
-    refused(
-        restored.build_on_held_record(first).await,
-        "needs_user",
-        "record_report_outdated",
-    )?;
-    refused(
-        change_endpoint(&restored).await,
-        "needs_user",
-        "own_record_held",
-    )?;
-
-    restored.build_on_held_record(second).await?;
-    assert_eq!(
-        change_endpoint(&restored).await?,
-        PublicationState::Published
-    );
-    restored.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_build_on_held_record_refuses_an_id_of_another_event() {
-    run(Backend::Scripted, another_event_id);
-    run(Backend::Service, another_event_id);
+fn test_own_record_base_unread_is_told_and_goes_on_by_itself() {
+    run(Backend::Scripted, base_unread_goes_on);
+    run(Backend::Service, base_unread_goes_on);
 }
 
 /// Whether `notice` tells of a change of public endpoints that wasn't published.

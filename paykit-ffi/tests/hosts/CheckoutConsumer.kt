@@ -100,78 +100,34 @@ private suspend fun restoreCheckout(
         host.restore(app, backup).use { wallet ->
             check(wallet.appId().contentEquals(app))
             check(wallet.restoreState().reconciling)
-            var asked = false
+            // The first copy registered a key since the backup. The wallet takes it as its
+            // own, tells of the other device and asks nothing.
+            var told = false
             repeat(8) {
-                if (!asked) asked = wallet.receive().events.any {
-                    ((it.data as? WalletEventData.Recovery)?.event as? RecoveryEvent.RestoreQuestion)?.n == listOf(1uL)
+                if (!told) told = wallet.receive().events.any {
+                    ((it.data as? WalletEventData.Account)?.event as? AccountEvent.RegisteredElsewhere)?.n == 1uL
                 }
             }
-            check(asked && wallet.restoreState().registrations == listOf(1uL))
+            check(told && wallet.restoreState().registrations.isEmpty())
             wallet.shutdown()
         }
         host.load(app).use { wallet ->
             val state = wallet.restoreState()
-            check(state.reconciling && state.cursor != null && state.registrations == listOf(1uL))
+            check(state.reconciling && state.cursor != null && state.registrations.isEmpty())
             check(state.toString() == "WalletRestoreState(<redacted>)")
-            try {
-                wallet.confirmRestoredRegistrations(emptyList())
-                error("the stale restore question was accepted")
-            } catch (error: WalletException.NotSent) {
-                checkNotNull(error.failure.refusal()).use { check(it.kind() is RefusalKind.Usage) }
-            }
-            check(wallet.restoreState().registrations == state.registrations)
-            suspend fun interruptConfirmation(failure: EnrollmentStore.AnswerFailure) {
-                destination.interruptAnswer(failure)
-                try {
-                    wallet.confirmRestoredRegistrations(state.registrations)
-                    error("registration answer unexpectedly reported a durable result")
-                } catch (error: WalletException.Storage) {
-                    if (failure == EnrollmentStore.AnswerFailure.UNAVAILABLE) check(error.failure is StorageException.Unavailable)
-                    else check(error.failure is StorageException.Unknown)
-                }
-            }
-            if (action == "refuse") {
-                interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_BEFORE_COMMIT)
-                try {
-                    wallet.refuseRestoredRegistrations(state.registrations)
-                    error("the unrecognized registration did not stop the wallet")
-                } catch (_: WalletException.Recovery) {}
-                val alarm = wallet.restoreState().alarm as DispatchAlarm.Compromise
-                check(alarm.n == 1uL && method.calls.get() == 0)
-                try {
-                    wallet.confirmRestoredRegistrations(state.registrations)
-                    error("a stopped registration was confirmed")
-                } catch (_: WalletException.Recovery) {}
-                check(wallet.restoreState().alarm == alarm)
+            wallet.finishReceive()
+            val report = wallet.reconcile()
+            check(!report.payerSkipped && wallet.restoreState().alarm == null)
+            if (action == "doubt") {
+                val charged = method.chargedAttempt()
+                val attempt = report.doubtful.flatMap { it.attempts }.single { it.attemptId() == charged }
+                wallet.resolveConfirmedAttempt(attempt, ConfirmedResolution.PAID)
+                check(wallet.reconcile().doubtful.isEmpty() && method.calls.get() == 1)
             } else {
-                if (action == "confirm") {
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNAVAILABLE)
-                    check(wallet.restoreState().registrations == state.registrations)
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_BEFORE_COMMIT)
-                    // Retry the same answer on the same handle without an intervening read.
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_AFTER_COMMIT)
-                    check(wallet.restoreState().registrations.isEmpty())
-                    try {
-                        wallet.confirmRestoredRegistrations(state.registrations)
-                        error("an already committed answer was confirmed again")
-                    } catch (error: WalletException) {
-                        checkNotNull(error.categorized?.refusal())
-                    }
-                } else wallet.confirmRestoredRegistrations(state.registrations)
-                wallet.finishReceive()
-                val report = wallet.reconcile()
-                check(!report.payerSkipped && wallet.restoreState().registrations.isEmpty())
-                if (action == "doubt") {
-                    val charged = method.chargedAttempt()
-                    val attempt = report.doubtful.flatMap { it.attempts }.single { it.attemptId() == charged }
-                    wallet.resolveConfirmedAttempt(attempt, ConfirmedResolution.PAID)
-                    check(wallet.reconcile().doubtful.isEmpty() && method.calls.get() == 1)
-                } else {
-                    check(report.doubtful.isEmpty() && method.calls.get() == 0)
-                }
-                wallet.endConfirmedReconciliation()
-                check(!wallet.restoreState().reconciling)
+                check(report.doubtful.isEmpty() && method.calls.get() == 0)
             }
+            wallet.endConfirmedReconciliation()
+            check(!wallet.restoreState().reconciling)
             wallet.shutdown()
         }
         if (action == "confirm") {

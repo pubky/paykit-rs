@@ -468,8 +468,6 @@ fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
 pub(crate) struct Continuity {
     /// `identity.json`'s `recovery_from`, if any.
     pub(crate) recovery_from: Option<u64>,
-    /// Whether the Dispatch client currently holds any alarm (including rollback).
-    pub(crate) alarm: bool,
     /// The version of the block floor's current write when the client refused it as a lower
     /// floor, as the app last kept its view of the floor (`Paykit::keep_floor_view`; Paykit
     /// wire 5.6, Seen floor and permanence). The step can't read the client's refused writes;
@@ -507,20 +505,22 @@ pub(crate) struct FloorVerdict {
 /// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
 /// Paykit spec 7.3).
 ///
-/// Requires no alarm, no unverified chain gap (read directly from `cx` so mid-receive
+/// Requires no unverified chain gap (read directly from `cx` so mid-receive
 /// transitions such as a provider move's chain gap take effect in the same `App::receive`),
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
 /// `list` is past. Note: a clean backup restore without a chain gap or provider loss still
 /// has continuous history (`Paykit spec 6, "First creation"`), so we check `cx.chain_gap()`
-/// rather than `cx.reconcile_mode()`.
+/// rather than `cx.reconcile_mode()`. An alarm needs no check: the client runs no step while
+/// one stands, and the read that ends one goes on with the feed (Dispatch spec 10.1, "What
+/// ends an alarm").
 pub(crate) fn continuous_history_for_list_in_cx(
     cx: &ReceiveContext<'_>,
     continuity: Continuity,
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
-    if continuity.alarm || cx.chain_gap() {
+    if cx.chain_gap() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -542,6 +542,17 @@ pub(crate) fn continuous_history_for_list_in_cx(
         return Ok(false);
     }
     Ok(!boundary.uncertain(Some(list)))
+}
+
+/// The first generation after the newest of the provider losses that began the generations
+/// `known` and `recorded` and of the one that lost the generation `lost` (`recovery_from`).
+fn first_generation_after(
+    known: Option<u64>,
+    recorded: Option<u64>,
+    lost: Option<u64>,
+) -> Option<u64> {
+    let named = lost.map(|lost| lost.saturating_add(1));
+    known.max(recorded).max(named)
 }
 
 impl Paykit {
@@ -720,6 +731,17 @@ impl Paykit {
         Ok(self.real_decisive_loss().await?.map(|loss| loss.boundary))
     }
 
+    /// The first generation of the history the followed service answers for: the one the
+    /// newest provider loss this app knows of began, kept and followed or not covered yet, as
+    /// [`Paykit::loss_state`] counts them. `None` where it knows of no loss.
+    pub(crate) async fn history_start(&self) -> Result<Option<u64>> {
+        Ok(first_generation_after(
+            self.settlement_loss().await?.map(|loss| loss.generation),
+            self.local_get::<u64>(key::LOSS_RECORDED).await?,
+            self.app.own_identity().body().recovery_from,
+        ))
+    }
+
     /// Whether a provider loss or unverified continuity hold leaves `obligation`, of `request`
     /// or of its Billing Period named by `period`, in doubt (Paykit spec 7.3), its claim at
     /// the new service not SETTLED, which the caller judges first: the loss that decides now,
@@ -881,6 +903,17 @@ mod tests {
 
     const DECLARED: u64 = NOW + 1_000_000;
     const UNTIL: u64 = DECLARED + 70_000;
+
+    #[test]
+    fn test_loss_history_starts_after_the_newest_loss_covered_or_not() {
+        assert_eq!(first_generation_after(None, None, None), None);
+        assert_eq!(first_generation_after(Some(3), None, Some(2)), Some(3));
+        // A newer loss than the one the app keeps a window of counts too: one recorded only,
+        // and one only the own `identity.json` names.
+        assert_eq!(first_generation_after(Some(3), Some(5), Some(2)), Some(5));
+        assert_eq!(first_generation_after(Some(3), Some(3), Some(4)), Some(5));
+        assert_eq!(first_generation_after(None, None, Some(1)), Some(2));
+    }
 
     #[test]
     fn test_loss_restored_window_never_moves_earlier() {

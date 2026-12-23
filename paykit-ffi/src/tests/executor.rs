@@ -8,10 +8,10 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
-    AllowanceResume, AllowanceRole, AllowanceStatus, DispatchAlarm, HostRail, NativeWallet,
-    PaymentDecision, PaymentOutcome, PaymentResult, PaymentStage, RefusalKind, RequestId,
-    ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost,
-    WalletScopes,
+    AllowanceResume, AllowanceRole, AllowanceStatus, CursorStatus, DispatchAlarm, HostRail,
+    NativeWallet, PaymentDecision, PaymentOutcome, PaymentResult, PaymentStage, RefusalKind,
+    RequestId, ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure,
+    WalletHost, WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
@@ -613,6 +613,49 @@ async fn resume(world: &World) -> TestResult {
 fn test_allowance_resume_confirms_both_holds_after_a_restore() {
     run(Backend::Scripted, resume);
     run(Backend::Service, resume);
+}
+
+/// A wallet pays under an Allowance, reads its feed to the end and is backed up, and nothing
+/// reads the feed before it is restored into an empty store. The first read ends within the
+/// listing, seconds after the restore, and the restore is clean all the same (Dispatch spec
+/// 12.4, "The held cursor"), so no request waits for the user.
+async fn restored_after_payment(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept()).await?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let result = p
+        .payer
+        .pay_under_allowance(request, record, Some("btc-lightning-bolt11".into()))
+        .await?;
+    assert!(matches!(decision(result)?, PaymentOutcome::Paid { .. }));
+    receive(&p.payer).await?;
+    let id = p.payer.app_id().await?;
+    let backup = p.payer.backup().await?;
+    p.payer.shutdown().await?;
+
+    let directory = tempfile::tempdir()?;
+    let restoring = host(world, directory.path(), p.account.clone());
+    let restored = restoring.restore(id, backup).await?;
+    world.advance_ms(3_000);
+    let report = restored.receive().await?;
+    assert!(report.more && report.held_cursor.is_none());
+    assert!(restored.restore_state().await?.cursor.is_none());
+    for _ in 0..8 {
+        world.advance_ms(3_000);
+        if !restored.receive().await?.more {
+            break;
+        }
+    }
+    let state = restored.restore_state().await?;
+    assert!(matches!(state.cursor, Some(CursorStatus::Clean)));
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_payment_then_a_slow_restore_is_clean() {
+    run(Backend::Scripted, restored_after_payment);
+    run(Backend::Service, restored_after_payment);
 }
 
 async fn scopes(world: &World) -> TestResult {

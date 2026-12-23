@@ -778,38 +778,12 @@ const RECEIVE_AFTER_LOAD_ISSUE: &str = "pubky/pubky-dispatch#565";
 /// durable in 1 round trip" (Paykit spec 14). The load before it, a cold start that Paykit
 /// spec 14 and 18 judge for latency, is counted apart as [`LOAD_FRESH_HANDLE`]; this row
 /// counts the receive that follows. Beyond the warm receive's feed read and durable batch,
-/// the app record's upkeep has the Dispatch client read the app's own directory entry once
-/// after a load (Dispatch spec 4.2, "The base after a load"), a call Section 14's design
-/// rule doesn't list.
+/// the Dispatch client reads the app's own directory entry twice after a load: before its
+/// first write, to see whether another copy of the app took over (Dispatch spec 3.6), and for
+/// the app record's upkeep (Dispatch spec 4.2, "The base after a load"). Section 14's design
+/// rule lists neither call.
 const RECEIVE_AFTER_LOAD: Row = Row {
     action: "receive_after_load",
-    cite: "Paykit spec 14, Receive a message and the design rule",
-    target: Target::Ceiling {
-        upto: Upto::UserSeesResult,
-        ceiling: Cost {
-            requests: 1,
-            rounds: 1,
-        },
-        known_gap: Some(KnownGap {
-            measured: Cost {
-                requests: 3,
-                rounds: 3,
-            },
-            reason: "besides reading the feed again, the first receive after a load reads the \
-                     app's own directory entry (`GET directory`) for the app record's upkeep, \
-                     in a round of its own after the batch",
-            tracking: Some(RECEIVE_AFTER_LOAD_ISSUE),
-        }),
-    },
-};
-
-/// [`RECEIVE_AFTER_LOAD`], of a wallet that publishes its app record: "Receive a message |
-/// Delivered on the open long-poll; the shared record batch makes it durable in 1 round
-/// trip" (Paykit spec 14). Beyond the directory read, an app that publishes its record also
-/// reads the record's copy on its own Homeserver (Dispatch spec 4.2, "Where it lives"),
-/// which Section 14's list of Homeserver calls outside the critical path doesn't name.
-const RECEIVE_AFTER_LOAD_PUBLISHING: Row = Row {
-    action: "receive_after_load_publishing",
     cite: "Paykit spec 14, Receive a message and the design rule",
     target: Target::Ceiling {
         upto: Upto::UserSeesResult,
@@ -823,9 +797,38 @@ const RECEIVE_AFTER_LOAD_PUBLISHING: Row = Row {
                 rounds: 4,
             },
             reason: "besides reading the feed again, the first receive after a load reads the \
-                     app record's copy on its own Homeserver and then the app's own directory \
-                     entry (`GET directory`) for the record's upkeep, each in a round of its \
-                     own after the batch",
+                     app's own directory entry (`GET directory`) twice, each in a round of its \
+                     own: before the batch, to see whether another copy of the app took over, \
+                     and after it, for the app record's upkeep",
+            tracking: Some(RECEIVE_AFTER_LOAD_ISSUE),
+        }),
+    },
+};
+
+/// [`RECEIVE_AFTER_LOAD`], of a wallet that publishes its app record: "Receive a message |
+/// Delivered on the open long-poll; the shared record batch makes it durable in 1 round
+/// trip" (Paykit spec 14). Beyond the directory reads, an app that publishes its record also
+/// reads the record's copy on its own Homeserver (Dispatch spec 4.2, "Where it lives"),
+/// which Section 14's list of Homeserver calls outside the critical path doesn't name.
+const RECEIVE_AFTER_LOAD_PUBLISHING: Row = Row {
+    action: "receive_after_load_publishing",
+    cite: "Paykit spec 14, Receive a message and the design rule",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 1,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 5,
+                rounds: 5,
+            },
+            reason: "besides reading the feed again, the first receive after a load reads the \
+                     app's own directory entry (`GET directory`) before the batch, to see \
+                     whether another copy of the app took over, and after it the app record's \
+                     copy on its own Homeserver and the directory entry again for the record's \
+                     upkeep, each in a round of its own",
             tracking: Some(RECEIVE_AFTER_LOAD_ISSUE),
         }),
     },

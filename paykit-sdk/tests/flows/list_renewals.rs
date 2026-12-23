@@ -2,7 +2,7 @@
 //! what another copy of the app replaced or withdrew, and without one list keeping another
 //! from its turn (Paykit spec 8.4, 8.4.1; Paykit wire 4.13, Renewal).
 
-use crate::common::{endpoint, inject_raw_value, store, World, BOB_ORIGIN, HOUR_MS};
+use crate::common::{endpoint, inject_raw_value, share_keys, store, World, BOB_ORIGIN, HOUR_MS};
 use crate::publishing::{
     ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, published, request_list,
     reusable, target, version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
@@ -125,6 +125,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
     .unwrap();
     // A restored copy owes the payer a withdrawal; its host may then set a list.
     other.receive(None).await.unwrap();
+    share_keys(&mut shop, &other).await;
     let mut left = None;
     if matches!(ended, Ended::Replaced | Ended::ReplacedThenMoved) {
         other
@@ -216,8 +217,13 @@ async fn counter_reads(w: &World, shop: &mut Paykit, key: &[u8; 32]) -> usize {
         .count()
 }
 
-/// Another copy of the shop, restored from `backup`, replaces the payer's list.
-async fn replaced_by_another_copy(w: &World, backup: &PaykitBackup, payer: [u8; 32]) -> Paykit {
+/// Another copy of `shop`, restored from `backup`, replaces the payer's list.
+async fn replaced_by_another_copy(
+    w: &World,
+    shop: &mut Paykit,
+    backup: &PaykitBackup,
+    payer: [u8; 32],
+) -> Paykit {
     let mut other = Paykit::restore(
         w.env(&w.bob, store()),
         PaykitConfig::default(),
@@ -228,6 +234,7 @@ async fn replaced_by_another_copy(w: &World, backup: &PaykitBackup, payer: [u8; 
     .await
     .unwrap();
     other.receive(None).await.unwrap();
+    share_keys(shop, &other).await;
     other
         .publish_list_to(payer, offered("lno1new"))
         .await
@@ -247,7 +254,7 @@ async fn test_list_request_is_answered_only_by_the_copy_that_published_last() {
         .await
         .unwrap();
     let backup = shop.backup().await.unwrap();
-    let mut other = replaced_by_another_copy(&w, &backup, payer).await;
+    let mut other = replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     ask_shop(&w, &shop, None);
     shop.receive(None).await.unwrap();
     other.receive(None).await.unwrap();
@@ -286,7 +293,7 @@ async fn test_list_request_held_past_the_daily_bound_is_left_to_the_copy_that_pu
     shop.receive(None).await.unwrap();
     let signed = published(&shop, &buyer).await;
     assert_eq!(signed.last().unwrap().version, version(5));
-    replaced_by_another_copy(&w, &backup, payer).await;
+    replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     shop.receive(None).await.unwrap();
     for (later, reads) in [(HOUR_MS, 0), (24 * HOUR_MS, 1), (HOUR_MS, 0)] {
@@ -318,7 +325,7 @@ async fn test_list_repeat_is_left_to_the_copy_that_published_since() {
     }
     let signed = published(&shop, &buyer).await;
     let backup = shop.backup().await.unwrap();
-    replaced_by_another_copy(&w, &backup, payer).await;
+    replaced_by_another_copy(&w, &mut shop, &backup, payer).await;
     shop.receive(None).await.unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
     ask_shop(&w, &shop, Some(version(1)));
@@ -673,6 +680,7 @@ async fn test_list_renewals_pass_over_lists_another_copy_took_to_a_later_generat
     for _ in 0..2 {
         other.receive(None).await.unwrap();
     }
+    share_keys(&mut shop, &other).await;
     follow(&mut shop).await;
     let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 2).await;
     shop.receive(None).await.unwrap();
