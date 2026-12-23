@@ -15,11 +15,11 @@ use paykit_lib::grant::{grant_fields, EXECUTOR_GRANT_LABEL};
 use paykit_lib::records::{bind_ledger, AllowanceRecord, GrantEntry, Origin};
 use paykit_lib::{AllowanceId, AttemptId, Body, ExecutorGrant, PaymentAmount};
 use pubky_dispatch_client::app::{
-    LocalWrite, OpBatch, RecordApplication, RecordContent, RecordTarget,
+    LocalWrite, OpBatch, RecordApplication, RecordContent, RecordTarget, SharedRecord,
 };
 use pubky_dispatch_core::enc::{b64, hash};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
 use pubky_dispatch_core::time::MAX_TIME_MS;
 
 use super::checkpoint::{
@@ -120,7 +120,8 @@ impl Paykit {
         let led = ledger_target(&view.counterparty, &view.allowance_id);
         let ledger_key = self.app.record_key(&led)?;
         let allowance = self.read_to_write_over(&allow, record).await?;
-        // The ledger needs no version or date of its own: whoever uploaded it, it only adds.
+        // The ledger needs no version or date of its own: whoever wrote or uploaded it, it only
+        // adds, unless it is this executor's own later version (`own_version_time`).
         if !allowance.record.authenticated || allowance.record.doubtful {
             return Err(record_waits());
         }
@@ -171,11 +172,17 @@ impl Paykit {
         }) else {
             return no(Why::LedgerNotAccepted);
         };
+        let dated = own_version_time(
+            &shown.record,
+            self.app_id(),
+            accepted.grant.version(),
+            self.app.own_identity().body().recovery_from,
+        );
         let Some(ledger) = with_shown(
             &terms,
             (&accepted.ledger, accepted.application.at_ms),
             (&known, &unlisted),
-            (&held, shown.record.written_at_ms),
+            (&held, dated),
             at,
         ) else {
             return no(Why::LedgerNotAccepted);
@@ -535,10 +542,28 @@ fn with_prepared(
     Some(known)
 }
 
+/// The service time of the ledger write `shown`, where `executor` wrote it under the grant that
+/// applied at `granted`, before the loss of the generation `lost` (Paykit wire 5.5, After a
+/// provider loss). Only such a write is a version of the same ledger as the one accepted last.
+/// `None` for any other, whatever its time: another own app's totals may be of other payments,
+/// and so may those of a write from before the grant. The version and the time are the ones the
+/// write's own proof or stub gave, which it keeps where a recovery upload moved it.
+fn own_version_time(
+    shown: &SharedRecord,
+    executor: [u8; 16],
+    granted: RecordVersion,
+    lost: Option<u64>,
+) -> Option<u64> {
+    let own = shown.authenticated && !shown.doubtful && shown.writer == executor;
+    let under_the_grant =
+        shown.version > granted && lost.is_some_and(|lost| shown.version.generation <= lost);
+    shown.written_at_ms.filter(|_| own && under_the_grant)
+}
+
 /// `known`, made from the ledger `accepted` last, with the journal's `unlisted` attempts and
 /// the ledger `shown` at the new service taken in (Paykit wire 5.5, After a provider loss).
-/// `accepted` and `shown` come with the service time that dates their own write. `None` where
-/// they can't be merged.
+/// `accepted` comes with the service time of its write, and `shown` with its own where it is a
+/// version of the same ledger ([`own_version_time`]). `None` where they can't be merged.
 ///
 /// Only a later version takes an attempt another ledger lists into its totals. Of these two,
 /// one is that only where both are dated, it isn't the earlier, and it passes the checks from
@@ -644,7 +669,7 @@ mod tests {
     use crate::executor::JournalAllowance;
     use crate::journal::{tests::paying, TransferBound};
     use paykit_lib::allowances::{compact, usage, CompactedFailed};
-    use paykit_lib::{Asset, Decimal};
+    use paykit_lib::{Asset, Collection, Decimal};
     use pubky_dispatch_core::shared::ApplicationRef;
     use std::collections::HashMap;
 
@@ -748,13 +773,73 @@ mod tests {
             ((&open, 100_000), (&paid, at(160_000)), "5"),
             // A ledger from before the attempt was accepted, which nothing brought into it.
             ((&open, 200_000), (&paid, at(160_000)), "10"),
-            // Nothing dates the ledger shown.
+            // The ledger shown isn't this executor's own version, or nothing dates it.
             ((&paid, 160_000), (&open, None), "10"),
             ((&open, 100_000), (&paid, None), "10"),
         ] {
             let made = with_shown(&terms(), accepted, (accepted.0, &[]), shown, NOW).unwrap();
             assert_eq!(lifetime(&made), counted, "{accepted:?} {shown:?}");
         }
+    }
+
+    #[test]
+    fn test_own_version_time_is_of_the_executors_writes_under_its_grant_alone() {
+        // Granted in generation 2 at 10, and the generation 3 lost: a write of the executor's
+        // from between the two has a time that orders it, wherever an upload put it (Paykit
+        // wire 5.5, After a provider loss).
+        const APP: [u8; 16] = [1; 16];
+        let written = |generation, seq| SharedRecord {
+            key: [4; 32],
+            collection: Collection::AllowanceLedgers.name().into(),
+            policy: Collection::AllowanceLedgers.fixed_policy(),
+            version: RecordVersion::new(generation, seq),
+            authenticated: true,
+            writer: APP,
+            written_at_ms: Some(NOW),
+            content: RecordContent::Deleted,
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        };
+        let time = |shown: &SharedRecord, lost| {
+            own_version_time(shown, APP, RecordVersion::new(2, 10), lost)
+        };
+        for (generation, seq, dated) in [
+            (2, 11, true),
+            (3, 1, true),
+            // From before the grant, in its generation or before an earlier loss.
+            (2, 9, false),
+            (1, 20, false),
+            // From after the loss.
+            (4, 1, false),
+        ] {
+            let of = time(&written(generation, seq), Some(3));
+            assert_eq!(of, dated.then_some(NOW), "{generation}, {seq}");
+        }
+        let own = written(2, 11);
+        for other in [
+            SharedRecord {
+                writer: [9; 16],
+                ..own.clone()
+            },
+            SharedRecord {
+                authenticated: false,
+                ..own.clone()
+            },
+            SharedRecord {
+                doubtful: true,
+                ..own.clone()
+            },
+            SharedRecord {
+                written_at_ms: None,
+                ..own.clone()
+            },
+        ] {
+            assert_eq!(time(&other, Some(3)), None, "{other:?}");
+        }
+        assert_eq!(time(&own, None), None);
     }
 
     #[test]

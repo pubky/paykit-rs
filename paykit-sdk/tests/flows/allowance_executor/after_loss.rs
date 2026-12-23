@@ -1055,6 +1055,93 @@ async fn test_allowance_after_loss_uploaded_totals_of_other_payments_take_no_att
     }
 }
 
+/// When another own app wrote the ledger that [`counts_beside_another_apps_ledger`] shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Written {
+    BeforeTheLoss,
+    AfterTheLoss,
+    BeforeASecondLoss,
+}
+
+/// An attempt of 5 left open under a limit of 12, old enough to be compacted, and a ledger
+/// another own app `written` later, which lists nothing and holds a total of 5. This app has
+/// dated that write, but it isn't the executor's, so its total isn't the attempt: the figures
+/// count both, and the attempt stays held (Paykit spec 8.3, After provider loss, Figures;
+/// Paykit wire 5.5).
+async fn counts_beside_another_apps_ledger(written: Written) {
+    let limit = limited_terms(Some("12"), json!([]));
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), limit)).await;
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut phone = Box::pin(w.join(&w.alice, "phone", scopes)).await;
+    w.rail.set_history_payer(payer.identity());
+    let allowance = allowance_target(&payer, &key).await;
+    let target = ledger_target(&payer, &key).await;
+    let mut others = Ledger::from_json(&held_value(&payer, &target).await).unwrap();
+    others.spent = Some(paykit_lib::Decimal::new("5").unwrap());
+    others.count = 1;
+    let others = others.to_json().unwrap();
+    let (open, request) = Box::pin(open_attempt(&w, &mut payer, &mut shop, &key, "5")).await;
+    if written == Written::BeforeTheLoss {
+        w.clock.advance_ms(HOUR_MS);
+        Box::pin(phone.receive(None)).await.unwrap();
+        Box::pin(writes_under(&mut phone, &allowance, &target, &others)).await;
+        Box::pin(payer.receive(None)).await.unwrap();
+    }
+    Box::pin(lost(&w, &mut payer, &mut shop)).await;
+    Box::pin(crate::provider_loss::follow_loss(&mut phone)).await;
+    if written == Written::BeforeASecondLoss {
+        let offer = Box::pin(resumed(&mut payer, &key)).await;
+        assert_eq!(offer.usage.lifetime().as_str(), "5");
+    }
+    Box::pin(past_the_loss(&w, &payer)).await;
+    if written != Written::BeforeTheLoss {
+        Box::pin(phone.receive(None)).await.unwrap();
+        Box::pin(writes_under(&mut phone, &allowance, &target, &others)).await;
+        Box::pin(payer.receive(None)).await.unwrap();
+    }
+    if written == Written::BeforeASecondLoss {
+        crate::provider_loss::declare_second_loss(&w);
+        Box::pin(followed(&w, &mut payer, &mut shop)).await;
+        Box::pin(past_the_loss(&w, &payer)).await;
+    }
+    let ledger = payer.app().record_key(&target).unwrap();
+    let held = payer.app().shared_record(&ledger).await.unwrap().unwrap();
+    assert!(held.authenticated && !held.doubtful && held.written_at_ms.is_some());
+    assert_eq!(held.writer, phone.app_id());
+    assert_eq!(held.content.value().unwrap(), others);
+
+    let offer = Box::pin(resumed(&mut payer, &key)).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "10");
+    let paid = w.rail.all_executions();
+    w.rail.settle(&open, false);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    let again = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+    assert!(again.outcome.is_err(), "{again:?}");
+    let over = Box::pin(pays_under(&w, &mut shop, &mut payer, &key, "3")).await;
+    assert_over_the_limit(over);
+    assert_eq!(w.rail.all_executions(), paid);
+    assert_eq!(lifetime(&mut payer, &key).await, "10");
+    Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "2")).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_another_apps_ledger_from_before_it_only_adds() {
+    Box::pin(counts_beside_another_apps_ledger(Written::BeforeTheLoss)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_another_apps_ledger_from_after_it_only_adds() {
+    Box::pin(counts_beside_another_apps_ledger(Written::AfterTheLoss)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_after_loss_another_apps_ledger_only_adds_after_a_second_loss() {
+    Box::pin(counts_beside_another_apps_ledger(
+        Written::BeforeASecondLoss,
+    ))
+    .await;
+}
+
 #[tokio::test]
 async fn test_allowance_after_loss_prepared_compaction_counts_nothing_twice() {
     // The ledger write sent before the loss, its answer lost, had compacted an earlier payment
