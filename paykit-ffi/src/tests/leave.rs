@@ -199,6 +199,44 @@ async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A shutdown made while the wallet leaves returns once the leave has released the store.
+async fn leave_beside_a_shutdown(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, _app, _signer) = wallet.await?;
+    world.hold_back("POST", LEAVE);
+    let closing = async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let closed = wallet.shutdown().await;
+        (closed, *wallet.left.borrow())
+    };
+    let (answer, (closed, left)) = tokio::join!(wallet.clone().leave_dispatch(200), closing);
+    closed?;
+    assert_eq!(left, Some(LeaveOutcome::Pending));
+    assert_eq!(answer?, LeaveOutcome::Pending);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+/// The user signs out at the moment a wait on the feed is over: the wait says that the wallet is
+/// closed, not that a read is due.
+async fn leave_goes_before_a_wait_that_is_over(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, _app, _signer) = wallet.await?;
+    wallet
+        .leave_by
+        .send_replace(Some(Instant::now() + Duration::from_secs(600)));
+    for _ in 0..32 {
+        assert_closed(wallet.feed_wait(1)).await;
+    }
+    Ok(())
+}
+
 /// The store can't confirm its release at the sign-out: the host deletes it all the same, so
 /// the process keeps no hold of it for a retry.
 async fn leave_gives_up_a_failed_release(world: &World) -> TestResult {
@@ -313,6 +351,16 @@ fn test_leave_stops_a_busy_wallet_at_the_limit() {
 #[test]
 fn test_leave_ends_a_feed_wait() {
     run(Backend::Scripted, leave_ends_a_feed_wait);
+}
+
+#[test]
+fn test_leave_releases_the_store_before_a_shutdown_beside_it_returns() {
+    run(Backend::Scripted, leave_beside_a_shutdown);
+}
+
+#[test]
+fn test_leave_goes_before_a_feed_wait_that_is_over() {
+    run(Backend::Scripted, leave_goes_before_a_wait_that_is_over);
 }
 
 #[test]

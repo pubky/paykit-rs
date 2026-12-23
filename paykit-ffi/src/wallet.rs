@@ -42,7 +42,7 @@ pub struct NativeWallet {
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
     /// How the leave ended, set once the worker has stopped and released the store.
-    left: watch::Receiver<Option<LeaveOutcome>>,
+    pub(crate) left: watch::Receiver<Option<LeaveOutcome>>,
     rail: Arc<crate::HostRail>,
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
@@ -212,7 +212,8 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
-        return false;
+        // The resume may be what found the removal.
+        return app.app_removed();
     }
     if kept.is_empty() {
         return flights.late_of(id).is_empty();
@@ -374,13 +375,21 @@ async fn serve(
 impl NativeWallet {
     /// Finish the call in progress, refuse later calls and release writer ownership so
     /// another handle can load. Dropping the last handle does the same without waiting.
+    /// Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns once that one
+    /// has released the store.
     pub async fn shutdown(&self) -> Result<(), WalletError> {
         runtime::refuse_reentry()?;
         let (done, stopped) = oneshot::channel();
-        if self.commands.send(Command::Shutdown(done)).is_err() {
-            return Ok(());
+        if self.commands.send(Command::Shutdown(done)).is_ok() {
+            if let Ok(released) = stopped.await {
+                return released;
+            }
         }
-        stopped.await.unwrap_or(Ok(()))
+        // Something else stopped the worker: its end of the channel goes once the store is
+        // released.
+        let mut left = self.left.clone();
+        while left.changed().await.is_ok() {}
+        Ok(())
     }
     /// Leave the identity, when the user signs out: the Dispatch stops serving this app, and
     /// its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
@@ -394,9 +403,12 @@ impl NativeWallet {
     ///
     /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
     /// call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
-    /// Delete the store and the keys. A call the host was already given, such as `pay`, runs to
-    /// its own end and its answer is not used. Nothing is kept or tried again later. The App ID is never approved again:
-    /// signing in again is a new enrollment.
+    /// Delete the store and the keys. Only a `Pending` can come a moment before the release: with
+    /// a limit near 0, from a second call that asks for less time than the first one still has,
+    /// or while a call of the host's own store holds it up. [`NativeWallet::shutdown`] then
+    /// returns once the store is released. A call the host was already given, such as `pay`,
+    /// runs to its own end and its answer is not used. Nothing is kept or tried again later. The
+    /// App ID is never approved again: signing in again is a new enrollment.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,

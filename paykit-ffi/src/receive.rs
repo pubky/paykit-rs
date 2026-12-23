@@ -180,9 +180,11 @@ impl NativeWallet {
                 })
             };
             tokio::select! {
-                woken = waited => woken,
-                // The user signs out: the wallet's leave ends the wait too.
+                biased;
+                // The user signs out: the wallet's leave ends the wait too, also one that is over
+                // at the same moment.
                 _ = leave.wait_for(Option::is_some) => Err(WalletError::Closed),
+                woken = waited => woken,
             }
         })
         .await
