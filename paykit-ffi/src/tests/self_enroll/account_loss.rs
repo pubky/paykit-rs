@@ -110,6 +110,33 @@ where
     }
 }
 
+/// What a Dispatch that went back to `before`, an earlier version of the account, says until an
+/// enrollment starts the account again.
+fn went_back(
+    before: SignedDoc,
+) -> impl Fn(&Request) -> Option<(u16, serde_json::Value)> + Send + Sync {
+    let again = AtomicBool::new(false);
+    move |request| {
+        let path = request.path_and_query.as_str();
+        if path.ends_with("/enroll") {
+            again.store(true, Ordering::SeqCst);
+        }
+        if again.load(Ordering::SeqCst) {
+            return None;
+        }
+        match request.method.as_str() {
+            "GET" if path.ends_with("/apps") => {
+                Some((200, json!({ "apps": [], "identity": before })))
+            }
+            "PUT" => {
+                let current = json!({ "identity": before });
+                Some((409, refusal("stale_identity", current)))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// An intermediary that shows readers an earlier answer of the Dispatch to the public read.
 struct Replays {
     inner: Arc<dyn Transport>,
@@ -1054,27 +1081,10 @@ async fn past_an_alarm_about_the_new_generation(world: &World) -> TestResult {
             let before = at_dispatch(world, &id).await?.signed().clone();
             own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(86_400)).await?))
                 .await?;
-            let again = AtomicBool::new(false);
             own.through(|inner| Answers {
                 inner,
                 key: its_key(),
-                says: move |request: &Request| {
-                    let path = request.path_and_query.as_str();
-                    if path.ends_with("/enroll") {
-                        again.store(true, Ordering::SeqCst);
-                    }
-                    if again.load(Ordering::SeqCst) {
-                        return None;
-                    }
-                    let current = json!({ "identity": before });
-                    match request.method.as_str() {
-                        "GET" if path.ends_with("/apps") => {
-                            Some((200, json!({ "apps": [], "identity": before })))
-                        }
-                        "PUT" => Some((409, refusal("stale_identity", current))),
-                        _ => None,
-                    }
-                },
+                says: went_back(before),
             });
         }
         if case != "met in the call" {
@@ -1647,6 +1657,45 @@ async fn only_on_a_signed_loss(world: &World) -> TestResult {
 fn test_start_account_again_with_no_loss_given_starts_only_on_a_signed_one() {
     run(Backend::Scripted, only_on_a_signed_loss);
     run(Backend::Service, only_on_a_signed_loss);
+}
+
+/// The Dispatch went back to an earlier version of the account and gives no notice, while the
+/// Homeserver shows the version it had taken since. With no wallet to tell that loss, as on a
+/// new phone, the Dispatch's own answer tells it: whoever holds the identity key goes on.
+async fn where_the_dispatch_went_back(world: &World) -> TestResult {
+    let names = ["new phone", "no backup", "the device that signs"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let before = at_dispatch(world, &id).await?.signed().clone();
+        own.with_signer(async |signer| Ok(signer.set_record_max_age(Some(86_400)).await?))
+            .await?;
+        started(world, &id, FIRST, &saved).await?;
+        if case == "no backup" {
+            world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+        }
+        let mut phone = Installation::new(world, &id)?;
+        let (here, saved) = match case {
+            "the device that signs" => (&mut own, Some(saved)),
+            _ => (&mut phone, None),
+        };
+        here.through(|inner| Answers {
+            inner,
+            key: its_key(),
+            says: went_back(before),
+        });
+        let first = here.start(saved.as_deref(), ORIGIN, None).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert!(saved.is_none_or(|saved| saved == first.signer_id), "{case}");
+        started(world, &id, 2, &first.signer_id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_where_the_dispatch_went_back() {
+    run(Backend::Scripted, where_the_dispatch_went_back);
+    run(Backend::Service, where_the_dispatch_went_back);
 }
 
 /// The Dispatch lost the account and its mark, so it gives no notice: the wallet's calls answer

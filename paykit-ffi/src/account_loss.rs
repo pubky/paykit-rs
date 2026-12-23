@@ -81,7 +81,8 @@ impl WalletHost {
     /// Without a wallet to answer `NativeWallet::account_loss`, as on a new phone, or while it
     /// answers none, `loss` is none. This then asks the identity's Dispatch, and starts the
     /// account again only where a signed answer says that it is gone: a recovery notice that is
-    /// permanent, or that the Dispatch no longer holds the account `identity.json` names there.
+    /// permanent, that the Dispatch no longer holds the account `identity.json` names there, or
+    /// an earlier version of the account than `identity.json` shows, back to which it went.
     /// Otherwise it signs here as those two calls do, and returns what they return.
     /// `dispatch_origin` is the address the host sets identities up at, as for
     /// `WalletHost::approve_own_enrollment`. It counts only where neither `loss`, a copy of
@@ -218,6 +219,8 @@ struct Held {
     delivered: u64,
     /// Whether the Homeserver shows an `identity.json`, which it does only past a delivery.
     published: bool,
+    /// The generation and version of that one, where it names this Dispatch.
+    shown: Option<(u64, u64)>,
     /// The service key the newest copy names there. An account that hasn't followed a change of
     /// the service's key still answers under it (Dispatch spec 12.5).
     service_key: Option<[u8; 32]>,
@@ -241,8 +244,8 @@ enum Lost {
 
 /// What the Dispatch answers about the account, to a request signed for this one question.
 enum Told {
-    /// It serves the account at this generation.
-    Serves(u64),
+    /// It serves the account, at this generation and version.
+    Serves((u64, u64)),
     /// Only a recovery notice is left of it (Dispatch wire 7.6).
     Notice { generation: u64, permanent: bool },
     /// It holds no version of it: an enrollment waits for one where `enrolled`, else it holds
@@ -377,7 +380,6 @@ impl StartAgain {
             // Past the generation these records were at.
             named.push((generation(&stored).saturating_add(1), 0, origin));
         }
-        let shown = published.is_some();
         let docs = [published, backed_up, stored];
         let place = |doc: &IdentityDoc| (doc.generation(), doc.version(), doc.inbox().url.clone());
         named.extend(docs.iter().flatten().map(place));
@@ -385,17 +387,20 @@ impl StartAgain {
             let host = || self.dispatch_origin.clone();
             (0, 0, first.unwrap_or_else(host))
         });
+        let there = |doc: &&IdentityDoc| doc.inbox().url == origin;
+        let shown = docs[0].as_ref().filter(there).map(place_of);
         let service_key = docs
             .iter()
             .flatten()
-            .filter(|doc| doc.inbox().url == origin)
-            .max_by_key(|doc| (doc.generation(), doc.version()))
+            .filter(there)
+            .max_by_key(|doc| place_of(doc))
             .map(|doc| doc.inbox().service_key);
         Ok(Held {
             origin,
             generation,
             delivered,
-            published: shown,
+            published: docs[0].is_some(),
+            shown,
             service_key,
             install,
             pending,
@@ -430,7 +435,7 @@ impl StartAgain {
                 let doc = answer.identity.as_ref();
                 let doc = doc.and_then(|signed| IdentityDoc::verify(signed, &identity).ok());
                 Ok(doc.map_or(Told::Nothing { enrolled: true }, |doc| {
-                    Told::Serves(doc.generation())
+                    Told::Serves(place_of(&doc))
                 }))
             }
             Err(ClientError::Dispatch {
@@ -484,6 +489,10 @@ impl StartAgain {
     /// What the Dispatch says stays lost, for a host with no wallet to tell it. None when it
     /// serves the account, or gives a notice its operator may still clear (Dispatch wire 7.6).
     ///
+    /// One that serves an earlier version than the Homeserver shows went back on what it had
+    /// taken. A wallet stops over that ([`AccountLossReason::DataContradicts`]), and signing
+    /// there would undo what came after, so only a later generation goes on.
+    ///
     /// A Dispatch that lost its mark of the account too holds nothing of it. That is a loss only
     /// of the account the newest copy names there. With no copy the identity may never have had
     /// an account, and is set up as new. One that only the survey found, as in records that read
@@ -501,6 +510,9 @@ impl StartAgain {
                 generation,
                 permanent: true,
             } => Some(Lost::Generation(generation)),
+            Told::Serves(place) if held.shown.is_some_and(|shown| place < shown) => held
+                .shown
+                .map(|(generation, _)| Lost::Generation(generation)),
             Told::Nothing { enrolled } if known && !(enrolled && first) => Some(Lost::All),
             Told::Serves(_) | Told::Notice { .. } | Told::Nothing { .. } => None,
         })
@@ -634,7 +646,7 @@ impl StartAgain {
             return Err(error);
         }
         match self.ask(held, survey).await? {
-            Told::Serves(generation) if past_the_loss(lost, survey, generation) => Err(error),
+            Told::Serves((generation, _)) if past_the_loss(lost, survey, generation) => Err(error),
             Told::Serves(_) | Told::Notice { .. } | Told::Nothing { .. } => Ok(()),
         }
     }
@@ -674,6 +686,11 @@ impl StartAgain {
         let _ = signer.close().await;
         answer
     }
+}
+
+/// The generation and version of `doc`.
+fn place_of(doc: &IdentityDoc) -> (u64, u64) {
+    (doc.generation(), doc.version())
 }
 
 /// Whether a copy of `identity.json` was found. With none, nothing names a signer.
