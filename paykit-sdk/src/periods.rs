@@ -1399,6 +1399,7 @@ impl Paykit {
         } else {
             self.payer_request(request).await?
         };
+        let judged = self.judged_record(&target).await?;
         let (stored, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let (stored, body) = (stored.clone(), body.clone());
         if !body.is_recurring() {
@@ -1845,7 +1846,7 @@ impl Paykit {
             step,
             reserve,
             create: None,
-            on_record: true,
+            on_record: Some(judged),
             allowance: funding,
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
