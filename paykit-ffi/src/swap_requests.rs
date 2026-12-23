@@ -26,6 +26,8 @@ use swap_protocol::kinds::{uuid_bytes, Dir};
 use swap_protocol::record::{KeptMessage, SwapRecord};
 use swap_protocol::PROTOCOL;
 
+use std::collections::BTreeSet;
+
 /// The local keys of the listing requests the user chose to make, `asked/<hash>`: that choice
 /// is what a reconciling app may grant on when no record shows the swap (Section 9.3).
 const ASKED_PREFIX: &[u8] = b"asked/";
@@ -416,6 +418,22 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
         }
     }
     failed.map_or(Ok(()), Err)
+}
+
+/// The providers [`send_requests`] may send to, for the lookup before a flush: whether one is
+/// blocked is judged on the lists as last read.
+pub(crate) async fn providers(app: &Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
+    let mut providers = BTreeSet::new();
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if is_request(&queued.kind)
+            && queued.held
+            && !from_restore(app, &queued).await?
+            && app.counterparty_blocked_as_read(&queued.to).await? != Some(true)
+        {
+            providers.insert(queued.to);
+        }
+    }
+    Ok(providers)
 }
 
 /// How many times the queued message `msg_id` was tried.

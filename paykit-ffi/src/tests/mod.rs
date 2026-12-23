@@ -16,6 +16,7 @@ mod host_calls;
 mod late_answer;
 mod leave;
 mod lists;
+mod lookups;
 mod method;
 mod opaque;
 mod payee;

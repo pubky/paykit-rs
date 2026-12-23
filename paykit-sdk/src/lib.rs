@@ -134,7 +134,7 @@ pub use pay::{
     ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
 pub use paykit::{
-    orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
+    orphan_floor_s, FlushStep, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
     DEFAULT_RESEND_BUDGET, PRE_HANDOFF_BUDGET_MS,
 };
 pub use paykit_lib::bodies::RequestDestination;
@@ -149,7 +149,7 @@ pub use pubky_dispatch_client::app::{
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
-pub use publish::UnknownListDelivery;
+pub use publish::{ListCall, UnknownListDelivery};
 pub use rail::{
     CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
     RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,

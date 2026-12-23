@@ -749,21 +749,68 @@ async fn unrequested_sale(
         single_use: false,
     }];
     wallet.publish_list_to(peer.into(), list).await?;
+    while wallet.flush().await? {}
     Box::pin(receive(&mut payer)).await?;
     Ok((wallet, payer))
 }
 
-/// Pay the wallet of [`unrequested_sale`] `value` without a request.
-async fn pay_unrequested(world: &World, payer: &mut Paykit, value: &str) -> TestResult {
+/// A payment of `value` to the wallet of [`unrequested_sale`] without a request.
+fn unrequested(world: &World, value: &str) -> Result<sdk::UnrequestedPayment, Box<dyn Error>> {
     let payee = world.identity("buyer")?.public();
     let amount = paykit_lib::PaymentAmount {
         asset: paykit_lib::Asset::new("btc")?,
         value: paykit_lib::Decimal::new(value)?,
     };
-    let payment = sdk::UnrequestedPayment::new(payee, amount);
+    Ok(sdk::UnrequestedPayment::new(payee, amount))
+}
+
+/// Pay the wallet of [`unrequested_sale`] `value` without a request.
+async fn pay_unrequested(world: &World, payer: &mut Paykit, value: &str) -> TestResult {
+    let payment = unrequested(world, value)?;
     let paid = Box::pin(payer.pay_without_request(payment)).await.outcome?;
     assert!(matches!(paid, sdk::PayOutcome::Paid { .. }));
     Ok(())
+}
+
+/// A contact whose list the wallet withdrew before it blocked the contact, or removed its
+/// reply grant, gets the withdrawal with the next flush and can't pay the old list any more
+/// (Paykit spec 8.4, "Withdrawing a list").
+async fn withdrawn_then_shut_out(world: &World, blocked: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
+    Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
+    let peer = Vec::from(payer.identity());
+    wallet.withdraw_list_from(peer.clone()).await?;
+    if blocked {
+        wallet.block(peer).await?;
+    } else {
+        wallet.remove_reply(peer).await?;
+    }
+    while wallet.flush().await? {}
+    Box::pin(receive(&mut payer)).await?;
+    let payment = unrequested(world, "0.002")?;
+    let refused = Box::pin(payer.pay_without_request(payment)).await.outcome;
+    assert!(
+        matches!(
+            &refused,
+            Err(sdk::PaykitError::Refused(sdk::Refusal::NoDestination(_)))
+        ),
+        "{refused:?}"
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payee_withdrawal_goes_to_a_contact_shut_out_since() {
+    for blocked in [true, false] {
+        for backend in [Backend::Scripted, Backend::Service] {
+            run(backend, async move |world: &World| {
+                withdrawn_then_shut_out(world, blocked).await
+            });
+        }
+    }
 }
 
 /// The host's method states who paid (Paykit spec 8.4, "Who paid"). While its answer fails or

@@ -2807,8 +2807,9 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
 }
 
 /// The lists can't be read while several requests wait: the flush reads them once for the
-/// wallet and once for the requests, not once for each. Then one flush tries every request,
-/// more than the outbox's pass tries at a time.
+/// wallet before the providers are looked up and once after, and once for the requests, not
+/// once for each. Then one flush tries every request, more than the outbox's pass tries at a
+/// time.
 #[test]
 fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
     run(Backend::Scripted, async |world: &World| {
@@ -2829,7 +2830,7 @@ fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
             );
         }
         world.advance_ms(paykit_sdk::LISTS_REFRESH_MS + 1);
-        for _ in 0..2 {
+        for _ in 0..3 {
             world.unreachable("GET", "/allow");
         }
         wallet.flush().await?;

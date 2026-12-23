@@ -709,14 +709,38 @@ fn bound_publication(
     Ok(publication)
 }
 
+/// A call that shares a Private Payment List or ends the sharing, for [`Paykit::queue_list`].
+#[derive(Debug)]
+pub enum ListCall {
+    /// [`Paykit::publish_list_to`].
+    Publish {
+        /// The counterparty.
+        recipient: [u8; 32],
+        /// The Payment Endpoints of its list.
+        endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+    },
+    /// [`Paykit::withdraw_list_from`].
+    Withdraw {
+        /// The counterparty.
+        recipient: [u8; 32],
+    },
+    /// [`Paykit::send_list_again`].
+    SendAgain {
+        /// The list the user was shown.
+        shown: UnknownListDelivery,
+        /// The user confirmed another version.
+        confirmed: UserConfirmed,
+    },
+}
+
 /// What brings a counterparty its list, which decides whether it is tried at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedBy {
     /// A call of the host, which tries to deliver the list at once.
     Host,
-    /// A receive's pass over the lists. It only queues them for the next flush: a try reads
-    /// the counterparty's `identity.json`, so a receive would wait for each one that can't be
-    /// reached.
+    /// A receive's pass over the lists, or [`Paykit::queue_list`]. It only queues them for the
+    /// next flush: a try reads the counterparty's `identity.json`, so it would wait for each
+    /// one that can't be reached.
     Pass,
     /// The renewal of a list that is due, in the same pass and queued the same way.
     Renewal,
@@ -921,6 +945,36 @@ impl Paykit {
         recipient: [u8; 32],
         endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
     ) -> Result<()> {
+        self.choose_list(recipient, endpoints, PublishedBy::Host)
+            .await
+    }
+
+    /// Make `call` without a try to deliver its list, which reads the counterparty's
+    /// `identity.json` and takes seconds when that can't be reached: the choice is stored, and
+    /// the list signed, recorded and queued. The next [`Paykit::flush`] sends it. Everything
+    /// else is as in `call`'s own method.
+    ///
+    /// # Errors
+    ///
+    /// Those of `call`'s own method.
+    pub async fn queue_list(&mut self, call: ListCall) -> Result<()> {
+        let by = PublishedBy::Pass;
+        match call {
+            ListCall::Publish {
+                recipient,
+                endpoints,
+            } => self.choose_list(recipient, endpoints, by).await,
+            ListCall::Withdraw { recipient } => self.withdraw_list(recipient, by).await,
+            ListCall::SendAgain { shown, .. } => self.confirm_list(&shown, by).await,
+        }
+    }
+
+    async fn choose_list(
+        &mut self,
+        recipient: [u8; 32],
+        endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
+        by: PublishedBy,
+    ) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
@@ -965,7 +1019,7 @@ impl Paykit {
                 chosen
             }
         };
-        Box::pin(self.publish_recipient(choice, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(choice, None, by)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -1013,6 +1067,10 @@ impl Paykit {
     /// unresolved, or while a confirmed list can't be published yet. A store or client
     /// failure.
     pub async fn withdraw_list_from(&mut self, recipient: [u8; 32]) -> Result<()> {
+        self.withdraw_list(recipient, PublishedBy::Host).await
+    }
+
+    async fn withdraw_list(&mut self, recipient: [u8; 32], by: PublishedBy) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
@@ -1028,10 +1086,10 @@ impl Paykit {
             self.unknown_issue(&mut prior).await?;
             let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
-            Box::pin(self.publish_recipient(left, None, PublishedBy::Host)).await?;
+            Box::pin(self.publish_recipient(left, None, by)).await?;
             return Ok(());
         }
-        Box::pin(self.publish_recipient(prior, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(prior, None, by)).await?;
         self.refuse_unknown_list(&recipient).await
     }
 
@@ -1076,6 +1134,10 @@ impl Paykit {
         shown: &UnknownListDelivery,
         _confirmed: UserConfirmed,
     ) -> Result<()> {
+        self.confirm_list(shown, PublishedBy::Host).await
+    }
+
+    async fn confirm_list(&mut self, shown: &UnknownListDelivery, by: PublishedBy) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
@@ -1103,7 +1165,7 @@ impl Paykit {
         // Kept first: an unresolved earlier publication answers "not now", and a later
         // call or receive sends the confirmed version.
         self.resolve_publications(&shown.recipient).await?;
-        Box::pin(self.publish_recipient(recipient, None, PublishedBy::Host)).await?;
+        Box::pin(self.publish_recipient(recipient, None, by)).await?;
         self.refuse_unknown_list(&shown.recipient).await
     }
 

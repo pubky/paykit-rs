@@ -291,6 +291,13 @@ impl DeliveryClock {
         }
     }
 
+    /// Forget the time the current operation observed.
+    fn forget_observed(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.observed = None;
+        }
+    }
+
     /// Note that a read the current operation made failed: it reads the time no more, and
     /// what waits on it waits for the next operation (Paykit wire 4.1).
     pub(crate) fn read_failed(&self) {
@@ -801,6 +808,19 @@ impl Paykit {
         &mut self,
     ) -> crate::Result<pubky_dispatch_client::app::OutboxReport> {
         self.send_outbox().await
+    }
+
+    /// Whom the next flush of the outbox sends to, with no request. The highest service time
+    /// verified stands in for the one the flush will observe, to choose only: no message goes
+    /// on it (Paykit spec 8.1, "Messages already queued").
+    pub(crate) async fn next_recipients(&mut self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let observed = self.protocol.delivery.observed(self.now()).is_some();
+        self.observe_service_time();
+        let recipients = self.app.outbox_recipients().await;
+        if !observed {
+            self.protocol.delivery.forget_observed();
+        }
+        Ok(recipients?)
     }
 
     /// Keep the highest service time verified, which a response just brought, as the current

@@ -4,7 +4,8 @@ use crate::{
 };
 use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
+    AppError, LeaveMode, Protocol, ProtocolSet, RecipientCopies, RecipientLookup, Refusal,
+    UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
@@ -36,7 +37,8 @@ enum Command {
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
-/// the call runs to its end, and its effect is in the store for the next read.
+/// the call runs to its end, and its effect is in the store for the next read. A call that
+/// says that others go in between takes its turn in parts, and may end after one.
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
@@ -121,6 +123,24 @@ impl NativeWallet {
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         self.run(call, false).await
+    }
+
+    /// Read what `lookup` holds while other wallet calls run. The read ends with a caller that
+    /// stops waiting, and with [`WalletError::Closed`] once the wallet leaves
+    /// ([`NativeWallet::leave_dispatch`]).
+    pub(crate) async fn look_up(
+        &self,
+        lookup: RecipientLookup,
+    ) -> Result<RecipientCopies, WalletError> {
+        let mut leave = self.leave_by.subscribe();
+        runtime::run_while_waited(move || async move {
+            tokio::select! {
+                biased;
+                _ = leave.wait_for(Option::is_some) => Err(WalletError::Closed),
+                copies = lookup.read() => Ok(copies),
+            }
+        })
+        .await
     }
 
     async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
