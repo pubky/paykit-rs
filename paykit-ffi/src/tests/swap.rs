@@ -1052,6 +1052,11 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
                 contract(record);
                 record["unfunded"] = json!(true);
             }
+            End::TimedOut => {
+                timed_out(record);
+                record["uploaded"] = json!(true);
+                record["final_at"] = json!("2026-12-18T11:00:00.000Z");
+            }
             // Any kept message serves: the write goes by the refusal being there.
             End::Refused => {
                 record["refusal"] = json!({"message": record["commit"], "request": null});
@@ -1065,7 +1070,10 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     put_past_rules(&wallet, provider, |record| {
         contract(record);
         record["refusal"] = Value::Null;
-        record["unfunded"] = json!(false);
+        for member in ["unfunded", "timed_out", "uploaded"] {
+            record[member] = json!(false);
+        }
+        record["final_at"] = Value::Null;
         record["funding_started"] = json!(true);
     })
     .await?;
@@ -1090,8 +1098,9 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let conflicted = read().await?.ok_or("no record")?;
     assert!(conflicted.divergent && !conflicted.upload_current);
     let held: SwapRecord = serde_json::from_str(&conflicted.json)?;
-    assert!(!held.funding_started && !held.uploaded);
-    assert_eq!(held.unfunded, matches!(end, End::Unfunded));
+    assert!(!held.funding_started);
+    assert_eq!(held.uploaded, matches!(end, End::TimedOut));
+    assert_eq!(held.unfunded, matches!(end, End::Unfunded | End::TimedOut));
     assert_eq!(held.holds_refusal(), matches!(end, End::Refused));
 
     let mut mine: Value = serde_json::from_str(&conflicted.json)?;
@@ -1113,20 +1122,26 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
             matches!(resolved, Err(WalletError::NeedsUser { .. })),
             "{resolved:?}"
         );
-        if matches!(end, End::Refused) {
-            // A contract recovered beside the refusal undoes that end, so its write goes through.
-            mine["user_resolved"] = json!(false);
-            contract(&mut mine);
-            mine["recovered"] = json!(true);
-            let recovered = write(&mine).await;
-            assert!(
-                matches!(recovered, Ok(SwapWrite::Written { .. })),
-                "{recovered:?}"
-            );
-            let after = read().await?.ok_or("no record")?;
-            assert!(!after.divergent);
-            assert!(serde_json::from_str::<SwapRecord>(&after.json)?.uploaded);
+        // Evidence that undoes the end goes through: a contract recovered beside the refusal, or
+        // a funding seen after a timeout.
+        mine["user_resolved"] = json!(false);
+        match end {
+            End::Refused => {
+                contract(&mut mine);
+                mine["recovered"] = json!(true);
+            }
+            End::TimedOut => mine["observed"]["funding_txid"] = json!("ab".repeat(32)),
+            End::None | End::Unfunded => return Ok(()),
         }
+        let undone = write(&mine).await;
+        assert!(
+            matches!(undone, Ok(SwapWrite::Written { .. })),
+            "{undone:?}"
+        );
+        let after = read().await?.ok_or("no record")?;
+        assert!(!after.divergent);
+        let after: SwapRecord = serde_json::from_str(&after.json)?;
+        assert!(after.uploaded && after.final_at.is_none());
     } else {
         assert!(
             matches!(written, Ok(SwapWrite::Written { .. })),
@@ -1143,6 +1158,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
 enum End {
     None,
     Unfunded,
+    TimedOut,
     Refused,
 }
 
@@ -1157,6 +1173,13 @@ fn test_swap_record_write_over_conflicting_copies_marks_it() {
 fn test_swap_record_write_needs_the_user_where_a_conflicting_copy_may_undo_its_end() {
     run(Backend::Scripted, async |world: &World| {
         conflicting_copies(world, End::Unfunded).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_needs_the_user_on_a_timed_out_swap_in_conflict() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::TimedOut).await
     });
 }
 
