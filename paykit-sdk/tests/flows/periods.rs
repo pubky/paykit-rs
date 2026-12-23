@@ -4649,7 +4649,7 @@ async fn test_periods_proof_over_a_payee_request_record_that_never_opens_kept_th
 }
 
 /// Alice's payer record of `request`.
-fn payer_request_at(request: &RequestRef) -> RecordTarget {
+pub(crate) fn payer_request_at(request: &RequestRef) -> RecordTarget {
     let collection = Collection::PayerActivity;
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.policy(None)),
@@ -5546,7 +5546,7 @@ async fn test_periods_named_endpoints_keep_the_required_app_constraint() {
                     body,
                 );
                 shop.receive(None).await.unwrap();
-                let sale = shop.payee_activity().await.unwrap().remove(0);
+                let sale = shop.payee_activity().await.unwrap().entries.remove(0);
                 assert_eq!(sale.periods[0].details.len(), 1);
                 let record = sale.periods[0].record;
                 let verified = shop.verify_payment(&record).await.unwrap().is_some();
@@ -6007,6 +6007,7 @@ async fn recurring_receipt_evidence_arrives() {
         .payee_activity()
         .await
         .unwrap()
+        .entries
         .remove(0)
         .periods
         .remove(0);
@@ -6035,6 +6036,7 @@ async fn recurring_receipt_evidence_arrives() {
         .payee_activity()
         .await
         .unwrap()
+        .entries
         .remove(0)
         .periods
         .remove(0);

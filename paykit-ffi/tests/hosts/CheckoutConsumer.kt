@@ -178,7 +178,7 @@ private suspend fun restoreCheckout(
             host.load(app).use { wallet ->
                 check(!wallet.restoreState().reconciling)
                 wallet.finishReceive()
-                val request = wallet.requests().single { it.id.requestHash.contentEquals(original.requestHash) }
+                val request = wallet.requests().entries.single { it.id.requestHash.contentEquals(original.requestHash) }
                 val refused = wallet.payRequest(original, options).decision as PaymentDecision.Error
                 val confirmation = checkNotNull((refused.error as WalletException.NeedsUser).failure.refusal())
                 val hold = confirmation.kind() as RefusalKind.HeldAfterRestore
@@ -326,7 +326,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         }
                         val sent = fixture.sendCheckout()
                         wallet.finishReceive()
-                        val view = wallet.requests().single()
+                        val view = wallet.requests().entries.single()
                         check(view.id.requestHash.contentEquals(sent.requestHash) && view.id.payee.contentEquals(sent.payee))
                         check(view.paymentReference == "checkout-7" && view.amount.value == "7")
                         val options = PaymentOptions(null, null, false, false, emptyList())

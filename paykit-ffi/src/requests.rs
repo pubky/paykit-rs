@@ -8,6 +8,18 @@ use crate::{
 use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
 
+/// The one-time requests the payer holds, and how many payer records the wallet leaves out,
+/// from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct OneTimeRequestList {
+    /// The one-time requests the wallet can show.
+    pub entries: Vec<OneTimeRequest>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+    /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+    /// give the same one.
+    pub left_out: u64,
+}
+
 /// A request the payer holds.
 #[derive(uniffi::Record)]
 pub struct OneTimeRequest {
@@ -49,6 +61,9 @@ pub struct OneTimeRequest {
     /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
     /// take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+    /// (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+    pub stopped_by: Option<crate::StoppedBy>,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
@@ -423,12 +438,14 @@ impl NativeWallet {
         .await
     }
 
-    /// List one-time payment requests and their verified current status.
-    pub async fn requests(&self) -> Result<Vec<OneTimeRequest>, WalletError> {
+    /// List one-time payment requests and their verified current status. A record the wallet
+    /// can't open or bind isn't in the entries; `left_out` counts those, from the same read.
+    pub async fn requests(&self) -> Result<OneTimeRequestList, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
-                app.requests()
-                    .await?
+                let requests = app.requests().await?;
+                let left_out = crate::payee::count(requests.left_out);
+                let entries = requests
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(|r| {
@@ -455,12 +472,14 @@ impl NativeWallet {
                             manual_only: r.manual_only,
                             status: r.status.into(),
                             stop_reason: r.stop_reason,
+                            stopped_by: r.stopped_by.map(Into::into),
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                             allowance: r.allowance.map(Vec::from),
                         })
                     })
-                    .collect()
+                    .collect::<Result<_, WalletError>>()?;
+                Ok(OneTimeRequestList { entries, left_out })
             })
         })
         .await
@@ -473,7 +492,7 @@ impl NativeWallet {
     ///
     /// A subscription is rejected only before it is accepted and up to its proposal expiry:
     /// later the call fails with `subscribed` or `deadline_passed`. A one-time request that
-    /// is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+    /// is already accepted fails with `already_accepted`: `cancel_request` ends it. It also fails with
     /// `rejected`, `cancelled` or `already_paid` once the request is so, with
     /// `payment_in_progress` while a payment of it is being made, and with
     /// `may_be_paid_reconcile` while one's outcome is unknown.

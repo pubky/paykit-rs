@@ -3,10 +3,13 @@
 //! fail the attempt only on proof that nothing was funded. The host names the attempt; which
 //! swap it is, and every deadline, comes from what these calls keep and the swap's record.
 
-use crate::error::{own_failure, SWAP_COPIES_CONFLICT};
+use crate::error::{
+    own_failure, SWAP_COPIES_CONFLICT, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE,
+    SWAP_RESOLVED,
+};
 use crate::swap::{
-    fresh, fresh_at, funding_deadline_ms, funding_evidence, later, not_now, other_identity,
-    quote_of, refuse_blocked, refused_now, runs_swap, shows_end, target, write_record,
+    fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity, quote_of,
+    reconciling, refuse_blocked, refused_now, runs_swap, shows_end, target, write_record,
 };
 use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
@@ -187,8 +190,9 @@ impl NativeWallet {
     /// commit was made for is ended with `swap_fail_payment`.
     ///
     /// Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-    /// expired; with `NeedsUser` (`client_not_now`) while the wallet reconciles or when a
-    /// record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
+    /// expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
+    /// when a record for the quote exists, which may be of a commit whose answer was lost; with
+    /// `counterparty_blocked` for a provider the user blocked.
     pub async fn swap_open_payment(
         &self,
         quote: String,
@@ -205,7 +209,7 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 if app.app().reconcile_mode() {
-                    return Err(not_now("a wallet that reconciles opens no new swap"));
+                    return Err(reconciling());
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &pubky_id(&quote.from))?;
@@ -218,7 +222,7 @@ impl NativeWallet {
                     .await?
                     .is_some_and(|held| !deleted(&held))
                 {
-                    return Err(not_now("a record for this quote exists"));
+                    return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let now_ms = service_time(app)?;
                 if now_ms >= quote.body.valid_until.saturating_mul(1000) {
@@ -309,11 +313,14 @@ impl NativeWallet {
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
     /// handoff, its swap's record holds conflicting copies, which a newer write to it settles
-    /// (`NeedsUser`, `swap_copies_conflict`, where the copy read shows the swap's end),
-    /// or the attempt ended and that record awaits its recovery; `NeedsUser` for a record that
-    /// can't be funded on any more, such as one from before a provider loss:
-    /// `swap_fail_payment` ends its attempt past the funding deadline. `NeedsUser` comes for a
-    /// record this version can't read too, which needs an update of the app.
+    /// (`NeedsUser`, `swap_copies_conflict`, where the copy read shows the swap's end), or the
+    /// attempt ended and that record awaits its recovery.
+    ///
+    /// `NeedsUser` with `swap_not_fundable` for a record that can't be funded on any more, such
+    /// as one from before a provider loss: this call funded nothing, but the swap may have been
+    /// funded before, and `swap_fail_payment` ends its attempt past the funding deadline; with
+    /// `swap_record_unreadable` for a record this version can't read, which needs an update of
+    /// the app; and with `dispatch_client_hold` while the wallet reconciles.
     pub async fn swap_fund_payment(
         &self,
         attempt_id: String,
@@ -360,7 +367,7 @@ impl NativeWallet {
                 // Another app's swap, or one a provider loss may have overtaken, is never
                 // funded here (swap spec Section 6, "One funder").
                 if read.upload || !fundable(record) {
-                    return Err(not_now(NOT_FUNDABLE));
+                    return Err(own_failure(SWAP_NOT_FUNDABLE));
                 }
                 let quote = contract_quote(app, record)?;
                 let mut mine = record.clone();
@@ -405,7 +412,7 @@ impl NativeWallet {
                                 return stop(app, &attempt, &read, "recorded unfunded").await;
                             }
                             if !fundable(&read.record) {
-                                return Err(not_now(NOT_FUNDABLE));
+                                return Err(own_failure(SWAP_NOT_FUNDABLE));
                             }
                         }
                         SwapWrite::FenceClosed => {
@@ -465,9 +472,11 @@ impl NativeWallet {
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
-    /// copies, which a newer write to it settles, also once the attempt ended. `NeedsUser` for
-    /// a swap with no contract that the user resolved, conflicting copies of which the one read
-    /// shows the swap's end (`swap_copies_conflict`), or a record this version can't read,
+    /// copies, which a newer write to it settles, also once the attempt ended.
+    ///
+    /// `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved;
+    /// with `swap_copies_conflict` for conflicting copies of which the one read shows the
+    /// swap's end; and with `swap_record_unreadable` for a record this version can't read,
     /// which needs an update of the app. An attempt handed off, or one a restore brought back,
     /// is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
@@ -520,7 +529,7 @@ impl NativeWallet {
                 }
                 // Missing members prove nothing on a record a provider loss may have overtaken.
                 if record.user_resolved {
-                    return Err(not_now("the user resolved the swap"));
+                    return Err(own_failure(SWAP_RESOLVED));
                 }
                 if read.upload || record.uploaded {
                     return Err(later(AWAITS_RECOVERY));
@@ -536,7 +545,6 @@ impl NativeWallet {
     }
 }
 
-const NOT_FUNDABLE: &str = "the swap's record can't be funded on";
 const PAST_DEADLINE: &str = "the time to fund the contract has passed";
 const NO_COMMIT: &str = "no commit was made for the attempt";
 /// A swap is compacted only 30 days after its end, past every deadline, and is final for good
@@ -767,12 +775,12 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
     }))
 }
 
-/// The record that `held` shows, by the rules of [`read_swap`].
+/// The record that `held` shows, by the rules of [`read_swap`]. One this version can't read
+/// is the user's to see, since no wait changes it.
 pub(crate) fn settled(held: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
     let record = match &held.content {
         RecordContent::Value(json) => Some(
-            crate::swap::known_record(json)
-                .ok_or_else(|| not_now("this version can't read the stored record"))?,
+            crate::swap::known_record(json).ok_or_else(|| own_failure(SWAP_RECORD_UNREADABLE))?,
         ),
         _ => None,
     };
@@ -1028,9 +1036,9 @@ pub(crate) async fn commit_marker(
     if commit_may_land(app, &attempt).await? {
         return Err(later("the commit's write may still land"));
     }
-    // Its record may be missing here, lost with its provider.
+    // One commit goes to a quote. Its record may be missing here, lost with its provider.
     if committed(app, &attempt).await?.is_some() {
-        return Err(not_now("the attempt's commit was made already"));
+        return Err(own_failure(SWAP_QUOTE_USED));
     }
     let key = marker_key(&attempt);
     if app.app().protocol_get(PROTOCOL, &key).await?.is_some() {

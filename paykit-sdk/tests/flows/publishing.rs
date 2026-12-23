@@ -2253,7 +2253,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
         seller.app_mut().follow_provider().await.unwrap();
     }
     rotate(&middle, 2);
-    store_bundle_at(&w, &middle, other.app_id(), other.app().cert(), 1);
+    store_bundle_at(&w.alice, &middle, other.app_id(), other.app().cert(), 1);
     shop.app_mut().refresh_identity().await.unwrap();
     other.receive(None).await.unwrap();
     other.receive(None).await.unwrap();
@@ -2277,7 +2277,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     shop.app_mut().refresh_identity().await.unwrap();
     shop.app_mut().follow_provider().await.unwrap();
     rotate(&latest, 3);
-    store_bundle_at(&w, &latest, publisher, shop.app().cert(), 3);
+    store_bundle_at(&w.alice, &latest, publisher, shop.app().cert(), 3);
     let family = Collection::with_permanent_generations(
         "paykit.private_list_publications",
         "paykit_request",
@@ -2308,7 +2308,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     assert_eq!(published(&shop, &wallet).await, expected);
 
     // The missing key identifies the counter as another app's publication.
-    store_bundle_at(&w, &latest, publisher, shop.app().cert(), 1);
+    store_bundle_at(&w.alice, &latest, publisher, shop.app().cert(), 1);
     for _ in 0..3 {
         shop.receive(None).await.unwrap();
     }
@@ -5174,4 +5174,152 @@ async fn test_publication_spreads_many_due_renewals_over_receives() {
         shop.receive(None).await.unwrap();
         assert_eq!(renewed(), (1..RENEWALS_PER_RECEIVE + 3).collect::<Vec<_>>());
     }
+}
+
+/// Bob's shop on a store whose reads of the outbox can fail, and alice's wallet, each of
+/// which admits the other.
+async fn shop_on_a_failing_outbox(
+    w: &World,
+) -> (Paykit, Paykit, std::sync::Arc<crate::common::FailNextKeep>) {
+    let store = std::sync::Arc::new(crate::common::FailNextKeep::default());
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "publisher",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            std::sync::Arc::clone(&store) as _,
+        )
+        .await;
+    let mut wallet = w.wallet("wallet").await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    (shop, wallet, store)
+}
+
+async fn queued(shop: &Paykit) -> usize {
+    shop.app().queued_messages("paykit").await.unwrap().len()
+}
+
+#[tokio::test]
+async fn test_publishing_a_queued_list_is_no_failure_when_its_delivery_fails() {
+    // A list, its withdrawal, and a list sent again are recorded and queued, and the store
+    // then reads nothing of the outbox: each call succeeds, and its message goes at the next
+    // flush.
+    let w = World::new();
+    let (mut shop, _wallet, store) = shop_on_a_failing_outbox(&w).await;
+    let payer = w.alice_id();
+    for withdraw in [false, true] {
+        store.fail_outbox_after_queue();
+        if withdraw {
+            shop.withdraw_list_from(payer).await.unwrap();
+        } else {
+            shop.publish_list_to(payer, offered("lno1queued"))
+                .await
+                .unwrap();
+        }
+        store.heal_outbox();
+        assert_eq!(queued(&shop).await, 1, "withdraw {withdraw}");
+        shop.flush().await.unwrap();
+        assert_eq!(queued(&shop).await, 0);
+    }
+    let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
+        shop.publish_list_to(payer, offered("lno1again"))
+            .await
+            .unwrap();
+    })
+    .await;
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1again"))
+            .await
+            .unwrap_err(),
+    );
+    let writes = w.record_writes(&w.bob, &key);
+    store.fail_outbox_after_queue();
+    shop.send_list_again(&shown, paykit_sdk::UserConfirmed::new())
+        .await
+        .unwrap();
+    store.heal_outbox();
+    assert_eq!(w.record_writes(&w.bob, &key), writes + 1);
+    assert_eq!(queued(&shop).await, 1);
+    // The same list set again, while it is still queued: a try that fails leaves it so.
+    store.fail_next_outbox_read();
+    shop.publish_list_to(payer, offered("lno1again"))
+        .await
+        .unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), writes + 1);
+    assert_eq!(queued(&shop).await, 1);
+    shop.flush().await.unwrap();
+    assert_eq!(queued(&shop).await, 0);
+}
+
+#[tokio::test]
+async fn test_sending_a_list_again_fails_while_no_version_of_it_is_queued() {
+    let w = World::new();
+    let (mut shop, _wallet, store) = shop_on_a_failing_outbox(&w).await;
+    let payer = w.alice_id();
+    let (_, key) = unknown_list(&w, &mut shop, payer, async |shop| {
+        shop.publish_list_to(payer, offered("lno1again"))
+            .await
+            .unwrap();
+    })
+    .await;
+    let shown = unknown_shown(
+        shop.publish_list_to(payer, offered("lno1again"))
+            .await
+            .unwrap_err(),
+    );
+    // The list shown was given up, and the store fails before a newer version is reserved.
+    store.fail_next_outbox_read_after_confirmation();
+    let sent = shop
+        .send_list_again(&shown, paykit_sdk::UserConfirmed::new())
+        .await;
+    assert_eq!(queued(&shop).await, 0);
+    assert_eq!(w.record_writes(&w.bob, &key), 1);
+    assert!(store_failed(&sent), "{sent:?}");
+    // The confirmation is kept, and the next receive sends the list.
+    assert_eq!(shop.lists_waiting_to_send_again().await.unwrap(), [payer]);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
+    assert!(shop.lists_waiting_to_send_again().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_withdrawing_a_list_fails_while_no_version_of_it_is_queued() {
+    // The withdrawal was given up undelivered, which the shop has taken or not yet, and the
+    // store fails as the host withdraws the list again.
+    for taken in [false, true] {
+        let w = World::new();
+        let (mut shop, _wallet, store) = shop_on_a_failing_outbox(&w).await;
+        let payer = w.alice_id();
+        shop.publish_list_to(payer, offered("lno1first"))
+            .await
+            .unwrap();
+        give_up_withdrawal(&mut shop, payer).await;
+        if taken {
+            shop.receive(None).await.unwrap();
+        }
+        w.clock.advance_ms(crate::common::HOUR_MS);
+        let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+        store.fail_next_outbox_read();
+        let withdrawn = shop.withdraw_list_from(payer).await;
+        assert_eq!(queued(&shop).await, 0, "taken {taken}");
+        assert_eq!(w.record_writes(&w.bob, &key), 2, "taken {taken}");
+        assert!(store_failed(&withdrawn), "taken {taken}: {withdrawn:?}");
+        // The next receives send the withdrawal that is due.
+        for _ in 0..2 {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(w.record_writes(&w.bob, &key), 3, "taken {taken}");
+    }
+}
+
+/// A call that failed as the store did.
+fn store_failed(result: &paykit_sdk::Result<()>) -> bool {
+    matches!(
+        result,
+        Err(paykit_sdk::PaykitError::Client(
+            pubky_dispatch_client::app::AppError::Store(_)
+        ))
+    )
 }

@@ -515,6 +515,10 @@ pub struct RequestView {
     /// payee cancelled the request (Paykit wire 4.8). Otherwise `None`. Show it as free text
     /// from the payee and never take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when the status is [`RequestStatus::Rejected`], which is
+    /// always the payer, or [`RequestStatus::Cancelled`] (Paykit spec 8.1): the side whose
+    /// message the status comes from, never which of its apps. Otherwise `None`.
+    pub stopped_by: Option<StoppedBy>,
     /// The payment deadline (Paykit wire 4.4), `None` for none. Enforced: no attempt starts
     /// after it, and the payee credits no payment dated after it (Paykit spec 7.1).
     pub payment_deadline: Option<PaymentDeadline>,
@@ -582,6 +586,7 @@ impl std::fmt::Debug for RequestView {
             .field("per_period_endpoints", &self.per_period_endpoints)
             .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
             .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("stopped_by", &self.stopped_by)
             .field("payment_deadline", &self.payment_deadline)
             .field(
                 "accepted_endpoint_identifiers",
@@ -618,6 +623,70 @@ pub enum PayeeStatus {
     ProofReceived,
     /// Credited: the record holds the payee's receipt and the payer's proof it confirms.
     Receipted,
+}
+
+/// A message recorded and queued that nothing more is known of now: the next flush tries it.
+const QUEUED: MessageDelivery = MessageDelivery::Queued {
+    tries: 0,
+    last_error: None,
+};
+
+/// The entries of an activity collection this app holds, and how many of its records they
+/// leave out, both from one read: what [`Paykit::payee_activity`] and [`Paykit::requests`]
+/// return. It reads as the slice of its entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActivityList<T> {
+    /// The entries, one for each request, and on the payee's side for each payment without
+    /// one.
+    pub entries: Vec<T>,
+    /// How many records of the collection this app holds and can't open or bind (Paykit wire
+    /// 5.3), which no entry shows. One of them may be a request's, so only while this is zero
+    /// does a request's absence from the entries show that this app holds no record of it.
+    /// Every such record counts, whether it is a request's, a Billing Period's or a payment's
+    /// without a request: the count doesn't tell which.
+    ///
+    /// A record held under a policy that isn't Paykit's doesn't count. A record's key derives
+    /// from its policy (Dispatch wire 1.5), so it isn't the record of any request, and the
+    /// client doesn't read it. Nor does a write the client didn't take and keeps no record of,
+    /// nor a Billing Period's record that opens and binds while the record of its request
+    /// isn't held: no entry shows that period, and it is no request of its own.
+    pub left_out: usize,
+}
+
+impl<T> std::ops::Deref for ActivityList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.entries
+    }
+}
+
+impl<T> IntoIterator for ActivityList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a ActivityList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+/// The side of a request that stopped it, by a rejection or a cancellation (Paykit spec 8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// The payer rejected or cancelled the request.
+    Payer,
+    /// The payee cancelled the request.
+    Payee,
 }
 
 /// A request this identity sent, or a payment without a request it received, as the payee
@@ -670,6 +739,10 @@ pub struct PayeeActivity {
     /// 4.8). Otherwise `None`. Show it as free text from the payer and never take it as
     /// proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, for [`PayeeStatus::Rejected`], which is always the payer, or
+    /// [`PayeeStatus::Cancelled`] (Paykit spec 8.1): the side whose message the status comes
+    /// from, never which of its apps. Otherwise `None`.
+    pub stopped_by: Option<StoppedBy>,
     /// The proposal expiry. It bounds when the payer may start paying a one-time request or
     /// accept a recurring one, never the credit of a payment (Paykit wire 4.5).
     pub proposal_expires_at_ms: Option<u64>,
@@ -706,6 +779,7 @@ impl std::fmt::Debug for PayeeActivity {
             .field("created_at_ms", &self.created_at_ms)
             .field("acceptance_created_at_ms", &self.acceptance_created_at_ms)
             .field("stop_reason", &self.stop_reason.as_ref().map(String::len))
+            .field("stopped_by", &self.stopped_by)
             .field("proposal_expires_at_ms", &self.proposal_expires_at_ms)
             .field("payment_deadline", &self.payment_deadline)
             .field(
@@ -796,6 +870,15 @@ fn stop_reason(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<
     }
 }
 
+/// Who sent the stop shown in this view (Paykit spec 8.1).
+fn stopped_by(record: &ActivityRecord, stop: Option<&StoredMessage>) -> Option<StoppedBy> {
+    let from_counterparty = stop?.sender() == record.counterparty;
+    Some(match (record.side, from_counterparty) {
+        (ActivitySide::Payer, false) | (ActivitySide::Payee, true) => StoppedBy::Payer,
+        (ActivitySide::Payer, true) | (ActivitySide::Payee, false) => StoppedBy::Payee,
+    })
+}
+
 /// The record holds this identity's rejection (Paykit spec 8.1). Status comes from the
 /// messages held, never from `status` (Paykit wire 5.3).
 pub(crate) fn rejected(record: &ActivityRecord) -> bool {
@@ -880,7 +963,7 @@ impl Paykit {
     /// [`pubky_dispatch_client::app::AppEvent::KeptBatchesWaiting`]. A record in
     /// [`Paykit::payee_activity`] with that reference then means the request is recorded: the
     /// host doesn't send it again. With no such record and
-    /// [`Paykit::payee_activity_left_out`] at zero, the request never went out and won't.
+    /// [`ActivityList::left_out`] at zero, the request never went out and won't.
     /// While that count isn't zero, the request's record may be one the list leaves out, so
     /// the host doesn't send it again.
     ///
@@ -896,14 +979,15 @@ impl Paykit {
     /// [`PaykitError::Lib`] with `Validation` for a draft that breaks Paykit wire 4.5, such
     /// as a payment deadline of the other kind of request, or both kinds;
     /// [`Refusal::MessageTooLarge`] for a draft whose request message is over 16 KiB, with
-    /// nothing recorded or queued; the client's errors. A failure that leaves the request's batch kept (the network, `429`,
-    /// `503`) is no error: the request is reported sent, [`MessageDelivery::Kept`], recorded
-    /// and queued by the app's next write or read, so the host doesn't send a second one.
-    /// After any other error but a store failure nothing of the request was kept, and the
-    /// host may send it again. A store failure is returned bare when the client can't tell
-    /// whether it kept the batch, which may still go out with the next write or read: a
-    /// host that retries after one reads [`Paykit::payee_activity`] and
-    /// [`Paykit::payee_activity_left_out`] after its next write first.
+    /// nothing recorded or queued; the client's errors; [`PaykitError::MaybeSent`].
+    ///
+    /// The error says whether the request can exist or still go out:
+    ///
+    /// | The call's answer | The request |
+    /// |---|---|
+    /// | `Ok`, whatever its [`MessageDelivery`] | Recorded, or kept to be recorded by the next write or read ([`MessageDelivery::Kept`], after the network, `429` or `503`). It goes out by itself: never send a second one. |
+    /// | [`PaykitError::MaybeSent`] | The store failed and can't say whether it is recorded: it may be, and may still go out with the next write or read. Look for it as after a stop, above, before sending again. |
+    /// | Any other error, a store failure included | It doesn't exist and never goes out. The host may make the call again once the error's cause is gone. |
     pub async fn send_request(&mut self, to: [u8; 32], draft: RequestDraft) -> Result<SentRequest> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -993,14 +1077,28 @@ impl Paykit {
             request_hash: hash,
         });
         if let Err(error) = self.submit(batch).await {
-            let Some(batch_id) = error.kept_batch() else {
-                return Err(error.into());
+            let delivery = match (error.kept_batch(), error) {
+                // The client indexes the request by its `msg_id` in the commit that keeps the
+                // batch, so `Paykit::message_delivery` answers it from there, after a reload
+                // too.
+                (Some(batch_id), _) => MessageDelivery::Kept { batch_id },
+                // An error that names no kept batch means none was kept, but for a store
+                // failure: the client gives it when it can't read whether it kept one, and
+                // when the batch applied and saving that failed. The store says which, unless
+                // it still can't be read. A delivery that failed is of a batch the client
+                // dropped: nothing of it was recorded or queued, so there is no request.
+                (None, AppError::Store(store)) => match self.app.delivery(&msg_id).await {
+                    Ok(None | Some(Delivery::Failed { .. })) => {
+                        return Err(AppError::Store(store).into())
+                    }
+                    Ok(Some(delivery)) => MessageDelivery::of(delivery),
+                    Err(_) => return Err(PaykitError::MaybeSent(store)),
+                },
+                (None, error) => return Err(error.into()),
             };
-            // The client indexes the request by its `msg_id` in the commit that keeps the
-            // batch, so `Paykit::message_delivery` answers it from there, after a reload too.
             return Ok(SentRequest {
                 msg_id,
-                delivery: MessageDelivery::Kept { batch_id },
+                delivery,
                 request,
             });
         }
@@ -1008,7 +1106,7 @@ impl Paykit {
         // queued for the next flush, and the call still reports it sent, so the caller
         // doesn't send a second request.
         Ok(SentRequest {
-            delivery: self.delivered(&msg_id).await?,
+            delivery: self.delivered(&msg_id).await,
             msg_id,
             request,
         })
@@ -1016,17 +1114,14 @@ impl Paykit {
 
     /// Where `msg_id`, recorded and queued, is once a try to deliver it now is made: a try
     /// that fails leaves it queued for the next flush, and the call still reports it sent,
-    /// so the caller doesn't send a second message.
-    pub(crate) async fn delivered(&mut self, msg_id: &str) -> Result<MessageDelivery> {
+    /// so the caller doesn't send a second message. So does a store that can't say now how
+    /// far it got: the message is queued, and [`Paykit::message_delivery`] says it later.
+    pub(crate) async fn delivered(&mut self, msg_id: &str) -> MessageDelivery {
         let delivery = match self.send_message(msg_id).await {
-            Ok(Some(delivery)) => delivery,
-            _ => self
-                .app
-                .delivery(msg_id)
-                .await?
-                .ok_or_else(PaykitError::corrupt)?,
+            Ok(Some(delivery)) => Some(delivery),
+            _ => self.app.delivery(msg_id).await.ok().flatten(),
         };
-        Ok(MessageDelivery::of(delivery))
+        delivery.map_or(QUEUED, MessageDelivery::of)
     }
 
     /// Where the message this app sent as `msg_id` is now, such as a request after the
@@ -1079,16 +1174,16 @@ impl Paykit {
 
     /// Every request this identity sent and payment without a request it received, from the
     /// `payee_activity` records this app holds (Paykit spec 6). A record that doesn't bind is
-    /// left out, as a reader doesn't act on it (Paykit wire 5.3);
-    /// [`Paykit::payee_activity_left_out`] counts those. An app that has just joined calls
+    /// left out, as a reader doesn't act on it (Paykit wire 5.3), and counted in
+    /// [`ActivityList::left_out`]. An app that has just joined calls
     /// [`Paykit::receive`] first, which lists the records.
     ///
     /// # Errors
     ///
     /// [`Refusal::NotNow`] while the records aren't listed yet; a store failure. The list is
     /// never partial.
-    pub async fn payee_activity(&self) -> Result<Vec<PayeeActivity>> {
-        let (bound, _) = self.read_payee_records().await?;
+    pub async fn payee_activity(&self) -> Result<ActivityList<PayeeActivity>> {
+        let (bound, left_out) = self.read_payee_records().await?;
         // Each record was read and bound once, under the label its policy gives it, and its
         // period records are found among the same bound records, as `periods_of` finds them.
         let collection = Collection::PayeeActivity;
@@ -1125,31 +1220,14 @@ impl Paykit {
             view.divergent = divergent;
             out.push(view);
         }
-        Ok(out)
-    }
-
-    /// How many `payee_activity` records this app holds that [`Paykit::payee_activity`]
-    /// leaves out because it can't open or bind them (Paykit wire 5.3). One of them may be a
-    /// request this identity sent, so only while this is zero does a request's absence from
-    /// that list show that this app holds no record of it. Every record left out counts,
-    /// whether it is a request's, a Billing Period's or a payment's without a request: the
-    /// count doesn't tell which.
-    ///
-    /// A record held under a policy that isn't Paykit's doesn't count. A record's key derives
-    /// from its policy (Dispatch wire 1.5), so it isn't the record of any request this
-    /// identity sent, and the client doesn't read it. Nor does a write the client didn't take
-    /// and keeps no record of.
-    ///
-    /// # Errors
-    ///
-    /// As [`Paykit::payee_activity`].
-    pub async fn payee_activity_left_out(&self) -> Result<usize> {
-        Ok(self.read_payee_records().await?.1)
+        Ok(ActivityList {
+            entries: out,
+            left_out,
+        })
     }
 
     /// The `payee_activity` records this app holds that bind, each with what it holds, and
-    /// how many don't: the one reading of [`Paykit::payee_activity`] and
-    /// [`Paykit::payee_activity_left_out`], refused while the records aren't listed.
+    /// how many don't, refused while the records aren't listed.
     async fn read_payee_records(
         &self,
     ) -> Result<(
@@ -1166,9 +1244,8 @@ impl Paykit {
         {
             match self.bound_payee_record(&held) {
                 Ok((_, record)) => bound.push((held, record)),
-                // A record that doesn't open or bind, or isn't held under a Paykit policy,
-                // isn't acted on (Paykit wire 5.3): it is left out. A failure to read it is
-                // not.
+                // A record that doesn't open or bind isn't acted on (Paykit wire 5.3): it is
+                // left out. A failure to read it is not.
                 Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
                     left_out += 1;
                 }
@@ -2118,7 +2195,8 @@ impl Paykit {
             }
         };
         if !details.store_only {
-            self.send_message(&msg_id).await?;
+            // The receipt is recorded and queued: a failed try leaves it for the next flush.
+            self.delivered(&msg_id).await;
         }
         Ok(Some(msg_id))
     }
@@ -2209,10 +2287,16 @@ impl Paykit {
                 Err(error) => return Err(error),
             }
         };
-        on_heap(|| self.end_cancelled_request(&request_hash)).await?;
-        // Nothing is left to send when the request never left either.
-        if self.app.delivery(&msg_id).await?.is_some() {
-            self.send_message(&msg_id).await?;
+        // The cancellation is recorded and queued, so no failure from here on is the call's
+        // error. What isn't ended now is ended at the next receive, and a failed try to
+        // deliver it leaves it for the next flush. Nothing is left to send when the request
+        // never left either.
+        if on_heap(|| self.end_cancelled_request(&request_hash))
+            .await
+            .is_ok()
+            && matches!(self.app.delivery(&msg_id).await, Ok(Some(_)))
+        {
+            self.delivered(&msg_id).await;
         }
         Ok(msg_id)
     }
@@ -2487,25 +2571,29 @@ impl Paykit {
     /// brings it up to date. A request kept to write into its record later shows as
     /// [`RequestStatus::Unrecorded`]. It is for display: while the records aren't listed,
     /// after a restore or a certificate that reads more, the copy may lack records the
-    /// Dispatch holds; a payment of a request reads its record again first.
+    /// Dispatch holds; a payment of a request reads its record again first. A record this app
+    /// holds and can't open or bind is left out, and counted in [`ActivityList::left_out`].
     ///
     /// # Errors
     ///
     /// A store failure.
-    pub async fn requests(&self) -> Result<Vec<RequestView>> {
+    pub async fn requests(&self) -> Result<ActivityList<RequestView>> {
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.requests_inner()).await
     }
 
-    async fn requests_inner(&self) -> Result<Vec<RequestView>> {
+    async fn requests_inner(&self) -> Result<ActivityList<RequestView>> {
         self.refuse_while_unlisted().await?;
         // Each record is read and bound once, and its period records are found among the
         // same bound records: under the fixed policy, as `periods_of` finds them.
         let collection = Collection::PayerActivity;
         let mut bound = Vec::new();
+        let mut left_out = 0;
         for held in self.app.records_of(collection.name()).await? {
-            if let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) {
-                bound.push((held, record));
+            match self.bind_held(&held, ActivitySide::Payer, None) {
+                Some(record) => bound.push((held, record)),
+                // A record that doesn't open or bind isn't acted on (Paykit wire 5.3).
+                None => left_out += 1,
             }
         }
         let mut periods = self.group_periods(
@@ -2534,7 +2622,10 @@ impl Paykit {
                 out.push(view);
             }
         }
-        Ok(out)
+        Ok(ActivityList {
+            entries: out,
+            left_out,
+        })
     }
 
     /// One request, as [`Paykit::requests`] shows it.
@@ -2695,6 +2786,12 @@ impl Paykit {
         if status == RequestStatus::Open && pause.paused {
             status = RequestStatus::Divergent;
         }
+        // The message the status comes from.
+        let stop = match status {
+            RequestStatus::Cancelled => record.cancellation.as_ref().or(kept_stop.as_ref()),
+            RequestStatus::Rejected => record.response.as_ref(),
+            _ => None,
+        };
         Ok(Some(RequestView {
             request: RequestRef {
                 payee,
@@ -2711,11 +2808,8 @@ impl Paykit {
             destination: request.destination.clone(),
             per_period_endpoints: request.per_period_endpoints,
             acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
-            stop_reason: if status == RequestStatus::Cancelled {
-                stop_reason(record, record.cancellation.as_ref().or(kept_stop.as_ref()))
-            } else {
-                None
-            },
+            stop_reason: stop_reason(record, stop),
+            stopped_by: stopped_by(record, stop),
             payment_deadline: request.payment_deadline,
             accepted_endpoint_identifiers: request.accepted_payment_endpoint_identifiers.clone(),
             conversion: request.conversion.clone(),
@@ -2782,9 +2876,7 @@ impl Paykit {
             // accepted, by this app or another own app whose acceptance the record holds, is
             // cancelled, not rejected, the acceptance's payment having failed included: the
             // claim then shows no open, `unknown` or paid attempt, so the cancellation goes.
-            (false, Answer::Reject) if accepted(record) => {
-                Err(Refusal::Usage("accepted; cancel instead".into()).into())
-            }
+            (false, Answer::Reject) if accepted(record) => Err(Refusal::AlreadyAccepted.into()),
             _ => Ok(()),
         }
     }
@@ -3111,8 +3203,8 @@ impl Paykit {
     /// request whose proposal expired, decided once the record the service holds shows it
     /// still unanswered: one another own app accepted meanwhile gives
     /// [`Refusal::Subscribed`], one rejected or cancelled gives that refusal;
-    /// [`Refusal::Usage`] for a one-time request the record shows accepted, by this app or
-    /// another own app, which is cancelled instead, also once the acceptance's payment failed
+    /// [`Refusal::AlreadyAccepted`] for a one-time request the record shows accepted, by this
+    /// app or another own app, which is cancelled instead, also once the acceptance's payment failed
     /// (Paykit spec 8.1, one response per request); [`PaykitError::Conflict`] when the record
     /// changed meanwhile, unless it now shows the request answered, which gives what answered
     /// it; the client's errors.
@@ -3292,7 +3384,9 @@ impl Paykit {
         // payee it goes only on the user's confirmation, below. It is never held.
         let (blocked, held) = if allowance.is_some() {
             self.refuse_while_payer_pass_owed().await?;
-            self.app.may_attempt(true).map_err(crate::pay::held_back)?;
+            self.app
+                .may_attempt(true)
+                .map_err(crate::pay::may_not_attempt)?;
             (self.denied(&request.payee).await?, false)
         } else if answer == Answer::Accept {
             (self.denied_for_user(&request.payee).await?, false)
@@ -3553,15 +3647,17 @@ impl Paykit {
         if held {
             return Ok((msg_id, None));
         }
-        // An acceptance recorded and queued is sent whatever a try to deliver it now gives;
-        // a rejection's or cancellation's failed try is the call's error, as before.
-        if answer != Answer::Accept {
-            // Its delivery is judged on a fresh copy of the deny list, which the time spent
-            // recording it may have aged (Paykit spec 8.1, "Messages already queued").
-            self.refresh_lists_when_due().await?;
-            self.send_message(&msg_id).await?;
-        }
-        Ok((msg_id.clone(), Some(self.delivered(&msg_id).await?)))
+        // The answer is recorded and queued: it goes whatever a try to deliver it now gives,
+        // so no failure from here on is the call's error. A rejection's or cancellation's
+        // delivery is judged on a fresh copy of the deny list, which the time spent recording
+        // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
+        let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();
+        let delivery = if fresh {
+            self.delivered(&msg_id).await
+        } else {
+            QUEUED
+        };
+        Ok((msg_id, Some(delivery)))
     }
 }
 
@@ -3781,6 +3877,7 @@ fn payee_view(
         created_at_ms: request.map(|(stored, _)| stored.message().created_at_ms),
         acceptance_created_at_ms: acceptance(record).map(|a| a.message().created_at_ms),
         stop_reason: stop_reason(record, stop),
+        stopped_by: stopped_by(record, stop),
         proposal_expires_at_ms: request.and_then(|(_, r)| r.proposal_expires_at),
         payment_deadline: request.and_then(|(_, r)| r.payment_deadline),
         accepted_endpoint_identifiers: request

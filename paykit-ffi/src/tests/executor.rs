@@ -284,6 +284,7 @@ async fn payments(world: &World) -> TestResult {
     assert_eq!(paid.allowance.as_ref(), Some(&record));
     let requests = p.payer.requests().await?;
     let shown = requests
+        .entries
         .iter()
         .filter_map(|request| request.allowance.as_ref())
         .collect::<Vec<_>>();

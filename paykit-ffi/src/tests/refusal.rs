@@ -208,7 +208,7 @@ fn test_wallet_errors_categorize_each_failure_with_a_stable_code() {
         ),
         (
             PaykitError::Client(AppError::Refused(AppRefusal::NotNow(reason()))),
-            "needs_user",
+            "retry_later",
             "client_not_now",
         ),
         (
@@ -525,6 +525,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::MaybeCredited,
         RefusalKind::PaymentTimeOutside { paid_at_ms: 0 },
         RefusalKind::Subscribed,
+        RefusalKind::AlreadyAccepted,
         RefusalKind::NotSubscribed,
         RefusalKind::PeriodNotStarted,
         RefusalKind::ManualOnly,
@@ -650,6 +651,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::MaybeCredited
             | K::PaymentTimeOutside { .. }
             | K::Subscribed
+            | K::AlreadyAccepted
             | K::NotSubscribed
             | K::PeriodNotStarted
             | K::ManualOnly
@@ -782,6 +784,7 @@ fn every_other_failure() -> Vec<WalletError> {
         PaykitError::Rail(RailError::InvalidSelection(reason())),
         PaykitError::Homeserver(TransportError::Timeout),
         PaykitError::Conflict(reason()),
+        PaykitError::MaybeSent(pubky_dispatch_client::error::StoreError::Unknown),
         PaykitError::Lib(paykit_lib::Error::Invalid(reason())),
         PaykitError::Lib(paykit_lib::Error::Validation(reason())),
     ]);
@@ -883,6 +886,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
     for (category, code) in crate::error::UNBUILT {
         add(code.into(), category.case());
     }
+    // One call's own answers, each made by that call in its own test.
     for (category, code) in crate::error::OF_ONE_CALL {
         add(code.into(), category.case());
     }
@@ -896,6 +900,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
     assert_eq!(
         not_sent,
         [
+            "already_accepted",                 // refused before the answer was recorded
             "body_over_cap",                    // not sent: over its call's cap
             "carried_too_large",                // nothing written by the restore
             "client_usage",                     // not sent: breaks a Dispatch rule
@@ -919,6 +924,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
             "message_too_large",     // refused before the message was written
             "method_not_submitted",  // the method submitted nothing
             "no_destination",        // refused before the attempt was written
+            "push_not_registered",   // refused before the relay or the service was asked
             "recurring",             // refused before the attempt was written
             "transport_first_send_expired", // a first send never released
             "transport_first_send_unavailable", // a first send that couldn't be timed
@@ -1434,7 +1440,7 @@ fn test_wallet_errors_pending_endpoint_change_keeps_what_its_cause_needs() {
             "needs_user",
         ),
         (
-            AppError::Refused(AppRefusal::NotNow("a read owed".into())),
+            AppError::Refused(AppRefusal::NotNow("a renewal refused".into())),
             "needs_user",
         ),
         (

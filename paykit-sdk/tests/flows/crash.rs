@@ -373,7 +373,7 @@ async fn read_to_the_end(app: &mut Paykit) -> Vec<AppEvent> {
 
 /// The sales recorded for a request with the reference `draft` gives it.
 async fn sales_of_the_order(shop: &Paykit) -> Vec<PayeeActivity> {
-    let mut sales = shop.payee_activity().await.unwrap();
+    let mut sales = shop.payee_activity().await.unwrap().entries;
     sales.retain(|sale| {
         sale.payment_reference
             .as_ref()

@@ -111,7 +111,8 @@ impl Paykit {
     /// [`crate::Refusal::ScopeMissing`] without `paykit_contacts`. Sends wait while the
     /// recipient is blocked, the deny list is unknown, a floor raise is owed, or a prior
     /// overlapping request has an unresolved delivery. An empty selection fails validation. Client errors
-    /// from queuing and sending are returned to the caller.
+    /// from queuing are returned to the caller; once the request is queued, a failed try to
+    /// deliver it is no error, and [`Paykit::message_delivery`] says where it is.
     pub async fn request_resend(
         &mut self,
         counterparty: [u8; 32],
@@ -141,7 +142,8 @@ impl Paykit {
         self.app
             .queue_signed_with(crate::protocol::BACKUP_NAME, signed, &tx.into_writes())
             .await?;
-        self.send_message(&msg_id).await?;
+        // Queued: a try that fails now leaves it for the next flush.
+        self.delivered(&msg_id).await;
         Ok(msg_id)
     }
 

@@ -196,7 +196,7 @@ private func restoreCheckout(
         let finished = try await payer.restoreState()
         precondition(!finished.reconciling)
         try await payer.finishReceive()
-        let requests = try await payer.requests().filter { $0.id.requestHash == original.requestHash }
+        let requests = try await payer.requests().entries.filter { $0.id.requestHash == original.requestHash }
         precondition(requests.count == 1)
         let refused = try await payer.payRequest(id: original, options: options)
         guard case let .error(.NeedsUser(failure)) = refused.decision, let confirmation = failure.refusal(),
@@ -458,7 +458,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     }
     let request = try await fixture.sendCheckout()
     try await payer.finishReceive()
-    let views = try await payer.requests()
+    let views = try await payer.requests().entries
     precondition(views.count == 1 && views[0].id.requestHash == request.requestHash && views[0].id.payee == request.payee)
     precondition(views[0].paymentReference == "checkout-7" && views[0].amount.value == "7")
     let options = PaymentOptions(endpoint: nil, listApp: nil, publicEndpointsConfirmed: false, unconfirmedIdentityConfirmed: false, confirmedRefusals: [])

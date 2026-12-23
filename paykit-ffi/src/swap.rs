@@ -4,14 +4,16 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
-use crate::error::{own_failure, SWAP_COPIES_CONFLICT};
+use crate::error::{
+    own_failure, SWAP_COPIES_CONFLICT, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE,
+};
 use crate::swap_payment::fundable;
 use crate::swap_requests::{deleted, may_lack, pair_doubted};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
     server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
-    RecordRead, RecordTarget, RecoveryStep, Refusal, ReplyGrantOnRelease, SharedRecord,
+    RecordRead, RecordTarget, RecoveryStep, ReplyGrantOnRelease, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::admission::PeerReason;
@@ -199,10 +201,11 @@ impl NativeWallet {
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `NeedsUser` (`client_not_now`) while the wallet reconciles (`specs/swap/spec.md`
-    /// Section 9.3) or when a record for the quote exists already, since only one commit goes
-    /// to a quote; with `counterparty_blocked` for a provider the user blocked; and with
-    /// `RetryLater` while the wallet can't read whether they did.
+    /// `dispatch_client_hold` while the wallet reconciles, which the user ends
+    /// (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
+    /// exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
+    /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
+    /// read whether they did.
     ///
     /// A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
     /// invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
@@ -221,7 +224,7 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 if app.app().reconcile_mode() {
-                    return Err(not_now("a wallet that reconciles commits to no new swap"));
+                    return Err(reconciling());
                 }
                 app.read_first_after_restore().await?;
                 let provider = other_identity(app, &provider)?;
@@ -304,7 +307,7 @@ impl NativeWallet {
                     .await?
                     .is_some_and(|held| !deleted(&held))
                 {
-                    return Err(not_now("a record for this quote exists"));
+                    return Err(own_failure(SWAP_QUOTE_USED));
                 }
                 let value =
                     serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
@@ -788,7 +791,7 @@ fn fence_of(
     // Judged on what this write replaces: the record may have changed since the caller read it,
     // and evidence is never taken back.
     if funding && funds && ![Some(mine), stored].into_iter().flatten().all(fundable) {
-        return Err(not_now("the swap's record can't be funded on"));
+        return Err(own_failure(SWAP_NOT_FUNDABLE));
     }
     if funding && !mine.holds_contract() {
         return Err(WalletError::invalid("contract"));
@@ -1000,7 +1003,7 @@ pub(crate) fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
     }
     // An app swaps only under a certificate holding `swap` (Section 2).
     if !app.app().cert().holds_scope("swap") {
-        return Err(not_now("the certificate doesn't hold swap yet"));
+        return Err(refused(paykit_sdk::Refusal::ScopeMissing("swap".into())));
     }
     Ok(())
 }
@@ -1073,7 +1076,7 @@ pub(crate) async fn fresh(
             record: Some(held),
         } if held.flagged || held.not_taken => Ok(Some(held)),
         RecordRead::Kept { reason, .. } => Err(unread(reason)),
-        _ => Err(not_now("the read shows no record this version knows")),
+        _ => Err(own_failure(SWAP_RECORD_UNREADABLE)),
     }
 }
 
@@ -1127,9 +1130,19 @@ pub(crate) fn corrupt() -> WalletError {
     AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt).into()
 }
 
-/// A refusal no repeat of the call clears by itself: the host shows it.
-pub(crate) fn not_now(reason: &str) -> WalletError {
-    AppError::Refused(Refusal::NotNow(reason.into())).into()
+/// One of Paykit's refusals, as a payment gives it.
+fn refused(refusal: paykit_sdk::Refusal) -> WalletError {
+    paykit_sdk::PaykitError::from(refusal).into()
+}
+
+/// The answer to a new swap while the wallet reconciles: held for the user, who ends the
+/// reconcile, as a payment then is.
+pub(crate) fn reconciling() -> WalletError {
+    refused(paykit_sdk::Refusal::HeldForUser(
+        paykit_sdk::HeldForUserReason::DispatchClient(
+            "a wallet that reconciles commits to no new swap".into(),
+        ),
+    ))
 }
 
 /// A wait: the same call made again later can succeed, with nothing for the user to do.
@@ -1255,12 +1268,13 @@ pub(crate) fn known_record(json: &[u8]) -> Option<SwapRecord> {
 }
 
 /// The swap's record as the Dispatch holds it, `None` once deleted. A record this app can't
-/// open or parse is never written over: the write waits.
+/// open or parse is never written over: one that doesn't open yet is a wait, and one that
+/// doesn't parse is the user's to see, since no wait changes it.
 fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
     match &record.content {
         RecordContent::Value(json) => known_record(json)
             .map(Some)
-            .ok_or_else(|| not_now("this version can't read the stored record")),
+            .ok_or_else(|| own_failure(SWAP_RECORD_UNREADABLE)),
         RecordContent::Deleted => Ok(None),
         RecordContent::Unreadable(_) => Err(later("the record doesn't open yet")),
     }

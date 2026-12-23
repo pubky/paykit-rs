@@ -32,12 +32,12 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
             precondition(failure.code() == "not_found")
         }
     }
-    let leftOut = try await wallet.payeeActivityLeftOut()
-    precondition(leftOut == 0)
     let absent = Data(repeating: 0, count: 32)
     try await missing { _ = try await wallet.verifyPayment(record: absent) }
     try await missing { _ = try await wallet.confirmPayment(record: absent, details: ReceiptDetails(storeOnly: true)) }
-    let activity = try await wallet.payeeActivity()
+    let listed = try await wallet.payeeActivity()
+    precondition(listed.leftOut == 0)
+    let activity = listed.entries
     let retained = try await wallet.retainedPayeeReceipts()
     precondition(!activity.contains { $0.record == absent } && !retained.contains { $0.record == absent })
 
@@ -97,7 +97,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
           UUID(uuidString: sent.msgId) != nil else { preconditionFailure("missing signed request") }
     let delivery = try await wallet.messageDelivery(msgId: sent.msgId)
     precondition(delivery == sent.delivery)
-    let activity = try await wallet.payeeActivity()
+    let activity = try await wallet.payeeActivity().entries
     guard let row = activity.first(where: { $0.requestHash == id.requestHash }) else {
         preconditionFailure("missing payee activity")
     }
@@ -107,8 +107,8 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
 
     let cancellation = try await wallet.cancelSentRequest(record: row.record, reason: "withdrawn")
     precondition(UUID(uuidString: cancellation) != nil && cancellation != sent.msgId)
-    let cancelled = try await wallet.payeeActivity()
-    precondition(cancelled.contains { $0.record == row.record && $0.status == .cancelled })
+    let cancelled = try await wallet.payeeActivity().entries
+    precondition(cancelled.contains { $0.record == row.record && $0.status == .cancelled && $0.stoppedBy == .payee })
     do {
         _ = try await wallet.cancelSentRequest(record: row.record, reason: nil)
         preconditionFailure("cancelled a request twice")
@@ -129,7 +129,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     }
     try await fixture.payRequest(request: paid)
     try await wallet.finishReceive()
-    guard let proven = try await wallet.payeeActivity().first(where: { $0.requestHash == paid.requestHash }) else {
+    guard let proven = try await wallet.payeeActivity().entries.first(where: { $0.requestHash == paid.requestHash }) else {
         preconditionFailure("missing paid request")
     }
     precondition(proven.status == .proofReceived && proven.attemptId != nil)
@@ -141,7 +141,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     precondition(UUID(uuidString: receipt) != nil)
     let repeated = try await wallet.confirmPayment(record: proven.record, details: nil)
     precondition(repeated == receipt)
-    let receipted = try await wallet.payeeActivity()
+    let receipted = try await wallet.payeeActivity().entries
     precondition(receipted.contains { $0.record == proven.record && $0.status == .receipted })
 
     // The shop pays the first period of a recurring request. The period's own record key verifies
@@ -156,7 +156,7 @@ private func checkSentRequest(fixture: CheckoutFixture, wallet: NativeWallet, dr
     try await fixture.payPeriod(request: recurring, period: period)
     try await wallet.finishReceive()
     func subscription() async throws -> PayeeRequest {
-        guard let found = try await wallet.payeeActivity().first(where: { $0.requestHash == recurring.requestHash }) else {
+        guard let found = try await wallet.payeeActivity().entries.first(where: { $0.requestHash == recurring.requestHash }) else {
             preconditionFailure("missing recurring request activity")
         }
         return found

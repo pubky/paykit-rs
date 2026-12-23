@@ -55,7 +55,8 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
         &PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap(),
     )
     .await;
-    // Reconcile mode: no attempt before reconciliation, as the client reports it.
+    // Reconcile mode: no attempt before the reconciliation, which the user may have to end,
+    // so it is held for the user as at a first handoff.
     let refused = app
         .pay_request(&request, PayOptions::default())
         .await
@@ -63,9 +64,9 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
         .unwrap_err();
     assert!(
         matches!(
-            refused,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                pubky_dispatch_client::app::Refusal::NotNow(_)
+            refused.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::DispatchClient(_)
             ))
         ),
         "{refused:?}"

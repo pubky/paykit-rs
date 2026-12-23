@@ -14,7 +14,7 @@ func checkRejectRequest(fixture: CheckoutFixture, wallet: NativeWallet) async th
     let id = try await fixture.sendCheckout()
     try await wallet.finishReceive()
     func status() async throws -> OneTimeRequestStatus? {
-        try await wallet.requests().first { $0.id.requestHash == id.requestHash }?.status
+        try await wallet.requests().entries.first { $0.id.requestHash == id.requestHash }?.status
     }
     let rejection = try await wallet.rejectRequest(id: id, reason: "not ordered")
     let shown = try await status()
