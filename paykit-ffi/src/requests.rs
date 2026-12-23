@@ -203,8 +203,8 @@ pub struct PaymentOptions {
     /// the payment is refused as changed. Refused as invalid input when it is missing beside a
     /// hash without `public_endpoints_confirmed`, and without a hash. With
     /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-    /// without a preview. When it is set there and the method no longer pays that endpoint but
-    /// would pay another public one, the payment is refused with `destination_changed` too.
+    /// without a preview. When it is set there and the method no longer pays that endpoint, the
+    /// payment is refused with `destination_changed` too, whether or not it pays another one.
     #[uniffi(default = None)]
     pub expected_amount: Option<Amount>,
 }

@@ -171,7 +171,9 @@ input). `MayBePaid` without a `doubt` can't be confirmed.
 A blocked payee's destinations are listed because the user may pay it without
 unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
 doesn't offer that looks for `Refusal::Blocked` in the first destination: all
-carry it or none does. It then shows that the payee is blocked and no Pay.
+carry it or none does. It then shows that the payee is blocked and no Pay. The
+preview of a subscription not accepted yet is refused with `Refusal::Blocked`
+itself, as accepting it is.
 
 The payment is made only to that destination, and only for the amount shown:
 `amount` is what the payment method transfers, excluding its fee, and goes back
@@ -182,10 +184,11 @@ with `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
 before any write, whatever the new one needs, also when the rate authorized for
 it now gives another amount. Preview again and show the new list, or the
 preview's refusal. A preview takes no destination either (`Refusal::Usage`;
-bindings: invalid input). When the payee offers nothing to pay any more, the
-payment is refused for that instead, such as with `WaitingForList`. A request paid to
-public endpoints keeps the public endpoints' rule for a payload replaced,
-`PublicEndpointChanged`.
+bindings: invalid input). When the payee offers nothing to pay any more, or
+nothing the method pays while another of its lists has expired or is used up,
+the payment is refused for that instead, such as with `WaitingForList`. A
+request paid to public endpoints keeps the public endpoints' rule for a payload
+replaced, `PublicEndpointChanged`.
 
 The preview never calls the payment method to pay or look a payment up, and
 writes no payment state: no journal entry, attempt, claim, activity record,

@@ -167,7 +167,10 @@ describe('redaction of lifted wallet values', () => {
       id: 3,
       error: new MethodError.Unknown({ reason: SECRET }),
     });
-    const { value, lowered } = lifted(FfiConverterTypeUndecidedEndpoint, undecided);
+    const { value, lowered } = lifted(
+      FfiConverterTypeUndecidedEndpoint,
+      undecided
+    );
     expectRedacted(value, '<UndecidedEndpoint redacted>');
     expect(value.id).toBe(3);
     expect(value.error.message).toBe('MethodError.Unknown');

@@ -124,9 +124,10 @@ pub struct PayOptions {
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
     /// record or a journal entry is made; the newer signed record is still kept (Paykit
     /// spec 4). One withdrawn before the attempt is recorded is refused with
-    /// [`Refusal::NoDestination`]. With `expected_amount` set, one the payment method no longer
-    /// pays is refused with [`crate::HeldForUserReason::DestinationChanged`] when it would pay
-    /// another public endpoint of the payee. A replacement or a withdrawal found by a check
+    /// [`Refusal::NoDestination`]. One the payment method no longer pays is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] when `expected_amount` is set, whether
+    /// or not it pays another public endpoint of the payee, and with
+    /// [`Refusal::UnsupportedEndpoint`] without it. A replacement or a withdrawal found by a check
     /// after the attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`]
     /// for [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff
     /// that may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
