@@ -5051,7 +5051,7 @@ mod consent_state_tests {
         };
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 7, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 8, "d": data})).unwrap(),
             &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }

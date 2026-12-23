@@ -78,7 +78,8 @@ pub struct EndpointSupport {
     pub identifier: String,
     /// The fractional digits the method supports for this endpoint, at most 18. Name them for
     /// every endpoint the method pays: `None` makes a payment of a request to this endpoint
-    /// unusable, and a payee credits nothing paid to it.
+    /// unusable, and a payee credits no payment of a request to it. A payment without a
+    /// request states its own amount and doesn't use them.
     pub fraction_digits: Option<u32>,
     /// Whether the method can state who paid a payment to this endpoint, which
     /// `PaymentMethod::paid_by` then answers (Paykit spec 7.2, 8.4, "Who paid"). Where it
@@ -389,10 +390,13 @@ pub trait PaymentMethod: Send + Sync {
     /// Whether `sender`, the identity that sent the proof, is the one that paid (Paykit spec
     /// 8.4, "Who paid"). Asked for a payment without a request that `verify` confirmed, to an
     /// endpoint declared with `EndpointSupport::states_payer`. `true` lets the wallet keep and
-    /// credit the payment. `false` says that the sender didn't pay it: the wallet drops the
-    /// proof for good, tells nobody and never asks again. So throw when the method can't say
-    /// now: the proof waits, at most 30 days, and the wallet asks again after a later receive.
-    /// A call that takes too long counts as one that threw.
+    /// credit the payment. `false` says that the sender didn't pay it: a wallet that still
+    /// waits to open the payment's record drops the proof for good, tells nobody and never asks
+    /// again. A record already open stays, as the wallet's other apps share it: `false` then
+    /// only means that this call credits nothing, and the wallet may ask again. So throw when
+    /// the method can't say now: the proof waits, at most 30 days, and the wallet asks again
+    /// after a later receive. A call that takes too long counts as one that threw. `sender` is
+    /// always the proof's own `payer`.
     async fn paid_by(&self, proof: MethodProof, sender: Vec<u8>) -> Result<bool, MethodError>;
     /// The settlement ID of a proof this method made, paid to `endpoint`: the bytes the
     /// method defines to name one settlement, the same for every proof of it, read from the

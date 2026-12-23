@@ -35,7 +35,8 @@
 //!   record of the same counterparty, was seen divergent and its user hasn't confirmed it
 //!   shown that it may hold a credit of a settlement its current write lacks
 //!   ([`DivergentRecord::may_hold_credit`], which only a credit's refusal shows). A plain
-//!   confirmation releases payments and writes, not a credit.
+//!   confirmation releases payments and writes, not a credit. A credit of a payment without a
+//!   request asks for none: it waits, with no refusal, while one of those records holds it.
 //! - **The kept messages go first.** Once the user confirms a record, the messages kept
 //!   over it, receipts included, are written at the next receive, before anything is paid,
 //!   accepted or credited on it: until they are, every gate above holds the record
@@ -58,6 +59,11 @@
 //!   accepted before it wait to be written, so a message that comes after the confirmation,
 //!   in the receive step or as a stored entry, a kept reply or a held list, is kept or waits
 //!   behind them and never takes their role.
+//! - **A proof of a payment without a request opens no record from here.** While its record is
+//!   held, it is written into it as any message kept over it. Once the record is gone and the
+//!   user has confirmed it, the proof is filed as a kept reply (`p/pr/`) in one commit, and is
+//!   one of the waiting proofs from then on (`crate::waiting`,
+//!   [`Paykit::file_proofs_of_gone_records`]).
 //! - **A confirmation is of the write shown** ([`DivergentRecord::version`]): one given for
 //!   another write than the one the app holds is refused, and the host shows the record
 //!   again.
@@ -69,7 +75,8 @@
 //!   with no mark written, the user's confirmation replaces it at the write held, and every
 //!   other record goes on. A kept message that doesn't point to its record, kept over a
 //!   later write, isn't written, holds nothing back, and is given up at its 30 days as any
-//!   kept message.
+//!   kept message. A proof of a payment without a request whose record is gone is filed
+//!   without one, as above: that acts on no record.
 //!
 //! **Seen at every read.** A view is taken wherever the SDK reads a record to act on it, in
 //! the receive step with the cursor move and in its calls. The client's report that a view
@@ -112,6 +119,7 @@ use crate::paykit::Paykit;
 use crate::receive::Fail;
 use crate::records::{list_target, KeptMessage};
 use crate::state::{self, key, Tx};
+use crate::waiting::Waiting;
 
 /// A record the app has seen divergent, as the host shows it (Paykit spec 6): from
 /// [`Paykit::divergent_records`], a receive's summary, or a refusal
@@ -399,6 +407,8 @@ pub(crate) struct View {
     collection: Collection,
     divergent: bool,
     version: SeenVersion,
+    /// Deleted, with no divergent write: the app holds no record there.
+    gone: bool,
 }
 
 impl View {
@@ -412,6 +422,7 @@ impl View {
                 generation: held.version.generation,
                 version: held.version.version,
             },
+            gone: !crate::receive::holds_activity(Some(held)),
         })
     }
 }
@@ -685,7 +696,9 @@ pub(crate) struct DivergentWrite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settlement: Option<String>,
     /// The message, with the feed `seq` its entry was read at ([`Order`]). Every writer
-    /// sets it: a value without it is a corrupt store.
+    /// sets it: a value without it is a corrupt store. A proof of a payment without a request
+    /// carries its whole feed position, and no other message does: it is filed as a kept
+    /// reply once its record is gone ([`Paykit::file_proofs_of_gone_records`]).
     message: KeptMessage,
 }
 
@@ -708,8 +721,10 @@ impl DivergentWrite {
     /// (`state::Stored`): a message from that sender, of that `msg_id`, that verifies for
     /// `own`, accepted by its inbox, of that role, whose record, as `record_key` derives it
     /// from the message and the settlement kept, is the one its key names, with a settlement
-    /// kept exactly for a proof of a payment without a request. The one check for a restore and for every read at
-    /// runtime; a value that fails it is a corrupt store.
+    /// and the feed generation kept exactly for a proof of a payment without a request, and
+    /// with none of the members only a held list or a kept stop carries: filed as a kept
+    /// reply, it would fail that family's check. The one check for a restore and for every
+    /// read at runtime; a value that fails it is a corrupt store.
     pub(crate) fn bind_to(
         &self,
         record: &[u8; 32],
@@ -731,6 +746,10 @@ impl DivergentWrite {
             || stored.accepted_at().is_none()
             || self.message.seq().is_none()
             || settled != settlement.is_some()
+            || settled != self.message.position().is_some()
+            || self.message.missing_history
+            || self.message.pending_create.is_some()
+            || self.message.ended_acceptance.is_some()
         {
             return Err(PaykitError::corrupt());
         }
@@ -740,6 +759,32 @@ impl DivergentWrite {
             return Err(PaykitError::corrupt());
         }
         Ok(())
+    }
+
+    /// The proof of a payment without a request it holds, kept at `kept_key` as `stored` and
+    /// `kept`, as who paid is judged of it; `None` for any other message. It waits for no
+    /// opening here.
+    fn proof(
+        &self,
+        kept_key: &str,
+        stored: &StoredMessage,
+        kept: &KeptWrite,
+    ) -> Result<Option<Waiting>> {
+        let (Some(settlement), WriteTarget::Activity { target, .. }) =
+            (self.settlement()?, &kept.target)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Waiting {
+            kept_key: Some(kept_key.to_owned()),
+            note_key: None,
+            stored: stored.clone(),
+            order: kept.order,
+            record: self.record,
+            target: target.clone(),
+            settlement,
+            held: true,
+        }))
     }
 
     /// The kept write, read bound, as it is written: its message, where it goes, and the
@@ -832,7 +877,9 @@ pub(crate) fn write_target(
                 settlement?.clone(),
             ),
             Role::Proof,
-            true,
+            // It opens no record: once its record is gone it is a waiting proof, as any other
+            // (`Paykit::file_proofs_of_gone_records`; Paykit spec 8.4).
+            false,
         ),
         Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_) => {
             let role = Role::of(stored.body())?;
@@ -977,15 +1024,21 @@ fn kept_after(
 /// message written over the same record, with its order, in the order of [`Order`]: a held
 /// list, which carries none, since the newest list is the one written, waits behind every
 /// kept message of its millisecond and before. One that doesn't point to the record any more holds
-/// nothing back (Paykit spec 8.1, "Stored entries").
+/// nothing back (Paykit spec 8.1, "Stored entries"), and nor does a proof of a payment without
+/// a request whose record is gone: it opens none, and holds up no other payer's proof
+/// (Paykit spec 8.4, "Opened once verified").
 fn waits_behind(
     kept: impl IntoIterator<Item = DivergentWrite>,
     own: &[u8; 32],
     view: Option<&View>,
     behind: Option<(&StoredMessage, Option<Order>)>,
 ) -> Result<bool> {
+    let gone = view.is_none_or(|view| view.gone);
     let mut pointing = Vec::new();
     for kept in kept {
+        if gone && kept.settlement.is_some() {
+            continue;
+        }
         let kept = kept.kept(own)?;
         let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
         if points_to(view, collection, kept.seen) {
@@ -1095,20 +1148,21 @@ pub(crate) fn step_write_waits(
 /// In the receive step: keep `stored`, a message whose write over `held`, a divergent
 /// record, waits for the user's confirmation, with the cursor move (Paykit spec 6, 8.1
 /// "Stored entries"). One kept already for the record and role stays, but for a newer list.
-/// `settlement` is the one a proof of a payment without a request names, kept with it.
+/// `settlement` is the one a proof of a payment without a request names, kept with it, and
+/// the feed position its entry was read at.
 pub(crate) fn step_keep(
     cx: &mut ReceiveContext<'_>,
     held: &SharedRecord,
     stored: &StoredMessage,
     seq: u64,
-    settlement: Option<&SettlementId>,
+    settlement: Option<(&SettlementId, pubky_dispatch_client::app::FeedPosition)>,
     reads: bool,
 ) -> std::result::Result<(), Fail> {
     // A message no kept write holds for this record, such as period details, or a period's
     // proof, whose period record a kept write can't name, is held on the feed instead, never
     // written past the pause nor lost, until the user confirms the record or its 30 days
     // pass, when it is given up with the host's notice.
-    let names_record = write_target(stored, &cx.identity(), settlement)
+    let names_record = write_target(stored, &cx.identity(), settlement.map(|(id, _)| id))
         .map(|target| cx.record_key(&target.record_target()))
         .transpose()?
         .is_some_and(|key| key == held.key);
@@ -1176,8 +1230,11 @@ pub(crate) fn step_keep(
         record,
         role,
         seen: view.version,
-        settlement: settlement.map(SettlementId::to_text),
-        message: KeptMessage::taken(stored, seq),
+        settlement: settlement.map(|(id, _)| id.to_text()),
+        message: match settlement {
+            Some((_, position)) => KeptMessage::taken_at(stored, position),
+            None => KeptMessage::taken(stored, seq),
+        },
     };
     let write = state::local_put(&kept_key, &kept).map_err(|_| Fail::corrupt())?;
     crate::receive::keep_local(cx, write);
@@ -1469,9 +1526,10 @@ impl Paykit {
     /// the app can't tell it isn't credited already. Refused naming them, each shown so
     /// ([`DivergentRecord::may_hold_credit`]): a confirmation of what the refusal shows
     /// counts for the credit, a plain one doesn't. A payment without a request
-    /// (`unrequested`) is never credited while the view of one of them shows it divergent,
-    /// whatever the user confirmed: the credit waits with no refusal, and is made once none
-    /// does (Paykit spec 6, "Divergent records"; 8.1 step 4). Whether the credit may go on.
+    /// (`unrequested`) is never credited by hand: while one of them holds a credit, or its
+    /// view shows it divergent whatever the user confirmed, the credit waits with no refusal
+    /// the user could confirm, and is made once none does (Paykit spec 6, "Divergent
+    /// records"; 8.1 step 4). Whether the credit may go on.
     pub(crate) async fn refuse_credit_while_paused(
         &mut self,
         record: &[u8; 32],
@@ -1502,10 +1560,12 @@ impl Paykit {
         }
         if unrequested {
             for record in &records {
-                if self.pause_at(record).await?.divergent {
+                let pause = self.pause_at(record).await?;
+                if pause.divergent || pause.blocks_credit() {
                     return Ok(false);
                 }
             }
+            return Ok(true);
         }
         self.refuse_where(&records, Pause::blocks_credit, true)
             .await?;
@@ -1610,6 +1670,85 @@ impl Paykit {
         Ok(out)
     }
 
+    /// File every proof of a payment without a request kept over a divergent record that is
+    /// gone, confirmed by the user, as an ordinary kept reply (`pr/`) of that record: from then
+    /// on it is one of the waiting proofs, and opens the record only as any of them does
+    /// (Paykit spec 8.4, "Opened once verified"). One commit moves it, the same message with
+    /// its acceptance time and feed position, so there is one copy whatever interrupts it.
+    /// Where the kept replies have no room for it ([`crate::receive::overflow_sender`]) it
+    /// stays, holding up nothing ([`waits_behind`]), and is tried again at the next receive:
+    /// it drops no other reply. It stays too while the payee's records aren't all listed, when
+    /// an absent record decides nothing, and while the client keeps a batch of its write.
+    ///
+    /// The write it was seen at isn't asked for ([`points_to`]): filing it writes nothing into
+    /// the record, the message itself names that record ([`DivergentWrite::bind_to`]), and it
+    /// is judged from then on as the same proof is when the payer sends it again. Left here
+    /// over an earlier deleted write, a true proof would be given up at its 30 days.
+    ///
+    /// Whether any message is kept over a divergent record after it: with none, a receive has
+    /// nothing for [`Paykit::place_divergent_writes`].
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept message that doesn't read.
+    pub(crate) async fn file_proofs_of_gone_records(&mut self) -> Result<bool> {
+        let own = self.identity();
+        let values = self
+            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
+            .await?;
+        let mut left = values.len();
+        let mut proofs = Vec::new();
+        for (rest, value) in values {
+            if value.settlement.is_none() {
+                continue;
+            }
+            let held = self.app.shared_record(&value.record).await?;
+            if crate::receive::holds_activity(held.as_ref())
+                || self.pause_at(&value.record).await?.kept_writes_wait()
+                || self.side_unlisted(crate::hold::RecordSide::Payee).await?
+            {
+                continue;
+            }
+            let stored = value.message.stored(&own)?;
+            if !self.held_write_kept(&stored).await? {
+                let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
+                proofs.push((value.order()?, kept_key, value, stored));
+            }
+        }
+        if proofs.is_empty() {
+            return Ok(left > 0);
+        }
+        // The earliest first, while there is room. Every kept reply counts here, those outside
+        // the bounds too: a proof may wait a little longer for it, and none is dropped.
+        proofs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut counts = std::collections::BTreeMap::<[u8; 32], usize>::new();
+        for (rest, _) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+            let at = format!("{}{rest}", key::KEPT_REPLIES);
+            let Some(state::StateKey::KeptReply { sender, .. }) =
+                state::StateKey::parse(at.as_bytes())
+            else {
+                return Err(PaykitError::corrupt());
+            };
+            *counts.entry(sender).or_default() += 1;
+        }
+        for (_, kept_key, value, stored) in proofs {
+            let sender = stored.sender();
+            if crate::receive::overflow_sender(&counts, &sender, 1).is_some() {
+                continue;
+            }
+            let mut tx = Tx::default();
+            tx.delete(&kept_key);
+            tx.put(
+                &key::kept_reply(&sender, &value.record, &stored.message().msg_id),
+                &value.message,
+            )?;
+            self.local_commit(tx).await?;
+            *counts.entry(sender).or_default() += 1;
+            left = left.saturating_sub(1);
+        }
+        Ok(left > 0)
+    }
+
     /// Write every message kept over a divergent record whose record the user has
     /// confirmed, each as a later write of the app's own with its kept copy dropped in the
     /// batch, through the stored entries' later write ([`Paykit::place_note`]) and its one
@@ -1621,7 +1760,8 @@ impl Paykit {
     /// verified, with the host's notice ([`crate::NoticeKind::MessageGivenUp`]) (Paykit spec
     /// 8.1, "Stored entries"). One that doesn't point to its record any more is never
     /// written, and is given up the same way. An error is returned, and the message stays
-    /// kept.
+    /// kept. Nothing is kept of a proof of a payment without a request that the method rules
+    /// out (Paykit spec 8.4, "Who paid").
     pub(crate) async fn place_divergent_writes(&mut self) -> Result<()> {
         let own = self.identity();
         // Each record's kept messages in the order they were accepted ([`Order`]): the first
@@ -1636,6 +1776,11 @@ impl Paykit {
             let stored = value.message.stored(&own)?;
             let kept = value.kept(&own)?;
             let order = value.order()?;
+            if let Some(proof) = value.proof(&kept_key, &stored, &kept)? {
+                if self.keeps_nothing_kept_over(&proof).await? {
+                    continue;
+                }
+            }
             all.push((value.record, order, value.role, kept_key, stored, kept));
         }
         all.sort_by_key(|(record, order, ..)| (*record, *order));
@@ -1993,6 +2138,7 @@ mod tests {
                 generation: 1,
                 version,
             },
+            gone: false,
         }
     }
 
@@ -2325,8 +2471,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_divergent_kept_proof_points_to_the_settlement_it_was_kept_with() {
+    /// Bob's identity, and alice's proof to him of a payment without a request, of the
+    /// settlement given with it.
+    fn unrequested_proof() -> ([u8; 32], StoredMessage, SettlementId) {
         let alice =
             crate::testkit::Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
         let bob = crate::testkit::Party::new(
@@ -2347,15 +2494,70 @@ mod tests {
             })),
         );
         let settlement = SettlementId::new(b"t1".to_vec()).unwrap();
+        (bob.id(), proof, settlement)
+    }
+
+    /// The feed position an entry was read at.
+    fn position() -> pubky_dispatch_client::app::FeedPosition {
+        pubky_dispatch_client::app::FeedPosition {
+            generation: 1,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn test_divergent_only_a_proof_without_a_request_is_kept_with_its_generation() {
+        // Once its record is gone, such a proof is one of the kept replies, which are ordered
+        // by their whole feed position (Paykit spec 8.4, "Opened once verified"): one kept
+        // without its generation is corrupt, and so is any other message kept with one.
+        let (bob, proof, settlement) = unrequested_proof();
+        let binds = |message: KeptMessage, settlement: Option<String>| {
+            let stored = message.stored(&bob).unwrap();
+            let role = WriteRole::of(&stored).unwrap();
+            let kept = DivergentWrite {
+                record: RECORD,
+                role,
+                seen: view(true, 3).version,
+                settlement,
+                message,
+            };
+            let (sender, msg_id) = (stored.sender(), &stored.message().msg_id);
+            kept.bind_to(&RECORD, role, &sender, msg_id, &bob, &|_| Ok(RECORD))
+                .is_ok()
+        };
+        let settled = || Some(settlement.to_text());
+        assert!(binds(KeptMessage::taken_at(&proof, position()), settled()));
+        assert!(!binds(KeptMessage::taken(&proof, 0), settled()));
+
+        let alice =
+            crate::testkit::Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let shop = crate::testkit::Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let reply = alice.message(
+            &shop,
+            "paykit.payment_request_acceptance",
+            vec![[1; 32]],
+            crate::testkit::object(serde_json::json!({ "label": null })),
+        );
+        assert!(binds(KeptMessage::taken(&reply, 0), None));
+        assert!(!binds(KeptMessage::taken_at(&reply, position()), None));
+    }
+
+    #[test]
+    fn test_divergent_kept_proof_points_to_the_settlement_it_was_kept_with() {
+        let (bob, proof, settlement) = unrequested_proof();
         let kept = |settlement: Option<String>| DivergentWrite {
             record: RECORD,
             role: WriteRole::Proof,
             seen: view(true, 3).version,
             settlement,
-            message: KeptMessage::taken(&proof, 0),
+            message: KeptMessage::taken_at(&proof, position()),
         };
         // Read with no payment method: what one can answer later moves nothing.
-        let write = kept(Some(settlement.to_text())).kept(&bob.id()).unwrap();
+        let write = kept(Some(settlement.to_text())).kept(&bob).unwrap();
         let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap();
         let WriteTarget::Activity { target, .. } = write.target else {
             panic!("a proof goes into an activity record");
@@ -2363,8 +2565,8 @@ mod tests {
         assert!(target == ActivityTarget::payment_received(&endpoint, settlement));
         // Without the settlement it was kept with, or with one that isn't one, the copy is
         // corrupt: it names no record.
-        assert!(kept(None).kept(&bob.id()).is_err());
-        assert!(kept(Some(String::new())).kept(&bob.id()).is_err());
+        assert!(kept(None).kept(&bob).is_err());
+        assert!(kept(Some(String::new())).kept(&bob).is_err());
     }
 
     #[test]

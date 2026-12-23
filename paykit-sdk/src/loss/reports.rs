@@ -78,6 +78,7 @@ impl Paykit {
         pubky_dispatch_client::app::AppError,
     > {
         let refreshed = self.app.refresh_identity().await;
+        self.keep_removal_known();
         self.note_own_record_write(&refreshed);
         self.sync_continuity();
         refreshed
@@ -165,6 +166,8 @@ impl Paykit {
 
     async fn refresh_recovery_reader(&mut self) -> Result<()> {
         let refreshed = self.refresh_own_identity().await;
+        // Asked before the result: the read may have taken the removal and failed after it.
+        self.refuse_removed()?;
         if refreshed?.confirmed_at().is_none() {
             return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "current recovery access cannot be verified",

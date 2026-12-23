@@ -2454,6 +2454,9 @@ pub(crate) mod tests {
             // method names its settlement, in the commit that keeps it there, the same copy
             // (Paykit spec 8.4, "Opened once verified").
             (("receive.rs", "file_unnamed_proof"), 1),
+            // Moved: a proof kept over a divergent record now gone goes to `pr/`, in the commit
+            // that keeps it there, the same message.
+            (("divergent.rs", "file_proofs_of_gone_records"), 1),
             // Dropped for a bound, as never processed: its pair forgotten in the same
             // commit, so its sender is asked again (Paykit spec 9, Messages dropped for a
             // bound); not a give-up. One eviction serves the receive step's admission

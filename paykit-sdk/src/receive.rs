@@ -277,7 +277,14 @@ pub(crate) fn effect(
                     && one_time
                     && came_back_from_block(cx, &sender, stored, continuity)?
                 {
-                    place_manual_only(cx, &target, sender, stored, seq, continuity.recovery_from)?;
+                    place_manual_only(
+                        cx,
+                        &target,
+                        sender,
+                        stored,
+                        position,
+                        continuity.recovery_from,
+                    )?;
                 } else {
                     place(
                         cx,
@@ -285,7 +292,7 @@ pub(crate) fn effect(
                         sender,
                         Role::Request,
                         stored,
-                        seq,
+                        position,
                         continuity.recovery_from,
                     )?;
                     // A record this step opens without the mark is checked again once the
@@ -1196,7 +1203,7 @@ fn place(
     counterparty: [u8; 32],
     role: Role,
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
 ) -> Result<(), Fail> {
     place_with(
@@ -1205,24 +1212,25 @@ fn place(
         counterparty,
         role,
         stored,
-        seq,
+        position,
         recovery_from,
         false,
     )
 }
 
 /// [`place`], setting `manual_only` on a record it opens when `manual_only`.
-#[allow(clippy::too_many_arguments)] // the step's context, the message and its feed `seq`
+#[allow(clippy::too_many_arguments)] // the step's context, the message and its feed position
 fn place_with(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
     counterparty: [u8; 32],
     role: Role,
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
     manual_only: bool,
 ) -> Result<(), Fail> {
+    let seq = position.seq;
     wait_for_key(cx, target)?;
     // A record the copy holds deleted, at an app that saw its messages: what it saw stays
     // seen (Dispatch spec 8.2), so a message that may open it is one for the record it saw,
@@ -1304,7 +1312,10 @@ fn place_with(
                 &held,
                 stored,
                 seq,
-                target.settlement.as_ref(),
+                target
+                    .settlement
+                    .as_ref()
+                    .map(|settlement| (settlement, position)),
                 reads,
             );
         }
@@ -1348,7 +1359,7 @@ fn place_manual_only(
     target: &ActivityTarget,
     counterparty: [u8; 32],
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
 ) -> Result<(), Fail> {
     place_with(
@@ -1357,7 +1368,7 @@ fn place_manual_only(
         counterparty,
         Role::Request,
         stored,
-        seq,
+        position,
         recovery_from,
         true,
     )
@@ -1816,7 +1827,7 @@ fn period_details_effect(
         sender,
         Role::PeriodDetails,
         stored,
-        seq,
+        position,
         recovery_from,
     )
 }
@@ -1862,7 +1873,6 @@ fn payer_reply(
     settled: AskSettled<'_>,
     states_payer: StatesPayer<'_>,
 ) -> Result<bool, Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let label = stored.body().label().cloned();
@@ -1958,7 +1968,7 @@ fn payer_reply(
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
-            place(cx, &target, sender, role, stored, seq, recovery_from)?;
+            place(cx, &target, sender, role, stored, position, recovery_from)?;
             Ok(true)
         }
         None => {
@@ -2034,7 +2044,7 @@ fn payer_reply(
             // `Paykit::open_waiting_proofs`).
             let evidence = match held {
                 Some(_) => {
-                    place(cx, &target, sender, role, stored, seq, recovery_from)?;
+                    place(cx, &target, sender, role, stored, position, recovery_from)?;
                     sender_admitted(cx, &sender, scopes)? == Some(true)
                 }
                 None if admits_new_state(cx, &sender, scopes, stored)? => {
@@ -2295,7 +2305,7 @@ fn receipt_effect(
                 sender,
                 Role::Receipt,
                 stored,
-                seq,
+                position,
                 recovery_from,
             )?;
         }
@@ -3138,7 +3148,7 @@ pub const MAX_KEPT_REPLIES: usize = 128;
 pub(crate) type CountedReply = ([u8; 32], crate::records::KeptOrder);
 
 /// The sender whose counted reply must make room for another entry.
-fn overflow_sender(
+pub(crate) fn overflow_sender(
     counts: &std::collections::BTreeMap<[u8; 32], usize>,
     sender: &[u8; 32],
     additional: usize,
