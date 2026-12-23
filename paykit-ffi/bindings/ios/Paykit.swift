@@ -1598,7 +1598,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * As seller, accept the current incoming proposal with Allowance and contacts scopes.
      * Store the signed pair and remove the pending proposal atomically. A stale, stopped,
-     * conflicted or uncertain proposal is refused. Return the signed reply ID (Paykit spec 8.3.1).
+     * conflicted or uncertain proposal is refused; one answered already, by this app or another
+     * own app, with `already_accepted` or `rejected`. Return the signed reply ID (Paykit spec
+     * 8.3.1).
      */
     func acceptAllowance(record: Data) async throws  -> String
     
@@ -1700,9 +1702,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * List pending and permanent Allowances that bind, including kept conflicts over
-     * deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3).
+     * deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3). A record
+     * or pending proposal that can't be read or verified isn't in the entries; `left_out`
+     * counts those, from the same read.
      */
-    func allowances() async throws  -> [AllowanceView]
+    func allowances() async throws  -> AllowanceList
     
     /**
      * Read this installation's App ID.
@@ -1743,7 +1747,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * opening the wallet again does (Dispatch spec 4.2, 12.4).
      *
      * Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
-     * first, even when no base is unread. Refused as `client_not_now` before a restore's
+     * first, even when no base is unread. Refused as `record_report_outdated` before a restore's
      * first read, before a receive has reported the entry (a store written by an earlier
      * build), and for an ID that is not of the newest report of the entry: in each case
      * receive, show the newest report and, for `EntryUnverified`, ask the user again.
@@ -1938,7 +1942,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * Wait on the feed and apply the native loop's retry pause before returning.
      * The wait holds up no other wallet call. A host that stops waiting ends the wait and
-     * leaves the durable cursor unchanged.
+     * leaves the durable cursor unchanged. In a removed app it sends nothing and fails with
+     * `app_removed`, as `receive` does: the host ends its feed loop.
+     * [`NativeWallet::leave_dispatch`] ends it with [`WalletError::Closed`].
      */
     func feedWait(seconds: UInt32) async throws  -> FeedWake
     
@@ -2024,6 +2030,25 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * its required first read before writing (Dispatch spec 12.4).
      */
     func keepPeer(peer: Data) async throws 
+    
+    /**
+     * Leave the identity, when the user signs out: the Dispatch stops serving this app, and
+     * its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
+     * sign-out is the confirmation: ask nothing more.
+     *
+     * Call it once, while the Homeserver session still works, since an app that publishes its
+     * record deletes it first. The leave takes its turn after the calls made before it. This
+     * answers within `limit_ms`, 5 seconds at most, whatever the wallet is doing. `Pending` is
+     * the answer when the time runs out, the Dispatch couldn't be reached, or the leave failed
+     * otherwise.
+     *
+     * Whatever it answered, the wallet is closed and does nothing any more: it stopped every
+     * call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
+     * Delete the store and the keys. A call the host was already given, such as `pay`, runs to
+     * its own end and its answer is not used. Nothing is kept or tried again later. The App ID is never approved again:
+     * signing in again is a new enrollment.
+     */
+    func leaveDispatch(limitMs: UInt64) async throws  -> LeaveOutcome
     
     /**
      * Return the Dispatch alarm that stopped this wallet after an Allowance ledger rollback.
@@ -2122,11 +2147,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it: a
      * `ShownDestination` doesn't say which it is, and the payment pays in the mode it is
      * given, never the other. When that destination can't be paid any more and another can, or
-     * the method would transfer another amount, it is refused as `NeedsUser` with
-     * `destination_changed` before any write, and for a public one replaced or withdrawn as
-     * above. When nothing can be paid any more, it is refused as a payment naming nothing is,
-     * such as with `waiting_for_list` once the payee was asked for a list, `no_destination`,
-     * `unsupported_endpoint` or `divergent`. A change found after the attempt is recorded
+     * the method would transfer another amount or pays nothing the payee offers any more, it is
+     * refused as `NeedsUser` with `destination_changed` before any write, and for a public one
+     * replaced or withdrawn as above. When the payee offers nothing to pay any more, it is
+     * refused as a payment naming nothing is, such as with `waiting_for_list` once the payee
+     * was asked for a list, `no_destination` or `divergent`. A change found after the attempt is recorded
      * comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
      * the first destination that needs no confirmation. The result carries the outcome or
      * refusal as `pay_request`'s does.
@@ -2145,23 +2170,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). A wallet that has
      * just joined calls `receive` first, which lists the records; until then this fails with
      * `records_not_listed` (`RetryLater`). A record the wallet can't open or bind isn't in
-     * the list; `payee_activity_left_out` counts those.
+     * the entries; `left_out` counts those, from the same read.
      */
-    func payeeActivity() async throws  -> [PayeeRequest]
-    
-    /**
-     * How many `payee_activity` records this wallet holds that `payee_activity` leaves out
-     * because it can't open or bind them (Paykit wire 5.3). One of them may be a request this
-     * identity sent, so only while this is zero does a request's absence from that list show
-     * that the wallet holds no record of it. Every record left out counts, whether it is a
-     * request's, a Billing Period's or a payment's without a request: the count doesn't tell
-     * which.
-     *
-     * A record held under a policy that isn't Paykit's doesn't count: it isn't the record of
-     * any request this identity sent (Dispatch wire 1.5). Nor does a write the wallet didn't
-     * take and keeps no record of. Fails as `payee_activity` does.
-     */
-    func payeeActivityLeftOut() async throws  -> UInt64
+    func payeeActivity() async throws  -> PayeeActivityList
     
     /**
      * Read `payee`'s public Payment List (Paykit spec 4): the public endpoints of its current
@@ -2207,6 +2218,13 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * start and deadline by the service time the wallet keeps: call `receive` first. Refusals
      * and invalid input are as there and for `pay_period`; that a subscription has too many
      * periods under way is only known to the payment.
+     *
+     * It answers for a subscription not accepted yet too, so that one approval of the user
+     * accepts it and pays the period: call `accept_subscription`, then `pay_period` naming what
+     * was shown. It is then also refused where accepting would be, such as `deadline_passed` for
+     * an expired proposal and `blocked` for a blocked payee, and `not_subscribed` when the
+     * period's destination, or the rate of every one it could show, comes from period details,
+     * sent only after the acceptance.
      */
     func periodDestinationPreview(id: RequestId, period: BillingPeriod, options: PaymentOptions) async throws  -> [ShownDestination]
     
@@ -2282,9 +2300,10 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * List recurring requests and their period records as of the last read. Receive brings
-     * the local view up to date (Paykit spec 8.1, 8.2, 8.5).
+     * the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
+     * or bind isn't in the entries; `left_out` counts those, from the same read.
      */
-    func recurringRequests() async throws  -> [RecurringRequest]
+    func recurringRequests() async throws  -> RecurringRequestList
     
     /**
      * The user cannot account for the displayed registrations. Dispatch stops this app and
@@ -2317,9 +2336,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its three starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. It comes as
-     * `NeedsUser`, as the Dispatch client's other refusals for now do: the client gives
-     * them as text only, so the bindings can't tell this one apart yet. The same push call
+     * of the same App ID registers or a rotation runs at the same time. The same push call
      * made again may pass.
      *
      * The relay's requests go through this wallet's own transport. Fails, before any call
@@ -2336,7 +2353,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * With Allowance and contacts scopes, reject a pending incoming proposal once. Record the
      * stop even over divergence, then send it and return its message ID (Paykit spec 8.3.1,
-     * Paykit wire 4.16).
+     * Paykit wire 4.16). One accepted already, by this app or another own app, fails with
+     * `already_accepted`: `end_allowance` ends it.
      */
     func rejectAllowance(record: Data) async throws  -> String
     
@@ -2349,7 +2367,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * A subscription is rejected only before it is accepted and up to its proposal expiry:
      * later the call fails with `subscribed` or `deadline_passed`. A one-time request that
-     * is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+     * is already accepted fails with `already_accepted`: `cancel_request` ends it. It also fails with
      * `rejected`, `cancelled` or `already_paid` once the request is so, with
      * `payment_in_progress` while a payment of it is being made, and with
      * `may_be_paid_reconcile` while one's outcome is unknown.
@@ -2417,9 +2435,10 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func requestResend(counterparty: Data, selection: ResendSelection) async throws  -> String
     
     /**
-     * List one-time payment requests and their verified current status.
+     * List one-time payment requests and their verified current status. A record the wallet
+     * can't open or bind isn't in the entries; `left_out` counts those, from the same read.
      */
-    func requests() async throws  -> [OneTimeRequest]
+    func requests() async throws  -> OneTimeRequestList
     
     /**
      * Register again with the relay URL and device token the app keeps, when its
@@ -2474,16 +2493,19 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * Rotate the push key: the service mints a new one in place of the current, and the
      * device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-     * `client_not_now` without a registration at the current service, or when the
-     * registration kept changing, as for `register_push`. After a
-     * `push_relay_refused` the old push key may no longer be active and the saved setting
-     * holds the refused inputs: call `register_push` again with correct ones. When a first
-     * read is owed, the call makes it first, as `register_push` does. Fails
-     * with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`, and, with the registration left as it is, for an
-     * origin on another host than the relay URL of a registration that is set. One that
-     * isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
-     * keeps its relay URL to itself until then.
+     * `push_not_registered`, with nothing sent, when the app keeps no push key at the current
+     * service: call `register_push`, which also finishes a registration interrupted before it
+     * got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
+     * Refused as `client_not_now` when the registration kept changing, as for
+     * `register_push`. After a
+     * `push_relay_refused` the old push key may no longer be active and the saved setting holds
+     * the refused inputs: call `register_push` again with correct ones. When a first read is
+     * owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
+     * relay origin`), before any call, for an origin that isn't a valid one, as for
+     * `register_push`, and, with the registration left as it is, for an origin on another host
+     * than the relay URL of a registration that is set. One that isn't set yet, after an
+     * interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
+     * itself until then.
      */
     func rotatePushKey(relay: WalletPushRelay) async throws  -> WalletPushRegistration
     
@@ -2517,13 +2539,16 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * Sign a one-time or recurring request under the wallet's selling label, record and queue
      * it together, then deliver it to the admitting payer. Held sends create nothing. A kept
-     * batch retries automatically. After a store failure, check activity after the next write
-     * before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
-     * `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
-     * order's own Payment Reference in `payee_activity`: send again only if no record has it
-     * and `payee_activity_left_out` is zero.
-     * A replacement for a cancelled request needs a fresh reference, saved before this call;
-     * keep the first request's hash for a late proof.
+     * batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
+     *
+     * A call that fails left no request, and none goes out later, whatever its error,
+     * `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
+     * store that failed and couldn't be read then either: the request may be recorded and may
+     * still go out. After it, and after a stop during the call, `receive` to the end of the
+     * feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
+     * Reference in `payee_activity`: send again only if no record has it and its `left_out` is
+     * zero. A replacement for a cancelled request needs a fresh reference, saved before this
+     * call; keep the first request's hash for a late proof.
      */
     func sendRequest(to: Data, draft: RequestDraft) async throws  -> SentRequest
     
@@ -2557,9 +2582,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * hasn't expired, then this signature, the certificate's scopes and the fields, and only
      * then that the identity's current `identity.json` lists the certificate (Dispatch wire
      * 3.8), so nobody makes it fetch that document with a statement no app signed. A removed
-     * app still signs until a `receive` returns a report with `stopped` set, which can take
-     * more than one call: on `Recovery` with the code `dispatch_not_current` the host calls
-     * `receive` again.
+     * app still signs until a call finds the removal, as every `receive` does that reaches the
+     * Homeserver after the removal was published (`app_removed`).
      *
      * Any app of the identity can sign a statement, a hosted selling server included, so the
      * verifier requires a scope that only the intended app holds. For a wallet that sells,
@@ -2572,8 +2596,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * Fails with `InvalidInput`, and signs nothing, for a `label` that is empty or starts
      * with `pubky-dispatch/`, `paykit/` or `swap/`, whose formats only those protocols sign,
      * and for a `label` or `fields` that make the signed bytes longer than 16 KiB. An app
-     * that stopped, left or was removed fails with `Recovery`, also when the write that
-     * recorded it answered with an unknown outcome: the stored state is read again first.
+     * that stopped or left fails with `Recovery`, also when the write that recorded it
+     * answered with an unknown outcome: the stored state is read again first. A removed app
+     * fails with `NeedsUser` and the code `app_removed`.
      */
     func signStatement(label: String, fields: [Data]) async throws  -> SignedStatement
     
@@ -2591,10 +2616,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * its answers are kept. `invite_code` is the provider's code on first contact.
      *
      * Refused as invalid input for a body or record that doesn't fit the quote; with
-     * `NeedsUser` (`client_not_now`) while the wallet reconciles (`specs/swap/spec.md`
-     * Section 9.3) or when a record for the quote exists already, since only one commit goes
-     * to a quote; with `counterparty_blocked` for a provider the user blocked; and with
-     * `RetryLater` while the wallet can't read whether they did.
+     * `dispatch_client_hold` while the wallet reconciles, which the user ends
+     * (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
+     * exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
+     * provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
+     * read whether they did.
      *
      * A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
      * invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
@@ -2607,14 +2633,18 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
      * (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 2), never on the host's word:
      * no commit was made for the attempt; the record holds a refusal that shows the commit
-     * made no swap; the quote expired with no contract in the record; or the contract's
-     * funding deadline passed.
+     * made no swap; the quote expired with no contract in the record; the contract's funding
+     * deadline passed; or the record was compacted, long after the swap's end.
      *
      * `RetryLater` without such proof: the provider may still answer, the swap may still be
-     * funded, or its record waits for its recovery after a provider loss, also once the
-     * attempt ended. `NeedsUser` for a
-     * swap with no contract that the user resolved. An attempt handed off, or one a restore
-     * brought back, is refused.
+     * funded, or its record awaits its recovery after a provider loss or holds conflicting
+     * copies, which a newer write to it settles, also once the attempt ended.
+     *
+     * `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved;
+     * with `swap_copies_conflict` for conflicting copies of which the one read shows the
+     * swap's end; and with `swap_record_unreadable` for a record this version can't read,
+     * which needs an update of the app. An attempt handed off, or one a restore brought back,
+     * is refused.
      */
     func swapFailPayment(attemptId: String) async throws  -> SwapFunding
     
@@ -2631,15 +2661,21 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * Past the deadline, or with too little of a submarine invoice's life left, or when the
      * payment was cancelled or can't be made any more, the record gets `unfunded` and the
-     * attempt ends: `Unfunded`. An error never means that money moved: the attempt still
-     * waits, or it ended and the next call says so. Call again.
-     * Funding never goes twice: an attempt already handed off is refused, and
-     * `resume_payments` finishes it. So is one a restore brought back.
+     * attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An
+     * error never means that money moved: the attempt still waits, or it ended and the next
+     * call says so. Call again. Funding never goes twice: an attempt already handed off is
+     * refused, and `resume_payments` finishes it. So is one a restore brought back.
      *
      * `RetryLater` while the record holds no contract yet, the payment is held before its
-     * handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser`
-     * for a record that can't be funded on any more, such as one from before a provider loss:
-     * `swap_fail_payment` ends its attempt past the funding deadline.
+     * handoff, its swap's record holds conflicting copies, which a newer write to it settles
+     * (`NeedsUser`, `swap_copies_conflict`, where the copy read shows the swap's end), or the
+     * attempt ended and that record awaits its recovery.
+     *
+     * `NeedsUser` with `swap_not_fundable` for a record that can't be funded on any more, such
+     * as one from before a provider loss: this call funded nothing, but the swap may have been
+     * funded before, and `swap_fail_payment` ends its attempt past the funding deadline; with
+     * `swap_record_unreadable` for a record this version can't read, which needs an update of
+     * the app; and with `dispatch_client_hold` while the wallet reconciles.
      */
     func swapFundPayment(attemptId: String, lockup: SwapLockup?) async throws  -> SwapFunding
     
@@ -2670,8 +2706,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * commit was made for is ended with `swap_fail_payment`.
      *
      * Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-     * expired; with `NeedsUser` (`client_not_now`) while the wallet reconciles or when a
-     * record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
+     * expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
+     * when a record for the quote exists, which may be of a commit whose answer was lost; with
+     * `counterparty_blocked` for a provider the user blocked.
      */
     func swapOpenPayment(quote: String, payment: SwapPayment) async throws  -> SwapOpening
     
@@ -2683,10 +2720,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Every `swap.swaps` record the wallet holds, without reading the Dispatch.
-     * A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it,
-     * with `RetryLater` while it can't be opened yet.
+     * A record it can't open or parse yet is left out, and the answer isn't
+     * [`SwapRecords::complete`]; [`Self::swap_read_record`] refuses such a record, with
+     * `RetryLater` while it can't be opened yet.
      */
-    func swapRecords() async throws  -> [SwapRecordRead]
+    func swapRecords() async throws  -> SwapRecords
     
     /**
      * Forget the held commit or request `hash`, the request as kept and every answer kept
@@ -2742,6 +2780,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * An upload after a provider loss with no contract takes only recovery's writes
      * ([`SwapWrite::AwaitsRecovery`]).
      *
+     * A write over conflicting copies removes the others, so it sets `uploaded`: the record's
+     * missing members prove nothing any more, and nobody funds it. `NeedsUser`
+     * (`swap_copies_conflict`) where the record would show the swap unfunded, refused or
+     * compacted, since a removed copy may show its funding.
+     *
      * The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
      * 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
      * quote's `valid_until`, and the first funding evidence (`funding_started` on a reverse
@@ -2750,7 +2793,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
      * a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
      *
-     * `recovered` is written with the contract and never after it: `true` only for a contract
+     * `recovered` is written with the contract and never after it: `true` exactly for a contract
      * rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
      * may have overtaken or the user resolved. Anything else is invalid input.
      */
@@ -2872,7 +2915,9 @@ open class NativeWallet: NativeWalletProtocol, @unchecked Sendable {
     /**
      * As seller, accept the current incoming proposal with Allowance and contacts scopes.
      * Store the signed pair and remove the pending proposal atomically. A stale, stopped,
-     * conflicted or uncertain proposal is refused. Return the signed reply ID (Paykit spec 8.3.1).
+     * conflicted or uncertain proposal is refused; one answered already, by this app or another
+     * own app, with `already_accepted` or `rejected`. Return the signed reply ID (Paykit spec
+     * 8.3.1).
      */
 open func acceptAllowance(record: Data)async throws  -> String  {
     return
@@ -3184,9 +3229,11 @@ open func allowanceResume(record: Data)async throws  -> AllowanceResume  {
     
     /**
      * List pending and permanent Allowances that bind, including kept conflicts over
-     * deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3).
+     * deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3). A record
+     * or pending proposal that can't be read or verified isn't in the entries; `left_out`
+     * counts those, from the same read.
      */
-open func allowances()async throws  -> [AllowanceView]  {
+open func allowances()async throws  -> AllowanceList  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -3198,7 +3245,7 @@ open func allowances()async throws  -> [AllowanceView]  {
             pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeAllowanceView.lift,
+            liftFunc: FfiConverterTypeAllowanceList_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -3302,7 +3349,7 @@ open func blockedCounterparties()async throws  -> [Data]  {
      * opening the wallet again does (Dispatch spec 4.2, 12.4).
      *
      * Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
-     * first, even when no base is unread. Refused as `client_not_now` before a restore's
+     * first, even when no base is unread. Refused as `record_report_outdated` before a restore's
      * first read, before a receive has reported the entry (a store written by an earlier
      * build), and for an ID that is not of the newest report of the entry: in each case
      * receive, show the newest report and, for `EntryUnverified`, ask the user again.
@@ -3768,7 +3815,9 @@ open func failedReadPauseMs()async  -> UInt64  {
     /**
      * Wait on the feed and apply the native loop's retry pause before returning.
      * The wait holds up no other wallet call. A host that stops waiting ends the wait and
-     * leaves the durable cursor unchanged.
+     * leaves the durable cursor unchanged. In a removed app it sends nothing and fails with
+     * `app_removed`, as `receive` does: the host ends its feed loop.
+     * [`NativeWallet::leave_dispatch`] ends it with [`WalletError::Closed`].
      */
 open func feedWait(seconds: UInt32)async throws  -> FeedWake  {
     return
@@ -3956,6 +4005,40 @@ open func keepPeer(peer: Data)async throws   {
             completeFunc: ffi_paykit_rust_future_complete_void,
             freeFunc: ffi_paykit_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
+     * Leave the identity, when the user signs out: the Dispatch stops serving this app, and
+     * its keys and state on this device are deleted (Dispatch spec 12.3). The user's tap on
+     * sign-out is the confirmation: ask nothing more.
+     *
+     * Call it once, while the Homeserver session still works, since an app that publishes its
+     * record deletes it first. The leave takes its turn after the calls made before it. This
+     * answers within `limit_ms`, 5 seconds at most, whatever the wallet is doing. `Pending` is
+     * the answer when the time runs out, the Dispatch couldn't be reached, or the leave failed
+     * otherwise.
+     *
+     * Whatever it answered, the wallet is closed and does nothing any more: it stopped every
+     * call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
+     * Delete the store and the keys. A call the host was already given, such as `pay`, runs to
+     * its own end and its answer is not used. Nothing is kept or tried again later. The App ID is never approved again:
+     * signing in again is a new enrollment.
+     */
+open func leaveDispatch(limitMs: UInt64)async throws  -> LeaveOutcome  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_leave_dispatch(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(limitMs)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeLeaveOutcome_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -4207,11 +4290,11 @@ open func payUnderAllowance(id: RequestId, allowance: Data, endpoint: String?)as
      * `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it: a
      * `ShownDestination` doesn't say which it is, and the payment pays in the mode it is
      * given, never the other. When that destination can't be paid any more and another can, or
-     * the method would transfer another amount, it is refused as `NeedsUser` with
-     * `destination_changed` before any write, and for a public one replaced or withdrawn as
-     * above. When nothing can be paid any more, it is refused as a payment naming nothing is,
-     * such as with `waiting_for_list` once the payee was asked for a list, `no_destination`,
-     * `unsupported_endpoint` or `divergent`. A change found after the attempt is recorded
+     * the method would transfer another amount or pays nothing the payee offers any more, it is
+     * refused as `NeedsUser` with `destination_changed` before any write, and for a public one
+     * replaced or withdrawn as above. When the payee offers nothing to pay any more, it is
+     * refused as a payment naming nothing is, such as with `waiting_for_list` once the payee
+     * was asked for a list, `no_destination` or `divergent`. A change found after the attempt is recorded
      * comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
      * the first destination that needs no confirmation. The result carries the outcome or
      * refusal as `pay_request`'s does.
@@ -4245,9 +4328,9 @@ open func payWithoutRequest(payee: Data, amount: Amount, options: PaymentOptions
      * returns an error for the whole list (Paykit spec 6, Paykit wire 5.3). A wallet that has
      * just joined calls `receive` first, which lists the records; until then this fails with
      * `records_not_listed` (`RetryLater`). A record the wallet can't open or bind isn't in
-     * the list; `payee_activity_left_out` counts those.
+     * the entries; `left_out` counts those, from the same read.
      */
-open func payeeActivity()async throws  -> [PayeeRequest]  {
+open func payeeActivity()async throws  -> PayeeActivityList  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4259,36 +4342,7 @@ open func payeeActivity()async throws  -> [PayeeRequest]  {
             pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypePayeeRequest.lift,
-            errorHandler: FfiConverterTypeWalletError_lift
-        )
-}
-    
-    /**
-     * How many `payee_activity` records this wallet holds that `payee_activity` leaves out
-     * because it can't open or bind them (Paykit wire 5.3). One of them may be a request this
-     * identity sent, so only while this is zero does a request's absence from that list show
-     * that the wallet holds no record of it. Every record left out counts, whether it is a
-     * request's, a Billing Period's or a payment's without a request: the count doesn't tell
-     * which.
-     *
-     * A record held under a policy that isn't Paykit's doesn't count: it isn't the record of
-     * any request this identity sent (Dispatch wire 1.5). Nor does a write the wallet didn't
-     * take and keeps no record of. Fails as `payee_activity` does.
-     */
-open func payeeActivityLeftOut()async throws  -> UInt64  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_paykit_fn_method_nativewallet_payee_activity_left_out(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_paykit_rust_future_poll_u64,
-            completeFunc: ffi_paykit_rust_future_complete_u64,
-            freeFunc: ffi_paykit_rust_future_free_u64,
-            liftFunc: FfiConverterUInt64.lift,
+            liftFunc: FfiConverterTypePayeeActivityList_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -4382,6 +4436,13 @@ open func payments()async throws  -> [PaymentEntry]  {
      * start and deadline by the service time the wallet keeps: call `receive` first. Refusals
      * and invalid input are as there and for `pay_period`; that a subscription has too many
      * periods under way is only known to the payment.
+     *
+     * It answers for a subscription not accepted yet too, so that one approval of the user
+     * accepts it and pays the period: call `accept_subscription`, then `pay_period` naming what
+     * was shown. It is then also refused where accepting would be, such as `deadline_passed` for
+     * an expired proposal and `blocked` for a blocked payee, and `not_subscribed` when the
+     * period's destination, or the rate of every one it could show, comes from period details,
+     * sent only after the acceptance.
      */
 open func periodDestinationPreview(id: RequestId, period: BillingPeriod, options: PaymentOptions)async throws  -> [ShownDestination]  {
     return
@@ -4607,9 +4668,10 @@ open func recoveryRequired()async throws  -> WalletRecoveryNotice?  {
     
     /**
      * List recurring requests and their period records as of the last read. Receive brings
-     * the local view up to date (Paykit spec 8.1, 8.2, 8.5).
+     * the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
+     * or bind isn't in the entries; `left_out` counts those, from the same read.
      */
-open func recurringRequests()async throws  -> [RecurringRequest]  {
+open func recurringRequests()async throws  -> RecurringRequestList  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4621,7 +4683,7 @@ open func recurringRequests()async throws  -> [RecurringRequest]  {
             pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeRecurringRequest.lift,
+            liftFunc: FfiConverterTypeRecurringRequestList_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -4672,9 +4734,7 @@ open func refuseRestoredRegistrations(registrations: [UInt64])async throws   {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its three starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. It comes as
-     * `NeedsUser`, as the Dispatch client's other refusals for now do: the client gives
-     * them as text only, so the bindings can't tell this one apart yet. The same push call
+     * of the same App ID registers or a rotation runs at the same time. The same push call
      * made again may pass.
      *
      * The relay's requests go through this wallet's own transport. Fails, before any call
@@ -4706,7 +4766,8 @@ open func registerPush(relay: WalletPushRelay, relayUrl: String, deviceToken: St
     /**
      * With Allowance and contacts scopes, reject a pending incoming proposal once. Record the
      * stop even over divergence, then send it and return its message ID (Paykit spec 8.3.1,
-     * Paykit wire 4.16).
+     * Paykit wire 4.16). One accepted already, by this app or another own app, fails with
+     * `already_accepted`: `end_allowance` ends it.
      */
 open func rejectAllowance(record: Data)async throws  -> String  {
     return
@@ -4734,7 +4795,7 @@ open func rejectAllowance(record: Data)async throws  -> String  {
      *
      * A subscription is rejected only before it is accepted and up to its proposal expiry:
      * later the call fails with `subscribed` or `deadline_passed`. A one-time request that
-     * is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+     * is already accepted fails with `already_accepted`: `cancel_request` ends it. It also fails with
      * `rejected`, `cancelled` or `already_paid` once the request is so, with
      * `payment_in_progress` while a payment of it is being made, and with
      * `may_be_paid_reconcile` while one's outcome is unknown.
@@ -4907,9 +4968,10 @@ open func requestResend(counterparty: Data, selection: ResendSelection)async thr
 }
     
     /**
-     * List one-time payment requests and their verified current status.
+     * List one-time payment requests and their verified current status. A record the wallet
+     * can't open or bind isn't in the entries; `left_out` counts those, from the same read.
      */
-open func requests()async throws  -> [OneTimeRequest]  {
+open func requests()async throws  -> OneTimeRequestList  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4921,7 +4983,7 @@ open func requests()async throws  -> [OneTimeRequest]  {
             pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeOneTimeRequest.lift,
+            liftFunc: FfiConverterTypeOneTimeRequestList_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -5069,16 +5131,19 @@ open func retainedPayeeReceipts()async throws  -> [RetainedReceipt]  {
     /**
      * Rotate the push key: the service mints a new one in place of the current, and the
      * device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-     * `client_not_now` without a registration at the current service, or when the
-     * registration kept changing, as for `register_push`. After a
-     * `push_relay_refused` the old push key may no longer be active and the saved setting
-     * holds the refused inputs: call `register_push` again with correct ones. When a first
-     * read is owed, the call makes it first, as `register_push` does. Fails
-     * with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`, and, with the registration left as it is, for an
-     * origin on another host than the relay URL of a registration that is set. One that
-     * isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
-     * keeps its relay URL to itself until then.
+     * `push_not_registered`, with nothing sent, when the app keeps no push key at the current
+     * service: call `register_push`, which also finishes a registration interrupted before it
+     * got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
+     * Refused as `client_not_now` when the registration kept changing, as for
+     * `register_push`. After a
+     * `push_relay_refused` the old push key may no longer be active and the saved setting holds
+     * the refused inputs: call `register_push` again with correct ones. When a first read is
+     * owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
+     * relay origin`), before any call, for an origin that isn't a valid one, as for
+     * `register_push`, and, with the registration left as it is, for an origin on another host
+     * than the relay URL of a registration that is set. One that isn't set yet, after an
+     * interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
+     * itself until then.
      */
 open func rotatePushKey(relay: WalletPushRelay)async throws  -> WalletPushRegistration  {
     return
@@ -5172,13 +5237,16 @@ open func sendPeriodDetails(record: Data, details: PeriodDetails)async throws  -
     /**
      * Sign a one-time or recurring request under the wallet's selling label, record and queue
      * it together, then deliver it to the admitting payer. Held sends create nothing. A kept
-     * batch retries automatically. After a store failure, check activity after the next write
-     * before retrying (Paykit spec 8.1, 8.2, Paykit wire 4.5). After a stop during the call,
-     * `receive` to the end of the feed with no `KeptBatchesWaiting` reported, then look for the
-     * order's own Payment Reference in `payee_activity`: send again only if no record has it
-     * and `payee_activity_left_out` is zero.
-     * A replacement for a cancelled request needs a fresh reference, saved before this call;
-     * keep the first request's hash for a late proof.
+     * batch retries automatically (Paykit spec 8.1, 8.2, Paykit wire 4.5).
+     *
+     * A call that fails left no request, and none goes out later, whatever its error,
+     * `Storage` included. The one exception is the code `maybe_sent` (`OutcomeUnknown`), for a
+     * store that failed and couldn't be read then either: the request may be recorded and may
+     * still go out. After it, and after a stop during the call, `receive` to the end of the
+     * feed with no `KeptBatchesWaiting` reported, then look for the order's own Payment
+     * Reference in `payee_activity`: send again only if no record has it and its `left_out` is
+     * zero. A replacement for a cancelled request needs a fresh reference, saved before this
+     * call; keep the first request's hash for a late proof.
      */
 open func sendRequest(to: Data, draft: RequestDraft)async throws  -> SentRequest  {
     return
@@ -5272,9 +5340,8 @@ open func shutdown()async throws   {
      * hasn't expired, then this signature, the certificate's scopes and the fields, and only
      * then that the identity's current `identity.json` lists the certificate (Dispatch wire
      * 3.8), so nobody makes it fetch that document with a statement no app signed. A removed
-     * app still signs until a `receive` returns a report with `stopped` set, which can take
-     * more than one call: on `Recovery` with the code `dispatch_not_current` the host calls
-     * `receive` again.
+     * app still signs until a call finds the removal, as every `receive` does that reaches the
+     * Homeserver after the removal was published (`app_removed`).
      *
      * Any app of the identity can sign a statement, a hosted selling server included, so the
      * verifier requires a scope that only the intended app holds. For a wallet that sells,
@@ -5287,8 +5354,9 @@ open func shutdown()async throws   {
      * Fails with `InvalidInput`, and signs nothing, for a `label` that is empty or starts
      * with `pubky-dispatch/`, `paykit/` or `swap/`, whose formats only those protocols sign,
      * and for a `label` or `fields` that make the signed bytes longer than 16 KiB. An app
-     * that stopped, left or was removed fails with `Recovery`, also when the write that
-     * recorded it answered with an unknown outcome: the stored state is read again first.
+     * that stopped or left fails with `Recovery`, also when the write that recorded it
+     * answered with an unknown outcome: the stored state is read again first. A removed app
+     * fails with `NeedsUser` and the code `app_removed`.
      */
 open func signStatement(label: String, fields: [Data])async throws  -> SignedStatement  {
     return
@@ -5336,10 +5404,11 @@ open func spamCount(sender: Data)async throws  -> UInt64  {
      * its answers are kept. `invite_code` is the provider's code on first contact.
      *
      * Refused as invalid input for a body or record that doesn't fit the quote; with
-     * `NeedsUser` (`client_not_now`) while the wallet reconciles (`specs/swap/spec.md`
-     * Section 9.3) or when a record for the quote exists already, since only one commit goes
-     * to a quote; with `counterparty_blocked` for a provider the user blocked; and with
-     * `RetryLater` while the wallet can't read whether they did.
+     * `dispatch_client_hold` while the wallet reconciles, which the user ends
+     * (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
+     * exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
+     * provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't
+     * read whether they did.
      *
      * A record whose `paykit.attempt_id` names the Paykit attempt the swap pays is refused as
      * invalid input unless [`Self::swap_open_payment`] opened that attempt for this quote and
@@ -5367,14 +5436,18 @@ open func swapCommit(provider: String, body: String, record: String, inviteCode:
      * End the wait of `attempt_id` with nothing funded, on proof read from the Dispatch
      * (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 2), never on the host's word:
      * no commit was made for the attempt; the record holds a refusal that shows the commit
-     * made no swap; the quote expired with no contract in the record; or the contract's
-     * funding deadline passed.
+     * made no swap; the quote expired with no contract in the record; the contract's funding
+     * deadline passed; or the record was compacted, long after the swap's end.
      *
      * `RetryLater` without such proof: the provider may still answer, the swap may still be
-     * funded, or its record waits for its recovery after a provider loss, also once the
-     * attempt ended. `NeedsUser` for a
-     * swap with no contract that the user resolved. An attempt handed off, or one a restore
-     * brought back, is refused.
+     * funded, or its record awaits its recovery after a provider loss or holds conflicting
+     * copies, which a newer write to it settles, also once the attempt ended.
+     *
+     * `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved;
+     * with `swap_copies_conflict` for conflicting copies of which the one read shows the
+     * swap's end; and with `swap_record_unreadable` for a record this version can't read,
+     * which needs an update of the app. An attempt handed off, or one a restore brought back,
+     * is refused.
      */
 open func swapFailPayment(attemptId: String)async throws  -> SwapFunding  {
     return
@@ -5406,15 +5479,21 @@ open func swapFailPayment(attemptId: String)async throws  -> SwapFunding  {
      *
      * Past the deadline, or with too little of a submarine invoice's life left, or when the
      * payment was cancelled or can't be made any more, the record gets `unfunded` and the
-     * attempt ends: `Unfunded`. An error never means that money moved: the attempt still
-     * waits, or it ended and the next call says so. Call again.
-     * Funding never goes twice: an attempt already handed off is refused, and
-     * `resume_payments` finishes it. So is one a restore brought back.
+     * attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An
+     * error never means that money moved: the attempt still waits, or it ended and the next
+     * call says so. Call again. Funding never goes twice: an attempt already handed off is
+     * refused, and `resume_payments` finishes it. So is one a restore brought back.
      *
      * `RetryLater` while the record holds no contract yet, the payment is held before its
-     * handoff, or the attempt ended and its swap's record waits for its recovery; `NeedsUser`
-     * for a record that can't be funded on any more, such as one from before a provider loss:
-     * `swap_fail_payment` ends its attempt past the funding deadline.
+     * handoff, its swap's record holds conflicting copies, which a newer write to it settles
+     * (`NeedsUser`, `swap_copies_conflict`, where the copy read shows the swap's end), or the
+     * attempt ended and that record awaits its recovery.
+     *
+     * `NeedsUser` with `swap_not_fundable` for a record that can't be funded on any more, such
+     * as one from before a provider loss: this call funded nothing, but the swap may have been
+     * funded before, and `swap_fail_payment` ends its attempt past the funding deadline; with
+     * `swap_record_unreadable` for a record this version can't read, which needs an update of
+     * the app; and with `dispatch_client_hold` while the wallet reconciles.
      */
 open func swapFundPayment(attemptId: String, lockup: SwapLockup?)async throws  -> SwapFunding  {
     return
@@ -5475,8 +5554,9 @@ open func swapHeld()async throws  -> [SwapHeld]  {
      * commit was made for is ended with `swap_fail_payment`.
      *
      * Refused as invalid input for a quote that doesn't read, isn't for this wallet or has
-     * expired; with `NeedsUser` (`client_not_now`) while the wallet reconciles or when a
-     * record for the quote exists; with `counterparty_blocked` for a provider the user blocked.
+     * expired; with `dispatch_client_hold` while the wallet reconciles; with `swap_quote_used`
+     * when a record for the quote exists, which may be of a commit whose answer was lost; with
+     * `counterparty_blocked` for a provider the user blocked.
      */
 open func swapOpenPayment(quote: String, payment: SwapPayment)async throws  -> SwapOpening  {
     return
@@ -5518,10 +5598,11 @@ open func swapReadRecord(provider: String, quoteId: String)async throws  -> Swap
     
     /**
      * Every `swap.swaps` record the wallet holds, without reading the Dispatch.
-     * A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it,
-     * with `RetryLater` while it can't be opened yet.
+     * A record it can't open or parse yet is left out, and the answer isn't
+     * [`SwapRecords::complete`]; [`Self::swap_read_record`] refuses such a record, with
+     * `RetryLater` while it can't be opened yet.
      */
-open func swapRecords()async throws  -> [SwapRecordRead]  {
+open func swapRecords()async throws  -> SwapRecords  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -5533,7 +5614,7 @@ open func swapRecords()async throws  -> [SwapRecordRead]  {
             pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeSwapRecordRead.lift,
+            liftFunc: FfiConverterTypeSwapRecords_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -5652,6 +5733,11 @@ open func swapTake(hash: String, role: SwapRole)async throws   {
      * An upload after a provider loss with no contract takes only recovery's writes
      * ([`SwapWrite::AwaitsRecovery`]).
      *
+     * A write over conflicting copies removes the others, so it sets `uploaded`: the record's
+     * missing members prove nothing any more, and nobody funds it. `NeedsUser`
+     * (`swap_copies_conflict`) where the record would show the swap unfunded, refused or
+     * compacted, since a removed copy may show its funding.
+     *
      * The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
      * 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
      * quote's `valid_until`, and the first funding evidence (`funding_started` on a reverse
@@ -5660,7 +5746,7 @@ open func swapTake(hash: String, role: SwapRole)async throws   {
      * that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
      * a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
      *
-     * `recovered` is written with the contract and never after it: `true` only for a contract
+     * `recovered` is written with the contract and never after it: `true` exactly for a contract
      * rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
      * may have overtaken or the user resolved. Anything else is invalid input.
      */
@@ -6015,10 +6101,17 @@ public func FfiConverterTypePaymentBeforeLoss_lower(_ value: PaymentBeforeLoss) 
 public protocol PaymentMethod: AnyObject, Sendable {
     
     /**
-     * Return payable candidate IDs and any per-candidate failures. A failure pays none of
-     * the candidates.
+     * Return the candidates the method pays, best first, and the ones it can't judge now. One
+     * it doesn't pay is left out of both (`SelectedEndpoints`). An error for the whole call
+     * pays none of the candidates.
+     *
+     * `requested_amount` is what the payee asked for, or the user entered for a payment
+     * without a request, in its own asset: dollars for a dollar request. It isn't what an
+     * endpoint gets: a request's rate may price a Bitcoin endpoint in bitcoin. Don't leave a
+     * candidate out because this asset isn't the endpoint's: `transfer` is handed the amount
+     * computed for each endpoint, and says there what the method would send.
      */
-    func selectEndpoints(candidates: [EndpointCandidate], amount: Amount?) throws  -> SelectedEndpoints
+    func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?) throws  -> SelectedEndpoints
     
     /**
      * Describe the amount the method would transfer before authorizing payment. Its fee is
@@ -6164,14 +6257,21 @@ open class PaymentMethodImpl: PaymentMethod, @unchecked Sendable {
 
     
     /**
-     * Return payable candidate IDs and any per-candidate failures. A failure pays none of
-     * the candidates.
+     * Return the candidates the method pays, best first, and the ones it can't judge now. One
+     * it doesn't pay is left out of both (`SelectedEndpoints`). An error for the whole call
+     * pays none of the candidates.
+     *
+     * `requested_amount` is what the payee asked for, or the user entered for a payment
+     * without a request, in its own asset: dollars for a dollar request. It isn't what an
+     * endpoint gets: a request's rate may price a Bitcoin endpoint in bitcoin. Don't leave a
+     * candidate out because this asset isn't the endpoint's: `transfer` is handed the amount
+     * computed for each endpoint, and says there what the method would send.
      */
-open func selectEndpoints(candidates: [EndpointCandidate], amount: Amount?)throws  -> SelectedEndpoints  {
+open func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?)throws  -> SelectedEndpoints  {
     return try  FfiConverterTypeSelectedEndpoints_lift(try rustCallWithError(FfiConverterTypeMethodError_lift) {
     uniffi_paykit_fn_method_paymentmethod_select_endpoints(self.uniffiClonePointer(),
         FfiConverterSequenceTypeEndpointCandidate.lower(candidates),
-        FfiConverterOptionTypeAmount.lower(amount),$0
+        FfiConverterOptionTypeAmount.lower(requestedAmount),$0
     )
 })
 }
@@ -6360,7 +6460,7 @@ fileprivate struct UniffiCallbackInterfacePaymentMethod {
         selectEndpoints: { (
             uniffiHandle: UInt64,
             candidates: RustBuffer,
-            amount: RustBuffer,
+            requestedAmount: RustBuffer,
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
@@ -6371,7 +6471,7 @@ fileprivate struct UniffiCallbackInterfacePaymentMethod {
                 }
                 return try uniffiObj.selectEndpoints(
                      candidates: try FfiConverterSequenceTypeEndpointCandidate.lift(candidates),
-                     amount: try FfiConverterOptionTypeAmount.lift(amount)
+                     requestedAmount: try FfiConverterOptionTypeAmount.lift(requestedAmount)
                 )
             }
 
@@ -7152,6 +7252,13 @@ public protocol WalletEnrollmentProtocol: AnyObject, Sendable {
     /**
      * Sign the chosen scopes and bind them to the original Pubky authentication request
      * (Paykit spec 3.1, 3.2, Dispatch wire 3.9). Retry with the same effective scope set.
+     *
+     * `capabilities` are those of the authentication request, joined by `,`: the app's record
+     * (`EnrollmentInfo::app_record_path`) as `path:rw`, and every further file or folder of
+     * the user's Homeserver the app needs, as `path:rw` to read and write it or `path:r` to
+     * read it. The user approves them with the app (Dispatch spec 3.4). A path in the
+     * Dispatch's own folders, one that covers another, and more than 32 in all are
+     * `InvalidInput`, field `capabilities` (Dispatch wire 3.9 step 3).
      */
     func prepareEnrollment(reference: Data, clientId: String, clientKey: Data, capabilities: String, authSecret: Data, scopes: WalletScopes) async throws  -> EnrollmentRequest
     
@@ -7269,6 +7376,13 @@ open func beginEnrollment(reference: Data)async throws  -> EnrollmentInfo  {
     /**
      * Sign the chosen scopes and bind them to the original Pubky authentication request
      * (Paykit spec 3.1, 3.2, Dispatch wire 3.9). Retry with the same effective scope set.
+     *
+     * `capabilities` are those of the authentication request, joined by `,`: the app's record
+     * (`EnrollmentInfo::app_record_path`) as `path:rw`, and every further file or folder of
+     * the user's Homeserver the app needs, as `path:rw` to read and write it or `path:r` to
+     * read it. The user approves them with the app (Dispatch spec 3.4). A path in the
+     * Dispatch's own folders, one that covers another, and more than 32 in all are
+     * `InvalidInput`, field `capabilities` (Dispatch wire 3.9 step 3).
      */
 open func prepareEnrollment(reference: Data, clientId: String, clientKey: Data, capabilities: String, authSecret: Data, scopes: WalletScopes)async throws  -> EnrollmentRequest  {
     return
@@ -7632,10 +7746,10 @@ public func FfiConverterTypeWalletFailure_lower(_ value: WalletFailure) -> Unsaf
  * Use the authenticated session for the given identity on every write, every deletion, and
  * every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
  * `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer` and
- * `WalletHost::take_over_signing`). Public paths (`/pub/...`) may be read publicly. Return
- * null only for a confirmed absent file; an authentication or authorization refusal must
- * return [`HomeserverError::Refused`], never null. A successful write or deletion is already
- * durable.
+ * `WalletHost::take_over_signing`). A read under `/pub/` never depends on that session
+ * ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
+ * or authorization refusal must return [`HomeserverError::Refused`], never null. A successful
+ * write or deletion is already durable.
  *
  * Paykit waits at most 10 seconds for a call and never cancels one: a call goes on after
  * Paykit stopped waiting for it, and after the wallet closed. A write or deletion of a path
@@ -7647,7 +7761,10 @@ public func FfiConverterTypeWalletFailure_lower(_ value: WalletFailure) -> Unsaf
 public protocol WalletHomeserver: AnyObject, Sendable {
     
     /**
-     * Read the named path for `identity`. Reads under `/priv/` must use `identity`'s
+     * Read the named path for `identity`. When the session is refused for a path under
+     * `/pub/`, read it publicly, `identity`'s own files included: a signer that removes this
+     * app usually revokes its session too, and only the identity's document then shows the
+     * removal (`app_removed`, Dispatch spec 12.2). Reads under `/priv/` must use `identity`'s
      * authenticated session. Return null only for a confirmed absent file; an authentication
      * or authorization refusal must return [`HomeserverError::Refused`], never null.
      */
@@ -7668,10 +7785,10 @@ public protocol WalletHomeserver: AnyObject, Sendable {
  * Use the authenticated session for the given identity on every write, every deletion, and
  * every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
  * `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer` and
- * `WalletHost::take_over_signing`). Public paths (`/pub/...`) may be read publicly. Return
- * null only for a confirmed absent file; an authentication or authorization refusal must
- * return [`HomeserverError::Refused`], never null. A successful write or deletion is already
- * durable.
+ * `WalletHost::take_over_signing`). A read under `/pub/` never depends on that session
+ * ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
+ * or authorization refusal must return [`HomeserverError::Refused`], never null. A successful
+ * write or deletion is already durable.
  *
  * Paykit waits at most 10 seconds for a call and never cancels one: a call goes on after
  * Paykit stopped waiting for it, and after the wallet closed. A write or deletion of a path
@@ -7733,7 +7850,10 @@ open class WalletHomeserverImpl: WalletHomeserver, @unchecked Sendable {
 
     
     /**
-     * Read the named path for `identity`. Reads under `/priv/` must use `identity`'s
+     * Read the named path for `identity`. When the session is refused for a path under
+     * `/pub/`, read it publicly, `identity`'s own files included: a signer that removes this
+     * app usually revokes its session too, and only the identity's document then shows the
+     * removal (`app_removed`, Dispatch spec 12.2). Reads under `/priv/` must use `identity`'s
      * authenticated session. Return null only for a confirmed absent file; an authentication
      * or authorization refusal must return [`HomeserverError::Refused`], never null.
      */
@@ -8074,6 +8194,14 @@ public protocol WalletHostProtocol: AnyObject, Sendable {
      * Restore the wallet from a protected backup (Dispatch spec 12.4).
      * Supply the App ID saved alongside the protected backup. The exclusive store
      * rejects reads and writes to any other app before an installation can change.
+     *
+     * Over an installed wallet, a backup from before the answers and list recovery that
+     * wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
+     * open the installed wallet (`load`), or restore a later backup (Dispatch spec 12.6).
+     *
+     * Bytes that aren't a backup are `InvalidInput`. A backup that doesn't verify or is of
+     * another version is refused as `backup_unusable`, before anything is written; so is one
+     * restored in place over an installation with such state.
      */
     func restore(appId: Data, bytes: Data) async throws  -> NativeWallet
     
@@ -8415,6 +8543,14 @@ open func load(appId: Data)async throws  -> NativeWallet  {
      * Restore the wallet from a protected backup (Dispatch spec 12.4).
      * Supply the App ID saved alongside the protected backup. The exclusive store
      * rejects reads and writes to any other app before an installation can change.
+     *
+     * Over an installed wallet, a backup from before the answers and list recovery that
+     * wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
+     * open the installed wallet (`load`), or restore a later backup (Dispatch spec 12.6).
+     *
+     * Bytes that aren't a backup are `InvalidInput`. A backup that doesn't verify or is of
+     * another version is refused as `backup_unusable`, before anything is written; so is one
+     * restored in place over an installation with such state.
      */
 open func restore(appId: Data, bytes: Data)async throws  -> NativeWallet  {
     return
@@ -9273,6 +9409,77 @@ public func FfiConverterTypeAllowList_lift(_ buf: RustBuffer) throws -> AllowLis
 #endif
 public func FfiConverterTypeAllowList_lower(_ value: AllowList) -> RustBuffer {
     return FfiConverterTypeAllowList.lower(value)
+}
+
+
+/**
+ * The Allowances and how many records the list leaves out, from one read (Paykit spec 6, 8.3).
+ */
+public struct AllowanceList {
+    /**
+     * Every Allowance and pending proposal the wallet can show.
+     */
+    public var entries: [AllowanceView]
+    /**
+     * How many Allowance records and pending proposals the wallet holds and can't read, bind
+     * or verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's
+     * absence from `entries` show that the wallet holds no record of it.
+     */
+    public var leftOut: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Every Allowance and pending proposal the wallet can show.
+         */entries: [AllowanceView], 
+        /**
+         * How many Allowance records and pending proposals the wallet holds and can't read, bind
+         * or verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's
+         * absence from `entries` show that the wallet holds no record of it.
+         */leftOut: UInt64) {
+        self.entries = entries
+        self.leftOut = leftOut
+    }
+}
+
+#if compiler(>=6)
+extension AllowanceList: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAllowanceList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AllowanceList {
+        return
+            try AllowanceList(
+                entries: FfiConverterSequenceTypeAllowanceView.read(from: &buf), 
+                leftOut: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AllowanceList, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeAllowanceView.write(value.entries, into: &buf)
+        FfiConverterUInt64.write(value.leftOut, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAllowanceList_lift(_ buf: RustBuffer) throws -> AllowanceList {
+    return try FfiConverterTypeAllowanceList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAllowanceList_lower(_ value: AllowanceList) -> RustBuffer {
+    return FfiConverterTypeAllowanceList.lower(value)
 }
 
 
@@ -10385,10 +10592,15 @@ public struct AppReviewView {
      */
     public var permissions: [AppPermission]
     /**
-     * The Homeserver capabilities asked for, as `path:rw` joined by `,` (Dispatch wire 3.9
-     * step 3).
+     * The Homeserver capabilities asked for, each `path:rw` or `path:r`, joined by `,`
+     * (Dispatch wire 3.9 step 3).
      */
     public var capabilities: String
+    /**
+     * The paths among `capabilities` beside the app's own record and backup folder, in the
+     * order the app names them. The user's one yes approves them with the app.
+     */
+    public var grantPaths: [GrantPathView]
     /**
      * The origin of the Dispatch the app would join: the identity's own, whatever the link
      * proposes (Dispatch wire 3.10.1).
@@ -10418,9 +10630,13 @@ public struct AppReviewView {
          * The Dispatch permissions those scopes bring (Paykit spec 3.2).
          */permissions: [AppPermission], 
         /**
-         * The Homeserver capabilities asked for, as `path:rw` joined by `,` (Dispatch wire 3.9
-         * step 3).
+         * The Homeserver capabilities asked for, each `path:rw` or `path:r`, joined by `,`
+         * (Dispatch wire 3.9 step 3).
          */capabilities: String, 
+        /**
+         * The paths among `capabilities` beside the app's own record and backup folder, in the
+         * order the app names them. The user's one yes approves them with the app.
+         */grantPaths: [GrantPathView], 
         /**
          * The origin of the Dispatch the app would join: the identity's own, whatever the link
          * proposes (Dispatch wire 3.10.1).
@@ -10434,6 +10650,7 @@ public struct AppReviewView {
         self.scopes = scopes
         self.permissions = permissions
         self.capabilities = capabilities
+        self.grantPaths = grantPaths
         self.dispatchOrigin = dispatchOrigin
         self.renews = renews
     }
@@ -10461,6 +10678,9 @@ extension AppReviewView: Equatable, Hashable {
         if lhs.capabilities != rhs.capabilities {
             return false
         }
+        if lhs.grantPaths != rhs.grantPaths {
+            return false
+        }
         if lhs.dispatchOrigin != rhs.dispatchOrigin {
             return false
         }
@@ -10476,6 +10696,7 @@ extension AppReviewView: Equatable, Hashable {
         hasher.combine(scopes)
         hasher.combine(permissions)
         hasher.combine(capabilities)
+        hasher.combine(grantPaths)
         hasher.combine(dispatchOrigin)
         hasher.combine(renews)
     }
@@ -10495,6 +10716,7 @@ public struct FfiConverterTypeAppReviewView: FfiConverterRustBuffer {
                 scopes: FfiConverterSequenceTypeAppScope.read(from: &buf), 
                 permissions: FfiConverterSequenceTypeAppPermission.read(from: &buf), 
                 capabilities: FfiConverterString.read(from: &buf), 
+                grantPaths: FfiConverterSequenceTypeGrantPathView.read(from: &buf), 
                 dispatchOrigin: FfiConverterString.read(from: &buf), 
                 renews: FfiConverterBool.read(from: &buf)
         )
@@ -10506,6 +10728,7 @@ public struct FfiConverterTypeAppReviewView: FfiConverterRustBuffer {
         FfiConverterSequenceTypeAppScope.write(value.scopes, into: &buf)
         FfiConverterSequenceTypeAppPermission.write(value.permissions, into: &buf)
         FfiConverterString.write(value.capabilities, into: &buf)
+        FfiConverterSequenceTypeGrantPathView.write(value.grantPaths, into: &buf)
         FfiConverterString.write(value.dispatchOrigin, into: &buf)
         FfiConverterBool.write(value.renews, into: &buf)
     }
@@ -11656,91 +11879,6 @@ public func FfiConverterTypeEndpointCandidate_lower(_ value: EndpointCandidate) 
 
 
 /**
- * The reason a particular offered endpoint could not be evaluated.
- */
-public struct EndpointFailure {
-    /**
-     * The candidate ID supplied to the callback for this selection.
-     */
-    public var id: UInt32
-    /**
-     * The failure reported for this candidate.
-     */
-    public var error: MethodError
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The candidate ID supplied to the callback for this selection.
-         */id: UInt32, 
-        /**
-         * The failure reported for this candidate.
-         */error: MethodError) {
-        self.id = id
-        self.error = error
-    }
-}
-
-#if compiler(>=6)
-extension EndpointFailure: Sendable {}
-#endif
-
-
-extension EndpointFailure: Equatable, Hashable {
-    public static func ==(lhs: EndpointFailure, rhs: EndpointFailure) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.error != rhs.error {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(error)
-    }
-}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeEndpointFailure: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EndpointFailure {
-        return
-            try EndpointFailure(
-                id: FfiConverterUInt32.read(from: &buf), 
-                error: FfiConverterTypeMethodError.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: EndpointFailure, into buf: inout [UInt8]) {
-        FfiConverterUInt32.write(value.id, into: &buf)
-        FfiConverterTypeMethodError.write(value.error, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeEndpointFailure_lift(_ buf: RustBuffer) throws -> EndpointFailure {
-    return try FfiConverterTypeEndpointFailure.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeEndpointFailure_lower(_ value: EndpointFailure) -> RustBuffer {
-    return FfiConverterTypeEndpointFailure.lower(value)
-}
-
-
-/**
  * A Payment Endpoint Identifier the method pays, and what the method can do on it.
  */
 public struct EndpointSupport {
@@ -11858,7 +11996,7 @@ public struct EnrollmentInfo {
      */
     public var appId: Data
     /**
-     * The public path to include in the requested Homeserver capabilities.
+     * The app's record, which the Homeserver capabilities always ask for: `path:rw`.
      */
     public var appRecordPath: String
 
@@ -11869,7 +12007,7 @@ public struct EnrollmentInfo {
          * The 16-byte Dispatch App ID.
          */appId: Data, 
         /**
-         * The public path to include in the requested Homeserver capabilities.
+         * The app's record, which the Homeserver capabilities always ask for: `path:rw`.
          */appRecordPath: String) {
         self.appId = appId
         self.appRecordPath = appRecordPath
@@ -12581,6 +12719,108 @@ public func FfiConverterTypeFlaggedSender_lower(_ value: FlaggedSender) -> RustB
 
 
 /**
+ * One Homeserver path an app asks for beside its own record and backup folder (Dispatch spec
+ * 3.4, Dispatch wire 3.9). Show it as it is, with its access.
+ */
+public struct GrantPathView {
+    /**
+     * The path: a folder and everything in it when it ends in `/`, one file otherwise.
+     */
+    public var path: String
+    /**
+     * What the app may do there.
+     */
+    public var access: PathAccessKind
+    /**
+     * What the path is for, in the words of the protocol that added it; `None` for a path the
+     * app asks for itself, which no protocol explains.
+     */
+    public var purpose: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The path: a folder and everything in it when it ends in `/`, one file otherwise.
+         */path: String, 
+        /**
+         * What the app may do there.
+         */access: PathAccessKind, 
+        /**
+         * What the path is for, in the words of the protocol that added it; `None` for a path the
+         * app asks for itself, which no protocol explains.
+         */purpose: String?) {
+        self.path = path
+        self.access = access
+        self.purpose = purpose
+    }
+}
+
+#if compiler(>=6)
+extension GrantPathView: Sendable {}
+#endif
+
+
+extension GrantPathView: Equatable, Hashable {
+    public static func ==(lhs: GrantPathView, rhs: GrantPathView) -> Bool {
+        if lhs.path != rhs.path {
+            return false
+        }
+        if lhs.access != rhs.access {
+            return false
+        }
+        if lhs.purpose != rhs.purpose {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(path)
+        hasher.combine(access)
+        hasher.combine(purpose)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeGrantPathView: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GrantPathView {
+        return
+            try GrantPathView(
+                path: FfiConverterString.read(from: &buf), 
+                access: FfiConverterTypePathAccessKind.read(from: &buf), 
+                purpose: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: GrantPathView, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterTypePathAccessKind.write(value.access, into: &buf)
+        FfiConverterOptionString.write(value.purpose, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeGrantPathView_lift(_ buf: RustBuffer) throws -> GrantPathView {
+    return try FfiConverterTypeGrantPathView.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeGrantPathView_lower(_ value: GrantPathView) -> RustBuffer {
+    return FfiConverterTypeGrantPathView.lower(value)
+}
+
+
+/**
  * A Private Payment List the payer holds until it can place it in its record (Paykit wire 5.4).
  */
 public struct HeldList {
@@ -12831,6 +13071,9 @@ public struct ListEndpoint {
     public var identifier: String
     /**
      * The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+     * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+     * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+     * it without reading it, so a wrong form shows only at the payer.
      */
     public var payload: String
 
@@ -12842,6 +13085,9 @@ public struct ListEndpoint {
          */identifier: String, 
         /**
          * The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+         * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+         * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+         * it without reading it, so a wrong form shows only at the payer.
          */payload: String) {
         self.identifier = identifier
         self.payload = payload
@@ -14173,6 +14419,11 @@ public struct OneTimeRequest {
      */
     public var stopReason: String?
     /**
+     * Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+     * (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+     */
+    public var stoppedBy: StoppedBy?
+    /**
      * The original restored hold. Pass it back only after showing the risk of cancellation.
      */
     public var held: PaymentRefusal?
@@ -14254,6 +14505,10 @@ public struct OneTimeRequest {
          * take it as proof of a payment.
          */stopReason: String?, 
         /**
+         * Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+         * (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+         */stoppedBy: StoppedBy?, 
+        /**
          * The original restored hold. Pass it back only after showing the risk of cancellation.
          */held: PaymentRefusal?, 
         /**
@@ -14287,6 +14542,7 @@ public struct OneTimeRequest {
         self.metadataJson = metadataJson
         self.status = status
         self.stopReason = stopReason
+        self.stoppedBy = stoppedBy
         self.held = held
         self.manualOnly = manualOnly
         self.divergent = divergent
@@ -14321,6 +14577,7 @@ public struct FfiConverterTypeOneTimeRequest: FfiConverterRustBuffer {
                 metadataJson: FfiConverterOptionData.read(from: &buf), 
                 status: FfiConverterTypeOneTimeRequestStatus.read(from: &buf), 
                 stopReason: FfiConverterOptionString.read(from: &buf), 
+                stoppedBy: FfiConverterOptionTypeStoppedBy.read(from: &buf), 
                 held: FfiConverterOptionTypePaymentRefusal.read(from: &buf), 
                 manualOnly: FfiConverterBool.read(from: &buf), 
                 divergent: FfiConverterBool.read(from: &buf), 
@@ -14343,6 +14600,7 @@ public struct FfiConverterTypeOneTimeRequest: FfiConverterRustBuffer {
         FfiConverterOptionData.write(value.metadataJson, into: &buf)
         FfiConverterTypeOneTimeRequestStatus.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.stopReason, into: &buf)
+        FfiConverterOptionTypeStoppedBy.write(value.stoppedBy, into: &buf)
         FfiConverterOptionTypePaymentRefusal.write(value.held, into: &buf)
         FfiConverterBool.write(value.manualOnly, into: &buf)
         FfiConverterBool.write(value.divergent, into: &buf)
@@ -14364,6 +14622,174 @@ public func FfiConverterTypeOneTimeRequest_lift(_ buf: RustBuffer) throws -> One
 #endif
 public func FfiConverterTypeOneTimeRequest_lower(_ value: OneTimeRequest) -> RustBuffer {
     return FfiConverterTypeOneTimeRequest.lower(value)
+}
+
+
+/**
+ * The one-time requests the payer holds, and how many payer records the wallet leaves out,
+ * from one read (Paykit spec 6).
+ */
+public struct OneTimeRequestList {
+    /**
+     * The one-time requests the wallet can show.
+     */
+    public var entries: [OneTimeRequest]
+    /**
+     * How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+     * count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+     * give the same one.
+     */
+    public var leftOut: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The one-time requests the wallet can show.
+         */entries: [OneTimeRequest], 
+        /**
+         * How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+         * count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+         * give the same one.
+         */leftOut: UInt64) {
+        self.entries = entries
+        self.leftOut = leftOut
+    }
+}
+
+#if compiler(>=6)
+extension OneTimeRequestList: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOneTimeRequestList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OneTimeRequestList {
+        return
+            try OneTimeRequestList(
+                entries: FfiConverterSequenceTypeOneTimeRequest.read(from: &buf), 
+                leftOut: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OneTimeRequestList, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeOneTimeRequest.write(value.entries, into: &buf)
+        FfiConverterUInt64.write(value.leftOut, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOneTimeRequestList_lift(_ buf: RustBuffer) throws -> OneTimeRequestList {
+    return try FfiConverterTypeOneTimeRequestList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOneTimeRequestList_lower(_ value: OneTimeRequestList) -> RustBuffer {
+    return FfiConverterTypeOneTimeRequestList.lower(value)
+}
+
+
+/**
+ * The payee's activity and how many of its records it leaves out, from one read (Paykit
+ * spec 6).
+ */
+public struct PayeeActivityList {
+    /**
+     * Every request sent and payment received without a request that the wallet can show.
+     */
+    public var entries: [PayeeRequest]
+    /**
+     * How many payee records the wallet holds and can't open or bind (Paykit wire 5.3). One
+     * of them may be a request this identity sent, so only while this is zero does a
+     * request's absence from `entries` show that the wallet holds no record of it. The count
+     * doesn't tell what such a record holds: a request, a Billing Period or a payment without
+     * a request. A record held under a policy that isn't Paykit's doesn't count, nor does a
+     * write the wallet didn't take and keeps no record of.
+     */
+    public var leftOut: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Every request sent and payment received without a request that the wallet can show.
+         */entries: [PayeeRequest], 
+        /**
+         * How many payee records the wallet holds and can't open or bind (Paykit wire 5.3). One
+         * of them may be a request this identity sent, so only while this is zero does a
+         * request's absence from `entries` show that the wallet holds no record of it. The count
+         * doesn't tell what such a record holds: a request, a Billing Period or a payment without
+         * a request. A record held under a policy that isn't Paykit's doesn't count, nor does a
+         * write the wallet didn't take and keeps no record of.
+         */leftOut: UInt64) {
+        self.entries = entries
+        self.leftOut = leftOut
+    }
+}
+
+#if compiler(>=6)
+extension PayeeActivityList: Sendable {}
+#endif
+
+
+extension PayeeActivityList: Equatable, Hashable {
+    public static func ==(lhs: PayeeActivityList, rhs: PayeeActivityList) -> Bool {
+        if lhs.entries != rhs.entries {
+            return false
+        }
+        if lhs.leftOut != rhs.leftOut {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(entries)
+        hasher.combine(leftOut)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePayeeActivityList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PayeeActivityList {
+        return
+            try PayeeActivityList(
+                entries: FfiConverterSequenceTypePayeeRequest.read(from: &buf), 
+                leftOut: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PayeeActivityList, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypePayeeRequest.write(value.entries, into: &buf)
+        FfiConverterUInt64.write(value.leftOut, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePayeeActivityList_lift(_ buf: RustBuffer) throws -> PayeeActivityList {
+    return try FfiConverterTypePayeeActivityList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePayeeActivityList_lower(_ value: PayeeActivityList) -> RustBuffer {
+    return FfiConverterTypePayeeActivityList.lower(value)
 }
 
 
@@ -14638,6 +15064,11 @@ public struct PayeeRequest {
      */
     public var stopReason: String?
     /**
+     * Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+     * (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+     */
+    public var stoppedBy: StoppedBy?
+    /**
      * Whether this record or one of its period records was seen divergent (Paykit spec 6).
      */
     public var divergent: Bool
@@ -14741,6 +15172,10 @@ public struct PayeeRequest {
          * as such, and never take it as proof of a payment.
          */stopReason: String?, 
         /**
+         * Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+         * (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+         */stoppedBy: StoppedBy?, 
+        /**
          * Whether this record or one of its period records was seen divergent (Paykit spec 6).
          */divergent: Bool, 
         /**
@@ -14802,6 +15237,7 @@ public struct PayeeRequest {
         self.attemptId = attemptId
         self.status = status
         self.stopReason = stopReason
+        self.stoppedBy = stoppedBy
         self.divergent = divergent
         self.recurring = recurring
         self.recurrence = recurrence
@@ -14853,6 +15289,9 @@ extension PayeeRequest: Equatable, Hashable {
             return false
         }
         if lhs.stopReason != rhs.stopReason {
+            return false
+        }
+        if lhs.stoppedBy != rhs.stoppedBy {
             return false
         }
         if lhs.divergent != rhs.divergent {
@@ -14908,6 +15347,7 @@ extension PayeeRequest: Equatable, Hashable {
         hasher.combine(attemptId)
         hasher.combine(status)
         hasher.combine(stopReason)
+        hasher.combine(stoppedBy)
         hasher.combine(divergent)
         hasher.combine(recurring)
         hasher.combine(recurrence)
@@ -14943,6 +15383,7 @@ public struct FfiConverterTypePayeeRequest: FfiConverterRustBuffer {
                 attemptId: FfiConverterOptionString.read(from: &buf), 
                 status: FfiConverterTypePayeeStatus.read(from: &buf), 
                 stopReason: FfiConverterOptionString.read(from: &buf), 
+                stoppedBy: FfiConverterOptionTypeStoppedBy.read(from: &buf), 
                 divergent: FfiConverterBool.read(from: &buf), 
                 recurring: FfiConverterBool.read(from: &buf), 
                 recurrence: FfiConverterOptionTypeRecurrence.read(from: &buf), 
@@ -14970,6 +15411,7 @@ public struct FfiConverterTypePayeeRequest: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.attemptId, into: &buf)
         FfiConverterTypePayeeStatus.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.stopReason, into: &buf)
+        FfiConverterOptionTypeStoppedBy.write(value.stoppedBy, into: &buf)
         FfiConverterBool.write(value.divergent, into: &buf)
         FfiConverterBool.write(value.recurring, into: &buf)
         FfiConverterOptionTypeRecurrence.write(value.recurrence, into: &buf)
@@ -15275,7 +15717,11 @@ public struct PaymentOptions {
      */
     public var unconfirmedIdentityConfirmed: Bool
     /**
-     * Exact refusals the user has reviewed and explicitly confirmed for this payment.
+     * Exact refusals the user has reviewed and explicitly confirmed for this payment, of kind
+     * `HeldAfterRestore`, `MayBePaid` with a `doubt`, `PricedByRate`, `Transfer` or `Blocked`;
+     * any other is refused as invalid input. A preview takes only the first two, which hold
+     * the payment wherever it goes: the other three belong to one destination, and the
+     * preview lists them in its `confirmations`.
      */
     public var confirmedRefusals: [PaymentRefusal]
     /**
@@ -15299,8 +15745,9 @@ public struct PaymentOptions {
      * `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
      * `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
      * any write as `NeedsUser` with `destination_changed` when that destination is no longer
-     * the one offered, whatever the new one needs, or, when no destination can be paid at
-     * all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+     * the one offered, whatever the new one needs, also when the method now pays nothing the
+     * payee offers. When the payee offers nothing to pay any more, it is refused with what a
+     * payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
      * as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
      * with `usage` for a request that requires another app than `list_app`.
      */
@@ -15314,8 +15761,8 @@ public struct PaymentOptions {
      * the payment is refused as changed. Refused as invalid input when it is missing beside a
      * hash without `public_endpoints_confirmed`, and without a hash. With
      * `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-     * without a preview. When it is set there and the method no longer pays that endpoint but
-     * would pay another public one, the payment is refused with `destination_changed` too.
+     * without a preview. When it is set there and the method no longer pays that endpoint, the
+     * payment is refused with `destination_changed` too, whether or not it pays another one.
      */
     public var expectedAmount: Amount?
 
@@ -15344,7 +15791,11 @@ public struct PaymentOptions {
          * anyway (`Refusal::IdentityUnconfirmed`; Dispatch spec 4.3, Paykit spec 7.2).
          */unconfirmedIdentityConfirmed: Bool, 
         /**
-         * Exact refusals the user has reviewed and explicitly confirmed for this payment.
+         * Exact refusals the user has reviewed and explicitly confirmed for this payment, of kind
+         * `HeldAfterRestore`, `MayBePaid` with a `doubt`, `PricedByRate`, `Transfer` or `Blocked`;
+         * any other is refused as invalid input. A preview takes only the first two, which hold
+         * the payment wherever it goes: the other three belong to one destination, and the
+         * preview lists them in its `confirmations`.
          */confirmedRefusals: [PaymentRefusal], 
         /**
          * With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
@@ -15367,8 +15818,9 @@ public struct PaymentOptions {
          * `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
          * `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
          * any write as `NeedsUser` with `destination_changed` when that destination is no longer
-         * the one offered, whatever the new one needs, or, when no destination can be paid at
-         * all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+         * the one offered, whatever the new one needs, also when the method now pays nothing the
+         * payee offers. When the payee offers nothing to pay any more, it is refused with what a
+         * payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
          * as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
          * with `usage` for a request that requires another app than `list_app`.
          */expectedPayloadHash: Data? = nil, 
@@ -15381,8 +15833,8 @@ public struct PaymentOptions {
          * the payment is refused as changed. Refused as invalid input when it is missing beside a
          * hash without `public_endpoints_confirmed`, and without a hash. With
          * `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-         * without a preview. When it is set there and the method no longer pays that endpoint but
-         * would pay another public one, the payment is refused with `destination_changed` too.
+         * without a preview. When it is set there and the method no longer pays that endpoint, the
+         * payment is refused with `destination_changed` too, whether or not it pays another one.
          */expectedAmount: Amount? = nil) {
         self.endpoint = endpoint
         self.listApp = listApp
@@ -16331,6 +16783,9 @@ public struct PrivateListEndpoint {
     public var identifier: String
     /**
      * The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+     * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+     * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+     * it without reading it, so a wrong form shows only at the payer.
      */
     public var payload: String
     /**
@@ -16348,6 +16803,9 @@ public struct PrivateListEndpoint {
          */identifier: String, 
         /**
          * The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+         * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+         * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+         * it without reading it, so a wrong form shows only at the payer.
          */payload: String, 
         /**
          * Whether the payload can be paid only once, such as an address or an invoice reserved
@@ -16446,8 +16904,8 @@ public struct ProviderLoss {
      */
     public var acceptedFromMs: UInt64
     /**
-     * Until when an attempt could have been authorized at the old service: the declaration plus
-     * the residual window and the offset between the services' clocks.
+     * Until when an attempt could have been authorized at the old service, by that service's
+     * time: 35 minutes after the declaration (Dispatch spec 12.6, Residual risk).
      */
     public var uncertainUntilMs: UInt64
     /**
@@ -16473,8 +16931,8 @@ public struct ProviderLoss {
          * (Dispatch spec 12.6 step 4).
          */acceptedFromMs: UInt64, 
         /**
-         * Until when an attempt could have been authorized at the old service: the declaration plus
-         * the residual window and the offset between the services' clocks.
+         * Until when an attempt could have been authorized at the old service, by that service's
+         * time: 35 minutes after the declaration (Dispatch spec 12.6, Residual risk).
          */uncertainUntilMs: UInt64, 
         /**
          * Items the new service counted as unverified in the app's signed evidence upload, a
@@ -16676,6 +17134,9 @@ public struct PublicEndpoint {
     public var identifier: String
     /**
      * The opaque Payment Endpoint Payload (Paykit wire 1.4).
+     * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+     * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+     * it without reading it, so a wrong form shows only at the payer.
      */
     public var payload: String
 
@@ -16687,6 +17148,9 @@ public struct PublicEndpoint {
          */identifier: String, 
         /**
          * The opaque Payment Endpoint Payload (Paykit wire 1.4).
+         * For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+         * object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+         * it without reading it, so a wrong form shows only at the payer.
          */payload: String) {
         self.identifier = identifier
         self.payload = payload
@@ -17698,6 +18162,12 @@ public struct RecurringRequest {
      */
     public var stopReason: String?
     /**
+     * Who stopped the request or subscription, when it is `Rejected`, always by the payer,
+     * or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
+     * otherwise.
+     */
+    public var stoppedBy: StoppedBy?
+    /**
      * The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
      */
     public var held: PaymentRefusal?
@@ -17800,6 +18270,11 @@ public struct RecurringRequest {
          * take it as proof of a payment.
          */stopReason: String?, 
         /**
+         * Who stopped the request or subscription, when it is `Rejected`, always by the payer,
+         * or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
+         * otherwise.
+         */stoppedBy: StoppedBy?, 
+        /**
          * The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
          */held: PaymentRefusal?, 
         /**
@@ -17849,6 +18324,7 @@ public struct RecurringRequest {
         self.metadataJson = metadataJson
         self.status = status
         self.stopReason = stopReason
+        self.stoppedBy = stoppedBy
         self.held = held
         self.manualOnly = manualOnly
         self.divergent = divergent
@@ -17887,6 +18363,7 @@ public struct FfiConverterTypeRecurringRequest: FfiConverterRustBuffer {
                 metadataJson: FfiConverterOptionData.read(from: &buf), 
                 status: FfiConverterTypeRecurringRequestStatus.read(from: &buf), 
                 stopReason: FfiConverterOptionString.read(from: &buf), 
+                stoppedBy: FfiConverterOptionTypeStoppedBy.read(from: &buf), 
                 held: FfiConverterOptionTypePaymentRefusal.read(from: &buf), 
                 manualOnly: FfiConverterBool.read(from: &buf), 
                 divergent: FfiConverterBool.read(from: &buf), 
@@ -17913,6 +18390,7 @@ public struct FfiConverterTypeRecurringRequest: FfiConverterRustBuffer {
         FfiConverterOptionData.write(value.metadataJson, into: &buf)
         FfiConverterTypeRecurringRequestStatus.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.stopReason, into: &buf)
+        FfiConverterOptionTypeStoppedBy.write(value.stoppedBy, into: &buf)
         FfiConverterOptionTypePaymentRefusal.write(value.held, into: &buf)
         FfiConverterBool.write(value.manualOnly, into: &buf)
         FfiConverterBool.write(value.divergent, into: &buf)
@@ -17937,6 +18415,78 @@ public func FfiConverterTypeRecurringRequest_lift(_ buf: RustBuffer) throws -> R
 #endif
 public func FfiConverterTypeRecurringRequest_lower(_ value: RecurringRequest) -> RustBuffer {
     return FfiConverterTypeRecurringRequest.lower(value)
+}
+
+
+/**
+ * The recurring requests the payer holds, and how many payer records the wallet leaves out,
+ * from one read (Paykit spec 6).
+ */
+public struct RecurringRequestList {
+    /**
+     * The recurring requests the wallet can show.
+     */
+    public var entries: [RecurringRequest]
+    /**
+     * How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+     * count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+     * give the same one.
+     */
+    public var leftOut: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The recurring requests the wallet can show.
+         */entries: [RecurringRequest], 
+        /**
+         * How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+         * count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+         * give the same one.
+         */leftOut: UInt64) {
+        self.entries = entries
+        self.leftOut = leftOut
+    }
+}
+
+#if compiler(>=6)
+extension RecurringRequestList: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecurringRequestList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecurringRequestList {
+        return
+            try RecurringRequestList(
+                entries: FfiConverterSequenceTypeRecurringRequest.read(from: &buf), 
+                leftOut: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecurringRequestList, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeRecurringRequest.write(value.entries, into: &buf)
+        FfiConverterUInt64.write(value.leftOut, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecurringRequestList_lift(_ buf: RustBuffer) throws -> RecurringRequestList {
+    return try FfiConverterTypeRecurringRequestList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecurringRequestList_lower(_ value: RecurringRequestList) -> RustBuffer {
+    return FfiConverterTypeRecurringRequestList.lower(value)
 }
 
 
@@ -18917,8 +19467,18 @@ public func FfiConverterTypeRevokedApp_lower(_ value: RevokedApp) -> RustBuffer 
 
 
 /**
- * The method's answer to `Rail::select_endpoints`: the candidates it pays, in the order to
- * try them, and the ones it couldn't judge now, each by the `CandidateId` it was handed.
+ * The method's answer to `PaymentMethod.select_endpoints` (Paykit spec 7.2). Each candidate
+ * belongs in one of three places, by its ID:
+ *
+ * - in `payable`: the method pays it;
+ * - in `undecided`: the method can't tell now, and the answer may differ in a moment;
+ * - in neither: the method doesn't pay it, such as an unsupported endpoint, an invalid
+ * address, a payment method switched off or an amount it can't send there.
+ *
+ * Where nothing is payable, the last two differ. One undecided candidate ends the payment as
+ * one to try again, and the payee is asked for nothing. With none undecided, the payment is
+ * refused, and the payee may be asked for a newer Private Payment List. So an endpoint the
+ * method never pays, put in `undecided`, keeps the payer from asking for one it can pay.
  */
 public struct SelectedEndpoints {
     /**
@@ -18926,9 +19486,10 @@ public struct SelectedEndpoints {
      */
     public var payable: [UInt32]
     /**
-     * Failures for individual candidates, including when another candidate is payable.
+     * The candidates the method can't judge now, each once and none of them in `payable`.
+     * One it doesn't pay is left out of both.
      */
-    public var failures: [EndpointFailure]
+    public var undecided: [UndecidedEndpoint]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -18937,10 +19498,11 @@ public struct SelectedEndpoints {
          * The candidates the method pays, best first, each once.
          */payable: [UInt32], 
         /**
-         * Failures for individual candidates, including when another candidate is payable.
-         */failures: [EndpointFailure]) {
+         * The candidates the method can't judge now, each once and none of them in `payable`.
+         * One it doesn't pay is left out of both.
+         */undecided: [UndecidedEndpoint]) {
         self.payable = payable
-        self.failures = failures
+        self.undecided = undecided
     }
 }
 
@@ -18954,7 +19516,7 @@ extension SelectedEndpoints: Equatable, Hashable {
         if lhs.payable != rhs.payable {
             return false
         }
-        if lhs.failures != rhs.failures {
+        if lhs.undecided != rhs.undecided {
             return false
         }
         return true
@@ -18962,7 +19524,7 @@ extension SelectedEndpoints: Equatable, Hashable {
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(payable)
-        hasher.combine(failures)
+        hasher.combine(undecided)
     }
 }
 
@@ -18976,13 +19538,13 @@ public struct FfiConverterTypeSelectedEndpoints: FfiConverterRustBuffer {
         return
             try SelectedEndpoints(
                 payable: FfiConverterSequenceUInt32.read(from: &buf), 
-                failures: FfiConverterSequenceTypeEndpointFailure.read(from: &buf)
+                undecided: FfiConverterSequenceTypeUndecidedEndpoint.read(from: &buf)
         )
     }
 
     public static func write(_ value: SelectedEndpoints, into buf: inout [UInt8]) {
         FfiConverterSequenceUInt32.write(value.payable, into: &buf)
-        FfiConverterSequenceTypeEndpointFailure.write(value.failures, into: &buf)
+        FfiConverterSequenceTypeUndecidedEndpoint.write(value.undecided, into: &buf)
     }
 }
 
@@ -19555,7 +20117,10 @@ public struct ShownDestination {
      * What the user must have confirmed before this destination is paid, empty for none: the
      * refusals the payment gives without them, whose `kind()` is `PricedByRate`, `Transfer` or
      * `Blocked`. Show each before the user pays, a blocked payee as such, then pass them all
-     * back in `PaymentOptions.confirmed_refusals`: the payment asks nothing more.
+     * back in the `PaymentOptions.confirmed_refusals` of the payment, never of a preview: the
+     * payment asks nothing more. A blocked payee's destinations are listed because the user
+     * may pay one without unblocking it (Paykit spec 8.1); each then carries `Blocked`, so a
+     * host that never pays a blocked payee tells it from any of them.
      */
     public var confirmations: [PaymentRefusal]
 
@@ -19585,7 +20150,10 @@ public struct ShownDestination {
          * What the user must have confirmed before this destination is paid, empty for none: the
          * refusals the payment gives without them, whose `kind()` is `PricedByRate`, `Transfer` or
          * `Blocked`. Show each before the user pays, a blocked payee as such, then pass them all
-         * back in `PaymentOptions.confirmed_refusals`: the payment asks nothing more.
+         * back in the `PaymentOptions.confirmed_refusals` of the payment, never of a preview: the
+         * payment asks nothing more. A blocked payee's destinations are listed because the user
+         * may pay one without unblocking it (Paykit spec 8.1); each then carries `Blocked`, so a
+         * host that never pays a blocked payee tells it from any of them.
          */confirmations: [PaymentRefusal]) {
         self.appId = appId
         self.identifier = identifier
@@ -20423,6 +20991,172 @@ public func FfiConverterTypeSwapAttempt_lower(_ value: SwapAttempt) -> RustBuffe
 
 
 /**
+ * What the host knows of a swap beside its record. Set a member only on evidence read as it
+ * says; all unset is always safe.
+ */
+public struct SwapFacts {
+    /**
+     * A submarine swap's preimage, lowercase hex, from a status or the provider's claim on
+     * chain, where the record doesn't hold it yet. Checked against the commit's payment hash.
+     */
+    public var preimage: String?
+    /**
+     * The confirmed spend of the lockup.
+     */
+    public var spend: SwapSpend?
+    /**
+     * A read of the swap's claim, made after the record's `failed_back` was seen committed,
+     * shows no open, `unknown` or possibly broadcast attempt (`specs/swap/spec.md` Section 6,
+     * "Record before revealing").
+     */
+    public var noClaimBroadcast: Bool
+    /**
+     * The txid of a reverse lockup that a conflicting transaction with 6 confirmations
+     * invalidated: as the record's `observed.funding_txid`, it counts as never seen
+     * (`specs/swap/spec.md` Section 6, "Final, then compacted"). Another txid there stands.
+     */
+    public var invalidatedFundingTxid: String?
+    /**
+     * The wallet accounted for any earlier funding of a swap the user resolved, by every
+     * check of routing Section 4.2 item 5: the tip is past the latest timeout the quote
+     * allows; for a submarine swap, the invoice expired and the on-chain history since the
+     * quote has no spend it can't place; for a reverse swap, the Lightning history has no
+     * payment of the commit's payment hash, failed back or not, and neither chain nor mempool
+     * has an output paying `paykit.pay_to` since the quote.
+     */
+    public var earlierFundingRuledOut: Bool
+    /**
+     * [`swap_payment_outcome`] answered [`SwapPaymentOutcome::Failed`] for this attempt
+     * before, as the host kept it: a contract recovered later doesn't change that answer on a
+     * swap the user resolved, only evidence of payment does.
+     */
+    public var answeredFailed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * A submarine swap's preimage, lowercase hex, from a status or the provider's claim on
+         * chain, where the record doesn't hold it yet. Checked against the commit's payment hash.
+         */preimage: String? = nil, 
+        /**
+         * The confirmed spend of the lockup.
+         */spend: SwapSpend? = nil, 
+        /**
+         * A read of the swap's claim, made after the record's `failed_back` was seen committed,
+         * shows no open, `unknown` or possibly broadcast attempt (`specs/swap/spec.md` Section 6,
+         * "Record before revealing").
+         */noClaimBroadcast: Bool = false, 
+        /**
+         * The txid of a reverse lockup that a conflicting transaction with 6 confirmations
+         * invalidated: as the record's `observed.funding_txid`, it counts as never seen
+         * (`specs/swap/spec.md` Section 6, "Final, then compacted"). Another txid there stands.
+         */invalidatedFundingTxid: String? = nil, 
+        /**
+         * The wallet accounted for any earlier funding of a swap the user resolved, by every
+         * check of routing Section 4.2 item 5: the tip is past the latest timeout the quote
+         * allows; for a submarine swap, the invoice expired and the on-chain history since the
+         * quote has no spend it can't place; for a reverse swap, the Lightning history has no
+         * payment of the commit's payment hash, failed back or not, and neither chain nor mempool
+         * has an output paying `paykit.pay_to` since the quote.
+         */earlierFundingRuledOut: Bool = false, 
+        /**
+         * [`swap_payment_outcome`] answered [`SwapPaymentOutcome::Failed`] for this attempt
+         * before, as the host kept it: a contract recovered later doesn't change that answer on a
+         * swap the user resolved, only evidence of payment does.
+         */answeredFailed: Bool = false) {
+        self.preimage = preimage
+        self.spend = spend
+        self.noClaimBroadcast = noClaimBroadcast
+        self.invalidatedFundingTxid = invalidatedFundingTxid
+        self.earlierFundingRuledOut = earlierFundingRuledOut
+        self.answeredFailed = answeredFailed
+    }
+}
+
+#if compiler(>=6)
+extension SwapFacts: Sendable {}
+#endif
+
+
+extension SwapFacts: Equatable, Hashable {
+    public static func ==(lhs: SwapFacts, rhs: SwapFacts) -> Bool {
+        if lhs.preimage != rhs.preimage {
+            return false
+        }
+        if lhs.spend != rhs.spend {
+            return false
+        }
+        if lhs.noClaimBroadcast != rhs.noClaimBroadcast {
+            return false
+        }
+        if lhs.invalidatedFundingTxid != rhs.invalidatedFundingTxid {
+            return false
+        }
+        if lhs.earlierFundingRuledOut != rhs.earlierFundingRuledOut {
+            return false
+        }
+        if lhs.answeredFailed != rhs.answeredFailed {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(preimage)
+        hasher.combine(spend)
+        hasher.combine(noClaimBroadcast)
+        hasher.combine(invalidatedFundingTxid)
+        hasher.combine(earlierFundingRuledOut)
+        hasher.combine(answeredFailed)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwapFacts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwapFacts {
+        return
+            try SwapFacts(
+                preimage: FfiConverterOptionString.read(from: &buf), 
+                spend: FfiConverterOptionTypeSwapSpend.read(from: &buf), 
+                noClaimBroadcast: FfiConverterBool.read(from: &buf), 
+                invalidatedFundingTxid: FfiConverterOptionString.read(from: &buf), 
+                earlierFundingRuledOut: FfiConverterBool.read(from: &buf), 
+                answeredFailed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SwapFacts, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.preimage, into: &buf)
+        FfiConverterOptionTypeSwapSpend.write(value.spend, into: &buf)
+        FfiConverterBool.write(value.noClaimBroadcast, into: &buf)
+        FfiConverterOptionString.write(value.invalidatedFundingTxid, into: &buf)
+        FfiConverterBool.write(value.earlierFundingRuledOut, into: &buf)
+        FfiConverterBool.write(value.answeredFailed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapFacts_lift(_ buf: RustBuffer) throws -> SwapFacts {
+    return try FfiConverterTypeSwapFacts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapFacts_lower(_ value: SwapFacts) -> RustBuffer {
+    return FfiConverterTypeSwapFacts.lower(value)
+}
+
+
+/**
  * A commit or request the wallet holds, with the answers kept for it.
  */
 public struct SwapHeld {
@@ -20766,6 +21500,13 @@ public struct SwapRecordRead {
      * step 3): its missing members prove nothing.
      */
     public var divergent: Bool
+    /**
+     * The service time [`NativeWallet::swap_read_record`] read the record at, in Unix
+     * milliseconds, for the deadlines here: none passed by then that was still open when the
+     * record was served (Dispatch spec 10.1). `None` from [`NativeWallet::swap_records`],
+     * which reads nothing.
+     */
+    public var serviceTimeMs: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -20800,7 +21541,13 @@ public struct SwapRecordRead {
         /**
          * Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
          * step 3): its missing members prove nothing.
-         */divergent: Bool) {
+         */divergent: Bool, 
+        /**
+         * The service time [`NativeWallet::swap_read_record`] read the record at, in Unix
+         * milliseconds, for the deadlines here: none passed by then that was still open when the
+         * record was served (Dispatch spec 10.1). `None` from [`NativeWallet::swap_records`],
+         * which reads nothing.
+         */serviceTimeMs: UInt64?) {
         self.provider = provider
         self.quoteId = quoteId
         self.json = json
@@ -20809,6 +21556,7 @@ public struct SwapRecordRead {
         self.flagged = flagged
         self.uploadCurrent = uploadCurrent
         self.divergent = divergent
+        self.serviceTimeMs = serviceTimeMs
     }
 }
 
@@ -20843,6 +21591,9 @@ extension SwapRecordRead: Equatable, Hashable {
         if lhs.divergent != rhs.divergent {
             return false
         }
+        if lhs.serviceTimeMs != rhs.serviceTimeMs {
+            return false
+        }
         return true
     }
 
@@ -20855,6 +21606,7 @@ extension SwapRecordRead: Equatable, Hashable {
         hasher.combine(flagged)
         hasher.combine(uploadCurrent)
         hasher.combine(divergent)
+        hasher.combine(serviceTimeMs)
     }
 }
 
@@ -20874,7 +21626,8 @@ public struct FfiConverterTypeSwapRecordRead: FfiConverterRustBuffer {
                 notTaken: FfiConverterBool.read(from: &buf), 
                 flagged: FfiConverterBool.read(from: &buf), 
                 uploadCurrent: FfiConverterBool.read(from: &buf), 
-                divergent: FfiConverterBool.read(from: &buf)
+                divergent: FfiConverterBool.read(from: &buf), 
+                serviceTimeMs: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -20887,6 +21640,7 @@ public struct FfiConverterTypeSwapRecordRead: FfiConverterRustBuffer {
         FfiConverterBool.write(value.flagged, into: &buf)
         FfiConverterBool.write(value.uploadCurrent, into: &buf)
         FfiConverterBool.write(value.divergent, into: &buf)
+        FfiConverterOptionUInt64.write(value.serviceTimeMs, into: &buf)
     }
 }
 
@@ -20903,6 +21657,131 @@ public func FfiConverterTypeSwapRecordRead_lift(_ buf: RustBuffer) throws -> Swa
 #endif
 public func FfiConverterTypeSwapRecordRead_lower(_ value: SwapRecordRead) -> RustBuffer {
     return FfiConverterTypeSwapRecordRead.lower(value)
+}
+
+
+/**
+ * The `swap.swaps` records the wallet holds.
+ */
+public struct SwapRecords {
+    /**
+     * Each record it can read.
+     */
+    public var records: [SwapRecordRead]
+    /**
+     * These are all of them as of the last `receive`: it read the feed to its end since the
+     * wallet was loaded, took every record it told of, and none is left out as one the wallet
+     * can't open or parse yet. After a provider loss, this app's own upload is over as well;
+     * what another own app hasn't uploaded yet can't be known here.
+     *
+     * An answer that isn't complete may make the next `receive` list the records anew:
+     * receive, then ask again. While `false`, a payment attempt that no record names may still
+     * be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
+     */
+    public var complete: Bool
+    /**
+     * The payment attempts this wallet made a commit for that no record here names: its
+     * write may still land, or its record was lost with its provider. One rebuilt from the
+     * provider's listing names no attempt. After a provider loss it names each attempt opened
+     * for a swap that a restore brought back too, since a commit made after the backup can't
+     * be ruled out, but none that had ended before the backup with nothing started. Each may be
+     * a funded swap's whatever `complete` says, so its payment isn't known now; no other
+     * attempt is held up by it.
+     */
+    public var unrecordedAttempts: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Each record it can read.
+         */records: [SwapRecordRead], 
+        /**
+         * These are all of them as of the last `receive`: it read the feed to its end since the
+         * wallet was loaded, took every record it told of, and none is left out as one the wallet
+         * can't open or parse yet. After a provider loss, this app's own upload is over as well;
+         * what another own app hasn't uploaded yet can't be known here.
+         *
+         * An answer that isn't complete may make the next `receive` list the records anew:
+         * receive, then ask again. While `false`, a payment attempt that no record names may still
+         * be a swap's (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
+         */complete: Bool, 
+        /**
+         * The payment attempts this wallet made a commit for that no record here names: its
+         * write may still land, or its record was lost with its provider. One rebuilt from the
+         * provider's listing names no attempt. After a provider loss it names each attempt opened
+         * for a swap that a restore brought back too, since a commit made after the backup can't
+         * be ruled out, but none that had ended before the backup with nothing started. Each may be
+         * a funded swap's whatever `complete` says, so its payment isn't known now; no other
+         * attempt is held up by it.
+         */unrecordedAttempts: [String]) {
+        self.records = records
+        self.complete = complete
+        self.unrecordedAttempts = unrecordedAttempts
+    }
+}
+
+#if compiler(>=6)
+extension SwapRecords: Sendable {}
+#endif
+
+
+extension SwapRecords: Equatable, Hashable {
+    public static func ==(lhs: SwapRecords, rhs: SwapRecords) -> Bool {
+        if lhs.records != rhs.records {
+            return false
+        }
+        if lhs.complete != rhs.complete {
+            return false
+        }
+        if lhs.unrecordedAttempts != rhs.unrecordedAttempts {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(records)
+        hasher.combine(complete)
+        hasher.combine(unrecordedAttempts)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwapRecords: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwapRecords {
+        return
+            try SwapRecords(
+                records: FfiConverterSequenceTypeSwapRecordRead.read(from: &buf), 
+                complete: FfiConverterBool.read(from: &buf), 
+                unrecordedAttempts: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SwapRecords, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeSwapRecordRead.write(value.records, into: &buf)
+        FfiConverterBool.write(value.complete, into: &buf)
+        FfiConverterSequenceString.write(value.unrecordedAttempts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapRecords_lift(_ buf: RustBuffer) throws -> SwapRecords {
+    return try FfiConverterTypeSwapRecords.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapRecords_lower(_ value: SwapRecords) -> RustBuffer {
+    return FfiConverterTypeSwapRecords.lower(value)
 }
 
 
@@ -20990,6 +21869,92 @@ public func FfiConverterTypeSwapSent_lift(_ buf: RustBuffer) throws -> SwapSent 
 #endif
 public func FfiConverterTypeSwapSent_lower(_ value: SwapSent) -> RustBuffer {
     return FfiConverterTypeSwapSent.lower(value)
+}
+
+
+/**
+ * A candidate the method can't judge now but may pay in a moment, such as while its node
+ * starts or has no connection (Paykit spec 7.2).
+ */
+public struct UndecidedEndpoint {
+    /**
+     * The candidate's ID, as handed to this call.
+     */
+    public var id: UInt32
+    /**
+     * Why the method can't judge it now.
+     */
+    public var error: MethodError
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The candidate's ID, as handed to this call.
+         */id: UInt32, 
+        /**
+         * Why the method can't judge it now.
+         */error: MethodError) {
+        self.id = id
+        self.error = error
+    }
+}
+
+#if compiler(>=6)
+extension UndecidedEndpoint: Sendable {}
+#endif
+
+
+extension UndecidedEndpoint: Equatable, Hashable {
+    public static func ==(lhs: UndecidedEndpoint, rhs: UndecidedEndpoint) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.error != rhs.error {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(error)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUndecidedEndpoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UndecidedEndpoint {
+        return
+            try UndecidedEndpoint(
+                id: FfiConverterUInt32.read(from: &buf), 
+                error: FfiConverterTypeMethodError.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UndecidedEndpoint, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.id, into: &buf)
+        FfiConverterTypeMethodError.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUndecidedEndpoint_lift(_ buf: RustBuffer) throws -> UndecidedEndpoint {
+    return try FfiConverterTypeUndecidedEndpoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUndecidedEndpoint_lower(_ value: UndecidedEndpoint) -> RustBuffer {
+    return FfiConverterTypeUndecidedEndpoint.lower(value)
 }
 
 
@@ -21296,7 +22261,7 @@ public struct WalletHeldMessages {
     /**
      * Held messages and carried lists withdrawn in this receive, each told as an unknown
      * delivery, or as undelivered for one never tried or for a re-send of a message already
-     * accepted.
+     * accepted, except one a cancellation of its request gave up, which is told of nowhere.
      */
     public var withdrawn: UInt32
     /**
@@ -21313,7 +22278,7 @@ public struct WalletHeldMessages {
         /**
          * Held messages and carried lists withdrawn in this receive, each told as an unknown
          * delivery, or as undelivered for one never tried or for a re-send of a message already
-         * accepted.
+         * accepted, except one a cancellation of its request gave up, which is told of nowhere.
          */withdrawn: UInt32, 
         /**
          * Messages still held after this receive; null when the wallet couldn't list them.
@@ -22738,10 +23703,11 @@ public enum AccountEvent {
      * After a restore, a read couldn't take the record the Dispatch holds for the app as
      * the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
      * every change of the app's record and its publication are refused with
-     * `client_not_now`; each receive looks again. While the base is still unread, it can
+     * `own_record_held`; each receive looks again. While the base is still unread, it can
      * be reported again with a new ID, for example when the cause changes or when a read
      * shows another entry that doesn't verify. An older report stays among the
-     * unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID.
+     * unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID
+     * (`record_report_outdated`).
      * Show the user the newest report, the last in the order the events are reported; for
      * `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
      * `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
@@ -22764,7 +23730,9 @@ public enum AccountEvent {
          */updatedAtMs: UInt64
     )
     /**
-     * This app was removed from the identity.
+     * The Dispatch no longer takes this app. This alone is no proof that the signer
+     * removed it: a Dispatch that lost its data gives it too. Only the code `app_removed`
+     * says so.
      */
     case removed
     /**
@@ -25589,8 +26557,8 @@ public enum FeedWake {
      * Reads stop where the last one did, for something no wait on the feed shows, and the handle
      * sent nothing: the last read stopped (`ReceiveReport::stopped`: a key another device made
      * that this one lacks, a provider change or a move awaited), its owed listing waits for a
-     * scope key (`AppEvent::ListingWaitsForKey`), or the app is removed, gone, departed or
-     * stopped on an alarm.
+     * scope key (`AppEvent::ListingWaitsForKey`), or the app is gone, departed or stopped on an
+     * alarm. An app its signer removed waits for nothing: `feed_wait` fails with `app_removed`.
      */
     case readLater
     /**
@@ -25861,9 +26829,10 @@ public enum HeldForUserKind {
      * A payment, of a request or without one, named the destination its user was shown
      * (`request_destination_preview`, `period_destination_preview`,
      * `contact_destination_preview`), and that isn't offered
-     * any more, or the method would transfer another amount to it than the one shown: no
-     * attempt, activity record or journal entry was made and nothing was paid. Preview again,
-     * show the destinations listed now and pay one only once the user approves it.
+     * any more, or the method would transfer another amount to it than the one shown, or pays
+     * nothing the payee offers any more: no attempt, activity record or journal entry was made
+     * and nothing was paid. Preview again, show the destinations listed now and pay one only
+     * once the user approves it.
      */
     case destinationChanged
     /**
@@ -26958,6 +27927,86 @@ extension KeyEvent: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
+ */
+
+public enum LeaveOutcome {
+    
+    /**
+     * The app left: the Dispatch serves it no more, and its keys and state are deleted.
+     */
+    case left
+    /**
+     * Not known to have left: the app may stay listed until the user removes it in the app
+     * that manages the identity.
+     */
+    case pending
+}
+
+
+#if compiler(>=6)
+extension LeaveOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLeaveOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = LeaveOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LeaveOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .left
+        
+        case 2: return .pending
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LeaveOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .left:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pending:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLeaveOutcome_lift(_ buf: RustBuffer) throws -> LeaveOutcome {
+    return try FfiConverterTypeLeaveOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLeaveOutcome_lower(_ value: LeaveOutcome) -> RustBuffer {
+    return FfiConverterTypeLeaveOutcome.lower(value)
+}
+
+
+extension LeaveOutcome: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * The window in which a period limit counts payments (Paykit wire 4.15).
  */
 
@@ -27081,7 +28130,8 @@ public enum ListWaitReason {
      */
     case requested
     /**
-     * The list never reached the counterparty, or may not have.
+     * The list never reached the counterparty, or may not have. Not given while the list
+     * before it didn't arrive either.
      */
     case notDelivered
     /**
@@ -27583,7 +28633,7 @@ public enum MethodError: Swift.Error {
     )
     /**
      * The method's answer to `Rail::select_endpoints` breaks that call's rules: an ID it wasn't
-     * handed, or one ID returned twice, or both as payable and in error.
+     * handed, or one ID returned twice, or both as payable and undecided.
      */
     case InvalidSelection(
         /**
@@ -28706,6 +29756,85 @@ public func FfiConverterTypeParkReason_lower(_ value: ParkReason) -> RustBuffer 
 
 
 extension ParkReason: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * What an app may do at a path of its Homeserver grant (Dispatch spec 3.4, Dispatch wire 3.9).
+ */
+
+public enum PathAccessKind {
+    
+    /**
+     * Read only.
+     */
+    case read
+    /**
+     * Read and write.
+     */
+    case readWrite
+}
+
+
+#if compiler(>=6)
+extension PathAccessKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePathAccessKind: FfiConverterRustBuffer {
+    typealias SwiftType = PathAccessKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PathAccessKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .read
+        
+        case 2: return .readWrite
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PathAccessKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .read:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .readWrite:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathAccessKind_lift(_ buf: RustBuffer) throws -> PathAccessKind {
+    return try FfiConverterTypePathAccessKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePathAccessKind_lower(_ value: PathAccessKind) -> RustBuffer {
+    return FfiConverterTypePathAccessKind.lower(value)
+}
+
+
+extension PathAccessKind: Equatable, Hashable {}
 
 
 
@@ -31604,6 +32733,12 @@ public enum RefusalKind {
      */
     case subscribed
     /**
+     * The one-time request or the Allowance proposal is accepted already, by this app or
+     * another own app (Paykit spec 8.1, 8.3): it is neither accepted nor rejected again. The
+     * request is cancelled instead, the Allowance ended.
+     */
+    case alreadyAccepted
+    /**
      * The payer must accept the recurring request before paying a Billing Period (Paykit spec 8.2).
      */
     case notSubscribed
@@ -31685,6 +32820,15 @@ public enum RefusalKind {
      * The current identity does not authorize this installation or attempt.
      */
     case notCurrent
+    /**
+     * The identity's signer removed this app: the newest `identity.json` no longer lists it
+     * (Dispatch spec 12.2). It is final, also after a restart: the App ID never comes back, and
+     * the user connects again, with a new enrollment, which makes a new app. The call went no
+     * further, and no later one signs, pays or sends. What it finished before it met the removal
+     * stands, such as a payment that `resume_payments` settled first. A Dispatch that only
+     * refuses the app, or can't be reached, never gives this.
+     */
+    case appRemoved
     /**
      * The call waits: a later call, a read or a wait clears it, as `reason` names.
      */
@@ -31814,58 +32958,62 @@ public struct FfiConverterTypeRefusalKind: FfiConverterRustBuffer {
         
         case 25: return .subscribed
         
-        case 26: return .notSubscribed
+        case 26: return .alreadyAccepted
         
-        case 27: return .periodNotStarted
+        case 27: return .notSubscribed
         
-        case 28: return .manualOnly
+        case 28: return .periodNotStarted
         
-        case 29: return .notAutomatic
+        case 29: return .manualOnly
         
-        case 30: return .attemptedPeriodsFull
+        case 30: return .notAutomatic
         
-        case 31: return .destination
+        case 31: return .attemptedPeriodsFull
         
-        case 32: return .attemptFailed
+        case 32: return .destination
         
-        case 33: return .noDestination
+        case 33: return .attemptFailed
         
-        case 34: return .unsupportedEndpoint
+        case 34: return .noDestination
         
-        case 35: return .endpointReused(identifier: try FfiConverterString.read(from: &buf)
+        case 35: return .unsupportedEndpoint
+        
+        case 36: return .endpointReused(identifier: try FfiConverterString.read(from: &buf)
         )
         
-        case 36: return .waitingForList(deviceClockBehind: try FfiConverterBool.read(from: &buf)
+        case 37: return .waitingForList(deviceClockBehind: try FfiConverterBool.read(from: &buf)
         )
         
-        case 37: return .identityUnavailable
+        case 38: return .identityUnavailable
         
-        case 38: return .identityUnconfirmed
+        case 39: return .identityUnconfirmed
         
-        case 39: return .paymentInProgress
+        case 40: return .paymentInProgress
         
-        case 40: return .notCurrent
+        case 41: return .notCurrent
         
-        case 41: return .notNow(reason: try FfiConverterTypeNotNowKind.read(from: &buf)
+        case 42: return .appRemoved
+        
+        case 43: return .notNow(reason: try FfiConverterTypeNotNowKind.read(from: &buf)
         )
         
-        case 42: return .heldForUser(reason: try FfiConverterTypeHeldForUserKind.read(from: &buf)
+        case 44: return .heldForUser(reason: try FfiConverterTypeHeldForUserKind.read(from: &buf)
         )
         
-        case 43: return .recoveryNeeded(reason: try FfiConverterTypeRecoveryNeededKind.read(from: &buf)
+        case 45: return .recoveryNeeded(reason: try FfiConverterTypeRecoveryNeededKind.read(from: &buf)
         )
         
-        case 44: return .usage
+        case 46: return .usage
         
-        case 45: return .messageTooLarge
+        case 47: return .messageTooLarge
         
-        case 46: return .recordHeld
+        case 48: return .recordHeld
         
-        case 47: return .certificateRefused
+        case 49: return .certificateRefused
         
-        case 48: return .dispatchUnavailable
+        case 50: return .dispatchUnavailable
         
-        case 49: return .unknown
+        case 51: return .unknown
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -32009,105 +33157,113 @@ public struct FfiConverterTypeRefusalKind: FfiConverterRustBuffer {
             writeInt(&buf, Int32(25))
         
         
-        case .notSubscribed:
+        case .alreadyAccepted:
             writeInt(&buf, Int32(26))
         
         
-        case .periodNotStarted:
+        case .notSubscribed:
             writeInt(&buf, Int32(27))
         
         
-        case .manualOnly:
+        case .periodNotStarted:
             writeInt(&buf, Int32(28))
         
         
-        case .notAutomatic:
+        case .manualOnly:
             writeInt(&buf, Int32(29))
         
         
-        case .attemptedPeriodsFull:
+        case .notAutomatic:
             writeInt(&buf, Int32(30))
         
         
-        case .destination:
+        case .attemptedPeriodsFull:
             writeInt(&buf, Int32(31))
         
         
-        case .attemptFailed:
+        case .destination:
             writeInt(&buf, Int32(32))
         
         
-        case .noDestination:
+        case .attemptFailed:
             writeInt(&buf, Int32(33))
         
         
-        case .unsupportedEndpoint:
+        case .noDestination:
             writeInt(&buf, Int32(34))
         
         
-        case let .endpointReused(identifier):
+        case .unsupportedEndpoint:
             writeInt(&buf, Int32(35))
+        
+        
+        case let .endpointReused(identifier):
+            writeInt(&buf, Int32(36))
             FfiConverterString.write(identifier, into: &buf)
             
         
         case let .waitingForList(deviceClockBehind):
-            writeInt(&buf, Int32(36))
+            writeInt(&buf, Int32(37))
             FfiConverterBool.write(deviceClockBehind, into: &buf)
             
         
         case .identityUnavailable:
-            writeInt(&buf, Int32(37))
-        
-        
-        case .identityUnconfirmed:
             writeInt(&buf, Int32(38))
         
         
-        case .paymentInProgress:
+        case .identityUnconfirmed:
             writeInt(&buf, Int32(39))
         
         
-        case .notCurrent:
+        case .paymentInProgress:
             writeInt(&buf, Int32(40))
         
         
-        case let .notNow(reason):
+        case .notCurrent:
             writeInt(&buf, Int32(41))
+        
+        
+        case .appRemoved:
+            writeInt(&buf, Int32(42))
+        
+        
+        case let .notNow(reason):
+            writeInt(&buf, Int32(43))
             FfiConverterTypeNotNowKind.write(reason, into: &buf)
             
         
         case let .heldForUser(reason):
-            writeInt(&buf, Int32(42))
+            writeInt(&buf, Int32(44))
             FfiConverterTypeHeldForUserKind.write(reason, into: &buf)
             
         
         case let .recoveryNeeded(reason):
-            writeInt(&buf, Int32(43))
+            writeInt(&buf, Int32(45))
             FfiConverterTypeRecoveryNeededKind.write(reason, into: &buf)
             
         
         case .usage:
-            writeInt(&buf, Int32(44))
-        
-        
-        case .messageTooLarge:
-            writeInt(&buf, Int32(45))
-        
-        
-        case .recordHeld:
             writeInt(&buf, Int32(46))
         
         
-        case .certificateRefused:
+        case .messageTooLarge:
             writeInt(&buf, Int32(47))
         
         
-        case .dispatchUnavailable:
+        case .recordHeld:
             writeInt(&buf, Int32(48))
         
         
-        case .unknown:
+        case .certificateRefused:
             writeInt(&buf, Int32(49))
+        
+        
+        case .dispatchUnavailable:
+            writeInt(&buf, Int32(50))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(51))
         
         }
     }
@@ -32483,6 +33639,7 @@ public enum RequestDestination {
     case endpoints(
         /**
          * The request's identifiers and payloads (Paykit wire 1.4).
+         * Paykit doesn't check a payload's form: see [`ListEndpoint::payload`].
          */endpoints: [ListEndpoint]
     )
     /**
@@ -33130,6 +34287,85 @@ extension StopSubject: Equatable, Hashable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The side of a request that stopped it, by a rejection or a cancellation (Paykit spec 8.1).
+ */
+
+public enum StoppedBy {
+    
+    /**
+     * The payer rejected or cancelled the request.
+     */
+    case payer
+    /**
+     * The payee cancelled the request.
+     */
+    case payee
+}
+
+
+#if compiler(>=6)
+extension StoppedBy: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStoppedBy: FfiConverterRustBuffer {
+    typealias SwiftType = StoppedBy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StoppedBy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .payer
+        
+        case 2: return .payee
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: StoppedBy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .payer:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .payee:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStoppedBy_lift(_ buf: RustBuffer) throws -> StoppedBy {
+    return try FfiConverterTypeStoppedBy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStoppedBy_lower(_ value: StoppedBy) -> RustBuffer {
+    return FfiConverterTypeStoppedBy.lower(value)
+}
+
+
+extension StoppedBy: Equatable, Hashable {}
+
+
+
+
+
+
 
 /**
  * Unknown means a write or acquisition may have applied. Other errors report no change.
@@ -33723,6 +34959,117 @@ public func FfiConverterTypeSwapPayment_lower(_ value: SwapPayment) -> RustBuffe
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * What a swap answers for a Paykit attempt.
+ */
+
+public enum SwapPaymentOutcome {
+    
+    /**
+     * The payee was paid: answer `Paid` with the ordinary proof of the payee's endpoint, of
+     * the claim's output on a reverse swap, of the preimage on a submarine one.
+     */
+    case paid
+    /**
+     * The swap may have been funded, and nothing yet shows how it ends: answer `Pending`.
+     */
+    case pending
+    /**
+     * Nothing was funded, or nothing can pay the payee any more: answer `Failed`.
+     */
+    case failed
+    /**
+     * Not known now: fail the lookup with [`crate::MethodError::Unknown`], never null nor
+     * `Pending`, which would release the payee's acceptance for a swap that may not exist.
+     */
+    case unavailable
+    /**
+     * The swap doesn't pay this attempt.
+     */
+    case notThisPayment
+}
+
+
+#if compiler(>=6)
+extension SwapPaymentOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwapPaymentOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = SwapPaymentOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwapPaymentOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .paid
+        
+        case 2: return .pending
+        
+        case 3: return .failed
+        
+        case 4: return .unavailable
+        
+        case 5: return .notThisPayment
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SwapPaymentOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .paid:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pending:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .notThisPayment:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapPaymentOutcome_lift(_ buf: RustBuffer) throws -> SwapPaymentOutcome {
+    return try FfiConverterTypeSwapPaymentOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapPaymentOutcome_lower(_ value: SwapPaymentOutcome) -> RustBuffer {
+    return FfiConverterTypeSwapPaymentOutcome.lower(value)
+}
+
+
+extension SwapPaymentOutcome: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * The slot an answer fills: at most one of each per held commit or request.
  */
 
@@ -33824,6 +35171,97 @@ public func FfiConverterTypeSwapRole_lower(_ value: SwapRole) -> RustBuffer {
 
 
 extension SwapRole: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * How the swap's lockup was spent, by a transaction the host read from the chain with at
+ * least 6 confirmations.
+ */
+
+public enum SwapSpend {
+    
+    /**
+     * A claim with an output paying the record's `paykit.pay_to`, its exact address and
+     * amount, once checked against the payee's endpoint.
+     */
+    case paidPayee
+    /**
+     * A claim with no such output.
+     */
+    case paidOther
+    /**
+     * A refund: the provider's on a reverse swap, the owner's on a submarine one.
+     */
+    case refunded
+}
+
+
+#if compiler(>=6)
+extension SwapSpend: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwapSpend: FfiConverterRustBuffer {
+    typealias SwiftType = SwapSpend
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwapSpend {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .paidPayee
+        
+        case 2: return .paidOther
+        
+        case 3: return .refunded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SwapSpend, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .paidPayee:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .paidOther:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .refunded:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapSpend_lift(_ buf: RustBuffer) throws -> SwapSpend {
+    return try FfiConverterTypeSwapSpend.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwapSpend_lower(_ value: SwapSpend) -> RustBuffer {
+    return FfiConverterTypeSwapSpend.lower(value)
+}
+
+
+extension SwapSpend: Equatable, Hashable {}
 
 
 
@@ -36003,6 +37441,54 @@ fileprivate struct FfiConverterOptionTypeStopSubject: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeStoppedBy: FfiConverterRustBuffer {
+    typealias SwiftType = StoppedBy?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeStoppedBy.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeStoppedBy.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSwapSpend: FfiConverterRustBuffer {
+    typealias SwiftType = SwapSpend?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSwapSpend.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSwapSpend.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeWalletError: FfiConverterRustBuffer {
     typealias SwiftType = WalletError?
 
@@ -36546,31 +38032,6 @@ fileprivate struct FfiConverterSequenceTypeEndpointCandidate: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeEndpointFailure: FfiConverterRustBuffer {
-    typealias SwiftType = [EndpointFailure]
-
-    public static func write(_ value: [EndpointFailure], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeEndpointFailure.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [EndpointFailure] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [EndpointFailure]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeEndpointFailure.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeEndpointSupport: FfiConverterRustBuffer {
     typealias SwiftType = [EndpointSupport]
 
@@ -36638,6 +38099,31 @@ fileprivate struct FfiConverterSequenceTypeFlaggedSender: FfiConverterRustBuffer
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFlaggedSender.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeGrantPathView: FfiConverterRustBuffer {
+    typealias SwiftType = [GrantPathView]
+
+    public static func write(_ value: [GrantPathView], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeGrantPathView.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [GrantPathView] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [GrantPathView]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeGrantPathView.read(from: &buf))
         }
         return seq
     }
@@ -37321,6 +38807,31 @@ fileprivate struct FfiConverterSequenceTypeSwapRecordRead: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeUndecidedEndpoint: FfiConverterRustBuffer {
+    typealias SwiftType = [UndecidedEndpoint]
+
+    public static func write(_ value: [UndecidedEndpoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeUndecidedEndpoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UndecidedEndpoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UndecidedEndpoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeUndecidedEndpoint.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeWalletEvent: FfiConverterRustBuffer {
     typealias SwiftType = [WalletEvent]
 
@@ -37703,6 +39214,28 @@ public func readAppRequest(link: String)throws  -> AppRequestView  {
     )
 })
 }
+/**
+ * What the swap of `read` answers for `attempt_id`, with the `facts` the host holds beside it
+ * (`specs/v0.2/capabilities-and-routing.md` Section 4.2 items 5 and 6). It calls nothing, so
+ * a payment method can use it in [`crate::PaymentMethod::payment`]. Read the record with
+ * [`crate::NativeWallet::swap_read_record`]: only such a read tells the time, without which a
+ * deadline never counts as passed. Pass the newest read you have, and read again when a status
+ * arrives and after each write: an older one can miss evidence that undoes a `Failed`.
+ *
+ * # Errors
+ *
+ * `InvalidInput` for a record that doesn't parse, or is of another version: answer as for
+ * `Unavailable`.
+ */
+public func swapPaymentOutcome(attemptId: String, read: SwapRecordRead, facts: SwapFacts)throws  -> SwapPaymentOutcome  {
+    return try  FfiConverterTypeSwapPaymentOutcome_lift(try rustCallWithError(FfiConverterTypeWalletError_lift) {
+    uniffi_paykit_fn_func_swap_payment_outcome(
+        FfiConverterString.lower(attemptId),
+        FfiConverterTypeSwapRecordRead_lower(read),
+        FfiConverterTypeSwapFacts_lower(facts),$0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -37734,6 +39267,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_func_read_app_request() != 60759) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_paykit_checksum_func_swap_payment_outcome() != 48929) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_paykit_checksum_method_allowancehold_record() != 20838) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -37749,7 +39285,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_grantapprover_approve_grant() != 51587) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_accept_allowance() != 31068) {
+    if (uniffi_paykit_checksum_method_nativewallet_accept_allowance() != 60305) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_accept_executable_allowance() != 34788) {
@@ -37791,7 +39327,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_allowance_resume() != 47743) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_allowances() != 31870) {
+    if (uniffi_paykit_checksum_method_nativewallet_allowances() != 29743) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_app_id() != 57017) {
@@ -37806,7 +39342,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_blocked_counterparties() != 48407) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_build_on_held_record() != 47799) {
+    if (uniffi_paykit_checksum_method_nativewallet_build_on_held_record() != 29838) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_cancel_request() != 54949) {
@@ -37860,7 +39396,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_failed_read_pause_ms() != 41114) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_feed_wait() != 57247) {
+    if (uniffi_paykit_checksum_method_nativewallet_feed_wait() != 20479) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_finish_reconciliation() != 25578) {
@@ -37879,6 +39415,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 64523) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_paykit_checksum_method_nativewallet_leave_dispatch() != 23552) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_ledger_alarm() != 4314) {
@@ -37911,13 +39450,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_pay_under_allowance() != 21917) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_pay_without_request() != 43365) {
+    if (uniffi_paykit_checksum_method_nativewallet_pay_without_request() != 19708) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_payee_activity() != 13477) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_paykit_checksum_method_nativewallet_payee_activity_left_out() != 48280) {
+    if (uniffi_paykit_checksum_method_nativewallet_payee_activity() != 29116) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_payee_public_endpoints() != 47685) {
@@ -37929,7 +39465,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_payments() != 39179) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_period_destination_preview() != 16534) {
+    if (uniffi_paykit_checksum_method_nativewallet_period_destination_preview() != 2749) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_propose_allowance() != 62485) {
@@ -37959,19 +39495,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_recovery_required() != 38922) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_recurring_requests() != 33625) {
+    if (uniffi_paykit_checksum_method_nativewallet_recurring_requests() != 31272) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_refuse_restored_registrations() != 54647) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 57722) {
+    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 60535) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_reject_allowance() != 19005) {
+    if (uniffi_paykit_checksum_method_nativewallet_reject_allowance() != 31707) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_reject_request() != 57964) {
+    if (uniffi_paykit_checksum_method_nativewallet_reject_request() != 42821) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_remove_kept_peer() != 7904) {
@@ -37992,7 +39528,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_request_resend() != 41984) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_requests() != 55667) {
+    if (uniffi_paykit_checksum_method_nativewallet_requests() != 9016) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_reregister_push() != 58100) {
@@ -38013,7 +39549,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_retained_payee_receipts() != 8766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 53611) {
+    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 36188) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_send_extension() != 46057) {
@@ -38025,7 +39561,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_send_period_details() != 60713) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_send_request() != 16095) {
+    if (uniffi_paykit_checksum_method_nativewallet_send_request() != 18635) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_set_public_endpoint() != 45212) {
@@ -38037,31 +39573,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_shutdown() != 27236) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_sign_statement() != 38371) {
+    if (uniffi_paykit_checksum_method_nativewallet_sign_statement() != 49752) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_spam_count() != 17952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_commit() != 59566) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_commit() != 25525) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_fail_payment() != 24493) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_fail_payment() != 41282) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_fund_payment() != 32779) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_fund_payment() != 40913) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_swap_held() != 50371) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_open_payment() != 50512) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_open_payment() != 54946) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_swap_read_record() != 25124) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_records() != 15527) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_records() != 364) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_swap_release() != 43884) {
@@ -38076,7 +39612,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_swap_take() != 34811) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_swap_write_record() != 44135) {
+    if (uniffi_paykit_checksum_method_nativewallet_swap_write_record() != 12513) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_unacknowledged_events() != 28021) {
@@ -38097,7 +39633,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_withdraw_list_from() != 19634) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_paymentmethod_select_endpoints() != 63886) {
+    if (uniffi_paykit_checksum_method_paymentmethod_select_endpoints() != 24976) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_paymentmethod_transfer() != 15729) {
@@ -38142,7 +39678,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_walletenrollment_begin_enrollment() != 12969) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_walletenrollment_prepare_enrollment() != 44647) {
+    if (uniffi_paykit_checksum_method_walletenrollment_prepare_enrollment() != 24479) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_walletfailure_code() != 24021) {
@@ -38175,7 +39711,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_walletfailure_settlement_warning_outcome() != 37078) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_wallethomeserver_get() != 20300) {
+    if (uniffi_paykit_checksum_method_wallethomeserver_get() != 52206) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_wallethomeserver_put() != 46016) {
@@ -38196,7 +39732,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_wallethost_load() != 48190) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_wallethost_restore() != 42746) {
+    if (uniffi_paykit_checksum_method_wallethost_restore() != 38779) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_wallethost_restore_own_signer() != 17718) {
