@@ -13,6 +13,7 @@ use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::records::{RemovedApp, IDENTITY_PATH};
 
 /// Alice's wallet, which pays and requests, on `kept`, with bob invited.
@@ -499,6 +500,75 @@ async fn test_removed_app_is_known_before_its_mark_is_kept() {
         let wallet = reload(&w, kept, app_id).await;
         assert!(wallet.app_removed(), "lost: {lost}");
     }
+}
+
+#[tokio::test]
+async fn test_removed_app_stays_known_when_the_document_that_proved_it_was_not_kept() {
+    // The store fails the commit of the version that removes the wallet, at a restore's first
+    // read or in an ordinary receive, and the write of the mark after it. The client goes back to
+    // the version it stored, which lists the wallet, when a call reloads its state. The removal
+    // stays known, and is kept by the next refused call: a restart with no network knows it.
+    for restoring in [true, false] {
+        let w = World::new();
+        let fault = Arc::new(FaultStore::new(store(), Fault::None));
+        let kept = Arc::clone(&fault) as Arc<dyn StateStore>;
+        let first = if restoring {
+            store()
+        } else {
+            Arc::clone(&kept)
+        };
+        let mut wallet = wallet_on(&w, "wallet", first).await;
+        wallet.receive(None).await.unwrap();
+        let app_id = wallet.app_id();
+        if restoring {
+            let backup = wallet.backup().await.unwrap();
+            drop(wallet);
+            wallet = Paykit::restore(
+                w.env(&w.alice, Arc::clone(&kept)),
+                PaykitConfig::default(),
+                &backup,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            )
+            .await
+            .unwrap();
+        }
+        let removed = RemovedApp {
+            app_id,
+            distrust_from: w.clock.now_ms(),
+        };
+        w.alice
+            .next_doc(|body| {
+                body.apps.retain(|listed| listed.app_id != app_id);
+                body.removed.push(removed);
+            })
+            .unwrap();
+        let document = format!("ident/{}/doc", pubky_id(&w.alice_id()));
+        fault.fail_put_once(document.as_bytes());
+        let failed = wallet.receive(None).await.unwrap_err();
+        let listed = |wallet: &Paykit| wallet.app().own_identity().listed_cert(&app_id).is_some();
+        // What a call that only looks at the local state does first.
+        wallet.app_mut().pending_duty_events().await.unwrap();
+        assert!(listed(&wallet), "{restoring} {failed:?}");
+        assert!(wallet.app_removed(), "{restoring} {failed:?}");
+        assert_removed(wallet.refuse_removed());
+        assert_removed(wallet.receive(None).await);
+        drop(wallet);
+        w.router.remove(ALICE_ORIGIN);
+        w.homeserver.set_down(true);
+        let wallet = reload(&w, kept, app_id).await;
+        assert!(listed(&wallet) && wallet.app_removed(), "{restoring}");
+    }
+}
+
+#[tokio::test]
+async fn test_removed_app_is_told_by_the_recovery_read_that_finds_it() {
+    // The read takes the version that removes the wallet, then fails to fetch the new keys.
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    wallet.receive(None).await.unwrap();
+    remove(&w, wallet.app_id());
+    assert_removed(wallet.recovery_members().await);
 }
 
 #[tokio::test]

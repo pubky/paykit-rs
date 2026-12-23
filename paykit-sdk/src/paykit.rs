@@ -1625,8 +1625,9 @@ impl Paykit {
     /// ([`Paykit::app_removed`]), and the next call of this writes it again, as does the next
     /// [`Paykit::receive`], [`Paykit::send_request`] or payment, which is refused.
     pub async fn confirm_removed(&mut self) -> Result<bool> {
-        if !self.app_removed() {
-            // Known from here on, whatever the store answers below.
+        // Known from here on, whatever the store answers below.
+        self.keep_removal_known();
+        if !self.removal_seen {
             self.removal_seen = self.removal_published().await;
         }
         if self.removal_seen && !self.removal_kept {
@@ -1634,6 +1635,13 @@ impl Paykit {
             self.removal_kept = true;
         }
         Ok(self.app_removed())
+    }
+
+    /// Hold on to a removal the copy held shows. The client takes a new version before it
+    /// commits it, and goes back to the stored one after a commit that failed: the removal it
+    /// proved stays known here, until [`Paykit::confirm_removed`] has kept it.
+    pub(crate) fn keep_removal_known(&mut self) {
+        self.removal_seen = self.app_removed();
     }
 
     /// Whether the Homeserver's own `identity.json` proves that the signer removed this app: it
@@ -1887,6 +1895,7 @@ impl Paykit {
         // Until this read shows the end of the feed, one that fails or is dropped included.
         self.feed_reads.at_end = false;
         let received = Box::pin(self.app.receive(wait)).await;
+        self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
         // starts again from what the app keeps, now or, if that read fails too, before the
