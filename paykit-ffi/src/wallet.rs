@@ -207,18 +207,19 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// stopped early, on a lookup or a store write, with or without kept answers; while the wallet
 /// can't record it, as without `paykit_pay`; and while the journal doesn't hold the payment, as
 /// after a restore from an older backup, whose reconciliation takes the answer. Returns whether
-/// the settle is done. In a removed app it is: every later resume is refused, so none records an
-/// answer.
+/// the settle is done. In a removed app, and in one another copy took over from, it is: every
+/// later resume of this handle is refused, so none records an answer. What is kept stays for the
+/// wallet a restore opens here (Dispatch spec 3.6).
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
-    if app.app_removed() {
+    if records_no_more(app) {
         return true;
     }
     let kept = flights.late_of(id);
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
-        // The resume may be what found the removal.
-        return app.app_removed();
+        // The resume may be what found the removal or the other copy.
+        return records_no_more(app);
     }
     if kept.is_empty() {
         return flights.late_of(id).is_empty();
@@ -236,6 +237,12 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         }
     }
     flights.late_of(id).is_empty()
+}
+
+/// Whether no call on this handle records an answer any more: the app is removed, or paused for
+/// good since another copy took over.
+fn records_no_more(app: &Paykit) -> bool {
+    app.app_removed() || app.paused().is_some()
 }
 
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
