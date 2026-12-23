@@ -14052,32 +14052,44 @@ mod judged_plan_tests {
 
     #[tokio::test]
     async fn test_pay_request_planned_before_a_rejection_read_since_attempts_nothing() {
-        let mut r = Box::pin(requested(None)).await;
-        let planned = Box::pin(r.wallet.plan_request(
-            &r.request,
-            PayOptions::default(),
-            Initiator::User,
-            None,
-            None,
-            Reads::Writing,
-            &mut Vec::new(),
-        ))
-        .await
-        .unwrap();
-        let Planned::Pay(plan) = planned else {
-            panic!("planned");
-        };
-        Box::pin(r.phone.receive(None)).await.unwrap();
-        Box::pin(r.phone.reject_request(&r.request, None))
+        // The same for a one-time request the phone rejects. One paid by hand before, its
+        // payment failed, writes no record in the attempt's batch.
+        for tried in [false, true] {
+            let mut r = Box::pin(requested(None)).await;
+            if tried {
+                r.rail.next(Behaviour::Fail);
+                let failed =
+                    Box::pin(r.wallet.pay_request(&r.request, PayOptions::default())).await;
+                let failed = failed.outcome.unwrap();
+                assert!(matches!(failed, PayOutcome::Failed { .. }), "{failed:?}");
+            }
+            let calls = r.rail.all_pay_calls();
+            let planned = Box::pin(r.wallet.plan_request(
+                &r.request,
+                PayOptions::default(),
+                Initiator::User,
+                None,
+                None,
+                Reads::Writing,
+                &mut Vec::new(),
+            ))
             .await
             .unwrap();
-        Box::pin(r.wallet.fresh_request(&r.target)).await.unwrap();
-        let refused = Box::pin(r.wallet.execute_with_commit(*plan, None)).await;
-        assert!(
-            matches!(refused, Err(PaykitError::Conflict(_))),
-            "{refused:?}"
-        );
-        assert!(r.rail.all_pay_calls().is_empty());
-        assert_eq!(r.attempts(0).await, 0);
+            let Planned::Pay(plan) = planned else {
+                panic!("planned");
+            };
+            Box::pin(r.phone.receive(None)).await.unwrap();
+            Box::pin(r.phone.reject_request(&r.request, None))
+                .await
+                .unwrap();
+            Box::pin(r.wallet.fresh_request(&r.target)).await.unwrap();
+            let refused = Box::pin(r.wallet.execute_with_commit(*plan, None)).await;
+            assert!(
+                matches!(refused, Err(PaykitError::Conflict(_))),
+                "tried {tried}: {refused:?}"
+            );
+            assert_eq!(r.rail.all_pay_calls(), calls, "tried {tried}");
+            assert_eq!(r.attempts(0).await, usize::from(tried));
+        }
     }
 }
