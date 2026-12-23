@@ -461,6 +461,7 @@ async fn test_lists_waiting_leaves_out_a_list_another_installation_ended() {
         for _ in 0..2 {
             other.receive(None).await.unwrap();
         }
+        crate::common::share_keys(&mut shop, &other).await;
         assert_eq!(waiting(&w, &other).await, [], "{after_a_move}");
         shop.receive(None).await.unwrap();
         assert_eq!(waiting(&w, &shop).await, [], "{after_a_move}");

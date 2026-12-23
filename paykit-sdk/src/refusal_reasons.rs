@@ -60,9 +60,14 @@ pub enum NotNowReason {
     /// shared records is still owed or waits for a scope key. A read that stops under a
     /// certificate Paykit refuses returns [`crate::Refusal::CertificateRefused`] instead, and
     /// one stopped for good, such as by the app's removal, the client's refusal.
+    ///
+    /// Later edits wait too while the client signs no record: after a restore, until a read
+    /// settles the record the next one builds on (Dispatch spec 4.2, 12.4). A record that waits
+    /// for another renewed certificate, the app having refused the last one, answers
+    /// [`crate::Refusal::CertificateRefused`]: no read ends that.
     #[error(
-        "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's record \
-         after a load waits for a read to the end of the feed (Paykit spec 4)"
+        "Dispatch spec 4.2: a change of the app's record waits for a read to the end of the \
+         feed (Paykit spec 4)"
     )]
     RecordReadOwed,
     /// A raise of the block floor left unwritten waits before it is tried again; the same

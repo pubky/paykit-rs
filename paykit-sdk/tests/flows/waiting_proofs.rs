@@ -2673,6 +2673,7 @@ async fn test_waiting_proofs_opening_refused_for_good_counts_its_proof_in_the_bo
     )
     .await
     .unwrap();
+    crate::common::first_client_read(&mut restored).await;
     w.bob
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Error {

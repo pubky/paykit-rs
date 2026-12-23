@@ -349,6 +349,10 @@ async fn check_incomplete_backup(
     ))
     .await?;
     Box::pin(finish_restored_withdrawal(&mut restored)).await?;
+    // The payer goes on beside this copy, as another device of the app that shares its keys
+    // (Dispatch spec 3.6).
+    let keys = restored.app().device_keys();
+    payer.app_mut().take_device_keys(keys).await?;
     assert!(restored
         .app_mut()
         .read_record_application(target)

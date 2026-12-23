@@ -165,13 +165,20 @@ async fn test_removed_app_send_and_payment_tell_the_removal_themselves() {
 #[tokio::test]
 async fn test_removed_app_refused_before_the_publication_is_told_once_published() {
     // The signer revokes at the Dispatch first and publishes after (Dispatch spec 12.2). A
-    // wallet that reads in between is stopped by its client, which reads no document from then
-    // on. The published one still proves the removal, and the proof is kept.
+    // wallet that reads in between is stopped by its client, which reports `Removed` and reads
+    // no document from then on. The published one still proves the removal, and the proof is
+    // kept.
     let w = World::new();
     let kept = store();
     let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
     let app_id = wallet.app_id();
     w.alice.dispatch().revoke(app_id).unwrap();
+    let summary = wallet.receive(None).await.unwrap();
+    assert!(summary
+        .report
+        .events
+        .iter()
+        .any(|event| matches!(event, AppEvent::Removed)));
     assert_not_told(&w, &mut wallet).await;
 
     publish_removal(&w, app_id);
@@ -184,19 +191,45 @@ async fn test_removed_app_refused_before_the_publication_is_told_once_published(
 }
 
 #[tokio::test]
+async fn test_removed_app_stays_told_when_its_backup_is_restored_again() {
+    // The same backup restored again into its store restores nothing, so the wallet opens as
+    // a load opens it: the removal found since is told at once, with no Homeserver to read.
+    let w = World::new();
+    let kept = store();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let restore = || {
+        Paykit::restore(
+            w.env(&w.alice, Arc::clone(&kept)),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+    };
+    let mut wallet = restore().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    remove(&w, wallet.app_id());
+    let request = draft("1", w.clock.now_ms());
+    assert_removed(wallet.send_request(w.bob_id(), request).await);
+    drop(wallet);
+
+    w.homeserver.set_down(true);
+    let mut wallet = restore().await.unwrap();
+    assert!(wallet.app().already_restored());
+    assert!(wallet.app_removed());
+    assert_removed(wallet.receive(None).await);
+}
+
+#[tokio::test]
 async fn test_removed_app_is_never_told_from_the_dispatch_alone() {
     // A Dispatch that lost the identity, or was set back to before the wallet joined, refuses it
-    // as it refuses a removed app, and the first makes the client report `Removed`. The published
-    // identity.json still lists the wallet, so it isn't removed.
+    // as it refuses a removed app. The published identity.json still lists the wallet, so it
+    // isn't removed.
     let w = World::new();
     let mut wallet = wallet_on(&w, "wallet", store()).await;
     w.alice.dispatch().lose_identity();
-    let summary = wallet.receive(None).await.unwrap();
-    assert!(summary
-        .report
-        .events
-        .iter()
-        .any(|event| matches!(event, AppEvent::Removed)));
     assert_not_told(&w, &mut wallet).await;
 
     let w = World::new();

@@ -1125,8 +1125,7 @@ async fn test_one_time_kept_stop_refuses_a_payment_after_a_restore() {
     .await
     .unwrap();
     // Establish the restored client's first page before refusing the SDK's placement.
-    app.app_mut().refresh_identity().await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    crate::common::first_client_read(&mut app).await;
     assert!(app.app().restore_held_cursor().is_some());
     refuse_batches(&w, 1);
     let _ = app.reconcile().await;
@@ -3421,12 +3420,8 @@ async fn test_one_time_cancellation_kept_after_an_old_backup_survives_its_in_pla
     .await
     .unwrap();
     wallet.receive(None).await.unwrap();
-    // The device ran after the backup: its key registrations since are its own.
-    wallet
-        .app_mut()
-        .confirm_restored_registrations(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    // The device ran after the backup: the restore took its key registrations since as its own
+    // (Dispatch spec 12.4).
     wallet.reconcile().await.unwrap();
     wallet
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())

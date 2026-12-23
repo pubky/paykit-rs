@@ -133,7 +133,9 @@ impl Paykit {
     ) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        on_heap(|| self.edit_public_endpoint(endpoint, Some(payload))).await
+        on_heap(|| self.edit_public_endpoint(endpoint, Some(payload)))
+            .await
+            .map_err(|error| self.record_wait(error))
     }
 
     /// Stop publishing the app's public endpoint `endpoint`; one the record doesn't hold is
@@ -152,7 +154,9 @@ impl Paykit {
     ) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        on_heap(|| self.edit_public_endpoint(endpoint.clone(), None)).await
+        on_heap(|| self.edit_public_endpoint(endpoint.clone(), None))
+            .await
+            .map_err(|error| self.record_wait(error))
     }
 
     async fn edit_public_endpoint(
@@ -204,7 +208,10 @@ impl Paykit {
     /// though reads made before it may have done what a receive does; a read stopped for
     /// good, such as by the app's removal, as the client's refusal; or
     /// [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end of the
-    /// feed; the host receives, then edits again later. The host treats a read's error
+    /// feed, or while the client signs no record until a read settles what the next one builds
+    /// on (Dispatch spec 4.2); the host receives, then edits again later, and asks the user
+    /// nothing. [`Refusal::CertificateRefused`] while the record waits for the signer, the app
+    /// having refused the renewed certificate it was given. The host treats a read's error
     /// returned here as a receive error: it takes the duty events from
     /// [`Paykit::unacknowledged_events`] and acknowledges them only as [`Paykit::receive`]
     /// says for an error.
@@ -215,6 +222,16 @@ impl Paykit {
     ) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        on_heap(|| self.replace_public_endpoints(endpoints, expires_at_ms))
+            .await
+            .map_err(|error| self.record_wait(error))
+    }
+
+    async fn replace_public_endpoints(
+        &mut self,
+        endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<Publication> {
         let desired = on_heap(|| self.publication_for_edit()).await?;
         let expiry = expires_at_ms.map_or(RecordExpiry::Never, RecordExpiry::At);
         on_heap(|| self.offer_endpoints(endpoints, desired, expiry)).await
@@ -389,6 +406,12 @@ impl Paykit {
     pub async fn update_own_record(&mut self) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        on_heap(|| self.bring_own_record_up_to_date())
+            .await
+            .map_err(|error| self.record_wait(error))
+    }
+
+    async fn bring_own_record_up_to_date(&mut self) -> Result<Publication> {
         self.own_record_known()?;
         on_heap(|| self.first_read_before_writing()).await?;
         on_heap(|| self.read_before_record_edit()).await?;
@@ -531,7 +554,7 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// While the held change can't be told and cleared: an alarm or a store failure as
+    /// While the held change can't be told and cleared: an alarm, a pause or a store failure as
     /// itself, [`Refusal::HeldForUser`] while the store couldn't tell whether a write of the
     /// record was applied, and [`Refusal::NotNow`] for any other failure.
     pub(crate) async fn held_change_settled(&mut self) -> Result<()> {
@@ -939,13 +962,37 @@ impl Paykit {
 }
 
 /// The gate's refusal for a held change that couldn't be told ([`Paykit::held_change_settled`]).
-/// An alarm, a store failure and a reload the store asks for reach the caller as themselves,
-/// as at every other step, and a receive ends on them; only another failure is this wait.
+/// An alarm, a pause, a store failure and a reload the store asks for reach the caller as
+/// themselves, as at every other step, and a receive ends on them; only another failure is
+/// this wait.
 fn untold_refusal(error: PaykitError) -> PaykitError {
     match error {
-        error @ (PaykitError::Client(AppError::Alarm(_) | AppError::Store(_))
+        error @ (PaykitError::Client(
+            AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(ClientRefusal::Paused),
+        )
         | PaykitError::Refused(Refusal::HeldForUser(_))) => error,
         _ => Refusal::NotNow(crate::NotNowReason::EndpointChangeUntold).into(),
+    }
+}
+
+impl Paykit {
+    /// A change or an update of the app's record the client refuses for now, as the wait it is
+    /// (Dispatch spec 4.2, 12.4). It signs no record while what the next one builds on isn't
+    /// settled, which a later read settles by itself, with nothing to ask the user. Under a
+    /// renewed certificate the app refused no read does, also where the edit's own reads stop
+    /// short of the feed's end: the signer issues another first.
+    fn record_wait(&self, error: PaykitError) -> PaykitError {
+        match error {
+            PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
+            | PaykitError::Refused(Refusal::NotNow(crate::NotNowReason::RecordReadOwed)) => {
+                if self.app.record_waits_for_renewal() {
+                    let why = "the app refused the renewed one, and its record waits for the next";
+                    return Refusal::CertificateRefused(why.into()).into();
+                }
+                Refusal::NotNow(crate::NotNowReason::RecordReadOwed).into()
+            }
+            error => error,
+        }
     }
 }
 
@@ -960,7 +1007,7 @@ fn setter_failed_before_save(error: &AppError) -> bool {
                 | ClientRefusal::Gone
                 | ClientRefusal::NotJoined
                 | ClientRefusal::RecoveryRequired { .. }
-                | ClientRefusal::RestoreQuestionOpen
+                | ClientRefusal::Paused
                 | ClientRefusal::NotNow(_)
         )
     )
@@ -1656,7 +1703,7 @@ mod renewal_tests {
             ClientRefusal::Gone,
             ClientRefusal::NotJoined,
             ClientRefusal::RecoveryRequired { generation: 2 },
-            ClientRefusal::RestoreQuestionOpen,
+            ClientRefusal::Paused,
             ClientRefusal::NotNow("record gate".into()),
         ] {
             assert!(setter_failed_before_save(&AppError::Refused(pre_save)));

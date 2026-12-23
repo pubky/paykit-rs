@@ -714,7 +714,7 @@ pub enum PayOutcome {
     },
     /// Paid by the method, but the wallet as a whole stopped before the outcome was
     /// recorded: the app isn't current any more, its certificate expired, the account awaits
-    /// a recovery, the local store failed, a restore question is open, or an alarm. The
+    /// a recovery, the local store failed, another copy of the app took over, or an alarm. The
     /// journal keeps the proof and the attempt stays open, so nothing pays again.
     ///
     /// The outcome says that money moved, not what stopped the wallet. The next call that
@@ -844,7 +844,7 @@ impl UnrequestedPayment {
 /// What held a payment back at [`Paykit::pay_gate`].
 pub(crate) enum Held {
     /// The Dispatch client holds attempts back (check 1): an alarm, an app that left, a
-    /// recovery notice, a restore question, reconcile mode or the clocks disagreeing.
+    /// recovery notice, a pause for another copy, reconcile mode or the clocks disagreeing.
     Client(ClientRefusal),
     /// The own `identity.json` isn't confirmed in the last 60 s (check 4).
     OwnIdentity(Refusal),
@@ -1272,8 +1272,8 @@ fn unsupported(what: &str) -> PaykitError {
 
 impl Paykit {
     /// Refuse a payment at its start for what no read of the payment clears: an alarm, an
-    /// app that left or a restore question (Dispatch spec 3.6, 12.3, 12.4), before the reads a
-    /// payment makes first. A recovery notice, which those reads may clear, reconcile mode
+    /// app that left or one paused for another copy of it (Dispatch spec 3.6, 12.3), before the
+    /// reads a payment makes first. A recovery notice, which those reads may clear, reconcile mode
     /// and the clocks are judged with the rest of `may_attempt` just before the attempt.
     pub(crate) fn refuse_held_back(&self) -> Result<()> {
         match self.app.may_attempt(false) {
@@ -1284,7 +1284,7 @@ impl Paykit {
 }
 
 /// Whether the Dispatch client refuses attempts until the user or a recovery acts: an alarm, an
-/// app that left or a restore question. A recovery notice may clear on the next own request,
+/// app that left or a pause for another copy. A recovery notice may clear on the next own request,
 /// and its `NotNow` on a wait.
 fn refused_for_good(refusal: &ClientRefusal) -> bool {
     !matches!(
@@ -1396,7 +1396,7 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
             | Refusal::IdentityUnavailable(_)
             | Refusal::IdentityUnconfirmed,
         ) => Ok(PayOutcome::Pending { attempt_id }),
-        // An alarm, an app that left, a recovery notice or a restore question: returned, so
+        // An alarm, an app that left, a recovery notice or a pause: returned, so
         // the caller recovers rather than waits.
         Held::Client(refusal) => Err(held_back(refusal)),
         // A destination refused, an attempt the claim or the identity no longer backs: "may
@@ -1406,10 +1406,10 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
 }
 
 /// Whether `error` stops the wallet as a whole: an alarm, the local store failing, the
-/// Dispatch client's word that the app stopped, left or is gone, holds a recovery notice, or
-/// has a restore question open, or the Dispatch's answer that the app is no longer current, that
-/// its certificate expired, or that the account awaits a recovery (Dispatch spec 3.6, 8.2, 12.2,
-/// 12.3, 12.4, Dispatch wire 7.6).
+/// Dispatch client's word that the app stopped, left, is gone or paused because another copy
+/// of it took over, or holds a recovery notice, or the Dispatch's answer that the app is no
+/// longer current, that its certificate expired, or that the account awaits a recovery
+/// (Dispatch spec 3.6, 8.2, 12.2, 12.3, 12.4, Dispatch wire 7.6).
 /// A resume ends at it at once and returns it: nothing more is written, looked up or
 /// pruned.
 pub(crate) fn stops_resume(error: &PaykitError) -> bool {
@@ -1435,7 +1435,7 @@ pub(crate) fn stops_resume(error: &PaykitError) -> bool {
                     | ClientRefusal::Left
                     | ClientRefusal::Gone
                     | ClientRefusal::RecoveryRequired { .. }
-                    | ClientRefusal::RestoreQuestionOpen
+                    | ClientRefusal::Paused
             )
     )
 }
@@ -1620,9 +1620,8 @@ fn judged_at_resume(error: &PaykitError) -> bool {
 /// an attempt in reconcile mode, is [`may_not_attempt`]'s before anything is written, and it
 /// is no wait. A resume still returns the client's refusal for now ([`left_for_next_resume`]). A
 /// wallet-wide stop is decided first ([`stops_resume`]): the store, the protocol's store, an
-/// alarm, and the client's word that the app stopped, left, is gone, holds a recovery notice
-/// (its own `OwnRecoveryRequired` included, which the client turns into one) or has a restore
-/// question open.
+/// alarm, and the client's word that the app stopped, left, is gone, is paused or holds a
+/// recovery notice (its own `OwnRecoveryRequired` included, which the client turns into one).
 pub(crate) fn client_waits(error: &AppError) -> bool {
     use pubky_dispatch_client::error::ClientError as C;
     use pubky_dispatch_core::http::Retry;
@@ -4874,12 +4873,31 @@ impl Paykit {
         state::local_put(&slot, &mark)
     }
 
+    /// Whether the SETTLED claim `kept` shows belongs to the history the service followed now
+    /// answers for, so that a FREE view of it is that service's rollback (Dispatch spec 10.1).
+    /// After a provider loss only a proof signed since says so: the new service never held
+    /// what the lost one showed, and a kept view or mark doesn't tell which of them it came
+    /// from (Dispatch spec 12.6).
+    async fn settled_in_this_history(
+        &self,
+        kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
+    ) -> Result<bool> {
+        let Some(loss) = self.settlement_loss().await? else {
+            return Ok(true);
+        };
+        Ok(kept
+            .and_then(|kept| kept.settled_proof.as_ref())
+            .and_then(|proof| pubky_dispatch_core::chain::TransitionProof::peek(proof).ok())
+            .is_some_and(|proof| proof.envelope().generation >= loss.generation()))
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
     /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
-    /// bound; another open attempt is another wallet's; a pinned deadline other than this
-    /// app's may already be paid, with no confirmation passing it. Otherwise the doubt,
+    /// bound in the same history ([`Paykit::settled_in_this_history`]); another open attempt
+    /// is another wallet's; a pinned deadline other than this app's may already be paid, with
+    /// no confirmation passing it. Otherwise the doubt,
     /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
     /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
     /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
@@ -4949,7 +4967,12 @@ impl Paykit {
                 self.local_put(&key::settled_obligation(obligation), &settled)
                     .await?;
             }
-            if view.is_some() && !settled.deletable(self.service_time()) {
+            if view.is_some()
+                && !settled.deletable(self.service_time())
+                && self
+                    .settled_in_this_history(before_evidence.as_ref())
+                    .await?
+            {
                 let alarm = self
                     .app
                     .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
@@ -8966,8 +8989,8 @@ impl Paykit {
     /// # Errors
     ///
     /// A wallet-wide stop, at which the resume ends at once: an alarm, a store failure, the
-    /// Dispatch client's word that the app stopped, left or is gone, holds a recovery notice
-    /// or has a restore question open, or the Dispatch's answer that the app is no longer
+    /// Dispatch client's word that the app stopped, left, is gone or paused, or holds a
+    /// recovery notice, or the Dispatch's answer that the app is no longer
     /// current, that its certificate expired, or that the account awaits a recovery. Once
     /// every entry is visited and the outbox flushed, the first failure of an entry's step
     /// that is no wait, which a later resume would meet again until the user or the host
@@ -9206,7 +9229,7 @@ impl Paykit {
     }
 
     /// The wallet-wide stop the Dispatch client holds now, if any: a recovery notice, an alarm,
-    /// an app that left, or an open restore question (Dispatch spec 3.6, 12.3, 12.4).
+    /// an app that left, or one paused for another copy of it (Dispatch spec 3.6, 12.3).
     pub(crate) fn held_stop(&self) -> Option<PaykitError> {
         if let Some(notice) = self.app.recovery_required() {
             return Some(held_back(ClientRefusal::RecoveryRequired {
@@ -10466,7 +10489,7 @@ impl Paykit {
     ///    handoff, the attempt is within its pre-handoff budget, counted from the attempt's
     ///    answer or from the renewal of its view after a wait, and the Allowance it was
     ///    reserved under hasn't expired;
-    /// 6. the app may still make the attempt: no alarm or restore question raised meanwhile,
+    /// 6. the app may still make the attempt: no alarm or pause raised meanwhile,
     ///    for an automatic payment the clocks within the tolerance, and its certificate
     ///    holds `paykit_pay`, so an app a renewal reduced moves no money on any path, a repeat at a
     ///    resume or a recovery included ([`FinalCheck::Hold`]: nothing is paid, the attempt
@@ -11549,8 +11572,8 @@ impl Paykit {
             }
             Err(_) => false,
         };
-        // An alarm or a restore question raised during any await holds the payment back
-        // (Dispatch spec 10.1, 12.4).
+        // An alarm or a pause raised during any await holds the payment back (Dispatch spec
+        // 3.6, 10.1).
         let clear_but_the_copy = may_attempt
             && destination
             && own_fresh
@@ -11600,10 +11623,10 @@ impl Paykit {
     /// The gate before money moves, the same for a first handoff and a repeat (Paykit spec
     /// 4, 7.2 step 1). In order:
     ///
-    /// 1. the app may make an attempt now: no alarm, not left, no restore question, not in
+    /// 1. the app may make an attempt now: no alarm, not left, not paused, not in
     ///    reconcile mode, no payer pass owed since a restore ([`Paykit::payer_pass_owed`])
-    ///    and, for an automatic payment, the clocks within the tolerance (Dispatch spec 10.1,
-    ///    12.4; Paykit spec 7.3);
+    ///    and, for an automatic payment, the clocks within the tolerance (Dispatch spec 3.6,
+    ///    10.1, 12.4; Paykit spec 7.3);
     /// 2. `claim`, the view of a checked proof or of a claim read, shows the attempt open,
     ///    this app's and current (Paykit spec 7.2, "Only a verified answer lets money move");
     /// 3. the destination passes its checks against its carrier and the payee's
@@ -12596,7 +12619,7 @@ mod tests {
         for refusal in [
             ClientRefusal::Stopped,
             ClientRefusal::Left,
-            ClientRefusal::RestoreQuestionOpen,
+            ClientRefusal::Paused,
             ClientRefusal::RecoveryRequired { generation: 3 },
         ] {
             let FirstHold::Return(error) = first_handoff_hold(Held::Client(refusal.clone())) else {
@@ -12620,7 +12643,7 @@ mod tests {
         for refusal in [
             ClientRefusal::Stopped,
             ClientRefusal::Left,
-            ClientRefusal::RestoreQuestionOpen,
+            ClientRefusal::Paused,
             ClientRefusal::RecoveryRequired { generation: 3 },
         ] {
             let held = repeat_hold(Held::Client(refusal.clone()), attempt);
@@ -12696,7 +12719,7 @@ mod tests {
     fn test_pay_no_wallet_wide_stop_is_told_once_the_method_was_called() {
         use pubky_dispatch_client::app::StoreFailure;
         // Every kind of wallet-wide stop a host is told of: a removed app, a recovery, the
-        // store, an open restore question, and a protocol's store failing behind a kept batch.
+        // store, a pause, and a protocol's store failing behind a kept batch.
         let stops = || {
             vec![
                 Refusal::AppRemoved.into(),
@@ -12707,7 +12730,7 @@ mod tests {
                     },
                 )),
                 PaykitError::Client(AppError::Store(StoreError::Unavailable)),
-                held_back(ClientRefusal::RestoreQuestionOpen),
+                held_back(ClientRefusal::Paused),
                 PaykitError::Client(AppError::Kept {
                     batch_id: [1; 16],
                     error: Box::new(AppError::Protocol(StoreFailure::unavailable(
@@ -12772,7 +12795,7 @@ mod tests {
             ClientRefusal::Stopped,
             ClientRefusal::Left,
             ClientRefusal::Gone,
-            ClientRefusal::RestoreQuestionOpen,
+            ClientRefusal::Paused,
             ClientRefusal::RecoveryRequired { generation: 3 },
         ] {
             assert!(stops_resume(&held_back(stop.clone())), "{stop:?}");
@@ -12980,7 +13003,7 @@ mod tests {
     fn test_pay_gate_payment_refuses_early_only_what_no_read_clears() {
         assert!(refused_for_good(&ClientRefusal::Stopped));
         assert!(refused_for_good(&ClientRefusal::Left));
-        assert!(refused_for_good(&ClientRefusal::RestoreQuestionOpen));
+        assert!(refused_for_good(&ClientRefusal::Paused));
         assert!(!refused_for_good(&ClientRefusal::RecoveryRequired {
             generation: 3
         }));

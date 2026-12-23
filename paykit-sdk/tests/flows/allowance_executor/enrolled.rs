@@ -662,11 +662,12 @@ async fn grant_after_original_application(world: &World) -> TestResult {
     assert!(payer.allowance(&keys[0]).await?.consented);
 
     // The legitimate first grant replaced the original permanent member. Restore both
-    // backups into empty stores against that same current grant and unchanged zero.
+    // backups into empty stores against that same current grant and unchanged zero, the
+    // later one first: a restore after another one isn't clean and asks to confirm again.
     let after_capture = Box::pin(payer.backup()).await?.to_bytes()?;
     rail.set_history_payer(payer.identity());
     drop(payer);
-    for (backup, complete) in [(&before_capture, false), (&after_capture, true)] {
+    for (backup, complete) in [(&after_capture, true), (&before_capture, false)] {
         let mut restored = Box::pin(Paykit::restore(
             app_env(world, Arc::new(MemoryStore::new())),
             Default::default(),

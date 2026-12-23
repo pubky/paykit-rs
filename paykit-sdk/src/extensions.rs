@@ -314,7 +314,7 @@ impl Paykit {
                                 | ClientRefusal::Left
                                 | ClientRefusal::Gone
                                 | ClientRefusal::RecoveryRequired { .. }
-                                | ClientRefusal::RestoreQuestionOpen
+                                | ClientRefusal::Paused
                         )
                     ) =>
             {

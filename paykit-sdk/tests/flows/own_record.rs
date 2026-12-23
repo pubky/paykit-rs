@@ -2,10 +2,10 @@
 //! a payee app that publishes its record, with `expires_at` and renewal past half its
 //! lifetime, and the capabilities of a paying app.
 
-mod go_ahead;
 mod receive_upkeep;
 mod restored_publication;
 mod saved_edits;
+mod unread_entry;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -1762,6 +1762,19 @@ enum RecordChange {
     Capabilities,
 }
 
+/// `error` asks the host to receive, then edit again.
+fn receive_first(error: &paykit_sdk::PaykitError) {
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Refused(paykit_sdk::Refusal::NotNow(
+                paykit_sdk::NotNowReason::RecordReadOwed
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
 async fn change_record(shop: &mut Paykit, change: RecordChange) -> Result<(), PaykitError> {
     let id = endpoint("btc-lightning-bolt12");
     match change {
@@ -1842,15 +1855,7 @@ async fn test_own_record_restored_changes_wait_for_confirmed_first_read() {
         // Collection pages from before the invitation cannot confirm the first read.
         crate::common::delay_listing_pages(&w.bob, earlier);
         let pending = change_record(&mut restored, change).await.unwrap_err();
-        assert!(
-            matches!(
-                pending,
-                PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                    pubky_dispatch_client::app::Refusal::NotNow(_)
-                ))
-            ),
-            "{pending:?}"
-        );
+        receive_first(&pending);
         assert_eq!(restored.app().restore_held_cursor(), None);
         assert!(restored.app().listing_owed().await.unwrap());
         assert_eq!(restored.app().record(), &before);

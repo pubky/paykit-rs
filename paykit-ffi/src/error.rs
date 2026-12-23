@@ -271,12 +271,6 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 /// `rotate_push_key` with no push key at the current service, refused before anything is sent:
 /// `register_push` first, which also finishes a registration interrupted before it got one.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
-/// A change of the app's own record that the Dispatch client doesn't sign now: a read may
-/// clear it, or the user or the signer first, and the client doesn't say which.
-pub(crate) const OWN_RECORD_HELD: (Category, &str) = (Category::NeedsUser, "own_record_held");
-/// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
-pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
-    (Category::NeedsUser, "record_report_outdated");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
 /// A backup older than what the installed wallet keeps of a provider loss.
@@ -301,10 +295,8 @@ pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 11] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
-    OWN_RECORD_HELD,
-    RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,
@@ -746,6 +738,7 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
         AppRefusal::Stopped => (Recovery, "stopped"),
         AppRefusal::Left => (Recovery, "left"),
         AppRefusal::Gone => (Recovery, "gone"),
+        AppRefusal::Paused => (Recovery, "paused"),
         AppRefusal::RecoveryRequired { .. } => (Recovery, "recovery_required"),
         AppRefusal::Certificate { .. } => (Recovery, "certificate_refused"),
         AppRefusal::Approval(_) => (Permanent, "approval_refused"),
@@ -904,9 +897,6 @@ impl From<PaykitError> for WalletError {
             }
             PaykitError::Client(error) => match error.unkept() {
                 AppError::Refused(AppRefusal::NotJoined) => return Self::NotJoined,
-                AppError::Refused(AppRefusal::RestoreQuestionOpen) => {
-                    return Self::RestoreQuestionOpen
-                }
                 _ => client_failure(error),
             },
             // The edit is saved and published once what stopped its signing clears. The SDK
@@ -920,8 +910,8 @@ impl From<PaykitError> for WalletError {
                 let category = match category {
                     Recovery => Recovery,
                     OutcomeUnknown => OutcomeUnknown,
-                    // As `OWN_RECORD_HELD`: the client's refusal for now of its own record may
-                    // last until someone acts.
+                    // The client's refusal for now of its own record may last until someone
+                    // acts.
                     RetryLater if matches!(error, AppError::Refused(AppRefusal::NotNow(_))) => {
                         NeedsUser
                     }

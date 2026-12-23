@@ -1497,16 +1497,6 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), limited.hash());
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(
-                &registrations,
-                pubky_dispatch_client::app::UserConfirmed::new(),
-            )
-            .await
-            .unwrap();
-    }
     assert_eq!(w.record_writes(&w.alice, &key), 1);
     let authorized = renew(&restored, &plain);
     let grant = restored.receive(None).await.unwrap();
@@ -1969,6 +1959,7 @@ async fn contemporaneous_publishers(
     .await
     .unwrap();
     second.receive(None).await.unwrap();
+    crate::common::share_keys(&mut shop, &second).await;
     for (publisher, offer) in [(&mut shop, "lno1first"), (&mut second, "lno1second")] {
         publisher
             .publish_list_to(wallet.identity(), offered(offer))
@@ -2154,6 +2145,7 @@ async fn repeat_across_generations(second_installation_withdraws: bool) {
         .await
         .unwrap();
         restored.receive(None).await.unwrap();
+        crate::common::share_keys(&mut shop, &restored).await;
         let RecordRead::Fresh(record) = restored
             .app_mut()
             .read_record_fresh(&current_key)
@@ -2779,6 +2771,7 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
             .await
             .unwrap();
             restored.receive(None).await.unwrap();
+            crate::common::share_keys(&mut shop, &restored).await;
             let issues = published(&restored, &buyer).await;
             let newer = issues.last().unwrap();
             assert_eq!(newer.version, paykit_lib::ListVersion::new(2, 1).unwrap());

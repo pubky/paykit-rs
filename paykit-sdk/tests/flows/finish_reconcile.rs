@@ -11,7 +11,7 @@ use paykit_sdk::{
     ReconcileNeeds, ReconcileReport, ReconcileWait, Refusal, RequestStatus, Resolution,
 };
 use pubky_dispatch_client::app::UserConfirmed;
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 
@@ -641,8 +641,19 @@ async fn test_finish_reconcile_clock_behind_the_restore_ends_not_clean() {
     // restore as not clean (Dispatch spec 12.4, "The held cursor"; Paykit spec 7.2).
     let w = World::new();
     let (_shop, _requests, backup, ..) = backed_up_with_requests(&w).await;
-    let mut app = restore_on(&w, &backup, store()).await;
-    w.clock.set_ms(w.clock.now_ms() - 60_000);
+    let device = Arc::new(TestClock::new(w.clock.now_ms()));
+    let mut env = w.env(&w.alice, store());
+    env.clock = Arc::clone(&device) as Arc<dyn Clock>;
+    let mut app = Paykit::restore(
+        env,
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    device.set_ms(device.now_ms() - 60_000);
     app.receive(None).await.unwrap();
     done(finish_after_receives(&mut app).await);
     assert!(!app.app().reconcile_mode());
@@ -650,9 +661,10 @@ async fn test_finish_reconcile_clock_behind_the_restore_ends_not_clean() {
 }
 
 #[tokio::test]
-async fn test_finish_reconcile_restore_question_needs_the_user() {
-    // The original device registered a receive key after the backup: the question is the
-    // user's, and the finish reconciles nothing before it is answered (Dispatch spec 12.4).
+async fn test_finish_reconcile_asks_nothing_of_a_registration_since_the_backup() {
+    // The original device registered a receive key after the backup: the restore takes that
+    // registration as its own, so the finish ends the mode with no one asked (Dispatch spec
+    // 12.4).
     let w = World::new();
     let mut original = w.wallet("wallet").await;
     original.receive(None).await.unwrap();
@@ -661,53 +673,9 @@ async fn test_finish_reconcile_restore_question_needs_the_user() {
     drop(original);
     let mut app = restore_on(&w, &backup, store()).await;
     app.receive(None).await.unwrap();
-    assert!(!app.app().restore_question().is_empty());
-    let before = w.router.log().len();
-    let asked = needs(app.finish_reconcile().await.unwrap());
-    assert_eq!(asked.report, None);
-    assert!(asked.restore_question);
-    assert!(app.app().reconcile_mode());
-    assert_eq!(w.router.log().len(), before, "the finish sent a request");
-    app.app_mut()
-        .confirm_restored_registrations(UserConfirmed::new())
-        .await
-        .unwrap();
-    app.receive(None).await.unwrap();
-    assert!(app.app().restore_question().is_empty());
-    let finish = finish_after_receives(&mut app).await;
-    assert!(
-        !matches!(&finish, ReconcileFinish::NeedsUser(asked) if asked.restore_question),
-        "{finish:?}"
-    );
-}
-
-#[tokio::test]
-async fn test_finish_reconcile_question_beside_an_owed_first_read_needs_the_user() {
-    // The original device registered a receive key after the backup, and the signer raised
-    // the data epoch with no key stored for the app yet: the receive opens the restore
-    // question while the first read still waits for the key. The question is the cause, not
-    // a wait (Dispatch spec 12.4).
-    let w = World::new();
-    let mut original = w.wallet("wallet").await;
-    original.receive(None).await.unwrap();
-    let backup = original.backup().await.unwrap();
-    assert!(original.app_mut().rotate().await.unwrap());
-    drop(original);
-    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
-    let mut app = restore_on(&w, &backup, store()).await;
-    assert_eq!(
-        app.finish_reconcile().await.unwrap(),
-        ReconcileFinish::Later
-    );
-    assert!(app.app().restore_question().is_empty());
-    let _ = app.receive(None).await;
-    for _ in 0..2 {
-        let asked = needs(app.finish_reconcile().await.unwrap());
-        assert_eq!(asked.cause, ReconcileWait::RestoreQuestion);
-        assert!(asked.restore_question);
-        assert_eq!(asked.report, None);
-        assert!(app.app().reconcile_mode());
-    }
+    done(finish_after_receives(&mut app).await);
+    assert!(!app.app().reconcile_mode());
+    app.app().may_attempt(false).unwrap();
 }
 
 #[tokio::test]
@@ -834,7 +802,6 @@ async fn test_finish_reconcile_record_awaiting_its_key_needs_the_user() {
         for _ in 0..2 {
             let asked = needs(finish_after_receives(&mut app).await);
             assert_eq!(asked.cause, ReconcileWait::RecordAwaitsKey, "{sealed:?}");
-            assert!(!asked.restore_question && !asked.continuity_unverified);
             assert!(asked.report.is_some());
             assert!(app.app().reconcile_mode());
         }
@@ -1097,9 +1064,9 @@ async fn test_finish_reconcile_stopped_wallet_with_nothing_to_finish_is_refused(
 }
 
 #[tokio::test]
-async fn test_finish_reconcile_continuity_unverified_needs_the_user() {
-    // More than 30 days behind a checkpoint the app continues unverified: only the user's
-    // decision ends reconcile mode, which the finish never makes (Dispatch spec 8.3).
+async fn test_finish_reconcile_ends_an_unverified_continuity() {
+    // More than 30 days behind a checkpoint the app continues unverified: the finish ends
+    // reconcile mode and the gap with it, asking nothing (Dispatch spec 8.3).
     use pubky_dispatch_client::testing::Retention;
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -1130,14 +1097,9 @@ async fn test_finish_reconcile_continuity_unverified_needs_the_user() {
         }
     }
     assert!(wallet.app().chain_gap());
-    for _ in 0..2 {
-        let asked = needs(finish_after_receives(&mut wallet).await);
-        assert!(asked.continuity_unverified);
-        assert!(!asked.restore_question);
-        assert!(asked.report.is_some());
-        assert!(wallet.app().reconcile_mode());
-    }
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(wallet.app().reconcile_mode());
+    let report = done(finish_after_receives(&mut wallet).await);
+    assert!(report.is_some());
     assert!(!wallet.app().reconcile_mode());
     assert!(!wallet.app().chain_gap());
 }

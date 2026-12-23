@@ -194,26 +194,22 @@ fn test_first_setup_replaces_an_expired_request() {
     run(Backend::Scripted, expired);
 }
 
-async fn overtaken(world: &World) -> TestResult {
+async fn refused_with_nothing_set_up(world: &World) -> TestResult {
     let wallet = Wallet::new(world).await?;
     wallet.refuse(
         "/v1/enroll",
         ErrorCode::Conflict,
         json!({ "binding": "changed" }),
     );
-    for _ in 0..2 {
-        assert!(matches!(
-            wallet.approve().await,
-            Err(WalletError::SignerRestoreRequired)
-        ));
-    }
-    assert_eq!(wallet.enrollments(), (1, 1));
+    wallet.joins().await?;
+    // The refused creation, and another made for the store as it is now.
+    assert_eq!(wallet.enrollments(), (2, 2));
     Ok(())
 }
 
 #[test]
-fn test_first_setup_overtaken_asks_for_a_restore() {
-    run(Backend::Scripted, overtaken);
+fn test_first_setup_refused_with_nothing_set_up_starts_again() {
+    run(Backend::Scripted, refused_with_nothing_set_up);
 }
 
 async fn overtaken_taken_over(world: &World) -> TestResult {

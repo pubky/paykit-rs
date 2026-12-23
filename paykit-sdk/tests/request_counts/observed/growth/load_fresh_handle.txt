@@ -12,9 +12,9 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 99 at N, 127 at 8N
+  store calls: 100 at N, 128 at 8N
   entries read or scanned: 82 at N, 152 at 8N
-  store bytes scanned: 26038 at N, 32044 at 8N
+  store bytes scanned: 26056 at N, 32062 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -29,7 +29,7 @@ axis: records
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -69,6 +69,7 @@ axis: records
     parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pause: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -78,10 +79,11 @@ axis: records
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rentry: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 658 at N, 658 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -98,9 +100,9 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 99 at N, 127 at 8N
+  store calls: 100 at N, 128 at 8N
   entries read or scanned: 88 at N, 200 at 8N
-  store bytes scanned: 28086 at N, 48428 at 8N
+  store bytes scanned: 28104 at N, 48446 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -115,7 +117,7 @@ axis: messages
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -155,6 +157,7 @@ axis: messages
     parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pause: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -164,10 +167,11 @@ axis: messages
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rentry: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 658 at N, 658 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -184,9 +188,9 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 99 at N, 127 at 8N
+  store calls: 100 at N, 128 at 8N
   entries read or scanned: 104 at N, 263 at 8N
-  store bytes scanned: 47400 at N, 197405 at 8N
+  store bytes scanned: 47418 at N, 197423 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -201,7 +205,7 @@ axis: journal
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -241,6 +245,7 @@ axis: journal
     parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pause: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -250,10 +255,11 @@ axis: journal
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rentry: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 658 at N, 658 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     rpage: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

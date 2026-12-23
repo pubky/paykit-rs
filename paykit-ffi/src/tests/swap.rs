@@ -12,8 +12,8 @@ use std::error::Error;
 /// A result whose error is any error.
 pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
-    NativeWallet, ReconciliationCause, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
-    WalletEnrollment, WalletError, WalletHost, WalletScopes,
+    NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment,
+    WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
@@ -1483,7 +1483,7 @@ async fn held_requests(wallet: &NativeWallet) -> Res<Vec<String>> {
 
 /// A wallet that runs Paykit and `swap`, whose backup holds a swap commit and two swap
 /// requests and a position behind a checkpoint, is restored: its continuity is
-/// unverified, and neither protocol's own end can end reconcile mode. The first confirmed
+/// unverified. The first confirmed
 /// end, `swap`'s when `swap_first`, else Paykit's, ends it for both; the other, made after,
 /// still settles what the restore held of its own messages. In either order nothing stays
 /// held and nothing is queued twice (`specs/swap/spec.md` Section 9.3; Dispatch spec 8.3,
@@ -1598,7 +1598,6 @@ async fn assert_finished(restored: &NativeWallet, commit: &str, requests: &[Stri
 /// Either confirmed call alone, in a restored wallet that runs Paykit and `swap` and
 /// continues unverified, finishes both protocols; the other call after it changes nothing.
 async fn confirmed_end_alone(world: &World, swap_call: bool) -> TestResult {
-    use pubky_dispatch_client::app::{AppError, Refusal};
     let ((restored, _host), phone, commit, requests) = restored_swap_wallet(world, true).await?;
     let mut remaining = 8;
     loop {
@@ -1612,22 +1611,6 @@ async fn confirmed_end_alone(world: &World, swap_call: bool) -> TestResult {
             Err(error) => return Err(error.into()),
         }
     }
-    // Neither protocol's own end can end the mode while the continuity is unverified.
-    let own_ends = restored
-        .with_wallet(|app| {
-            Box::pin(async move {
-                let mut refused = Vec::new();
-                for protocol in ["paykit", PROTOCOL] {
-                    refused.push(matches!(
-                        app.app_mut().end_reconcile_for(protocol).await,
-                        Err(AppError::Refused(Refusal::NotNow(_)))
-                    ));
-                }
-                Ok(refused)
-            })
-        })
-        .await?;
-    assert_eq!(own_ends, [true, true]);
     assert!(restored.restore_state().await?.reconciling);
     let (held, queued) = swap_queue(&restored).await?;
     assert_eq!(held, requests);
@@ -1648,14 +1631,14 @@ async fn confirmed_end_alone(world: &World, swap_call: bool) -> TestResult {
 }
 
 #[test]
-fn test_swap_confirmed_end_alone_finishes_both_with_continuity_unverified() {
+fn test_swap_confirmed_end_alone_finishes_both() {
     run(Backend::Scripted, async |world: &World| {
         confirmed_end_alone(world, false).await
     });
 }
 
 #[test]
-fn test_swap_confirmed_swap_end_alone_finishes_both_with_continuity_unverified() {
+fn test_swap_confirmed_swap_end_alone_finishes_both() {
     run(Backend::Scripted, async |world: &World| {
         confirmed_end_alone(world, true).await
     });
@@ -1751,13 +1734,11 @@ fn test_swap_confirmed_swap_end_stopped_at_the_first_release_finishes_on_reopen(
 
 /// A wallet, beside the user's phone, is backed up at key 0; the phone writes on, and the
 /// wallet rotates its receive key three times, each after more of the phone's writes. It is
-/// restored on a new host that reads one item a page: the key check asks about key 3 at the
-/// first read, and the registrations of keys 1 and 2 come pages later. The user answers and
-/// confirms the end before the feed reaches them, so reconcile mode ends with the restore's
-/// checks still to run; a later page opens the restore question outside reconcile mode. Each
-/// confirmed call then refuses with the question open, as an attempt does (Dispatch spec 12.4
-/// step 2.4).
-async fn confirmed_end_after_a_later_question(world: &World, swap: bool) -> TestResult {
+/// restored on a new host that reads one item a page. An end the user confirms before the last
+/// page is refused and reconcile mode stays on: the registrations of keys 1 and 2 are still to
+/// come. The restore takes them as its own, so after the last page the same call goes, and so
+/// does every later one (Dispatch spec 12.4 step 2.4).
+async fn confirmed_end_waits_for_the_last_page(world: &World, swap: bool) -> TestResult {
     let name = if swap { "later-swap" } else { "later" };
     let scopes = WalletScopes {
         pay: true,
@@ -1802,47 +1783,34 @@ async fn confirmed_end_after_a_later_question(world: &World, swap: bool) -> Test
     restored_host.config.app.page_size = 1;
     let restored_host = Arc::new(restored_host);
     let restored = restored_host.restore(app_id, backup).await?;
-    assert!(restored.receive().await?.more);
-    assert_eq!(restored.restore_state().await?.registrations, vec![3]);
-    restored
-        .with_wallet(|app| {
-            Box::pin(async move {
-                Ok(
-                    app.app_mut()
-                        .confirm_restored_registrations(
-                            pubky_dispatch_client::app::UserConfirmed::new(),
-                        )
-                        .await?,
-                )
-            })
-        })
-        .await?;
+    let mut more = restored.receive().await?.more;
+    assert!(more);
+    for _ in 0..12 {
+        let refused = if swap {
+            restored.end_swap_reconciliation().await
+        } else {
+            restored.end_confirmed_reconciliation().await
+        };
+        assert!(
+            matches!(&refused, Err(WalletError::RetryLater { failure }) if failure.code() == "client_not_now"),
+            "{refused:?}"
+        );
+        assert!(restored.restore_state().await?.reconciling);
+        more = restored.receive().await?.more;
+        if !more {
+            break;
+        }
+    }
+    assert!(!more);
     if swap {
         restored.end_swap_reconciliation().await?;
     } else {
         restored.end_confirmed_reconciliation().await?;
     }
     assert!(!restored.restore_state().await?.reconciling);
-    for _ in 0..12 {
-        if !restored.restore_state().await?.registrations.is_empty() {
-            break;
-        }
-        restored.receive().await?;
-    }
-    let state = restored.restore_state().await?;
-    assert!(!state.registrations.is_empty());
-    assert!(!state.reconciling);
-    let refused = restored.end_confirmed_reconciliation().await;
-    assert!(
-        matches!(refused, Err(WalletError::RestoreQuestionOpen)),
-        "{refused:?}"
-    );
+    restored.end_confirmed_reconciliation().await?;
     if swap {
-        let refused = restored.end_swap_reconciliation().await;
-        assert!(
-            matches!(refused, Err(WalletError::RestoreQuestionOpen)),
-            "{refused:?}"
-        );
+        restored.end_swap_reconciliation().await?;
     }
     restored.shutdown().await?;
     phone.shutdown().await?;
@@ -1850,16 +1818,16 @@ async fn confirmed_end_after_a_later_question(world: &World, swap: bool) -> Test
 }
 
 #[test]
-fn test_swap_confirmed_end_refuses_a_question_a_later_page_opens_without_swap() {
+fn test_swap_confirmed_end_waits_for_the_last_page_without_swap() {
     run(Backend::Scripted, async |world: &World| {
-        confirmed_end_after_a_later_question(world, false).await
+        confirmed_end_waits_for_the_last_page(world, false).await
     });
 }
 
 #[test]
-fn test_swap_confirmed_end_refuses_a_question_a_later_page_opens() {
+fn test_swap_confirmed_end_waits_for_the_last_page() {
     run(Backend::Scripted, async |world: &World| {
-        confirmed_end_after_a_later_question(world, true).await
+        confirmed_end_waits_for_the_last_page(world, true).await
     });
 }
 
@@ -2092,41 +2060,26 @@ fn test_swap_finish_stopped_at_the_first_release_finishes_on_reopen() {
 }
 
 #[test]
-fn test_swap_finish_with_continuity_unverified_needs_the_user() {
-    // Neither finish ends reconcile mode while the continuity is unverified: each asks the
-    // user, and the confirmed ends finish it (Dispatch spec 8.3).
+fn test_swap_finishes_end_an_unverified_continuity() {
+    // The two finishes end reconcile mode and the gap with it, asking nothing (Dispatch spec
+    // 8.3).
     run(Backend::Scripted, async |world: &World| {
-        let ((restored, _dir), phone, _, requests) = restored_swap_wallet(world, true).await?;
-        let mut asked = None;
-        for _ in 0..8 {
-            match restored.finish_reconciliation().await? {
-                ReconciliationFinish::Later => {
-                    restored.receive().await?;
-                }
-                ReconciliationFinish::NeedsUser { needs } => {
-                    asked = Some(needs);
-                    break;
-                }
-                ReconciliationFinish::Done { .. } => panic!("Paykit's finish ended the mode"),
-            }
+        let ((restored, _dir), phone, commit, requests) = restored_swap_wallet(world, true).await?;
+        let mut reads = 0;
+        while !matches!(
+            restored.finish_reconciliation().await?,
+            ReconciliationFinish::Done { .. }
+        ) {
+            reads += 1;
+            assert!(reads < 8, "Paykit's finish never ended its part");
+            restored.receive().await?;
         }
-        let asked = asked.expect("Paykit's finish asked the user");
-        assert!(asked.continuity_unverified && !asked.restore_question);
-        assert_eq!(asked.cause, ReconciliationCause::ContinuityUnverified);
-        let ReconciliationFinish::NeedsUser { needs } =
-            restored.finish_swap_reconciliation().await?
-        else {
-            panic!("swap's finish didn't ask the user");
-        };
-        assert!(needs.continuity_unverified && needs.report.is_none());
-        assert_eq!(needs.cause, ReconciliationCause::ContinuityUnverified);
         assert!(restored.restore_state().await?.reconciling);
-        // The swap's finish changed nothing: the requests the restore held stay held.
-        assert_eq!(swap_queue(&restored).await?.0, requests);
-        // One confirmed call finishes both.
-        restored.end_confirmed_reconciliation().await?;
-        assert!(!restored.restore_state().await?.reconciling);
-        assert_eq!(swap_queue(&restored).await?.1, requests);
+        assert!(matches!(
+            restored.finish_swap_reconciliation().await?,
+            ReconciliationFinish::Done { .. }
+        ));
+        assert_finished(&restored, &commit, &requests).await?;
         restored.shutdown().await?;
         phone.shutdown().await?;
         Ok(())
@@ -2451,12 +2404,15 @@ fn test_swap_wallet_stopped_with_a_queued_commit_still_loads() {
         let stopped = wallet_host.load(app_id).await?;
         assert!(stopped.restore_state().await?.alarm.is_some());
         assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
-        for refused in [stopped.flush().await, stopped.receive().await.map(drop)] {
-            assert!(matches!(
-                refused,
-                Err(WalletError::Recovery { failure }) if failure.code == "stopped"
-            ));
-        }
+        assert!(matches!(
+            stopped.flush().await,
+            Err(WalletError::Recovery { failure }) if failure.code == "stopped"
+        ));
+        // The signer declared the loss, so the read follows it and the alarm ends (Dispatch
+        // spec 10.1), with the commit still queued until the records are uploaded.
+        stopped.receive().await?;
+        assert!(stopped.restore_state().await?.alarm.is_none());
+        assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
         stopped.shutdown().await?;
         Ok(())
     });

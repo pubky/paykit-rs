@@ -4342,7 +4342,7 @@ async fn test_allowances_kept_end_survives_a_restore_and_its_resent_copy() {
     let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
     Box::pin(accepted(&w, &mut wallet, &mine, &mut shop, &theirs)).await;
     shop.end_allowance(&theirs).await.unwrap();
-    refuse_writes(&w, 2);
+    refuse_writes(&w, 1);
     wallet.receive(None).await.unwrap();
     assert!(Box::pin(value(&wallet, &mine)).await["end"].is_null());
     assert_eq!(

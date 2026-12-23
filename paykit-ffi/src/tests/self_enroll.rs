@@ -1104,17 +1104,19 @@ async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
     let stopped = first.take_over().await;
     assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
     assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
-    assert_eq!(first.restore(&saved).await?, saved);
+    let back = first.restore(&saved).await?;
+    assert!(back != saved && back != taken);
     first.join(asked).await?.shutdown().await?;
     let refused = second.approve(&second.ask(4).await?).await;
     assert!(
         matches!(refused, Err(WalletError::NotSigner)),
         "{refused:?}"
     );
-    assert_eq!(at_dispatch(world, &id).await?.body().signer, saved);
-    assert_eq!(unaware.take_over().await?, taken);
+    assert_eq!(at_dispatch(world, &id).await?.body().signer.to_vec(), back);
+    let last = unaware.take_over().await?;
+    assert!(last != taken && last != back);
     let named = at_dispatch(world, &id).await?.body().signer;
-    assert_eq!(named.to_vec(), taken);
+    assert_eq!(named.to_vec(), last);
     Ok(())
 }
 
@@ -1362,7 +1364,8 @@ async fn self_enrollment_restore_without_its_backup(world: &World) -> TestResult
 
 /// A copy put back behind versions its installation signed since is restored by one call, the
 /// wallet's or the user's: while it doesn't know yet that it is behind, and with a delivery
-/// still pending, which the Dispatch refuses (Dispatch spec 12.8).
+/// still pending, which the Dispatch refuses. Each restore gives the copy a new signer ID
+/// (Dispatch spec 12.8).
 async fn self_enrollment_copy_behind_with_a_pending_delivery(world: &World) -> TestResult {
     let id = world.identity("put-back-pending")?;
     world.add_dispatch(ORIGIN, &[&id]).await?;
@@ -1375,7 +1378,7 @@ async fn self_enrollment_copy_behind_with_a_pending_delivery(world: &World) -> T
     let (pending, pending_too) = (first.device_backup()?, first.device_backup()?);
     first.join(asked).await?.shutdown().await?;
     first.join(first.ask(3).await?).await?.shutdown().await?;
-    let saved = at_dispatch(world, &id).await?.body().signer;
+    let mut saved = at_dispatch(world, &id).await?.body().signer.to_vec();
 
     for (copy, by_user) in [(unaware, false), (pending, false), (pending_too, true)] {
         let before = at_dispatch(world, &id).await?;
@@ -1384,10 +1387,11 @@ async fn self_enrollment_copy_behind_with_a_pending_delivery(world: &World) -> T
         } else {
             copy.restore(&saved).await?
         };
-        assert_eq!(restored, saved);
+        assert_ne!(restored, saved);
         let named = at_dispatch(world, &id).await?;
         assert_eq!(named.version(), before.version() + 1);
-        assert_eq!(named.body().signer, saved);
+        assert_eq!(named.body().signer.to_vec(), restored);
+        saved = restored;
     }
     Ok(())
 }
@@ -1434,7 +1438,7 @@ async fn self_enrollment_missing_or_old_records(world: &World) -> TestResult {
     first.join(first.ask(1).await?).await?.shutdown().await?;
     let put_back = first.device_backup()?;
     first.join(first.ask(2).await?).await?.shutdown().await?;
-    let saved = at_dispatch(world, &id).await?.body().signer;
+    let mut saved = at_dispatch(world, &id).await?.body().signer.to_vec();
 
     for installation in [put_back, Installation::new(world, &id)?] {
         let asked = installation.ask(3).await?;
@@ -1445,7 +1449,7 @@ async fn self_enrollment_missing_or_old_records(world: &World) -> TestResult {
                 "{refused:?}"
             );
         }
-        installation.restore(&saved).await?;
+        saved = installation.restore(&saved).await?;
         installation.join(asked).await?.shutdown().await?;
     }
     Ok(())

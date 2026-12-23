@@ -374,8 +374,9 @@ pub enum Refusal {
     RecordHeld(String),
     /// The app's certificate fails Paykit's checks (Paykit wire 3.1), though the Dispatch took
     /// it: at a join, before anything is written, or after a renewal the client adopted. The
-    /// app takes no Paykit action under it until a certificate that passes replaces it.
-    /// Nothing was written.
+    /// app takes no Paykit action under it until a certificate that passes replaces it. Also a
+    /// change of the app's record while the app refuses the renewed certificate it was given
+    /// (Dispatch spec 3.5, 4.2): only the record waits then. Nothing was written.
     #[error("Paykit wire 3.1: the app's certificate fails Paykit's checks: {0}")]
     CertificateRefused(String),
     /// The app's own Dispatch doesn't answer: the network, a `503`, a `5xx` its key didn't sign,

@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/d28009d9f1590005e13422b0e4f0d86688b3e3b8/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/8d18f7cb1587044f3b20bb52d439ecf2ec11b7f1/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -496,15 +496,15 @@ After restoring a backup, drive the wallet's first receive: until it has read
 the record the Dispatch holds for the app, the record isn't changed or
 published (Dispatch spec 4.2, 12.4). An endpoint edit asked before then
 (`set_public_endpoint`, `remove_public_endpoint`, `set_public_endpoints`), and
-`update_own_record`, make that read themselves first. They are refused with the
-Dispatch client's `NotNow` (code `own_record_held` in the bindings) only when the
-read can't finish, or while the refusal the next paragraph describes holds; a
+`update_own_record`, make that read themselves first. They wait
+(`NotNowReason::RecordReadOwed`, `RetryLater` in the bindings) only when the
+read can't finish, or while the next paragraph's wait holds; a
 read that fails returns its own error. Until the read, the client's own
 publication reports `Publication::AwaitingRead`. A quote asked with
 `pay_period_automatically` and `PeriodPrice::QuoteFor` doesn't read first: it is
 refused with `client_not_now` until a `receive` has made that read.
 
-The refusal can last past the first receive. It stays while the Dispatch client
+The wait can last past the first receive. It stays while the Dispatch client
 reports the record base unread (`AppEvent::RecordBaseUnread`): the read
 couldn't take the record the Dispatch holds as the base for the next record.
 The causes are an entry of the app in the Dispatch's directory that doesn't
@@ -514,44 +514,23 @@ while `identity.json` lists a renewed certificate the app refused
 (`AppEvent::CertificateRefused`): the Dispatch refuses a record under the
 certificate the app presents until the app takes one it runs with. Meanwhile
 `receive` keeps going and leaves the record owed in
-`ReceiveSummary::app_record_owed`. Keep the change pending and make it again
-once the cause clears. Only for an entry that doesn't verify may the user
-choose to go on from the record this device holds, with the Dispatch
-client's `build_on_held_record` (in Rust, through `Paykit::app_mut`; in the
-bindings, `buildOnHeldRecord` on the wallet); the wallet never does so
-unasked (Dispatch spec 4.2). The next change of the record then replaces
-that entry, which may hold a record another build of the app signed later.
-The bindings report `RecordBaseUnread` as an `AccountEvent` with its cause
-(`RecordBaseCause`). Show the user the newest `RecordBaseUnread`, whatever its
-cause; only when that cause is `EntryUnverified`, keep its `id` (in Rust,
-`AppEvent::RecordBaseUnread { id, .. }`; in the bindings, the `id` of its
-`WalletEvent`), and pass it to `build_on_held_record` once the user agrees.
-Acknowledging the event doesn't end its ID. The go-ahead is for the entry
-that event reported only, and is kept in memory only. It ends when a read
-finds the entry verifying or gone, when a read shows another entry that
-doesn't verify or another cause, when the app's provider changes, and when the
-client loads its state again after a failed store write. While the base is
-still unread, the event is then reported again with a new ID: show it and, for
-`EntryUnverified`, ask the user again. The event can be reported again with a
-new ID at other times too, with or without a go-ahead: for example, when the
-client loads its state again after a failed store write once the report was
-acknowledged. An older report stays among the unacknowledged events until it
-is acknowledged, but its ID is refused: show the newest one, the last
-`RecordBaseUnread` in the order the events are reported, whatever its cause,
-and answer it only when its cause is `EntryUnverified`.
-Opening the wallet again never restores a go-ahead. If the event is
-still unacknowledged, the wallet hands the same event back and its ID still
-answers it; if it was acknowledged, a new event is reported and the old ID is
-refused. A host that wants the user asked after every restart asks before it
-calls (Dispatch spec 4.2, 12.4). In the bindings, bytes that are not the `id`
-of an event fail as `InvalidInput` (`event id`). An ID that is not of the
-newest event reported for the entry, and a call before a restore's first read,
-are refused as `record_report_outdated`: receive, show the newest event and, for
-`EntryUnverified`, ask again. For another cause, or, once the entry was
-reported, with an ID of another store, the call is refused as `client_usage`.
-A store written by an earlier build refuses the go-ahead with `record_report_outdated`
-until a receive reports the entry again. After the restore's first read, the
-call changes nothing when no base is unread, whatever the ID.
+`ReceiveSummary::app_record_owed`. After a restore that hasn't read its first
+feed page, as under a renewal the app refused, `receive` doesn't get to the
+record and sets nothing there, and payments and messages wait: they answer the
+client's `NotNow`. No receive ends a wait for a renewal the app refused, whether
+`identity.json` lists it or the record at the Dispatch is under it: the calls
+above then answer `Refusal::CertificateRefused` (`Recovery` in the bindings)
+until the signer issues a certificate the app runs with, or the host registers
+the protocol the app lacks. Keep the change pending and make it again once the
+cause clears.
+
+`RecordBaseUnread` is information: acknowledge it like any other event and ask
+the user nothing. When the entry doesn't verify, the receive that reaches the
+end of the feed reads it a second time, then goes on by itself from the record
+this device holds and publishes that one again (Dispatch spec 4.2, 12.4). An
+endpoint withdrawn since the backup, which only the unreadable record showed as
+withdrawn, can come back that way: show the wallet's public endpoints as
+`own_public_endpoints` gives them, and the user removes one they don't want.
 
 When publication
 returns `Publication::AwaitingRecord`, the wallet still has a newer record
@@ -599,6 +578,10 @@ left from before the load, these reads come after the received messages are
 durable, so nothing is lost: if the own Dispatch doesn't answer the directory
 read, the receive still returns what it received and sets `app_record_owed`,
 and the next receive reads the entry again.
+
+The Dispatch client reads the same entry once more after each load, before the
+app's first write or backup, to see whether another copy of the app took over
+(Dispatch spec 3.6). That is one more round trip in whichever call writes first.
 
 While the store couldn't tell whether the last write of the record was applied,
 every receive sets `app_record_owed`: neither a receive's upkeep nor
@@ -768,16 +751,11 @@ cancellation can withhold that repeat and leave the original payment uncertain.
 
 After restoring, call `Paykit::finish_reconcile` (`finishReconciliation` in
 the wallet bindings) after each `receive`. The user needn't review a report.
-If the finish returns `NeedsUser` for a cause other than the restore question,
-show the cause and call `end_reconcile` only when the user confirms.
-Paykit's part ends first (`App::end_reconcile_for`). Where the client refuses
-that for now, while the continuity is unverified (`App::chain_gap`) or after a
-restore whose own checks aren't done yet (the receive key check, then a read to
-the end of the feed), the user's confirmation ends reconcile mode for every
-protocol at once (`App::end_reconcile`). So in an app that runs another
-protocol beside Paykit, `end_reconcile` ends Paykit's part only, and passes
-that refusal on: the host's confirmed end runs every protocol's own steps,
-Paykit's through `Paykit::prepare_end_reconcile`, then makes the end for every
+If the finish returns `NeedsUser`, show the cause and call `end_reconcile` only
+when the user confirms. `end_reconcile` ends Paykit's part
+(`App::end_reconcile_for`). In an app that runs another protocol beside Paykit,
+the host's confirmed end runs every protocol's own steps, Paykit's through
+`Paykit::prepare_end_reconcile`, then makes the end for every
 protocol its last step, through `Paykit::end_reconcile_every_protocol`. Each
 step is safe to run again, so a confirmed end stopped before its last write
 leaves reconcile mode on and is made again. Paykit's own restore-held messages
@@ -811,28 +789,23 @@ reconciles as `reconcile` does, judges each cause in one place
   read, a read to the end of the feed, the records still listing, or a
   provider loss's evidence upload. Nothing ended, sent or changed. Show
   nothing and call again after the next `receive`.
-- `NeedsUser`: the restore question still open (`restore_question`),
-  continuity that can't be verified (`continuity_unverified`), a record sealed
-  under a scope key the app doesn't hold, or checks the client says only the
-  user's decision ends (`cause` names which, for the status to show).
+- `NeedsUser`: a record sealed under a scope key the app doesn't hold (`cause`
+  names which, for the status to show).
   Reconcile mode goes on, though Paykit's own steps before the end may have
   run, as `prepare_end_reconcile` runs them: a restore with no verdict counts
-  as not clean, and its re-send requests are queued, once. The restore
-  question comes in or out of reconcile mode, as a later page of the feed can
-  open it, and is answered first (`Paykit::confirm_restored_registrations`),
-  since every confirmed end refuses while it is open; then call this again.
-  Show anything else and answer it with the confirmed end above.
+  as not clean, and its re-send requests are queued, once. Show the cause and
+  answer it with the confirmed end above.
 
 Each call answers from state only: a `Later` or `NeedsUser` stays the answer
 until the state changes. `Refusal::NotNow` (`RetryLater` in the bindings) means
 that this app's next reads may not be enough, as while the signer still has to
-store a scope key or the app's own directory entry doesn't verify: nothing
-ended, payments stay refused, and there is nothing to ask, so call again after
+store a scope key or `identity.json` lists a renewed certificate the app
+refused: nothing ended, payments stay refused, and there is nothing to ask, so call again after
 a later `receive`. A transport, store or service failure stays an error,
 never `Later`: retry as for `receive`. So does a stopped wallet's refusal, as
 from any other call: an alarm, this app removed or having left, the account
-gone, or a recovery the provider requires. No read ends those, so handle them
-as elsewhere. Never pass a `UserConfirmed` the user didn't give to end a
+gone, another copy of this app having taken over, or a recovery the provider
+requires. Handle those as elsewhere. Never pass a `UserConfirmed` the user didn't give to end a
 `Later` sooner: the payer pass then hasn't run, and payments stay refused
 (`RecoveryReason::PayerPassOwed`) until a finish answers `Done` or `reconcile`
 runs. A wallet that runs `swap` finishes it
@@ -877,7 +850,7 @@ current store.
 | Case | What to show or do |
 |---|---|
 | `PayOutcome::Paid` | The payment is recorded and its proof is queued. Show it as paid and keep the attempt ID. |
-| `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, a restore question is open, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. A stop that still stands comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
+| `PayOutcome::PaidUnreported` | The method paid, and the wallet as a whole stopped before the outcome was recorded: the app is no longer current, its certificate expired, the account awaits a recovery, the store failed, another copy of this app took over, or an alarm. Show it as paid, still being recorded; never as refused or failed. Ask the user nothing and don't pay again. A stop that still stands comes with the next call that meets it, such as `receive`: handle it by its code. Once it is lifted, a resume records the payment and sends its proof. |
 | `PayOutcome::Failed` | No payment was made and the failed outcome was recorded: the method definitively did not pay or refused the call, this app ended the attempt before calling the method, or the user confirmed it failed. Show the reason. |
 | `PayOutcome::Pending` | Keep showing the same attempt while the method reports or the SDK resumes it. |
 | `PayOutcome::Uncertain` | Show that it may already be paid. Resolve with a receipt or the user's reconciliation decision. |
@@ -1013,7 +986,12 @@ paid only by hand, under an Allowance or not (Paykit spec 8.1, 8.3).
 Check `Paykit::ledger_alarm` when opening the wallet and after a reconciliation
 error. If it returns an alarm, show that payments are paused and explain why.
 The Dispatch client stops new attempts, including manual payments (Dispatch
-spec 10.1). Don't offer a provider move. The signer has no such action.
+spec 10.1). The signer ends it: it declares a provider loss, at the same
+service or another one, or moves the identity or changes the service key. Keep
+calling `receive` at the usual pause meanwhile. The receive that follows the
+later generation reports `AppEvent::AlarmEnded`: stop showing the alarm. After
+a provider loss, finish the reconciliation before payments go again. Paykit
+raises no such alarm at the new service from what the lost one showed.
 
 Under an Allowance, a failed attempt gives its reservation back, amount and
 count, whichever of the user's apps recorded the failure (Paykit spec 8.3,
@@ -1498,11 +1476,11 @@ A Homeserver `put` or `delete` that Paykit stopped waiting for may still take ef
 
 The restore asks nothing about the previous device; when the user says that device is lost or stolen, the host doesn't restore but has the signer revoke that app and approve a new one.
 
+If your app was closed before it noted that a restore was done, call `restore` again with the same backup. Where that restore is in the store and the app there still runs, nothing is restored again: the wallet opens as `load` opens it, with what it did since, and nothing is held anew.
+
 After `Paykit::restore`, call `receive`, or `Paykit::read_first_after_restore`, before using the Dispatch App directly, as for a push registration; Paykit's own outgoing calls make that first read themselves. `App::restore_held_cursor` gives the first read's verdict once a page settles it: `Clean` releases this restore's hold, though the hold of an earlier restore that wasn't clean, or of a missed feed item, can remain, and a later page found `Ahead` ends the verdict; `Ahead` and `Unknown` keep on hold every request open at the restore, and one the payee created before it and sends only now, until the user confirms each, or evidence shows it ended. A request accepted after the restore's first completed read, and created at least 5 minutes after it, isn't held and needs no confirmation (Paykit spec 7.2). Until a read completes with the own `identity.json` confirmed, every open request is held. A request that isn't held can be paid or accepted automatically if the inbox accepted it within 5 minutes of its `created_at`. If not, it may be an old request that its payee dated ahead and sent again: it shows `manual_only`, an automatic payment or acceptance of it is refused with `Refusal::NotAutomatic`, and the user pays or accepts it by hand. The same holds after a missed feed item. Every Allowance the wallet had waits for its user's confirmation; one accepted after the restore doesn't. Call `finish_reconcile` (`finishReconciliation` in the wallet bindings) after each `receive`. Only `NeedsUser` calls for a decision. Check the report for resolved outcomes, obligations in doubt and whether the certificate lacks `paykit_pay`. When payer obligations were skipped, payments still wait for a reconcile by an app holding `paykit_pay`.
 
-If the Dispatch saw receive-key registrations the backup can't explain, `App::restore_question` lists them. Show them, and pass the exact list to `confirm_restored_registrations` when the user recognizes them, or to `refuse_restored_registrations`, which raises the compromise alarm.
-
-The question lists only receive key registrations of this app made after the backup's newest receive key, under a key the restored app doesn't hold (Dispatch spec 12.4). Each such registration is either the app's own or one made with a copy of the app's signing key, which a backup or a full copy of the app's state contains (Dispatch spec 3.6, 12.4). It is the app's own when the installation the backup came from registered a new receive key after the backup was taken, as it does when it rotates. The restored app can't tell the two apart, and neither does the time since the backup, so the user is asked. An app rotates at its first feed read at least the rotation interval after its last rotation, if it has opened an envelope wrapped to its current key since then, and at once when it takes a renewed certificate that removes a scope (Dispatch spec 3.6). The interval is a day by default and never under an hour. A Rust host sets it with `rotation_interval_ms` in the `AppConfig` it passes to `PaykitConfig::with_app`; the wallet bindings always use the default.
+The restore takes the receive keys this app registered since the backup as its own, and asks the user nothing about them (Dispatch spec 12.4). `AppEvent::RegisteredElsewhere` tells of them once: tell the user that another device uses this app, and that they can remove the app in their signer if that wasn't them. The copy left on another device pauses when it next reads (Dispatch spec 3.6).
 
 A payment refused with `Refusal::HeldAfterRestore` is for a request the payee may have cancelled. Show the hold; `confirm_possibly_cancelled` with that exact hold releases it on the user's confirmation.
 
@@ -1510,7 +1488,7 @@ A payment refused with `Refusal::HeldAfterRestore` is for a request the payee ma
 
 Paykit's local state carries a schema version, 8 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. Stores and backups made by the earlier release candidate are refused as follows.
 
-- `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions, noting a lost go-ahead or settling saved record edits. The store holds state of another version: discard it and start from an empty store, or restore a backup this version made into an empty store. Ordinary corruption gives the same answer, so a host can restore into a separate empty store first and remove the unreadable store only once that restore has succeeded.
+- `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions or settling saved record edits. The store holds state of another version: discard it and start from an empty store, or restore a backup this version made into an empty store. Ordinary corruption gives the same answer, so a host can restore into a separate empty store first and remove the unreadable store only once that restore has succeeded.
 - `Paykit::restore` refuses a backup holding such state, or a restore in place over an installation holding it, with `AppError::InvalidData` (`backup_unusable` in the wallet bindings). It refuses before anything at all is written, and before anything is sent: a backup's Paykit layer is checked before the Dispatch client's restore starts. Nothing was written, so keep the installation and open it as before; if the installation is itself of another version, its load says so. If recovery is what is needed, use a backup this version made, into a separate empty store if the existing store can't be opened. Discarding an installation that still opens can lose payment journal entries and proofs held only on this device (Paykit spec 7.2). The wallet bindings don't tell which side a restore refused, so on a refused restore a host tries loading the existing store first.
 
 A store failure while the restore reads the installation comes as that store failure (a `Storage` failure in the wallet bindings), and the same restore may be retried. Neither answer tells state of another version from damaged state.
@@ -1563,7 +1541,7 @@ Nothing else is a sign of a removal: not `dispatch_not_current`, `gone`, a repor
 On `app_removed`:
 
 1. **Tell the user once.** Show it as the wallet's state, such as "Bitkit was disconnected in Ring", with one action, "Connect again". Stop the automatic calls of this wallet: `feedWait`, `receive`, `resumePayments` and `reconcile`.
-2. **Keep the wallet's store.** The calls that only read it still work, such as `payments()`, `paymentOutcomes()` and `messageDelivery`. Take from them what the host still shows, such as payment outcomes it hasn't shown yet. A message that is still `Queued` never goes out: show it as not sent. One that is still `Kept` never goes out again either, but may have arrived before the removal: show that its delivery is unknown.
+2. **Keep the wallet's store.** The calls that only read it still work, such as `payments()`, `paymentOutcomes()` and `messageDelivery`. So does `backup()`: after a restart, the first one reads the Dispatch once. Take from them what the host still shows, such as payment outcomes it hasn't shown yet. A message that is still `Queued` never goes out: show it as not sent. One that is still `Kept` never goes out again either, but may have arrived before the removal: show that its delivery is unknown.
 3. **Connect again as a new app.** Save a new random enrollment reference and have the user approve it in the signer app, as at the first enrollment. It makes new keys and a new App ID. Never open the earlier reference for this: it opens the removed app again. The new app starts with no public endpoints, shared Private Payment Lists or push registration: set them up as for a new wallet.
 4. **Read before offering a payment.** In the new wallet call `receive`, then `reconcile`, and `reconcile` again while it answers `records_unlisted`. Only then show a request as unpaid: before that, the wallet may not have read the payments of the removed app. A request the removed app paid shows `Paid`, and paying it is refused `already_paid`.
 
@@ -1784,7 +1762,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 
 ## Wallet errors
 
-The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `RestoreQuestionOpen`, `NotSigner`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A pay call returns it only when the method made no payment; one that paid, or may have, comes as an outcome. After one from `resumePayments`, a payment may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
+The Kotlin and Swift wallets report a failed call as one of six cases, each carrying a `WalletFailure` with a stable `code`. The enrollment, restore and store failures keep their own cases (`InvalidInput`, `NotJoined`, `NotSigner`, `Storage` and the enrollment cases) and are not in this table. A `Storage` failure stops the wallet as a whole. A pay call returns it only when the method made no payment; one that paid, or may have, comes as an outcome. After one from `resumePayments`, a payment may already have been made by the method, so don't pay again: fix the store, then call `resumePayments`, which reports it.
 
 | Case | What it means |
 |---|---|
@@ -1793,11 +1771,11 @@ The Kotlin and Swift wallets report a failed call as one of six cases, each carr
 | `OutcomeUnknown` | The call may have taken effect. Reconcile before trying again. |
 | `NotSent` | No payment was made and no message went out. Fix the cause, then make the call again. An attempt's own writes may have happened: a failed attempt is stored closed, and a single-use endpoint it used is left out of a retry. |
 | `Permanent` | Final: trying again gives the same answer. Never confirmed. |
-| `Recovery` | The wallet as a whole is stopped: an alarm, a recovery notice, its certificate or its authority. Stop Paykit actions and follow the recovery steps. A hold on one record is never `Recovery`. |
+| `Recovery` | The wallet as a whole is stopped: an alarm, a recovery notice, another copy of the app, its certificate or its authority. Stop Paykit actions and follow the recovery steps. A hold on one record is never `Recovery`. |
 
 Two codes are provisional: `usage` and `not_automatic`. The SDK gives these refusals a text reason only, and one variant covers reasons of different cases. Until each carries a typed reason, they take the case that never retries by itself and never pays twice: `usage` comes as `NotSent` and `not_automatic` as `Permanent`. Every reason of a refusal kind comes as the same case, so a host may branch on the kind alone. Their codes stay, and the typed reasons will add codes.
 
-`resumePayments` visits every payment the wallet keeps. Before any entry's own work, it asks the method's history about every payment this app left at the paying stage that is neither restored nor offline, which needs no Dispatch, and records one the method made with its proof. A restored or offline entry does any lookup in its own step: a restored one reads its claim first, and an offline one keeps its own order. A failure of one entry short of a wallet-wide stop leaves that entry for the next resume, reported as its outcome: `PaidOutcomeUnwritten` when the method reported it paid, `Pending` otherwise. The next entry goes on. When the failure is a wait, which may pass by itself, such as the network, the Dispatch busy or a conflict, a `NotNow` of Paykit, a method that can't tell now, or the wait for the wallet's own `identity.json`, nothing more is said, and every outcome reached is in the result; `payments()` shows the entries the wallet still keeps, as a finished one may be pruned in the same resume. A failure that is no wait, which the next resume would meet again until the user or the host acts, such as a permission the certificate lacks or a wallet that reconciles (`dispatch_client_hold`), comes as the call's error once every entry is visited, and nothing is pruned then. So does the Dispatch client's `NotNow` (`client_not_now`, `RetryLater`), whose reason may last: `receive`, then resume again; handle it by its code, and read `payments()` for the outcomes the call reached. An owed acceptance that can't be placed now stays owed for the next resume; its outcome is written already, so it reports none. A wallet-wide stop ends the call at once, wherever a step meets it, with nothing written or pruned after it: an alarm, a store failure, an app that stopped, left, is gone, is no longer current or whose certificate expired, a recovery notice the app holds or the Dispatch's answer that the account awaits a recovery, or an open restore question. The work before the entries (the first read) and after them (rechecking failed attempts, the Allowance ledger, the outbox, pruning) can fail the call with its own error too; handle it by its code. A call that returns a stop carries no outcome, so a payment it made or finished is not in its answer. `payments()` lists every payment the wallet keeps with its stage and `paidByMethod`, which tells a payment the method made, its outcome written or not, from a failed one. After a store failure, a payment may already have been made by the method: don't pay again. Fix the store, read `payments()`, then call `resumePayments`, which finishes every payment still open and reports its outcome. After the Dispatch's answer that the app is no longer current, a payment may likewise have been made already: `payments()` lists it at `RailPaid`, paid by the method with its outcome unwritten. The app writes nothing more (Paykit spec 7.3), and it must be approved again before it can report that payment or pay.
+`resumePayments` visits every payment the wallet keeps. Before any entry's own work, it asks the method's history about every payment this app left at the paying stage that is neither restored nor offline, which needs no Dispatch, and records one the method made with its proof. A restored or offline entry does any lookup in its own step: a restored one reads its claim first, and an offline one keeps its own order. A failure of one entry short of a wallet-wide stop leaves that entry for the next resume, reported as its outcome: `PaidOutcomeUnwritten` when the method reported it paid, `Pending` otherwise. The next entry goes on. When the failure is a wait, which may pass by itself, such as the network, the Dispatch busy or a conflict, a `NotNow` of Paykit, a method that can't tell now, or the wait for the wallet's own `identity.json`, nothing more is said, and every outcome reached is in the result; `payments()` shows the entries the wallet still keeps, as a finished one may be pruned in the same resume. A failure that is no wait, which the next resume would meet again until the user or the host acts, such as a permission the certificate lacks or a wallet that reconciles (`dispatch_client_hold`), comes as the call's error once every entry is visited, and nothing is pruned then. So does the Dispatch client's `NotNow` (`client_not_now`, `RetryLater`), whose reason may last: `receive`, then resume again; handle it by its code, and read `payments()` for the outcomes the call reached. An owed acceptance that can't be placed now stays owed for the next resume; its outcome is written already, so it reports none. A wallet-wide stop ends the call at once, wherever a step meets it, with nothing written or pruned after it: an alarm, a store failure, an app that stopped, left, is gone, is no longer current or whose certificate expired, a recovery notice the app holds or the Dispatch's answer that the account awaits a recovery, or a pause because another copy of the app took over. The work before the entries (the first read) and after them (rechecking failed attempts, the Allowance ledger, the outbox, pruning) can fail the call with its own error too; handle it by its code. A call that returns a stop carries no outcome, so a payment it made or finished is not in its answer. `payments()` lists every payment the wallet keeps with its stage and `paidByMethod`, which tells a payment the method made, its outcome written or not, from a failed one. After a store failure, a payment may already have been made by the method: don't pay again. Fix the store, read `payments()`, then call `resumePayments`, which finishes every payment still open and reports its outcome. After the Dispatch's answer that the app is no longer current, a payment may likewise have been made already: `payments()` lists it at `RailPaid`, paid by the method with its outcome unwritten. The app writes nothing more (Paykit spec 7.3), and it must be approved again before it can report that payment or pay.
 
 Every reason of `NotNow` is `RetryLater`, of `HeldForUser` `NeedsUser`, and of `RecoveryNeeded` `Recovery`. `attempt_failed` takes its cause's case, whatever it is: read `attemptedFailure()` for the cause. `waiting_for_list` is `NeedsUser` when the device clock is behind.
 
@@ -1853,14 +1831,14 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `not_current` | `Refusal::NotCurrent` | `Recovery` | Refresh authority and reconcile the attempt under the current provider and certificate. |
 | `app_removed` | `Refusal::AppRemoved`, from every call that needs the approval | `NeedsUser` | The user removed this app in the signer app. Say so once and offer to connect again: "After the signer removed this app" has the steps. |
 | `record_held` | `Refusal::RecordHeld` | `NeedsUser` | One request's payer record is held: it doesn't read, or can't be rebuilt. Show it for that request; other requests go on, and nothing retries it. It goes on once the record reads again; having it written again needs a call these bindings don't offer yet. A record whose payment history was lost to a delete holds that obligation for good, and the refusal doesn't yet say which of the two it is. |
-| `certificate_refused` | `Refusal::CertificateRefused`, `AppRefusal::Certificate` | `Recovery` | Get a suitable certificate from the signer; keep Paykit actions paused. |
+| `certificate_refused` | `Refusal::CertificateRefused`, `AppRefusal::Certificate` | `Recovery` | Get a suitable certificate from the signer; keep Paykit actions paused. From `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` it can also mean that the app refused a renewed certificate: only its own record waits for the next one, and everything else goes on. |
 | `records_unlisted` | `NotNowReason::RecordsUnlisted` | `RetryLater` | Make the call `retry` names again; it continues the listing. |
 | `records_not_listed` | `NotNowReason::RecordsNotListed` | `RetryLater` | `receive`, which lists the shared records, then call again. |
 | `scope_keys_awaited` | `NotNowReason::ScopeKeysAwaited` | `RetryLater` | The signer stores the certificate's keys when it is next online; tell the user if it stays. |
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. A call tries the telling before it reads and can end on it when it is a `receive`, when it makes a restore's first read (every write that waits for that read does, a `block` included), when it lists the app's shared records, such as `reconcile`, and when it proposes an Allowance. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
-| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. It also lasts while the record's base is unread ("Publish a public endpoint"), but under a renewed certificate the app refused the calls answer `certificate_refused`, since only the signer ends that. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
 | `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed: `receive`, then call again. |
@@ -1893,8 +1871,9 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `usage` | `Refusal::Usage` | `NotSent` | Provisional. A value given breaks a Paykit rule: fix the call. |
 | `message_too_large` | `Refusal::MessageTooLarge` | `NotSent` | The message would be over the 16 KiB its recipient takes: shorten what the call was given, such as a request's metadata, endpoints or rates, a reason, a receipt's metadata, or the asset of a payment without a request. |
 | `not_automatic` | `Refusal::NotAutomatic` | `Permanent` | Provisional. Not paid or accepted automatically: the user can still pay or accept it by hand. |
-| `stopped` | `AppRefusal::Stopped`, from a payment too | `Recovery` | The wallet stopped on an alarm: show `restoreState().alarm` and recover. |
+| `stopped` | `AppRefusal::Stopped`, from a payment too | `Recovery` | The wallet stopped on an alarm: show `restoreState().alarm`, and keep calling `receive`, which ends it once the signer publishes a later generation. |
 | `left` | `AppRefusal::Left`, from a payment too | `Recovery` | The app left its identity: enroll again. |
+| `paused` | `AppRefusal::Paused`, from a payment too | `Recovery` | Another copy of this app took over, such as one restored on another device (Dispatch spec 3.6): this one sends, reads and backs up nothing until it is restored on this device. |
 | `gone` | `AppRefusal::Gone` | `Recovery` | The app isn't current or its account is gone, and no removal is proven. Delete nothing and call `receive` again: it returns `app_removed` once a removal is published ("After the signer removed this app"). Where the account is gone, enroll again. |
 | `recovery_required` | `AppRefusal::RecoveryRequired`, from a payment too | `Recovery` | A recovery notice holds writes. `receive` clears a notice that isn't permanent; one that stays needs the recovery to the next generation. |
 | `alarm` | `AppError::Alarm` | `Recovery` | Show the alarm and recover. |
@@ -1903,8 +1882,6 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `approval_refused` | `AppRefusal::Approval` | `Permanent` | The approval doesn't pass its checks: ask for a new one. |
 | `backup_naming_key` | `AppRefusal::BackupNamingKey` | `Recovery` | The backup's naming key couldn't be authenticated (Dispatch spec 12.4): restore from a backup carrying a signed part, ask the signer for a fresh key bundle, or recover with the identity key and approve the app again. |
 | `client_not_now` | `AppRefusal::NotNow`: a read or an answer still owed, a counterparty's `identity.json` not read, a push registration that kept changing | `RetryLater` | The Dispatch client waits: `receive`, then call again. The client gives its reason as text only, and one comes back until someone acts: a counterparty whose `identity.json` equivocated, which `AccountEvent.PeerEquivocation` reported. If the code keeps coming after a `receive`, show it instead of calling on. |
-| `own_record_held` | `AppRefusal::NotNow` from a change of the app's own record: `setPublicEndpoint`, `setPublicEndpoints`, `removePublicEndpoint`, `updateOwnRecord` | `NeedsUser` | The app's record isn't signed now. `receive`, then make the change again. If it comes again, show the newest `RecordBaseUnread` or `CertificateRefused`: for the cause `EntryUnverified` the user may choose `buildOnHeldRecord`; a refused renewal waits for the signer ("Publish a public endpoint"). |
-| `record_report_outdated` | `AppRefusal::NotNow` from `buildOnHeldRecord` | `NeedsUser` | The go-ahead isn't for the newest report of the app's entry, or no `receive` has reported it yet. `receive`, show the newest `RecordBaseUnread`, and when its cause is `EntryUnverified` ask the user again and pass that event's `id`. |
 | `push_not_registered` | `AppRefusal::NotNow` from `rotatePushKey` with no push key at the current service | `NotSent` | There is no push key to replace, and nothing was sent: call `registerPush`, which also finishes a registration interrupted before it got one. |
 | `backup_outdated` | `AppRefusal::NotNow` from `WalletHost.restore` | `NeedsUser` | The installed wallet keeps later answers, or a later list recovery, of a provider loss than the backup (Dispatch spec 12.6). Nothing changed: open the installed wallet with `load`, or restore a later backup. |
 | `backup_unusable` | `AppError::InvalidData` from `WalletHost.restore` | `NeedsUser` | The backup, or the installed state it was restored over, doesn't verify, doesn't read or is of another version. Nothing was written: open the installed wallet with `load` if there is one; otherwise restore another backup, or restore into an empty store. |
@@ -1969,7 +1946,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `dispatch_staged` | Dispatch answer `staged` | `RetryLater` | Call again later. |
 | `dispatch_unavailable` | `Refusal::DispatchUnavailable`, Dispatch answer `unavailable` | `RetryLater` | The own Dispatch is unavailable: nothing was paid or credited. Call again once it answers. |
 | `dispatch_recovery_required` | Dispatch answer `recovery_required` | `Recovery` | The account awaits a recovery. `receive` clears a notice that isn't permanent; one that stays needs the recovery to the next generation. |
-| `public_endpoint_change_pending` | `PaykitError::PublicEndpointChangePending`, a refusal of the Dispatch client | as its cause | The edit is saved, and is published once what stopped its signing clears. It comes as `Recovery` when the client stopped for a recovery. While only an answer of the Dispatch is awaited, it comes as `RetryLater`. Otherwise it comes as `NeedsUser`: the user or another own app acts first, such as renewing a sibling's record whose policy expired; for the client's `NotNow`, do as for `own_record_held`. |
+| `public_endpoint_change_pending` | `PaykitError::PublicEndpointChangePending`, a refusal of the Dispatch client | as its cause | The edit is saved, and is published once what stopped its signing clears. It comes as `Recovery` when the client stopped for a recovery. While only an answer of the Dispatch is awaited, it comes as `RetryLater`. Otherwise it comes as `NeedsUser`: the user or another own app acts first, such as renewing a sibling's record whose policy expired; for the client's `NotNow`, call `receive` first, since a later read may settle it. |
 | `method_unknown` | `RailError::Unavailable` from a lookup or endpoint selection | `RetryLater` | The method couldn't answer now: call again later. |
 | `method_not_submitted` | `RailError::Refused` | `NotSent` | The method refused the call. |
 | `method_invalid_selection` | `RailError::InvalidSelection` | `Permanent` | Fix the method's endpoint selection. |

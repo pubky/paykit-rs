@@ -271,8 +271,7 @@ macro_rules! project_events {
 }
 
 project_events! {
-/// Evidence of misbehaviour, or of a compromise, that stops the app (Dispatch spec 3.6, 4.3,
-/// 10.1).
+/// Evidence of misbehaviour that stops the app (Dispatch spec 4.3, 10.1).
 DispatchAlarm from app::Alarm {
     /// The service rolled back or forked its chain, or signed an answer that contradicts itself
     /// (Dispatch spec 10.1).
@@ -299,15 +298,6 @@ DispatchAlarm from app::Alarm {
     IdentityRollback {
         /// The rule the document broke.
         reason: String,
-    },
-    /// A registration of this app that neither it nor one of its devices made: a copy of its
-    /// signing key is in someone else's hands (Dispatch spec 3.6).
-    Compromise {
-        /// The registration's `n`.
-        n: u64,
-        /// The `distrust_from` the app asks the signer for: the service time at which the
-        /// registration was accepted, from its chain item.
-        distrust_from: Option<u64>,
     },
     /// A time signed by the service key that is earlier than one the app verified before (Dispatch
     /// spec 10.1).
@@ -445,8 +435,8 @@ project_events! {
 /// base the next record builds on (`AppEvent::RecordBaseUnread`, Dispatch spec 4.2).
 RecordBaseCause from app::RecordBaseCause {
     /// The app's entry in the Dispatch's directory doesn't verify, its record or its receive
-    /// key record (Dispatch spec 8.1). The user may go on from the record this device holds
-    /// with `build_on_held_record`, passing the event's ID (Dispatch spec 4.2, 12.4).
+    /// key record (Dispatch spec 8.1). A receive that reaches the end of the feed reads the
+    /// entry again and goes on from the record this device holds (Dispatch spec 4.2, 12.4).
     EntryUnverified,
     /// The record is under a renewal of the app's certificate that the app refused
     /// (`CertificateRefused`). A renewal the app runs with settles it.
@@ -1118,6 +1108,25 @@ project_event_families! {
             /// The original alarm that stopped the app.
             value: DispatchAlarm => value.into(),
         } as (Source::Alarm(value)),
+        /// The alarm that stopped the app ended: it follows a later generation of the
+        /// identity (Dispatch spec 10.1). Stop showing the alarm. After a provider loss the
+        /// wallet reconciles first (Paykit spec 7.3).
+        AlarmEnded {
+            /// The alarm that ended.
+            alarm: DispatchAlarm => alarm.into(),
+            /// The generation the app follows now.
+            generation: u64,
+        },
+        /// Another copy of this app registered a receive key (Dispatch spec 3.6): this copy
+        /// paused, or was restored after that registration and goes on. Tell the user that
+        /// another device uses this app and that they can remove it in their signer if that
+        /// wasn't them.
+        RegisteredElsewhere {
+            /// The key's number.
+            n: u64,
+            /// The service time the registration was accepted at, when the app read it.
+            at_ms: Option<u64>,
+        },
         /// The app observed a signed identity update.
         IdentityUpdated {
             /// Its version.
@@ -1163,16 +1172,11 @@ project_event_families! {
         },
         /// After a restore, a read couldn't take the record the Dispatch holds for the app as
         /// the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
-        /// every change of the app's record and its publication are refused with
-        /// `own_record_held`; each receive looks again. While the base is still unread, it can
-        /// be reported again with a new ID, for example when the cause changes or when a read
-        /// shows another entry that doesn't verify. An older report stays among the
-        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID
-        /// (`record_report_outdated`).
-        /// Show the user the newest report, the last in the order the events are reported; for
-        /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
-        /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
-        /// says when it is reported again (Dispatch spec 4.2, 12.4).
+        /// every change of the app's record and its publication wait (`RetryLater`,
+        /// `record_read_owed`); each receive looks again. Under a renewal the app refused they
+        /// wait for the signer (`Recovery`, `certificate_refused`). Information: acknowledge it
+        /// and ask the user nothing. It is reported again when the cause changes, and after a
+        /// load while the base is still unread.
         RecordBaseUnread {
             /// Why the record wasn't taken.
             cause: RecordBaseCause => cause.into(),
@@ -1258,11 +1262,6 @@ project_event_families! {
         BackupRefused {
             /// Why.
             reason: BackupRefusal => reason.into(),
-        },
-        /// The restore needs a host decision.
-        RestoreQuestion {
-            /// The registrations' numbers.
-            n: Vec<u64>,
         },
         /// A restored installation cannot use some retained work.
         RestoreLeftBehind {

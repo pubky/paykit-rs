@@ -3703,10 +3703,21 @@ async fn paid_in_flight(
     attempt_id
 }
 
-/// Alice's wallet, holding `paykit_pay` and contacts, on `storage`, with carol blocked, a
-/// subscription of bob's accepted, and the identity's floor it can't write
-/// ([`floor_unwritable`]). Returns the wallet, bob's shop and the subscription.
+/// [`shared_floor_wallet`], once it can't write the identity's floor ([`floor_unwritable`]).
 async fn unwritable_floor_wallet(
+    w: &World,
+    storage: Arc<dyn StateStore>,
+) -> (Paykit, Paykit, paykit_sdk::RequestRef) {
+    let (mut wallet, shop, subscription) = shared_floor_wallet(w, storage).await;
+    floor_unwritable(w);
+    wallet.receive(None).await.unwrap();
+    (wallet, shop, subscription)
+}
+
+/// Alice's wallet, holding `paykit_pay` and contacts, on `storage`, with carol blocked, a
+/// subscription of bob's accepted, and the floor the identity shares. Returns the wallet,
+/// bob's shop and the subscription.
+async fn shared_floor_wallet(
     w: &World,
     storage: Arc<dyn StateStore>,
 ) -> (Paykit, Paykit, paykit_sdk::RequestRef) {
@@ -3738,8 +3749,6 @@ async fn unwritable_floor_wallet(
         .await
         .unwrap();
     wallet.receive(None).await.unwrap();
-    floor_unwritable(w);
-    wallet.receive(None).await.unwrap();
     (wallet, shop, subscription)
 }
 
@@ -3750,8 +3759,7 @@ async fn test_blocked_return_restore_widening_held_asks_no_one() {
     // sender, so no one is asked to re-send while it is owed, and its re-send request waits.
     let w = World::new();
     let storage = store();
-    let (mut wallet, _shop, _subscription) =
-        unwritable_floor_wallet(&w, Arc::clone(&storage)).await;
+    let (mut wallet, _shop, _subscription) = shared_floor_wallet(&w, Arc::clone(&storage)).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let since = w.clock.now_ms();
@@ -3765,6 +3773,7 @@ async fn test_blocked_return_restore_widening_held_asks_no_one() {
     .await
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut restored).await;
+    floor_unwritable(&w);
     for _ in 0..2 {
         restored.receive(None).await.unwrap();
         w.clock.advance_ms(11 * MINUTE_MS);
@@ -5046,12 +5055,12 @@ async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
             "installation higher: {installation_higher}"
         );
         assert!(unblock_raise_owed(&restored).await);
+        // The restored app registers its own key and moves its cursor before the raise.
         w.alice
             .dispatch()
-            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
                 path: "/ops".into(),
-                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-                current: serde_json::Value::Null,
+                after: 2,
             });
         let _ = restored.receive(None).await;
         assert!(unblock_raise_owed(&restored).await);

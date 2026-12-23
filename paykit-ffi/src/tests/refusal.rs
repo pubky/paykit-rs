@@ -268,14 +268,10 @@ fn test_wallet_errors_categorize_each_failure_with_a_stable_code() {
         assert_eq!((found, failure.code.as_str()), (category, code));
         assert_eq!(failure.refusal.is_some(), refused);
     }
-    // The enrollment and restore answers keep their own variants.
+    // The enrollment answer keeps its own variant.
     assert!(matches!(
         WalletError::from(AppError::Refused(AppRefusal::NotJoined)),
         WalletError::NotJoined
-    ));
-    assert!(matches!(
-        WalletError::from(AppError::Refused(AppRefusal::RestoreQuestionOpen)),
-        WalletError::RestoreQuestionOpen
     ));
 }
 
@@ -860,7 +856,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
         AppRefusal::RecoveryRequired { generation: 1 },
         AppRefusal::Approval(reason()),
         AppRefusal::NotJoined,
-        AppRefusal::RestoreQuestionOpen,
+        AppRefusal::Paused,
         AppRefusal::BackupNamingKey,
         AppRefusal::NotNow(reason()),
         AppRefusal::Usage(reason()),
@@ -876,10 +872,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
         AppRefusal::DenyListFull { over: 1 },
         AppRefusal::WontDeliver(pubky_dispatch_client::app::WontDeliver::GivenUp),
     ] {
-        let enrollment = matches!(
-            refusal,
-            AppRefusal::NotJoined | AppRefusal::RestoreQuestionOpen
-        );
+        let enrollment = matches!(refusal, AppRefusal::NotJoined);
         match categorized(AppError::Refused(refusal).into()) {
             Some((case, failure)) => add(failure.code.clone(), case_name(case)),
             None => assert!(enrollment, "a refusal outside the table"),

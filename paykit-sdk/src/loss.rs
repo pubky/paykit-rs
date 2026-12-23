@@ -468,8 +468,6 @@ fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
 pub(crate) struct Continuity {
     /// `identity.json`'s `recovery_from`, if any.
     pub(crate) recovery_from: Option<u64>,
-    /// Whether the Dispatch client currently holds any alarm (including rollback).
-    pub(crate) alarm: bool,
     /// The version of the block floor's current write when the client refused it as a lower
     /// floor, as the app last kept its view of the floor (`Paykit::keep_floor_view`; Paykit
     /// wire 5.6, Seen floor and permanence). The step can't read the client's refused writes;
@@ -507,20 +505,22 @@ pub(crate) struct FloorVerdict {
 /// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
 /// Paykit spec 7.3).
 ///
-/// Requires no alarm, no unverified chain gap (read directly from `cx` so mid-receive
+/// Requires no unverified chain gap (read directly from `cx` so mid-receive
 /// transitions such as a provider move's chain gap take effect in the same `App::receive`),
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
 /// `list` is past. Note: a clean backup restore without a chain gap or provider loss still
 /// has continuous history (`Paykit spec 6, "First creation"`), so we check `cx.chain_gap()`
-/// rather than `cx.reconcile_mode()`.
+/// rather than `cx.reconcile_mode()`. An alarm needs no check: the client runs no step while
+/// one stands, and the read that ends one goes on with the feed (Dispatch spec 10.1, "What
+/// ends an alarm").
 pub(crate) fn continuous_history_for_list_in_cx(
     cx: &ReceiveContext<'_>,
     continuity: Continuity,
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
-    if continuity.alarm || cx.chain_gap() {
+    if cx.chain_gap() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
