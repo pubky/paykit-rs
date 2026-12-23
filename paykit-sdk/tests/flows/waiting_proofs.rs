@@ -4409,6 +4409,7 @@ async fn test_waiting_proofs_sender_who_did_not_pay_goes_whatever_holds_the_open
             "opening pending" => {
                 over_quota(&w, 1);
                 assert!(shop.confirm_payment(&waiting.1.record).await.is_err());
+                w.rail.state_payer(&waiting.0, w.alice_id());
                 copied_by_carol(&w, &shop, waiting.0).await;
                 over_quota(&w, 20);
                 left.push(waiting.1.msg_id.clone());
@@ -4517,7 +4518,13 @@ async fn test_waiting_proofs_proof_kept_over_a_record_now_gone_opens_it_only_for
     assert!(sales.is_empty(), "{sales:?}");
     assert_eq!(crate::stored::kept(&shop, "dw/").await.len(), 1);
 
+    w.rail.state_payer(&attempt, w.alice_id());
     w.rail.set_paid_by_unanswered(w.carol_id(), false);
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(sales.is_empty(), "{sales:?}");
+    assert!(crate::stored::kept(&shop, "dw/").await.is_empty());
+
     w.rail.set_paid_by_unanswered(w.alice_id(), false);
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();

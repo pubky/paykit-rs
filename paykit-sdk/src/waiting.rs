@@ -182,6 +182,15 @@ fn decides_settlement(placed: crate::stored::Placed) -> bool {
     placed == crate::stored::Placed::Done
 }
 
+/// A proof of a payment without a request kept over the divergent record `record` (`dw/`), as
+/// [`Paykit::place_divergent_writes`] read it at `kept_key`: judged with the waiting proofs.
+pub(crate) struct KeptOver {
+    pub(crate) kept_key: String,
+    pub(crate) record: [u8; 32],
+    pub(crate) stored: StoredMessage,
+    pub(crate) order: KeptOrder,
+}
+
 /// One proof waiting for its record: kept before it (`pr/`) or over it while it was divergent
 /// (`dw/`), or a stored entry's (`se/`) that isn't placed.
 #[derive(Clone, Debug)]
@@ -438,11 +447,17 @@ impl Paykit {
         Ok(out)
     }
 
-    /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`) or over it
-    /// while it was divergent (`dw/`), and stored entries' not placed (`se/`), whose record
-    /// key, as the method reads the proof now, is the one it was kept for, each marked when
-    /// the app holds that key ([`Waiting::held`]). Sorted by the order the inbox accepted
-    /// them.
+    /// Every proof waiting for its record ([`Paykit::waiting_with`]), none kept over a
+    /// divergent record among them.
+    pub(crate) async fn waiting(&mut self) -> Result<Pending> {
+        self.waiting_with(Vec::new()).await
+    }
+
+    /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`), stored
+    /// entries' not placed (`se/`), and `kept_over`, those kept over their record while it was
+    /// divergent (`dw/`), whose record key, as the method reads the proof now, is the one it
+    /// was kept for, each marked when the app holds that key ([`Waiting::held`]). Sorted by
+    /// the order the inbox accepted them.
     ///
     /// A proof whose method doesn't declare that it states who paid goes here, before the
     /// method is asked anything about it ([`Paykit::undeclared`]).
@@ -453,7 +468,7 @@ impl Paykit {
     /// the opening of kept proofs, the earliest the inbox accepted is among them when the
     /// opener is chosen (Paykit spec 8.4, "Opened once verified"). Outside a receive nothing
     /// is filed: the method is asked again after each later receive.
-    pub(crate) async fn waiting(&mut self) -> Result<Pending> {
+    async fn waiting_with(&mut self, kept_over: Vec<KeptOver>) -> Result<Pending> {
         let file = self.with_answers(|a| a.in_receive).unwrap_or(false);
         let own = self.identity();
         let mut out = Vec::new();
@@ -505,7 +520,13 @@ impl Paykit {
                 out.push(one);
             }
         }
-        for (kept_key, record, stored, order) in self.proofs_kept_over().await? {
+        for KeptOver {
+            kept_key,
+            record,
+            stored,
+            order,
+        } in kept_over
+        {
             if self.undeclared(&kept_key, &stored).await? {
                 continue;
             }
@@ -1056,10 +1077,16 @@ impl Paykit {
     /// by its own placement (`stored.rs`), through [`Paykit::may_open`]. A proof past its 30
     /// days is never opened (Paykit spec 8.1, 8.4).
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
+        self.open_waiting_with(Vec::new()).await
+    }
+
+    /// [`Paykit::open_waiting_proofs`], with `kept_over`, the proofs kept over divergent
+    /// records, judged among the others: [`Paykit::place_divergent_writes`] has read them.
+    pub(crate) async fn open_waiting_with(&mut self, kept_over: Vec<KeptOver>) -> Result<()> {
         // The proofs kept with no record yet the method now names are filed under their
         // records by this scan, if no earlier pass of the receive filed them, so the
         // earliest of a record is among those judged for it.
-        let all = self.waiting().await?;
+        let all = self.waiting_with(kept_over).await?;
         // A proof isn't judged on a copy of the lists behind them: one read comes first.
         self.read_lists_if_behind(!all.is_empty()).await?;
         // One record of a settlement opens per pass: the others are judged against it at the

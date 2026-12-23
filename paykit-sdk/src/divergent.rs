@@ -113,6 +113,7 @@ use crate::paykit::Paykit;
 use crate::receive::Fail;
 use crate::records::{list_target, KeptMessage};
 use crate::state::{self, key, Tx};
+use crate::waiting::KeptOver;
 
 /// A record the app has seen divergent, as the host shows it (Paykit spec 6): from
 /// [`Paykit::divergent_records`], a receive's summary, or a refusal
@@ -1187,29 +1188,24 @@ pub(crate) fn step_keep(
     Ok(())
 }
 
-impl Paykit {
-    /// Every proof of a payment without a request kept over a divergent record (`dw/`), with
-    /// its key, that record and the order its inbox accepted it in: judged by who paid with
-    /// the other proofs kept ([`Paykit::waiting`]).
-    pub(crate) async fn proofs_kept_over(
-        &self,
-    ) -> Result<Vec<(String, [u8; 32], StoredMessage, Order)>> {
-        let own = self.identity();
-        let mut proofs = Vec::new();
-        for (rest, kept) in self
-            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
-            .await?
-        {
-            // Only such a proof is kept with a settlement.
-            if kept.settlement.is_some() {
-                let stored = kept.message.stored(&own)?;
-                let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
-                proofs.push((kept_key, kept.record, stored, kept.order()?));
-            }
-        }
-        Ok(proofs)
-    }
+/// The proofs of payments without a request among `kept`, the messages kept over divergent
+/// records (`dw/`) as read under `own`.
+fn proofs_kept_over(kept: &[(String, DivergentWrite)], own: &[u8; 32]) -> Result<Vec<KeptOver>> {
+    kept.iter()
+        // Only such a proof is kept with a settlement.
+        .filter(|(_, kept)| kept.settlement.is_some())
+        .map(|(rest, kept)| {
+            Ok(KeptOver {
+                kept_key: format!("{}{rest}", key::DIVERGENT_WRITES),
+                record: kept.record,
+                stored: kept.message.stored(own)?,
+                order: kept.order()?,
+            })
+        })
+        .collect()
+}
 
+impl Paykit {
     /// The payer's replies to requests kept over the record `record` (`dw/`, the response
     /// role), outside the receive step ([`step_responses_kept`]).
     pub(crate) async fn responses_kept_over(
@@ -1649,17 +1645,26 @@ impl Paykit {
     /// verified, with the host's notice ([`crate::NoticeKind::MessageGivenUp`]) (Paykit spec
     /// 8.1, "Stored entries"). One that doesn't point to its record any more is never
     /// written, and is given up the same way. An error is returned, and the message stays
-    /// kept.
+    /// kept. The proofs of payments without a request among them are judged by who paid
+    /// first, as every waiting proof is ([`Paykit::open_waiting_with`]).
     pub(crate) async fn place_divergent_writes(&mut self) -> Result<()> {
         let own = self.identity();
+        let mut values = self
+            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
+            .await?;
+        let proofs = proofs_kept_over(&values, &own)?;
+        if !proofs.is_empty() {
+            Box::pin(self.open_waiting_with(proofs)).await?;
+            // Some may be gone now, or in the record they opened.
+            values = self
+                .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
+                .await?;
+        }
         // Each record's kept messages in the order they were accepted ([`Order`]): the first
         // is stored in its role, the later ones reflected, as the receive step would have
         // placed them.
         let mut all = Vec::new();
-        for (rest, value) in self
-            .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
-            .await?
-        {
+        for (rest, value) in values {
             let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
             let stored = value.message.stored(&own)?;
             let kept = value.kept(&own)?;
