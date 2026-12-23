@@ -1,6 +1,7 @@
-//! Paying a used Private Payment List again after the payment method's own failure (Paykit
-//! spec 8.4, "After a definite failure"): only by the app that made the attempt, only while
-//! the method still says no money moved, and with no request for a newer list.
+//! Paying a used Private Payment List again after the payment method's own failure, or when no
+//! payment started (Paykit spec 8.4, "After a definite failure"): only by the app that made
+//! the attempt, only while the method still says no money moved, and with no request for a
+//! newer list.
 
 use std::sync::Arc;
 
@@ -8,11 +9,12 @@ use paykit_lib::bodies::RequestDestination;
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::{Behaviour, EndpointSelection};
 use paykit_sdk::{
-    ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail, Refusal,
-    RequestRef, Resolution, ShownDestination, UnrequestedPayment,
+    CommitOutcome, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail,
+    Refusal, RequestRef, Resolution, ShownDestination, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{
     btc, draft, endpoint, list_version, request_from, single_use_payload, store, World,
@@ -222,6 +224,106 @@ async fn test_list_after_failure_payment_without_a_request_paid_from_the_same_li
     let used = pays(&w, &mut wallet).await.unwrap_err();
     assert!(waits(&used), "{used:?}");
     assert_eq!(list_requests_sent(&w, &wallet).await.len(), 1);
+}
+
+/// How an attempt ends with no payment started for it.
+#[derive(Clone, Copy, Debug)]
+enum NotStarted {
+    /// The method refused its first call.
+    Refused,
+    /// Its batch went only once the call had returned, and the resume ended it.
+    NeverCalled,
+    /// The host ended its wait before the handoff.
+    EndedInItsWait,
+}
+
+/// The attempt of a payment without a request that ends as `how`.
+async fn not_started(w: &World, wallet: &mut Paykit, how: NotStarted) -> AttemptId {
+    let outcome = match how {
+        NotStarted::Refused => {
+            w.rail.next(Behaviour::Refuse);
+            pays(w, wallet).await.unwrap()
+        }
+        NotStarted::NeverCalled => {
+            w.alice.dispatch().fail_next(Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let kept = pays(w, wallet).await.unwrap_err();
+            assert!(kept.kept_batch().is_some(), "{kept:?}");
+            wallet.resume_payments().await.unwrap().remove(0)
+        }
+        NotStarted::EndedInItsWait => {
+            let rail = w.rail.clone();
+            let waiting = wallet
+                .pay_without_request_staged(
+                    to_bob(w, PayOptions::default()),
+                    move |staged| async move {
+                        // The host's own funding record, which the method lists as pending.
+                        rail.report_history_funding(&staged.attempt_id, staged.amount.clone());
+                        CommitOutcome::Pending
+                    },
+                )
+                .await
+                .outcome
+                .unwrap();
+            wallet
+                .fail_staged_attempt(waiting.attempt_id(), "not funded".into())
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        matches!(outcome, PayOutcome::Failed { .. }),
+        "{how:?}: {outcome:?}"
+    );
+    outcome.attempt_id()
+}
+
+#[tokio::test]
+async fn test_list_after_failure_no_payment_started_paid_from_the_same_list() {
+    for how in [
+        NotStarted::Refused,
+        NotStarted::NeverCalled,
+        NotStarted::EndedInItsWait,
+    ] {
+        let w = World::new();
+        let (mut wallet, shop) = listed(&w).await;
+        let first = not_started(&w, &mut wallet, how).await;
+        let options = shown_again(
+            wallet
+                .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+                .await,
+        );
+        let again = wallet.pay_without_request(to_bob(&w, options)).await;
+        let second = paid(&w, again.outcome, 1);
+        both_marked_and_nothing_asked(&w, &wallet, &shop, [first, second]).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_after_failure_call_without_an_answer_keeps_the_list_used() {
+    // The method may have been given the payment, and here it was: nothing says that no
+    // payment started, so the list stays used up.
+    let w = World::new();
+    let (mut wallet, _shop) = listed(&w).await;
+    w.rail.next(Behaviour::LoseAnswer);
+    let first = pays(&w, &mut wallet).await.unwrap();
+    assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+    let refused = wallet
+        .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+        .await
+        .unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
+    let refused = pays(&w, &mut wallet).await.unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
+    assert_eq!(list_requests_sent(&w, &wallet).await.len(), 1);
+
+    let ended = wallet.resume_payments().await.unwrap().remove(0);
+    assert_eq!(paid(&w, Ok(ended), 1), first.attempt_id());
+    let refused = pays(&w, &mut wallet).await.unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

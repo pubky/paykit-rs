@@ -5994,14 +5994,16 @@ impl Paykit {
     }
 
     /// Whether `used` leaves its list version payable by this app: its attempt is one this
-    /// installation made and its payment method reported failed (Paykit spec 8.4, "After a
-    /// definite failure"). Never one still open, failed only by the user's word, seen paid,
-    /// restored from a backup or missing from the journal, as another own app's is. Such an
-    /// attempt may be of any obligation, so the method is asked about it here, as before a new
-    /// payment of its own obligation (Paykit spec 7.1): one it shows running, or can't answer
-    /// for now, leaves the version used up, and so does one it shows made, which is kept to be
-    /// reported with its proof ([`Paykit::keep_paid_answer`]). A preview (`previewing`) asks
-    /// it nothing and goes by the journal.
+    /// installation made, and its payment method reported it failed or no payment started for
+    /// it ([`JournalEntry::failed_before_call`]) (Paykit spec 8.4, "After a definite
+    /// failure"). Never one still open, as one the method may have been given is, failed only
+    /// by the user's word, seen paid, restored from a backup or missing from the journal, as
+    /// another own app's is. Such an attempt may be of any obligation, so the method is asked
+    /// about it here, as before a new payment of its own obligation (Paykit spec 7.1): one it
+    /// shows running, or can't answer for now, leaves the version used up, and so does one it
+    /// shows made, which is kept to be reported with its proof ([`Paykit::keep_paid_answer`]).
+    /// One that ended in its wait before the handoff isn't asked about, as the method was
+    /// never given it. A preview (`previewing`) asks nothing and goes by the journal.
     ///
     /// # Errors
     ///
@@ -6023,7 +6025,7 @@ impl Paykit {
         if entry.stage != Stage::Finished
             || entry.restored
             || entry.rail_proof.is_some()
-            || !method_failed
+            || !(method_failed || entry.failed_before_call)
             || matches!(
                 entry.user_resolved,
                 Some(UserResolution::Done | UserResolution::Unknown)
@@ -6032,7 +6034,7 @@ impl Paykit {
         {
             return Ok(false);
         }
-        if previewing {
+        if previewing || entry.ended_unfunded {
             return Ok(true);
         }
         let verdict = self
