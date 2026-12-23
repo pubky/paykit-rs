@@ -549,12 +549,18 @@ async fn test_list_offers_list_of_another_own_app_is_judged_by_the_method() {
     let _wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let mut claim = Claim::new(&shop, 7, LIGHTNING, "lno1till");
+    shop.publish_list_to(w.alice_id(), lightning("lno1first", true))
+        .await
+        .unwrap();
+    let mut claim = Claim::new(&shop, 1, LIGHTNING, "lno1till");
     claim.app = [9; 16];
     let attempt = claim.send(&w, &[shop.app_id()]);
     shop.receive(None).await.unwrap();
     assert_credited(&mut shop, attempt).await;
     assert_handed(&w, attempt, None);
+    // Nor does it use up the shop's own list of that version.
+    let waiting = shop.lists_waiting_for_endpoints().await.unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
 }
 
 #[tokio::test]
