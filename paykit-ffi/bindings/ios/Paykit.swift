@@ -7368,7 +7368,7 @@ public protocol WalletFailureProtocol: AnyObject, Sendable {
     
     /**
      * The budget a full quota names (`quota_exceeded`'s `current.limit`, Dispatch wire 9.3),
-     * such as `storage` or `contacts`, so the host can say which one to clear; `None` for a
+     * such as `storage` or `kept_peers`, so the host can say which one to clear; `None` for a
      * name these bindings don't know.
      */
     func quotaLimit()  -> String?
@@ -7501,7 +7501,7 @@ open func keptBatch() -> Data?  {
     
     /**
      * The budget a full quota names (`quota_exceeded`'s `current.limit`, Dispatch wire 9.3),
-     * such as `storage` or `contacts`, so the host can say which one to clear; `None` for a
+     * such as `storage` or `kept_peers`, so the host can say which one to clear; `None` for a
      * name these bindings don't know.
      */
 open func quotaLimit() -> String?  {

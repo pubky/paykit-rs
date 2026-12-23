@@ -179,7 +179,7 @@ impl WalletFailure {
         self.retry_after_ms
     }
     /// The budget a full quota names (`quota_exceeded`'s `current.limit`, Dispatch wire 9.3),
-    /// such as `storage` or `contacts`, so the host can say which one to clear; `None` for a
+    /// such as `storage` or `kept_peers`, so the host can say which one to clear; `None` for a
     /// name these bindings don't know.
     pub fn quota_limit(&self) -> Option<String> {
         self.quota_limit.clone()
@@ -611,8 +611,8 @@ fn known_quota_limit(limit: &str) -> Option<&'static str> {
         "claim_share",
         "attempts",
         "open_attempts",
-        "contacts",
-        "conversations",
+        "kept_peers",
+        "reply_peers",
         "deny",
         "invite_codes",
         "connect_requests",
@@ -635,7 +635,7 @@ fn quota_category(limit: Option<&str>) -> (Category, String) {
         Some("open_attempts") => (NeedsUser, "dispatch_quota_open_attempts"),
         // Frees only after the user removes something, through another app or the signer.
         Some(
-            "storage" | "record_keys" | "contacts" | "conversations" | "deny" | "invite_codes",
+            "storage" | "record_keys" | "kept_peers" | "reply_peers" | "deny" | "invite_codes",
         ) => (NeedsUser, "dispatch_quota_full"),
         // Nothing applied; the recipient may answer its pending requests, or never.
         Some("connect_requests") => (NotSent, "dispatch_quota_connect_requests"),
