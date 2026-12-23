@@ -514,7 +514,8 @@ fn test_recurring_requests_manual_period_and_receipt() {
 }
 
 /// After the payer's provider loss, the wallet pays one Billing Period of an earlier
-/// subscription by passing back the refusal it showed for it, which pays no other period.
+/// subscription by passing back the refusal it showed for it, and the next one, which starts
+/// after the loss's window, with nothing to confirm.
 async fn period_after_loss(world: &World) -> TestResult {
     let mut w = Box::pin(Wallets::open(world, false)).await?;
     let id = w.send_request("btc", true).await?;
@@ -537,16 +538,11 @@ async fn period_after_loss(world: &World) -> TestResult {
     payer
         .lend(async |app| Box::pin(app.app_mut().refresh_identity()).await.map(drop))
         .await??;
-    let mut reconciled = false;
-    for _ in 0..8 {
+    for _ in 0..4 {
         receive(payer).await?;
-        if payer.reconcile().await.is_ok() {
-            reconciled = true;
-            break;
-        }
     }
-    assert!(reconciled, "the wallet finishes the loss's steps");
-    payer.end_confirmed_reconciliation().await?;
+    super::reconcile::reconcile(payer).await?;
+    super::reconcile::finish(payer).await?;
 
     let pay = async |period: &BillingPeriod, options: PaymentOptions| {
         payer.pay_period(id.clone(), period.clone(), options).await
@@ -561,26 +557,22 @@ async fn period_after_loss(world: &World) -> TestResult {
         return Err("expected the doubt to confirm".into());
     };
     assert!(doubt.before_loss.is_some());
-    let confirmed = || PaymentOptions {
+    let confirmed = PaymentOptions {
         confirmed_refusals: vec![shown.clone()],
         ..Default::default()
     };
     assert_eq!(w.account.count(), 0);
-    paid(pay(&first, confirmed()).await?)?;
+    paid(pay(&first, confirmed).await?)?;
     assert_eq!(w.account.count(), 1);
     world.advance_ms(next.starts_at.saturating_sub(world.now_ms()));
     receive(payer).await?;
-    refusal(
-        decision(pay(&next, confirmed()).await?),
-        "needs_user",
-        "may_be_paid",
-    )?;
-    assert_eq!(w.account.count(), 1);
+    paid(pay(&next, PaymentOptions::default()).await?)?;
+    assert_eq!(w.account.count(), 2);
     w.close().await
 }
 
 #[test]
-fn test_period_after_a_provider_loss_paid_once_its_doubt_is_confirmed() {
+fn test_periods_after_a_provider_loss_go_on_once_one_doubt_is_confirmed() {
     run(Backend::Scripted, period_after_loss);
     run(Backend::Service, period_after_loss);
 }

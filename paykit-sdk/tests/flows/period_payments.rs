@@ -86,6 +86,10 @@ pub(crate) fn february() -> PeriodRef {
     periods(2)[1]
 }
 
+pub(crate) fn march() -> PeriodRef {
+    periods(3)[2]
+}
+
 /// Details for `period`, paid to `invoice`, valid until `expires_at`.
 pub(crate) fn details(period: PeriodRef, invoice: &str, expires_at: u64) -> PeriodDetails {
     let mut endpoints = BTreeMap::new();
@@ -3555,11 +3559,13 @@ async fn test_period_payments_restore_refuses_a_period_in_a_payment_without_a_re
 }
 
 #[tokio::test]
-async fn test_period_payments_prior_subscription_keeps_future_periods_in_doubt_after_loss() {
-    // Paykit spec 7.3, "Consent to one attempt"; 8.2: a period of a subscription from before
-    // the loss, one that starts after the loss's window included, is paid by hand only over
-    // the doubt shown for that very period, once. The user's statement, another period's
-    // doubt or the confirmation to pay early doesn't stand for it.
+async fn test_period_payments_prior_subscription_goes_on_after_one_payment_over_the_doubt() {
+    // Paykit spec 7.3, "Consent to one attempt" and "Going on with a subscription"; 8.2: a
+    // period of a subscription from before the loss, one that starts after the loss's window
+    // included, is paid by hand only over the doubt shown for that very period. The user's
+    // statement, another period's doubt or the confirmation to pay early doesn't stand for
+    // it. The first period paid over its doubt confirms the subscription: a later one is
+    // then in no doubt.
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
@@ -3601,7 +3607,7 @@ async fn test_period_payments_prior_subscription_keeps_future_periods_in_doubt_a
     }
     assert!(w.rail.all_executions().is_empty());
 
-    // January's consent pays January, once, and leaves February as it was.
+    // January's consent pays January, once, and confirms the subscription.
     let consented = PayOptions::default().with_may_be_paid_confirmed(january_doubt);
     let paid = by_user(&mut wallet, &request, january(), consented.clone())
         .await
@@ -3611,27 +3617,15 @@ async fn test_period_payments_prior_subscription_keeps_future_periods_in_doubt_a
         .await
         .unwrap_err();
     assert_eq!(refusal(&again), Refusal::AlreadyPaid);
-    let refused = by_user(&mut wallet, &request, february(), early()).await;
-    assert_eq!(doubt_of(&refused), february_doubt);
-    // The consent to February's doubt isn't the confirmation to pay it early either.
-    let refused = by_user(
-        &mut wallet,
-        &request,
-        february(),
-        PayOptions::default().with_may_be_paid_confirmed(february_doubt.clone()),
-    )
-    .await
-    .unwrap_err();
+    // February hasn't started, and what was confirmed isn't the payment before its start.
+    let refused = by_user(&mut wallet, &request, february(), PayOptions::default())
+        .await
+        .unwrap_err();
     assert_eq!(refusal(&refused), Refusal::PeriodNotStarted);
     assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
-    let paid = by_user(
-        &mut wallet,
-        &request,
-        february(),
-        early().with_may_be_paid_confirmed(february_doubt),
-    )
-    .await
-    .unwrap();
+    let paid = by_user(&mut wallet, &request, february(), early())
+        .await
+        .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.all_executions().values().sum::<u64>(), 2);
 }
