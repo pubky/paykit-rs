@@ -189,10 +189,11 @@ impl NativeWallet {
     ///   held on its own until the user decides it. The report it carries lists them, for
     ///   information, a one-time request's row and a Billing Period's view show their own
     ///   (`MayBePaid`, `may_be_paid`), and [`Self::reconcile`] lists the ones in doubt again.
-    /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
-    ///   read to the end of the feed, the records still listing, or a provider loss's
-    ///   evidence upload. The call makes none of these reads itself. Nothing ended; call
-    ///   again after the next `receive`, show nothing.
+    /// - `Later`: only this wallet's next receives are missing: the restore's first read, a
+    ///   read to the end of the feed, the records still listing, a provider loss's evidence
+    ///   upload, or a raise of the block floor to send again. The call makes none of these
+    ///   itself. Nothing ended, though the call may have reconciled already, which is safe to
+    ///   repeat; call again after the next `receive`, show nothing.
     ///
     /// It asks the user nothing, also when the wallet can't verify its history, as after more
     /// than 30 days away: the end of reconcile mode ends that too (Dispatch spec 8.3).
@@ -204,8 +205,8 @@ impl NativeWallet {
     /// stopped wallet's refusal: an alarm, this app removed or having left, the account gone,
     /// a recovery the provider requires, or a pause. [`WalletError::RetryLater`] also says that
     /// the next reads may not be enough, as while the signer still has to store the current
-    /// scope key: nothing ended and there is nothing to ask, so call again after a later
-    /// `receive`.
+    /// scope key, or where no read this wallet owes explains the refusal: nothing ended and
+    /// there is nothing to ask, so call again after a later `receive`.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -297,7 +298,7 @@ pub enum ReconciliationFinish {
         /// The reconciliation's report; `None` for the swap's finish and when nothing ran.
         report: Option<WalletReconciliation>,
     },
-    /// Only this wallet's next reads are missing. Nothing ended: call again after the next
+    /// Only this wallet's next receives are missing. Nothing ended: call again after the next
     /// `receive`, and show nothing. Where those reads may not be enough the call returns
     /// [`WalletError::RetryLater`] instead.
     Later,

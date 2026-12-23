@@ -782,10 +782,11 @@ then answers:
   of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
-- `Later`: only this app's own next reads are missing: the restore's first
-  read, a read to the end of the feed, the records still listing, or a
-  provider loss's evidence upload. Nothing ended, sent or changed. Show
-  nothing and call again after the next `receive`.
+- `Later`: only this app's own next receives are missing: the restore's first
+  read, a read to the end of the feed, the records still listing, a provider
+  loss's evidence upload, or a raise of the block floor to send again. Nothing
+  ended, though the call may have reconciled already, which is safe to repeat.
+  Show nothing and call again after the next `receive`.
 
 A payment record sealed under a scope key the app doesn't hold holds nothing but
 its own payment. The finish ends beside it, every other payment goes, and a
@@ -800,8 +801,9 @@ comes leaves that one request unpaid through Paykit.
 Each call answers from state only: a `Later` stays the answer until the state
 changes. `Refusal::NotNow` (`RetryLater` in the bindings) means that this app's
 next reads may not be enough, as while the signer still has to store the current
-scope key: nothing ended, payments stay refused, and there is nothing to ask, so
-call again after a later `receive`. A transport, store or service failure stays an error,
+scope key, or where no read the app owes explains the refusal: nothing ended,
+payments stay refused, and there is nothing to ask, so call again after a later
+`receive`. A transport, store or service failure stays an error,
 never `Later`: retry as for `receive`. So does a stopped wallet's refusal, as
 from any other call: an alarm, this app removed or having left, the account
 gone, another copy of this app having taken over, or a recovery the provider
@@ -1491,7 +1493,7 @@ A payment refused with `Refusal::HeldAfterRestore` is for a request the payee ma
 
 ### When another copy of this app takes over
 
-A backup restored on another device, such as the user's new phone, makes a second copy of the app with the same keys. Only one of them goes on: the one that registered a receive key last (Dispatch spec 3.6). Every restore registers one before anything else, so the restored copy takes over, and the copy left behind pauses when it next reaches the Dispatch.
+A backup restored on another device, such as the user's new phone, makes a second copy of the app with the same keys. Only one of them goes on: the one that registered a receive key last (Dispatch spec 3.6). Every restore registers one before anything else, so the restored copy takes over. The copy left behind pauses once it finds that out: at its next `receive`, at its first write or backup after a load, or when it registers a key or leaves. A copy that kept running may still act until then.
 
 In the copy left behind:
 
@@ -1509,7 +1511,7 @@ The copy that goes on publishes its Private Payment Lists again, as after any re
 
 This is for Rust hosts, such as a payment server whose database went back to an earlier copy. What the app did after that copy looks to a load like another copy's work, and pauses it. When the host knows that its own store went back, and that no other instance of the app runs, it opens the store once with `Paykit::restore_from_store` (`Paykit::restore_from_store_with_protocols` for an app with other protocols) instead of `Paykit::load`. It takes the same arguments as the load, needs no backup and keeps the App ID (Dispatch spec 12.4). It ends a pause too, so a server that finds itself paused after such a change shuts the app down and opens it this way.
 
-It then goes as any restore: `receive`, and `finish_reconcile` until it answers `Done`, which finds the payments made since that copy on their claims. Nothing is paid before that. On an error the store keeps what it held: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
+It then goes as any restore: `receive`, and `finish_reconcile` until it answers `Done`, which finds the payments made since that copy on their claims. Nothing is paid before that. On an error the store has lost nothing it held, though the restore itself may be done by then: call it again. Later starts use `Paykit::load`. Never call it at every start, nor while another instance may run: two copies would take over from each other.
 
 ### Stores and backups of another version
 

@@ -1444,7 +1444,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// As [`Paykit::load`] and [`Paykit::restore`]. The store then keeps what it held.
+    /// As [`Paykit::load`] and [`Paykit::restore`]. The store loses nothing it held: a failure
+    /// before the restore's one commit leaves the app as it was, but for the upkeep a load does,
+    /// and one after it leaves the restored app. Call it again in both cases.
     pub async fn restore_from_store(
         env: AppEnv,
         config: PaykitConfig,
