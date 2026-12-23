@@ -101,7 +101,7 @@ pub(crate) fn details(period: PeriodRef, invoice: &str, expires_at: u64) -> Peri
 }
 
 /// Bob's shop sends alice's apps `draft`; `wallet` receives it. Returns the request.
-async fn requested(
+pub(crate) async fn requested(
     w: &World,
     shop: &mut Paykit,
     wallet: &mut Paykit,

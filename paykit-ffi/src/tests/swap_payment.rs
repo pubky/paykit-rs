@@ -419,6 +419,12 @@ fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
 }
 
+/// Conflicting copies that no wait settles.
+fn conflicts<T>(result: Result<T, WalletError>) -> bool {
+    matches!(result, Err(WalletError::NeedsUser { failure })
+        if failure.code() == "swap_copies_conflict")
+}
+
 /// A refusal no repeat clears.
 fn needs_user<T>(result: Result<T, WalletError>) -> bool {
     matches!(result, Err(error) if refused_not_now(&error))
@@ -1252,6 +1258,36 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         assert!(may_lack(&other));
         held.divergent = true;
         assert!(waits(settled(&held)));
+        // Waiting settles no copy that shows an end.
+        let RecordContent::Value(json) = held.content.clone() else {
+            return Err("no value".into());
+        };
+        let mut ended: Value = serde_json::from_slice(&json)?;
+        ended["refusal"] = json!({"message": ended["commit"], "request": null});
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(conflicts(settled(&held)));
+        // So does a copy beside another write at its version.
+        held.divergent = false;
+        held.different_write_at_held_version = true;
+        assert!(conflicts(settled(&held)));
+        held.different_write_at_held_version = false;
+        held.divergent = true;
+        // A newer write may still come to be taken.
+        held.not_taken = true;
+        assert!(waits(settled(&held)));
+        held.not_taken = false;
+        // The write over a timeout pair undoes it, so waiting for one settles that copy.
+        ended["refusal"] = Value::Null;
+        for member in ["unfunded", "timed_out"] {
+            ended[member] = json!(true);
+        }
+        ended["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(waits(settled(&held)));
+        // A pair the swap became final on after the mark is an end.
+        ended["uploaded"] = json!(true);
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(conflicts(settled(&held)));
         held.divergent = false;
         // A deleted record is none only while nothing about it is in doubt.
         held.content = RecordContent::Deleted;
@@ -1291,9 +1327,15 @@ fn test_swap_record_shows_an_end_that_a_lost_copy_may_undo() {
         };
         assert!(!ends(|_| {})?);
         assert!(ends(|record| record["unfunded"] = json!(true))?);
-        // A timeout pair is undone by the mark, unless the record is final by it.
+        // A timeout pair is undone by the mark, unless the record became final after it.
         assert!(!ends(pair)?);
         assert!(ends(|record| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+            record["uploaded"] = json!(true);
+        })?);
+        assert!(!ends(|record| {
             record["unfunded"] = json!(true);
             record["timed_out"] = json!(true);
             record["final_at"] = json!("2026-12-18T12:00:00.000Z");
@@ -1918,6 +1960,7 @@ fn test_swap_outcome_without_a_contract() {
 
 #[test]
 fn test_swap_outcome_of_a_refused_commit() {
+    use SwapPaymentOutcome::{Failed, Unavailable};
     run(Backend::Scripted, async move |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
         let attempt = buyer.open().await?;
@@ -1927,10 +1970,7 @@ fn test_swap_outcome_of_a_refused_commit() {
             .swap_read_record(pubky_id(&buyer.provider), QID.into())
             .await?
             .ok_or("no record")?;
-        for (code, answer) in [
-            ("busy", SwapPaymentOutcome::Failed),
-            ("internal_error", SwapPaymentOutcome::Unavailable),
-        ] {
+        for (code, answer) in [("busy", Failed), ("internal_error", Unavailable)] {
             let body = json!({"code": code, "reason": "no"});
             let message = buyer
                 .kept(world, "swap.refusal", &commit.hash, body)
@@ -1940,7 +1980,7 @@ fn test_swap_outcome_of_a_refused_commit() {
             assert_eq!(answers(&attempt, &read, &refused, &none)?, answer, "{code}");
             // Conflicting copies may hold a contract instead.
             let forked = answers(&attempt, &conflicting(&read), &refused, &none)?;
-            assert_eq!(forked, SwapPaymentOutcome::Unavailable, "{code}");
+            assert_eq!(forked, Unavailable, "{code}");
         }
         Ok(())
     });
