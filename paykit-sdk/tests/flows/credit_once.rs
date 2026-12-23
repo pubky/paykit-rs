@@ -404,12 +404,26 @@ fn bucket_of(marks: u8) -> Vec<u8> {
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
 /// read since overtook on its way (Dispatch spec 10.3).
-struct EarlierAnswer {
+pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
-    path: Mutex<Option<String>>,
+    pub(crate) path: Mutex<Option<String>>,
     kept: Mutex<Option<Response>>,
-    overtaken: AtomicBool,
+    pub(crate) overtaken: AtomicBool,
+}
+
+impl EarlierAnswer {
+    /// Over the service `w` reaches, whose key is of `service_secret`; it keeps nothing until
+    /// `path` is set.
+    pub(crate) fn new(w: &World, service_secret: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+            service_secret,
+            path: Mutex::new(None),
+            kept: Mutex::new(None),
+            overtaken: AtomicBool::new(false),
+        })
+    }
 }
 
 impl Transport for EarlierAnswer {
@@ -449,13 +463,7 @@ async fn test_credit_once_overtaken_bucket_read_is_decided_again_later() {
     // confirmed, with no notice, and is credited at the next read (Paykit spec 8.1 step 4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let transport = Arc::new(EarlierAnswer {
-        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
-        service_secret: w.bob.identity().service_secret(),
-        path: Mutex::new(None),
-        kept: Mutex::new(None),
-        overtaken: AtomicBool::new(false),
-    });
+    let transport = EarlierAnswer::new(&w, w.bob.identity().service_secret());
     let mut shop = w
         .join_through(
             &w.bob,

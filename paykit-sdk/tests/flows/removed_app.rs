@@ -165,13 +165,20 @@ async fn test_removed_app_send_and_payment_tell_the_removal_themselves() {
 #[tokio::test]
 async fn test_removed_app_refused_before_the_publication_is_told_once_published() {
     // The signer revokes at the Dispatch first and publishes after (Dispatch spec 12.2). A
-    // wallet that reads in between is stopped by its client, which reads no document from then
-    // on. The published one still proves the removal, and the proof is kept.
+    // wallet that reads in between is stopped by its client, which reports `Removed` and reads
+    // no document from then on. The published one still proves the removal, and the proof is
+    // kept.
     let w = World::new();
     let kept = store();
     let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
     let app_id = wallet.app_id();
     w.alice.dispatch().revoke(app_id).unwrap();
+    let summary = wallet.receive(None).await.unwrap();
+    assert!(summary
+        .report
+        .events
+        .iter()
+        .any(|event| matches!(event, AppEvent::Removed)));
     assert_not_told(&w, &mut wallet).await;
 
     publish_removal(&w, app_id);
@@ -184,19 +191,80 @@ async fn test_removed_app_refused_before_the_publication_is_told_once_published(
 }
 
 #[tokio::test]
+async fn test_removed_app_stays_told_when_its_backup_is_restored_again() {
+    // The same backup restored again into its store restores nothing, so the wallet opens as
+    // a load opens it: the removal found since is told at once, with no Homeserver to read.
+    let w = World::new();
+    let kept = store();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let restore = || {
+        Paykit::restore(
+            w.env(&w.alice, Arc::clone(&kept)),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+    };
+    let mut wallet = restore().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    remove(&w, wallet.app_id());
+    let request = draft("1", w.clock.now_ms());
+    assert_removed(wallet.send_request(w.bob_id(), request).await);
+    drop(wallet);
+
+    w.homeserver.set_down(true);
+    let mut wallet = restore().await.unwrap();
+    assert!(wallet.app().already_restored());
+    assert!(wallet.app_removed());
+    assert_removed(wallet.receive(None).await);
+}
+
+#[tokio::test]
+async fn test_removed_app_is_told_over_a_pause() {
+    // Another copy took over from the wallet, which paused, and the user then removed the app
+    // in the signer. A pause can end and a removal can't, so once the wallet knows both, every
+    // call says the removal, also after a restart with no network.
+    let w = World::new();
+    let kept = store();
+    let mut old = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
+    let app_id = old.app_id();
+    let backup = old.backup().await.unwrap();
+    let mut new = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    new.receive(None).await.unwrap();
+    old.receive(None).await.unwrap();
+    assert!(old.paused().is_some());
+    remove(&w, app_id);
+    assert!(old.confirm_removed().await.unwrap());
+
+    assert_removed(old.receive(None).await);
+    drop(old);
+    w.homeserver.set_down(true);
+    let mut old = reload(&w, kept, app_id).await;
+    assert!(old.paused().is_some());
+    assert_removed(old.receive(None).await);
+    let request = draft("1", w.clock.now_ms());
+    assert_removed(old.send_request(w.bob_id(), request).await);
+}
+
+#[tokio::test]
 async fn test_removed_app_is_never_told_from_the_dispatch_alone() {
     // A Dispatch that lost the identity, or was set back to before the wallet joined, refuses it
-    // as it refuses a removed app, and the first makes the client report `Removed`. The published
-    // identity.json still lists the wallet, so it isn't removed.
+    // as it refuses a removed app. The published identity.json still lists the wallet, so it
+    // isn't removed.
     let w = World::new();
     let mut wallet = wallet_on(&w, "wallet", store()).await;
     w.alice.dispatch().lose_identity();
-    let summary = wallet.receive(None).await.unwrap();
-    assert!(summary
-        .report
-        .events
-        .iter()
-        .any(|event| matches!(event, AppEvent::Removed)));
     assert_not_told(&w, &mut wallet).await;
 
     let w = World::new();
@@ -350,14 +418,8 @@ async fn test_removed_app_is_refused_by_the_steps_its_calls_share() {
         assert_removed(wallet.counterparty_blocked_now(&w.bob_id()).await);
         assert_removed(wallet.recovery_members().await);
         assert_removed(wallet.reconcile_allowance(&[7; 32]).await);
-        assert_removed(
-            wallet
-                .protocol_reconcile_held("paykit_pay", "payer_activity")
-                .await,
-        );
+        assert_removed(wallet.protocol_reconcile_held("paykit_pay").await);
         assert_removed(wallet.end_protocol_reconcile("paykit").await);
-        let confirmed = paykit_sdk::UserConfirmed::new();
-        assert_removed(wallet.end_reconcile_every_protocol(confirmed).await);
         assert!(wallet.payments().await.unwrap().is_empty());
         assert!(wallet.requests().await.unwrap().entries.is_empty());
         wallet.unacknowledged_events().await.unwrap();

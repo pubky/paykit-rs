@@ -114,7 +114,7 @@ impl NativeWallet {
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
-    /// neither signs nor sends: it runs in a removed app too.
+    /// changes nothing at the Dispatch: it runs in a removed app too.
     pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
@@ -173,7 +173,8 @@ impl NativeWallet {
 /// How far the wallet's app is with leaving the identity ([`NativeWallet::leave_dispatch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeaveOutcome {
-    /// The app left: the Dispatch serves it no more, and its keys and state are deleted.
+    /// The app left: its keys and state on this device are deleted, and the Dispatch serves
+    /// this copy no more. A copy that took over on another device goes on.
     Left,
     /// Not known to have left: the app may stay listed until the user removes it in the app
     /// that manages the identity.
@@ -208,9 +209,10 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// while the wallet can't record an answer, as without `paykit_pay`. It is for a payment the
 /// journal lacks, as after a restore from an older backup: no resume records its answer, and the
 /// reconciliation that does settles again ([`Flights::settle_kept`]). It is in a removed app
-/// too: every later resume is refused.
+/// too, and in one another copy took over from: every later resume of this handle is refused.
+/// What is kept stays for the wallet a restore opens here (Dispatch spec 3.6).
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
-    if app.app_removed() {
+    if records_no_more(app) {
         return true;
     }
     let kept = flights.late_of(id);
@@ -222,8 +224,8 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
-        // The resume may be what found the removal.
-        return app.app_removed();
+        // The resume may be what found the removal or the other copy.
+        return records_no_more(app);
     }
     if kept.is_empty() {
         return true;
@@ -247,13 +249,23 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
     done
 }
 
+/// Whether no call on this handle records an answer any more: the app is removed, or paused for
+/// good since another copy took over.
+fn records_no_more(app: &Paykit) -> bool {
+    app.app_removed() || app.paused().is_some()
+}
+
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
 /// which a payment finished by the user's word lacks; for a failed one, that the attempt no
-/// longer pays (Paykit spec 7.2).
-fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
+/// longer pays. An entry before its handoff holds no answer yet: a restore brought it back, and
+/// the resume couldn't look at it (Paykit spec 7.2).
+pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
     match answer {
         MethodOutcome::Paid { .. } => entry.paid_by_method,
-        _ => entry.stage != Stage::Paying,
+        _ => !matches!(
+            entry.stage,
+            Stage::Recorded | Stage::Attempted | Stage::Paying
+        ),
     }
 }
 
@@ -378,7 +390,13 @@ async fn serve(
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());
-                let left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
+                let mut left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
+                // This leave found that another copy took over, and stopped before it told the
+                // Dispatch anything. A paused app's own leave only deletes what this device
+                // holds, so the sign-out ends here and the other copy stays.
+                if matches!(left, Err(AppError::Refused(Refusal::Paused))) {
+                    left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
+                }
                 return Stopped::Left(match left {
                     Ok(_) => LeaveOutcome::Left,
                     Err(_) => LeaveOutcome::Pending,
@@ -438,6 +456,13 @@ impl NativeWallet {
     /// returns once the store is released. A call the host was already given, such as `pay`,
     /// runs to its own end and its answer is not used. Nothing is kept or tried again later. The
     /// App ID is never approved again: signing in again is a new enrollment.
+    ///
+    /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
+    /// call is what finds it out, leaves on this device alone and answers `Left`: the App ID is
+    /// the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
+    /// other device goes on (Dispatch spec 3.6). `Left` is also the answer under an expired
+    /// certificate: the Dispatch serves the app nothing already and takes no leave from it, so
+    /// the app stays listed until the user removes it.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
@@ -478,7 +503,9 @@ impl NativeWallet {
         self.read_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
             .await
     }
-    /// Produce the SDK backup for explicit protected storage by the host.
+    /// Produce the SDK backup for explicit protected storage by the host. The first one after a
+    /// load reads the Dispatch once, in a removed app too, to see whether another copy of the
+    /// app took over (Dispatch spec 3.6): it answers `RetryLater` until the Dispatch answers.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
         self.read_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
             .await

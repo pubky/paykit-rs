@@ -1,8 +1,7 @@
 use crate::{
     fixed, CursorStatus, DispatchAlarm, NativeWallet, ProviderLossBoundary, WalletError, WalletHost,
 };
-use paykit_sdk::{Paykit, PaykitBackup, UserConfirmed};
-use pubky_dispatch_client::app::EventId;
+use paykit_sdk::{Paykit, PaykitBackup};
 use std::sync::Arc;
 
 /// The installed client's current restore evidence (Dispatch spec 12.4).
@@ -12,10 +11,27 @@ pub struct WalletRestoreState {
     pub reconciling: bool,
     /// The cursor verdict from the verified service read, when available.
     pub cursor: Option<CursorStatus>,
-    /// Registrations since the backup whose use the user must account for.
-    pub registrations: Vec<u64>,
-    /// An alarm that stopped the installation, including a refused registration.
+    /// An alarm that stopped the installation.
     pub alarm: Option<DispatchAlarm>,
+}
+
+/// The pause of a wallet that another copy of this app took over from (Dispatch spec 3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WalletPause {
+    /// The number of the receive key the other copy registered.
+    pub n: u64,
+    /// This device's clock when this wallet learned of it. `AccountEvent.RegisteredElsewhere`
+    /// carries the service's time of the registration, when it is known.
+    pub seen_at_ms: u64,
+}
+
+impl From<paykit_sdk::Pause> for WalletPause {
+    fn from(pause: paykit_sdk::Pause) -> Self {
+        Self {
+            n: pause.n,
+            seen_at_ms: pause.seen_at_ms,
+        }
+    }
 }
 
 /// Original apps, verified reports and explicit removals for one provider loss (Paykit spec 7.3).
@@ -95,6 +111,9 @@ impl WalletHost {
     /// Restore the wallet from a protected backup (Dispatch spec 12.4).
     /// Supply the App ID saved alongside the protected backup. The exclusive store
     /// rejects reads and writes to any other app before an installation can change.
+    ///
+    /// Calling it again with the same backup, after a stop before the host noted the restore,
+    /// opens the wallet as `load` does, with what it did since.
     ///
     /// Over an installed wallet, a backup from before the answers and list recovery that
     /// wallet keeps of a provider loss is refused as `backup_outdated`, with nothing changed:
@@ -179,7 +198,6 @@ impl NativeWallet {
                 Ok(WalletRestoreState {
                     reconciling: app.reconcile_mode(),
                     cursor: app.restore_held_cursor().map(Into::into),
-                    registrations: app.restore_question(),
                     alarm: app.alarm().cloned().map(Into::into),
                 })
             })
@@ -187,65 +205,24 @@ impl NativeWallet {
         .await
     }
 
-    /// The user recognizes every displayed registration as the original device's own use.
-    pub async fn confirm_restored_registrations(
-        &self,
-        registrations: Vec<u64>,
-    ) -> Result<(), WalletError> {
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .confirm_restored_registrations(&registrations, UserConfirmed::new())
-                    .await?)
-            })
-        })
-        .await
-    }
-
-    /// The user cannot account for the displayed registrations. Dispatch stops this app and
-    /// requests revocation. The resulting alarm remains available in the restore state.
-    pub async fn refuse_restored_registrations(
-        &self,
-        registrations: Vec<u64>,
-    ) -> Result<(), WalletError> {
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.refuse_restored_registrations(&registrations).await?) })
-        })
-        .await
-    }
-
-    /// Go on from the record this device holds, after a restore whose read found the app's
-    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`): the
-    /// next change of the app's record builds on the held one and replaces that entry
-    /// (Dispatch spec 4.2, 12.4). Call it only when the user chose it, never unasked. An
-    /// entry this build can't read may hold a record another build of the app signed later,
-    /// and that change replaces it.
+    /// The wallet's pause: another copy of this app, such as one restored on the user's new
+    /// phone, took over from this one (Dispatch spec 3.6). It sends no request, so a host asks
+    /// right after `WalletHost::load`, and shows what it answers as a status, not a question.
     ///
-    /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`,
-    /// the one the user answered; offer the go-ahead only when its cause is `EntryUnverified`.
-    /// The go-ahead is for the entry that event reported only: when the event is reported
-    /// again with a new `id`, show it and, for `EntryUnverified`, ask the user again. The host
-    /// guide's "Publish a public endpoint" section says when the go-ahead ends and what
-    /// opening the wallet again does (Dispatch spec 4.2, 12.4).
+    /// While it stands this wallet pays nothing, sends nothing and takes no backup: each call
+    /// that would is refused with the code `paused` ([`WalletError::Recovery`]), and nothing it
+    /// holds is lost. Lists such as `requests` and `payments` still answer what it held.
     ///
-    /// Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
-    /// first, even when no base is unread. Refused as `record_report_outdated` before a restore's
-    /// first read, before a receive has reported the entry (a store written by an earlier
-    /// build), and for an ID that is not of the newest report of the entry: in each case
-    /// receive, show the newest report and, for `EntryUnverified`, ask the user again.
-    /// Refused as `client_usage` when the base is unread for another cause, and, once the
-    /// entry was reported, for an ID of another store. Nothing changes when no base is unread.
-    pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
-        let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
-        self.with_wallet(move |app| {
+    /// Only the user ends it, by going on with this phone: the host then calls
+    /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The
+    /// other copy is paused in its turn. A user who doesn't recognize the other copy removes
+    /// the app in their signer.
+    pub async fn paused(&self) -> Result<Option<WalletPause>, WalletError> {
+        self.with_wallet(move |wallet| {
             Box::pin(async move {
-                app.app_mut()
-                    .build_on_held_record(told)
-                    .await
-                    .map_err(|error| {
-                        // Refused for now, the client waits for the answer to a newer report.
-                        crate::error::not_now_as(error.into(), crate::error::RECORD_REPORT_OUTDATED)
-                    })
+                // Local inspection reloads a failed commit without handing duties to the host.
+                wallet.app_mut().pending_duty_events().await?;
+                Ok(wallet.paused().map(Into::into))
             })
         })
         .await

@@ -387,7 +387,7 @@ pub enum Refusal {
     /// credit answers it while the settlement's bucket can't be read for now: nothing is
     /// credited, whatever the user confirmed, and the same call decides again once the Dispatch
     /// answers (Paykit spec 8.1 step 4).
-    #[error("Paykit spec 8.4: the own Dispatch doesn't answer: {0}")]
+    #[error("Paykit spec 8.1, 8.4: the own Dispatch doesn't answer: {0}")]
     DispatchUnavailable(String),
     /// The identity's deny list holds the payee: what is open with it is paused, and its
     /// request is paid only once the user confirms (Paykit spec 8.1, "Blocked

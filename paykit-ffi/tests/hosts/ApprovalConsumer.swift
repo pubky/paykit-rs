@@ -53,6 +53,9 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     try await owned.appJoins()
     let apps = try await host.apps(identitySecret: identity)
     precondition(apps.contains { $0.appId == shown.appId && $0.standing == .listed })
+    // This device signs already, so the restore changes nothing.
+    let restored = try await host.restoreOwnSigner(identitySecret: identity, signerId: own.signerId)
+    precondition(restored.signerId == own.signerId && restored.cutOff.isEmpty && !restored.recordsReplaced)
     let left = try await wallet.leaveDispatch(limitMs: 5_000)
     precondition(left == .left)
     try await wallet.shutdown()

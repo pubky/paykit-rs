@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{
     finish_restored_reconciliation, first_grant, only_ledger, pays_under, restored_on_a_new_device,
 };
-use crate::common::{draft, finish_listing, request_from, World, HOUR_MS};
+use crate::common::{draft, finish_listing, request_from, share_keys, World, HOUR_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::Outcome;
 
@@ -65,6 +65,7 @@ async fn another_installations_attempt(
     if !listed {
         world.rail.forget_history(&theirs);
     }
+    Box::pin(share_keys(payer, &other)).await;
     Box::pin(finish_listing(payer)).await;
     if let Some(held) = payer.request(&request).await.unwrap().held {
         Box::pin(payer.confirm_possibly_cancelled(&request, &held, UserConfirmed::new()))
@@ -312,6 +313,7 @@ async fn test_allowance_own_lookups_release_an_attempt_abandoned_past_its_claim(
     let claim = claim.unwrap().unwrap().view;
     let written = claim.attempt(&attempt_id.to_bytes()).unwrap();
     assert_eq!(written.outcome, Outcome::Failed);
+    Box::pin(share_keys(&mut payer, &other)).await;
     drop(other);
     Box::pin(finish_listing(&mut payer)).await;
 

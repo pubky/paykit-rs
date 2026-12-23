@@ -13,7 +13,7 @@ use paykit_lib::bodies::{
     PaymentProof, PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS,
 };
 use paykit_sdk::{
-    AppScopes, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal,
+    AppScopes, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -462,6 +462,7 @@ async fn test_lists_waiting_leaves_out_a_list_another_installation_ended() {
         for _ in 0..2 {
             other.receive(None).await.unwrap();
         }
+        crate::common::share_keys(&mut shop, &other).await;
         assert_eq!(waiting(&w, &other).await, [], "{after_a_move}");
         shop.receive(None).await.unwrap();
         assert_eq!(waiting(&w, &shop).await, [], "{after_a_move}");
@@ -841,18 +842,39 @@ async fn test_lists_waiting_names_a_paid_list_by_a_stored_proof_ended_beside_ano
 
 #[tokio::test]
 async fn test_lists_waiting_names_a_paid_list_by_a_stored_proof_ended_between_receives() {
-    // The host lists the waiting proofs before the next receive: that ends the stored one, as
-    // the method can't state who paid, and the list counts as used all the same.
-    let w = World::new();
-    let (mut shop, payer, fault) = shared_beside_two_payments(&w).await;
-    proof_naming(&w, shop.app_id(), Some(version(1)), "t1");
-    stores_proofs(&w, &mut shop, &fault, 1).await;
-    w.rail.declare_no_payer(true);
-    assert!(shop.waiting_proofs().await.unwrap().is_empty());
-    assert!(crate::stored::kept(&shop, "se/").await.is_empty());
-    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
-    shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    // Before the next receive the host lists the waiting proofs, or checks or credits a record
+    // it doesn't hold. Each ends the stored proof, as the method can't state who paid, and the
+    // list counts as used all the same.
+    for call in ["waiting_proofs", "verify_payment", "confirm_payment"] {
+        let w = World::new();
+        let (mut shop, payer, fault) = shared_beside_two_payments(&w).await;
+        proof_naming(&w, shop.app_id(), Some(version(1)), "t1");
+        stores_proofs(&w, &mut shop, &fault, 1).await;
+        w.rail.declare_no_payer(true);
+        let not_held = [9; 32];
+        match call {
+            "waiting_proofs" => assert!(shop.waiting_proofs().await.unwrap().is_empty()),
+            "verify_payment" => {
+                let checked = shop.verify_payment(&not_held).await;
+                assert!(matches!(
+                    checked,
+                    Err(PaykitError::Refused(Refusal::NotFound))
+                ));
+            }
+            _ => {
+                let credited = shop.confirm_payment(&not_held).await;
+                assert!(matches!(
+                    credited,
+                    Err(PaykitError::Refused(Refusal::NotFound))
+                ));
+            }
+        }
+        assert!(crate::stored::kept(&shop, "se/").await.is_empty(), "{call}");
+        let used = [(payer, ListWaitReason::Used)];
+        assert_eq!(waiting(&w, &shop).await, used, "{call}");
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, used, "{call}");
+    }
 }
 
 #[tokio::test]

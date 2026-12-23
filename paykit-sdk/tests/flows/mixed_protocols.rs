@@ -7,7 +7,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{
     App, AppBackup, AppError, Effect, LocalWrite, MissedEntries, Outcome, Protocol, ProtocolSet,
-    ReceiveContext, ReceivedMessage, Refusal, ResendNeeded, StoreFailure, UserConfirmed,
+    ReceiveContext, ReceivedMessage, Refusal, ResendNeeded, StoreFailure,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
@@ -15,7 +15,7 @@ use pubky_dispatch_client::testing::{AppSpec, Seeds, TestIdentity, TestSigner};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::records::AppCert;
 
-use crate::common::{store, World, ALICE_ORIGIN};
+use crate::common::{store, FinishRestore, World, ALICE_ORIGIN};
 
 struct Chat;
 
@@ -752,8 +752,9 @@ async fn test_mixed_protocols_member_expiry_repair_survives_reload_and_final_wit
     .await
     .unwrap();
     second.receive(None).await.unwrap();
+    crate::common::share_keys(&mut first, &second).await;
     second.reconcile().await.unwrap();
-    second.end_reconcile(UserConfirmed::new()).await.unwrap();
+    second.finish_restore().await.unwrap();
     let recovered = second.app_mut().end_reconcile_for("chat").await.unwrap();
     assert!(recovered);
     let methods = w.rail.endpoint_identifiers();
@@ -1144,7 +1145,7 @@ async fn test_mixed_protocols_callbacks_and_layers_survive_load_and_restore() {
     );
     app.receive(None).await.unwrap();
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     assert_eq!(app.requests().await.unwrap().len(), 2);
     // After the restore too, each owner takes its own message from the same read.
     let restored_chat = chat_item(&w, id);
@@ -1403,7 +1404,7 @@ async fn test_mixed_protocols_reconciliation_requires_each_owner() {
         if chat_first {
             assert!(!app.app_mut().end_reconcile_for("chat").await.unwrap());
         }
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.finish_restore().await.unwrap();
         assert_eq!(
             app.app().reconcile_mode(),
             !chat_first,
@@ -1458,183 +1459,11 @@ async fn restored_mixed(w: &World, backup: &PaykitBackup) -> Paykit {
     .unwrap()
 }
 
-/// The confirmed end of an app that runs `chat` beside Paykit, as its host makes it: every
-/// protocol's own steps (`chat` has none), then the end for every protocol at once.
-async fn end_both(wallet: &mut Paykit) -> paykit_sdk::Result<()> {
-    wallet.prepare_end_reconcile().await?;
-    wallet
-        .end_reconcile_every_protocol(UserConfirmed::new())
-        .await
-}
-
-/// Whether `error` is the client's refusal for now.
-fn not_now(error: &AppError) -> bool {
-    matches!(error, AppError::Refused(Refusal::NotNow(_)))
-}
-
 #[tokio::test]
-async fn test_mixed_protocols_confirmed_end_before_the_restore_checks() {
-    // No read since the restore: its checks aren't done, so a protocol's own end waits.
-    // Paykit's confirmed end ends only its own part while another protocol runs: the
-    // user's confirmation ends the mode for both, once both protocols' steps ran
-    // (Dispatch spec 12.4).
-    let w = world();
-    let mut original = mixed(&w, "mixed", store()).await;
-    original.receive(None).await.unwrap();
-    let backup = original.backup().await.unwrap();
-    drop(original);
-    let mut app = restored_mixed(&w, &backup).await;
-    let refused = app.app_mut().end_reconcile_for("chat").await.unwrap_err();
-    assert!(not_now(&refused), "{refused:?}");
-    let _ = app.end_reconcile(UserConfirmed::new()).await;
-    assert!(
-        app.app().reconcile_mode(),
-        "Paykit's end ended `chat`'s part"
-    );
-    end_both(&mut app).await.unwrap();
-    assert!(!app.app().reconcile_mode());
-    app.app().may_attempt(false).unwrap();
-}
-
-/// Whether `error` is the client's refusal while the restore question is open.
-fn question_open(error: &paykit_sdk::PaykitError) -> bool {
-    matches!(
-        error,
-        paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen))
-    )
-}
-
-#[tokio::test]
-async fn test_mixed_protocols_confirmed_end_refuses_a_question_a_later_page_opens() {
-    // Backed up at key 0, then three rotations, each after own writes on the feed, and
-    // restored to read one item a page: the key check asks about key 3 at the first read,
-    // and the registrations of keys 1 and 2 come pages later. The user confirms the end
-    // before the feed reaches them, so reconcile mode ends with the restore's checks still
-    // to run; the later page opens the restore question outside reconcile mode. Every
-    // confirmed end then refuses with the question open, as an attempt does, until the user
-    // answers it (Dispatch spec 12.4 step 2.4). Paykit alone, then beside `chat`.
-    use pubky_dispatch_client::app::AppConfig;
-    for with_chat in [false, true] {
-        let w = world();
-        let mut original = if with_chat {
-            mixed(&w, "mixed", store()).await
-        } else {
-            w.join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())
-                .await
-        };
-        let mut phone = w
-            .join(
-                &w.alice,
-                "phone",
-                AppScopes::new().pay().manage_contacts().build().unwrap(),
-            )
-            .await;
-        original.receive(None).await.unwrap();
-        let backup = original.backup().await.unwrap();
-        for n in 1..=9u8 {
-            phone.app_mut().deny(&[n; 32]).await.unwrap();
-            if n > 6 {
-                original.receive(None).await.unwrap();
-                assert!(original.app_mut().rotate().await.unwrap());
-            }
-        }
-        drop(original);
-        let config = PaykitConfig::default().with_app(AppConfig {
-            page_size: 1,
-            ..AppConfig::default()
-        });
-        let mut app = Paykit::restore_with_protocols(
-            w.env(&w.alice, store()),
-            config,
-            &backup,
-            Arc::clone(&w.rail) as Arc<dyn Rail>,
-            w.timer(),
-            move |p| if with_chat { register(p) } else { Ok(p.into()) },
-        )
-        .await
-        .unwrap();
-        assert!(app.receive(None).await.unwrap().report.more);
-        assert_eq!(app.app().restore_question(), vec![3]);
-        app.app_mut()
-            .confirm_restored_registrations(UserConfirmed::new())
-            .await
-            .unwrap();
-        if with_chat {
-            end_both(&mut app).await.unwrap();
-        } else {
-            app.end_reconcile(UserConfirmed::new()).await.unwrap();
-        }
-        assert!(!app.app().reconcile_mode());
-        // The payer pass ran, so only the question holds a payment, and the finish, from here
-        // on. Nothing holds either before a page opens it.
-        app.reconcile().await.unwrap();
-        assert_eq!(
-            app.finish_reconcile().await.unwrap(),
-            paykit_sdk::ReconcileFinish::Done(None)
-        );
-        for _ in 0..12 {
-            if !app.app().restore_question().is_empty() {
-                break;
-            }
-            app.receive(None).await.unwrap();
-        }
-        assert!(!app.app().restore_question().is_empty());
-        assert!(!app.app().reconcile_mode());
-        assert!(matches!(
-            app.app().may_attempt(false),
-            Err(Refusal::RestoreQuestionOpen)
-        ));
-        for refused in [
-            app.end_reconcile(UserConfirmed::new()).await.unwrap_err(),
-            app.end_reconcile_every_protocol(UserConfirmed::new())
-                .await
-                .unwrap_err(),
-        ] {
-            assert!(question_open(&refused), "{with_chat}: {refused:?}");
-        }
-        let paykit = app.finish_reconcile().await.unwrap();
-        let other = app
-            .protocol_reconcile_held("chat", "chat.items")
-            .await
-            .unwrap();
-        // The other protocol's own end asks too, though the client's answers success here.
-        let ended = app.end_protocol_reconcile("paykit").await.unwrap();
-        for finish in [Some(paykit), other, Some(ended)] {
-            assert!(
-                matches!(
-                    &finish,
-                    Some(paykit_sdk::ReconcileFinish::NeedsUser(asked)) if asked.restore_question
-                ),
-                "{with_chat}: {finish:?}"
-            );
-        }
-        // Answered, to the end of the feed: the confirmed ends go through again.
-        for _ in 0..12 {
-            if !app.app().restore_question().is_empty() {
-                app.app_mut()
-                    .confirm_restored_registrations(UserConfirmed::new())
-                    .await
-                    .unwrap();
-            }
-            if !app.receive(None).await.unwrap().report.more
-                && app.app().restore_question().is_empty()
-            {
-                break;
-            }
-        }
-        assert!(app.app().restore_question().is_empty());
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
-        end_both(&mut app).await.unwrap();
-        app.app().may_attempt(false).unwrap();
-    }
-}
-
-#[tokio::test]
-async fn test_mixed_protocols_confirmed_end_with_continuity_unverified() {
-    // More than 30 days behind a checkpoint the app continues unverified: neither
-    // protocol's own end ends reconcile mode, nor does Paykit's confirmed end on its own
-    // while another protocol runs. The confirmed end for both, its steps run twice, ends it
-    // (Dispatch spec 8.3).
+async fn test_mixed_protocols_unverified_continuity_ends_with_the_last_protocol() {
+    // More than 30 days behind a checkpoint the app continues unverified: Paykit's finish
+    // ends its part only, and the gap and reconcile mode end with the other protocol's
+    // (Dispatch spec 8.3, 12.4 step 2.4).
     use pubky_dispatch_client::testing::Retention;
     let w = world();
     let mut wallet = mixed(&w, "mixed", store()).await;
@@ -1665,68 +1494,14 @@ async fn test_mixed_protocols_confirmed_end_with_continuity_unverified() {
         }
     }
     assert!(wallet.app().chain_gap());
-    for protocol in ["paykit", "chat"] {
-        let refused = wallet
-            .app_mut()
-            .end_reconcile_for(protocol)
-            .await
-            .unwrap_err();
-        assert!(not_now(&refused), "{protocol}: {refused:?}");
-    }
     wallet.reconcile().await.unwrap();
-    let refused = wallet
-        .end_reconcile(UserConfirmed::new())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, paykit_sdk::PaykitError::Client(error) if not_now(error)),
-        "{refused:?}"
-    );
+    wallet.finish_restore().await.unwrap();
     assert!(wallet.app().reconcile_mode());
-    wallet.prepare_end_reconcile().await.unwrap();
-    end_both(&mut wallet).await.unwrap();
+    assert!(wallet.app().chain_gap());
+    assert!(wallet.app_mut().end_reconcile_for("chat").await.unwrap());
     assert!(!wallet.app().reconcile_mode());
     assert!(!wallet.app().chain_gap());
     wallet.app().may_attempt(false).unwrap();
-}
-
-#[tokio::test]
-async fn test_mixed_protocols_confirmed_end_with_the_restore_question_open() {
-    // The original device registered a receive key after the backup: the restore question
-    // stays open, and each confirmed end passes the client's refusal on and ends nothing,
-    // until the user answers it (Dispatch spec 12.4).
-    let w = world();
-    let mut original = mixed(&w, "mixed", store()).await;
-    original.receive(None).await.unwrap();
-    let backup = original.backup().await.unwrap();
-    assert!(original.app_mut().rotate().await.unwrap());
-    drop(original);
-    let mut app = restored_mixed(&w, &backup).await;
-    app.receive(None).await.unwrap();
-    assert!(!app.app().restore_question().is_empty());
-    for refused in [
-        app.end_reconcile(UserConfirmed::new()).await.unwrap_err(),
-        app.end_reconcile_every_protocol(UserConfirmed::new())
-            .await
-            .unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                refused,
-                paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen))
-            ),
-            "{refused:?}"
-        );
-    }
-    assert!(app.app().reconcile_mode());
-    app.app_mut()
-        .confirm_restored_registrations(UserConfirmed::new())
-        .await
-        .unwrap();
-    app.receive(None).await.unwrap();
-    app.reconcile().await.unwrap();
-    end_both(&mut app).await.unwrap();
-    assert!(!app.app().reconcile_mode());
 }
 
 #[tokio::test]
@@ -1740,6 +1515,10 @@ async fn test_mixed_protocols_finish_reconcile_in_either_order() {
         let backup = original.backup().await.unwrap();
         drop(original);
         let mut app = restored_mixed(&w, &backup).await;
+        // Before the restore's first read neither protocol's part ends.
+        let waits = paykit_sdk::ReconcileFinish::Later;
+        assert_eq!(app.end_protocol_reconcile("chat").await.unwrap(), waits);
+        assert_eq!(app.finish_reconcile().await.unwrap(), waits);
         app.receive(None).await.unwrap();
         if !paykit_first {
             assert!(!app.app_mut().end_reconcile_for("chat").await.unwrap());
@@ -1766,44 +1545,30 @@ async fn test_mixed_protocols_finish_reconcile_in_either_order() {
 }
 
 #[tokio::test]
-async fn test_mixed_protocols_held_end_asks_without_the_scope_or_its_key() {
+async fn test_mixed_protocols_held_end_waits_for_the_current_key() {
     // Another protocol's end after a restore, judged before its own steps: nothing holds it
-    // once the reads reached the end of the feed. An app whose certificate lacks the
-    // protocol's scope, or that holds no key of it at the current data epoch, can't read the
-    // protocol's records, which no read of its own changes: it asks (Dispatch spec 3.5, 12.4).
-    use paykit_sdk::{ReconcileFinish, ReconcileWait};
+    // once the reads reached the end of the feed, nor for a protocol the certificate has no
+    // scope of, whose records no key would open. While the app holds no key of the scope at
+    // the current data epoch it can write nothing of the protocol's, so the end is refused for
+    // now, with nothing to ask (Dispatch spec 3.5, 12.4).
+    use paykit_sdk::{NotNowReason, ReconcileFinish, Refusal};
     let w = world();
     let mut app = restored_and_read(&w).await;
-    let held = |finish: Option<ReconcileFinish>| match finish {
-        Some(ReconcileFinish::NeedsUser(asked)) => asked.cause,
-        other => panic!("{other:?}"),
+    for protocol in ["chat", "other"] {
+        assert!(!app.protocol_reconcile_held(protocol).await.unwrap());
+    }
+    let waits = |refused: paykit_sdk::PaykitError| {
+        assert_eq!(
+            refused.refusal(),
+            Some(&Refusal::NotNow(NotNowReason::ScopeKeysAwaited)),
+            "{refused:?}"
+        );
     };
-    assert_eq!(
-        app.protocol_reconcile_held("chat", "chat.items")
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        held(
-            app.protocol_reconcile_held("other", "other.items")
-                .await
-                .unwrap()
-        ),
-        ReconcileWait::ProtocolKeyNotHeld
-    );
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
     app.app_mut().refresh_identity().await.unwrap();
     let epoch = app.app().data_epoch();
     assert!(app.app().scope_key(epoch, "chat").is_none());
-    assert_eq!(
-        held(
-            app.protocol_reconcile_held("chat", "chat.items")
-                .await
-                .unwrap()
-        ),
-        ReconcileWait::ProtocolKeyNotHeld
-    );
+    waits(app.protocol_reconcile_held("chat").await.unwrap_err());
     // The same once a read waits for that key and gets no further, and Paykit's own end then
     // waits for the rest of the feed.
     let now = w.clock.now_ms();
@@ -1811,14 +1576,7 @@ async fn test_mixed_protocols_held_end_asks_without_the_scope_or_its_key() {
     for _ in 0..2 {
         app.receive(None).await.unwrap();
     }
-    assert_eq!(
-        held(
-            app.protocol_reconcile_held("chat", "chat.items")
-                .await
-                .unwrap()
-        ),
-        ReconcileWait::ProtocolKeyNotHeld
-    );
+    waits(app.protocol_reconcile_held("chat").await.unwrap_err());
     assert_eq!(
         app.finish_reconcile().await.unwrap(),
         ReconcileFinish::Later
@@ -1827,11 +1585,84 @@ async fn test_mixed_protocols_held_end_asks_without_the_scope_or_its_key() {
 }
 
 #[tokio::test]
+async fn test_mixed_protocols_held_end_passes_a_record_awaiting_its_key() {
+    // The tablet wrote a record of `chat` at a data epoch the restored app gets no key of. The
+    // record may never open, so it doesn't hold the end of `chat`'s part (Dispatch spec 3.5,
+    // 12.4).
+    use crate::unrequested::{store_bundle, store_bundle_from};
+    use paykit_sdk::ReconcileFinish;
+    use pubky_dispatch_client::app::{Collection, RecordContent, RecordTarget, Unopened};
+    use pubky_dispatch_client::testing::{ProtocolSpec, TestProtocol};
+    use pubky_dispatch_core::ident::Policy;
+    let w = world();
+    let collection = Collection::new("chat.messages", Policy::new("chat", &["chat"]));
+    let target = RecordTarget::new(collection.clone(), b"conversation");
+    let chat = Arc::new(TestProtocol::new(ProtocolSpec {
+        keyed_scopes: vec!["chat".into()],
+        collections: vec![collection],
+        name: "chat".into(),
+        ..ProtocolSpec::default()
+    }));
+    let join = async |name: &str| {
+        Paykit::join_with_protocols(
+            w.env(&w.alice, store()),
+            PaykitConfig::default(),
+            w.approve(&w.alice, name, &scopes()),
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+            |p| ProtocolSet::new(vec![p, Arc::clone(&chat) as _]),
+        )
+        .await
+        .unwrap()
+    };
+    let mut original = join("mixed").await;
+    let mut tablet = join("tablet").await;
+    crate::common::finish_listing(&mut original).await;
+    let backup = original.backup().await.unwrap();
+    let (app_id, cert) = (original.app_id(), original.app().cert().clone());
+    drop(original);
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    store_bundle(&w, tablet.app_id(), &tablet.app().cert().clone());
+    for _ in 0..2 {
+        tablet.receive(None).await.unwrap();
+    }
+    let put = tablet.app_mut().put_record(&target, b"{}", vec![]);
+    let key = put.await.unwrap().key;
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+    store_bundle_from(&w, app_id, &cert, newest);
+    let mut app = Paykit::restore_with_protocols(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+        |p| ProtocolSet::new(vec![p, Arc::clone(&chat) as _]),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut app).await;
+    let held = app.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            held.content,
+            RecordContent::Unreadable(Unopened::KeyNotHeld { .. })
+        ),
+        "{:?}",
+        held.content
+    );
+    assert!(!app.protocol_reconcile_held("chat").await.unwrap());
+    assert!(matches!(
+        app.end_protocol_reconcile("chat").await.unwrap(),
+        ReconcileFinish::Done(None)
+    ));
+}
+
+#[tokio::test]
 async fn test_mixed_protocols_held_end_waits_for_an_owed_listing() {
     // A `missed` item owes a listing of the shared records, which fails: the copy may lack
     // records of the protocol's, so its end waits until a later read lists them (Dispatch
     // spec 8.2, 12.4).
-    use paykit_sdk::ReconcileFinish;
     let w = world();
     let mut app = restored_and_read(&w).await;
     let now = w.clock.now_ms();
@@ -1844,19 +1675,9 @@ async fn test_mixed_protocols_held_end_waits_for_an_owed_listing() {
         });
     let _ = app.receive(None).await;
     assert!(app.app().listing_owed().await.unwrap());
-    assert_eq!(
-        app.protocol_reconcile_held("chat", "chat.items")
-            .await
-            .unwrap(),
-        Some(ReconcileFinish::Later)
-    );
+    assert!(app.protocol_reconcile_held("chat").await.unwrap());
     crate::common::finish_listing(&mut app).await;
-    assert_eq!(
-        app.protocol_reconcile_held("chat", "chat.items")
-            .await
-            .unwrap(),
-        None
-    );
+    assert!(!app.protocol_reconcile_held("chat").await.unwrap());
 }
 
 /// A wallet that runs `chat` beside Paykit, restored and read to the end of the feed, still

@@ -216,20 +216,6 @@ fn delivery_code(error: &str) -> &'static str {
     }
 }
 
-/// How a change of the app's own record went. The Dispatch client's refusal for now of one
-/// comes as `own_record_held`: it may last until the user or the signer acts.
-fn signed(
-    published: Result<Publication, paykit_sdk::PaykitError>,
-) -> Result<PublicationState, WalletError> {
-    match published {
-        Ok(publication) => Ok(publication.into()),
-        Err(error) => Err(crate::error::not_now_as(
-            error,
-            crate::error::OWN_RECORD_HELD,
-        )),
-    }
-}
-
 #[uniffi::export]
 impl NativeWallet {
     /// List the latest signed public Payment Endpoints in identifier order (Paykit spec 4).
@@ -258,7 +244,7 @@ impl NativeWallet {
         let identifier = endpoint_identifier(&identifier)?;
         let payload = endpoint_payload(&payload)?;
         self.with_wallet(move |app| {
-            Box::pin(async move { signed(app.set_public_endpoint(identifier, payload).await) })
+            Box::pin(async move { Ok(app.set_public_endpoint(identifier, payload).await?.into()) })
         })
         .await
     }
@@ -270,7 +256,7 @@ impl NativeWallet {
     ) -> Result<PublicationState, WalletError> {
         let identifier = endpoint_identifier(&identifier)?;
         self.with_wallet(move |app| {
-            Box::pin(async move { signed(app.remove_public_endpoint(&identifier).await) })
+            Box::pin(async move { Ok(app.remove_public_endpoint(&identifier).await?.into()) })
         })
         .await
     }
@@ -290,14 +276,16 @@ impl NativeWallet {
             }
         }
         self.with_wallet(move |app| {
-            Box::pin(async move { signed(app.set_public_endpoints(offer, expires_at_ms).await) })
+            Box::pin(
+                async move { Ok(app.set_public_endpoints(offer, expires_at_ms).await?.into()) },
+            )
         })
         .await
     }
 
     /// Refresh the app's own record and retry any publication owed (Dispatch spec 4.2).
     pub async fn update_own_record(&self) -> Result<PublicationState, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { signed(app.update_own_record().await) }))
+        self.with_wallet(|app| Box::pin(async move { Ok(app.update_own_record().await?.into()) }))
             .await
     }
 

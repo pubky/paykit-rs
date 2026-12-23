@@ -9,14 +9,16 @@ use paykit_lib::PaymentEndpointPayload;
 use paykit_sdk::{
     PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::{AppError, LocalWrite, UserConfirmed};
+use pubky_dispatch_client::app::{AppError, LocalWrite};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::app_record_path;
 use serde_json::{json, Value};
 
-use crate::common::{btc, endpoint, is_corrupt, list_version, store, World, HOUR_MS};
+use crate::common::{
+    btc, endpoint, is_corrupt, list_version, store, FinishRestore, World, HOUR_MS,
+};
 
 #[derive(Clone, Copy)]
 enum Family {
@@ -394,7 +396,7 @@ async fn preserves(family: Family) {
         Some(held.bytes.clone())
     );
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     held.wallet = restored;
     let sends = w.bob.dispatch().entries_from(&w.alice_id());
     match family {

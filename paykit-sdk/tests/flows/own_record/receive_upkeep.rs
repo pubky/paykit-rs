@@ -3,12 +3,12 @@
 //! as one to try again later leaves the record owed, the receive's other work done and the
 //! host told in the summary; any other failure still ends the receive at once.
 
-use paykit_sdk::{Paykit, RequestRef, RequestStatus};
+use paykit_sdk::{AppScopes, Paykit, RequestRef, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
-use super::oversized_capabilities;
+use super::{change_record, oversized_capabilities, RecordChange};
 use crate::common::{draft, endpoint, refuse_writes, request_from, World};
 use crate::stored::kept;
 
@@ -270,10 +270,11 @@ async fn test_own_record_unknown_store_result_told_at_a_receive_that_skips_the_u
 async fn test_own_record_missing_copy_on_shared_keys_told_until_written_back() {
     // Alice's wallet runs on two devices that share its keys, and the record's copy on the
     // Homeserver goes missing: another device may have deleted it to leave, so the client
-    // writes it back only once the Dispatch shows the app current. The second device's read
-    // waits for a data epoch's scope key, so it reads no feed to its end and shows nothing
-    // current: the receive tells the host the copy is owed. Once the key comes, the next
-    // receive reads the feed, writes the copy back and clears that.
+    // writes it back only once the Dispatch shows the app current. After a `missed` item, the
+    // second device's read waits for a data epoch's scope key, so it reads no feed to its end
+    // and shows nothing current: the receive tells the host the copy is owed. Once the key
+    // comes and the listing is done, a receive reads the feed, writes the copy back and clears
+    // that.
     let w = World::new();
     let mut first = w
         .join_with(
@@ -301,10 +302,14 @@ async fn test_own_record_missing_copy_on_shared_keys_told_until_written_back() {
     .unwrap();
     // The host marks the device as one of several sharing the app's keys.
     second.app_mut().set_multi_device(true).await.unwrap();
-    second.receive(None).await.unwrap();
+    // The client's reads settle the restore's verdict; Paykit's own listing is still to come.
+    crate::common::restore_with_unknown_cursor(&mut second).await;
     let path = pubky_dispatch_core::records::app_record_path(&second.app_id());
     let alice = w.alice_id();
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    second.app_mut().receive(None).await.unwrap();
     w.homeserver.remove(alice, &path);
     w.clock
         .advance_ms(pubky_dispatch_client::app::PUBLISHED_CHECK_MS + 1);
@@ -317,7 +322,7 @@ async fn test_own_record_missing_copy_on_shared_keys_told_until_written_back() {
     let mut cleared = None;
     for _ in 0..3 {
         let summary = second.receive(None).await.unwrap();
-        if !summary.scope_keys_awaited {
+        if !summary.scope_keys_awaited && !summary.report.more {
             cleared = Some(summary);
             break;
         }
@@ -333,6 +338,72 @@ fn scopes_with_an_unowned_root() -> paykit_sdk::RequestedScopes {
     let mut scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
     scopes.scopes.push("chat".into());
     scopes
+}
+
+/// `error` says that only another certificate from the signer lets the app's record change,
+/// as a wait of the record alone.
+fn waits_for_the_signer(error: &paykit_sdk::PaykitError) {
+    use paykit_sdk::{NotNowReason, PaykitError, Refusal};
+    assert!(
+        matches!(
+            error,
+            PaykitError::Refused(Refusal::NotNow(NotNowReason::RecordRenewalRefused))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_change_under_a_refused_renewal_waits_for_the_signer() {
+    // The app refused the renewal its `identity.json` lists. No later read ends that, so every
+    // call that changes its record says so, also after a restart, and goes through once the
+    // signer's next one is taken (Dispatch spec 3.5, 4.2).
+    let w = World::new();
+    let storage = crate::common::store();
+    let runs_with = AppScopes::new().request().pay().build().unwrap();
+    let mut refused_scopes = runs_with.clone();
+    refused_scopes.scopes.push("chat".into());
+    let joined = w.join_with(
+        &w.alice,
+        "wallet",
+        runs_with.clone(),
+        super::publishing(),
+        std::sync::Arc::clone(&storage),
+    );
+    let mut wallet = joined.await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    wallet.receive(None).await.unwrap();
+    let refused = crate::certificate::renew(&w, me, &refused_scopes, 1_000);
+    crate::certificate::list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    let changes = [
+        RecordChange::Set,
+        RecordChange::Replace,
+        RecordChange::Remove,
+        RecordChange::Capabilities,
+    ];
+    for change in changes {
+        waits_for_the_signer(&change_record(&mut wallet, change).await.unwrap_err());
+        drop(wallet);
+        let clock = w.clock.clone();
+        let loaded = w.load_with(
+            &w.alice,
+            std::sync::Arc::clone(&storage),
+            me,
+            clock,
+            super::publishing(),
+        );
+        wallet = loaded.await;
+        waits_for_the_signer(&change_record(&mut wallet, change).await.unwrap_err());
+    }
+    let taken = crate::certificate::renew(&w, me, &runs_with, 2_000);
+    crate::certificate::list(&w, me, &refused, &taken);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), taken.hash());
+    for change in changes {
+        change_record(&mut wallet, change).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -364,17 +435,8 @@ async fn test_own_record_listed_renewal_the_app_refused_leaves_the_receive_work_
     // Every later receive goes on too, while the listing stands.
     let summary = wallet.receive(None).await.unwrap();
     assert!(summary.app_record_owed.is_some(), "{summary:?}");
-    // An update of the record made on its own still returns the client's refusal itself.
-    let error = wallet.update_own_record().await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                pubky_dispatch_client::app::Refusal::NotNow(_)
-            ))
-        ),
-        "{error:?}"
-    );
+    // No receive ends this, so an update of the record names the signer's next renewal.
+    waits_for_the_signer(&wallet.update_own_record().await.unwrap_err());
     // A renewal the wallet runs with, listed in its place, is taken at a read, and the
     // record goes again under it.
     let fixed = crate::certificate::renew(
@@ -441,14 +503,15 @@ impl pubky_dispatch_client::app::Protocol for Chat {
 }
 
 #[tokio::test]
-async fn test_own_record_restore_over_a_record_under_a_refused_renewal_leaves_the_receive_work_done(
-) {
+async fn test_own_record_restore_over_a_record_under_a_refused_renewal_waits_for_the_next_one() {
     // Alice's wallet is backed up. Another installation of it, restored from that backup
     // beside a protocol owning `chat`, takes a listed renewal carrying `chat` and puts its
     // record under it. A third installation, restored from the same backup with Paykit alone,
     // refuses that renewal: its first read leaves the record the Dispatch holds unread as the
-    // base of its next one, and no record is signed or sent (Dispatch spec 4.2). The upkeep's
-    // record is owed at every receive, and the receive goes on.
+    // base of its next one, and no record is signed or sent (Dispatch spec 4.2). Its reads get
+    // to no page of the feed, so nothing tells yet whether another copy went further (Dispatch
+    // spec 12.4): the receives go on, and a payment and a message wait. Once the signer
+    // issues a renewal the installation takes, both go.
     use std::sync::Arc;
 
     use pubky_dispatch_client::app::{AppEvent, ProtocolSet, RecordBaseCause};
@@ -457,6 +520,9 @@ async fn test_own_record_restore_over_a_record_under_a_refused_renewal_leaves_th
     let mut first = w.wallet("wallet").await;
     let me = first.app_id();
     let old = first.app().cert().clone();
+    let mut shop = w.shop().await;
+    let to_pay = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let to_reject = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     first.receive(None).await.unwrap();
     let backup = first.backup().await.unwrap();
     drop(first);
@@ -491,12 +557,13 @@ async fn test_own_record_restore_over_a_record_under_a_refused_renewal_leaves_th
     )
     .await
     .unwrap();
-    let mut owed = None;
     for _ in 0..4 {
-        owed = third.receive(None).await.unwrap().app_record_owed;
+        let summary = third.receive(None).await.unwrap();
+        assert_eq!(summary.report.held_cursor, None, "{summary:?}");
+        assert_eq!(summary.app_record_owed, None, "{summary:?}");
         w.clock.advance_ms(1_000);
     }
-    assert!(owed.is_some());
+    assert_eq!(third.app().restore_held_cursor(), None);
     let unread: Vec<_> = third
         .app_mut()
         .unacknowledged_events()
@@ -515,14 +582,58 @@ async fn test_own_record_restore_over_a_record_under_a_refused_renewal_leaves_th
         w.alice.dispatch().app(&me).record.as_ref(),
         Some(third.app().record())
     );
-    // An update of the record made on its own still returns the client's refusal itself.
-    let error = third.update_own_record().await.unwrap_err();
+    // No receive ends this, so an update of the record names the signer's next renewal.
+    waits_for_the_signer(&third.update_own_record().await.unwrap_err());
+    let paid = third
+        .pay_request(&to_pay, paykit_sdk::PayOptions::default())
+        .await;
+    waits_for_the_first_read(&paid.outcome.unwrap_err());
+    waits_for_the_first_read(&third.reject_request(&to_reject, None).await.unwrap_err());
+    assert!(w.rail.all_pay_calls().is_empty());
+
+    let next = crate::certificate::renew(&w, me, &AppScopes::new().pay().build().unwrap(), 1_000);
+    crate::certificate::list(&w, me, &renewed, &next);
+    crate::common::finish_listing(&mut third).await;
+    assert_eq!(third.app().cert().hash(), next.hash());
+    assert!(third.app().restore_held_cursor().is_some());
+    crate::common::FinishRestore::finish_restore(&mut third)
+        .await
+        .unwrap();
+    let options = crate::common::over_hold(&third, &to_pay).await;
+    let paid = third.pay_request(&to_pay, options).await.outcome.unwrap();
+    assert!(
+        matches!(paid, paykit_sdk::PayOutcome::Paid { .. }),
+        "{paid:?}"
+    );
+    third.reject_request(&to_reject, None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let mut statuses: Vec<_> = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.status)
+        .collect();
+    statuses.sort_by_key(|status| format!("{status:?}"));
+    assert_eq!(
+        statuses,
+        [
+            paykit_sdk::PayeeStatus::ProofReceived,
+            paykit_sdk::PayeeStatus::Rejected
+        ]
+    );
+}
+
+/// `error` says that a restored wallet's outgoing work waits for its first read (Dispatch
+/// spec 12.4).
+fn waits_for_the_first_read(error: &paykit_sdk::PaykitError) {
+    use paykit_sdk::PaykitError;
+    use pubky_dispatch_client::app::{AppError, Refusal};
     assert!(
         matches!(
             error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                pubky_dispatch_client::app::Refusal::NotNow(_)
-            ))
+            PaykitError::Client(AppError::Refused(Refusal::NotNow(why)))
+                if why.contains("awaits the restore's first read")
         ),
         "{error:?}"
     );

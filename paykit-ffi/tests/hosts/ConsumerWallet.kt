@@ -30,11 +30,12 @@ internal fun driveConsumers() = runBlocking {
                         checkInbox(fixture, wallet)
                         checkPayer(fixture, wallet)
                         checkPayee(fixture, wallet)
-                        checkLists(fixture, wallet)
                         checkPublic(fixture, wallet)
                         checkPeriods(fixture, wallet, method)
                         checkAllowances(fixture, wallet)
                         checkExecutor(fixture, wallet)
+                        // Restores the shop, whose first copy pauses: every other use of the shop comes before.
+                        checkLists(fixture, wallet)
                         checkPush(wallet)
                         wallet.shutdown()
                         checkClosedInbox(wallet, fixture.payee())

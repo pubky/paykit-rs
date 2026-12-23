@@ -17,9 +17,6 @@ pub enum WalletError {
     /// The SDK has no installed wallet under this App ID.
     #[error("no wallet with this app id")]
     NotJoined,
-    /// The restored app awaits the host's answer about use after this backup.
-    #[error("the restore question is open")]
-    RestoreQuestionOpen,
     /// This enrollment reference has no pending request for the operation.
     #[error("the enrollment is absent or already complete")]
     EnrollmentUnavailable,
@@ -28,10 +25,10 @@ pub enum WalletError {
     EnrollmentConflict,
     /// This installation holds no signer records for an identity that already has a Dispatch
     /// account, another installation finished the identity's first enrollment before this one,
-    /// or its records are behind a newer version it signed itself. A wallet that
-    /// holds the identity key calls `WalletHost::restore_own_signer`, whose docs say what
-    /// confirms it, and then approves again (Dispatch spec 12.8).
-    #[error("restore the signer from its homeserver backup before approving")]
+    /// or its records are behind a newer version it signed itself or no longer read or verify.
+    /// A wallet that holds the identity key calls `WalletHost::restore_own_signer` by itself,
+    /// whose docs say what confirms it, and then makes the call again (Dispatch spec 12.8).
+    #[error("restore the signer before this call")]
     SignerRestoreRequired,
     /// This device isn't the identity's signer (Dispatch spec 4.3). From an approval of the
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
@@ -42,6 +39,13 @@ pub enum WalletError {
     /// installation holds no signer records for the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
+    /// A newer version of the signer, in this app or another one, wrote this device's signer
+    /// records or what the call would build on, and this version would drop what it doesn't
+    /// read (Dispatch spec 12.8). Tell the user to update the app; the updated one makes the
+    /// same call. Nothing it wrote was changed, but for `WalletHost::revoke_app`: the Dispatch
+    /// may have stopped serving the app already, and `WalletHost::apps` shows whether it has.
+    #[error("a newer version of the signer wrote this: update the app")]
+    UpdateRequired,
     /// The approval failed verification against the chosen identity and authentication request,
     /// or the identity's signer refuses the app's request or this step. The causes aren't told
     /// apart: `ReviewedApp::approve` lists those of an approval.
@@ -271,12 +275,6 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 /// `rotate_push_key` with no push key at the current service, refused before anything is sent:
 /// `register_push` first, which also finishes a registration interrupted before it got one.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
-/// A change of the app's own record that the Dispatch client doesn't sign now: a read may
-/// clear it, or the user or the signer first, and the client doesn't say which.
-pub(crate) const OWN_RECORD_HELD: (Category, &str) = (Category::NeedsUser, "own_record_held");
-/// A go-ahead that isn't for the newest report of the app's entry: the user answers that one.
-pub(crate) const RECORD_REPORT_OUTDATED: (Category, &str) =
-    (Category::NeedsUser, "record_report_outdated");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
 /// A backup older than what the installed wallet keeps of a provider loss.
@@ -301,10 +299,8 @@ pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 11] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
-    OWN_RECORD_HELD,
-    RECORD_REPORT_OUTDATED,
     DEVICE_CLOCK_OFF,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,
@@ -519,6 +515,7 @@ fn not_now_code(reason: &crate::NotNowKind) -> &'static str {
         R::FloorUnreadable => "floor_unreadable",
         R::EndpointChangeUntold => "endpoint_change_untold",
         R::RecordReadOwed => "record_read_owed",
+        R::RecordRenewalRefused => "record_renewal_refused",
         R::FloorRaiseWaiting => "floor_raise_waiting",
         R::NoServiceTime => "no_service_time",
         R::ReadAgain => "read_again",
@@ -746,6 +743,7 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
         AppRefusal::Stopped => (Recovery, "stopped"),
         AppRefusal::Left => (Recovery, "left"),
         AppRefusal::Gone => (Recovery, "gone"),
+        AppRefusal::Paused => (Recovery, "paused"),
         AppRefusal::RecoveryRequired { .. } => (Recovery, "recovery_required"),
         AppRefusal::Certificate { .. } => (Recovery, "certificate_refused"),
         AppRefusal::Approval(_) => (Permanent, "approval_refused"),
@@ -904,9 +902,6 @@ impl From<PaykitError> for WalletError {
             }
             PaykitError::Client(error) => match error.unkept() {
                 AppError::Refused(AppRefusal::NotJoined) => return Self::NotJoined,
-                AppError::Refused(AppRefusal::RestoreQuestionOpen) => {
-                    return Self::RestoreQuestionOpen
-                }
                 _ => client_failure(error),
             },
             // The edit is saved and published once what stopped its signing clears. The SDK
@@ -920,8 +915,8 @@ impl From<PaykitError> for WalletError {
                 let category = match category {
                     Recovery => Recovery,
                     OutcomeUnknown => OutcomeUnknown,
-                    // As `OWN_RECORD_HELD`: the client's refusal for now of its own record may
-                    // last until someone acts.
+                    // The client's refusal for now of its own record may last until someone
+                    // acts.
                     RetryLater if matches!(error, AppError::Refused(AppRefusal::NotNow(_))) => {
                         NeedsUser
                     }

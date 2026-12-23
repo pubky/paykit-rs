@@ -185,7 +185,8 @@ async fn test_restore_held_flush_decides_what_another_calls_first_read_left_held
     .await
     .unwrap();
     // Each unrelated inbox entry fills one page, so the first read ends before the rejection.
-    for _ in 0..FEED_PAGES_PER_READ / 2 {
+    // One page of the second read goes to the restore's own key (Dispatch spec 12.4).
+    for _ in 1..FEED_PAGES_PER_READ / 2 {
         w.inject(
             &w.alice,
             "wallet",

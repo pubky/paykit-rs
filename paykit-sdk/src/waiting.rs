@@ -415,8 +415,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure. The method's errors aren't errors here: the proof shows
-    /// [`ProofWait::MethodUnavailable`].
+    /// A store failure, or an alarm met while the lists are read for a proof that goes. The
+    /// method's errors aren't errors here: the proof shows [`ProofWait::MethodUnavailable`].
     pub async fn waiting_proofs(&mut self) -> Result<Vec<WaitingProof>> {
         let all = self.waiting().await?;
         let mut out = Vec::with_capacity(all.len());

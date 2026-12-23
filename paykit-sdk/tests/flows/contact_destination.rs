@@ -10,12 +10,13 @@ use paykit_sdk::{
     HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, PaymentMode,
     Rail, Refusal, ShownDestination, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{btc, endpoint, list_version, single_use_payload, store, World, HOUR_MS};
+use crate::common::{
+    btc, endpoint, list_version, single_use_payload, store, FinishRestore, World, HOUR_MS,
+};
 use crate::request_destination::{
     blocked_payment, changed, confirmation_of, confirming, contacts_wallet,
     contacts_wallet_unlisted, hash, held_blocked, held_changed, kept, kept_by_preview,
@@ -720,7 +721,7 @@ async fn test_contact_destination_preview_refused_in_reconcile_mode() {
     assert_eq!(previewed.to_string(), paid.to_string());
 
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     let shown = preview(&w, &mut wallet, PayOptions::default())
         .await
         .unwrap();

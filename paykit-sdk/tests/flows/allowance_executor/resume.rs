@@ -9,13 +9,14 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::own_lookups::{claimed_and_recorded, FAILED_ALONE};
 use super::{
     assert_pay_refused, assert_pays_under, finish_restored_reconciliation, first_grant_in,
     restore_funded_wallet, terms,
 };
-use crate::common::{draft, request_from, store, World, HOUR_MS};
+use crate::common::{draft, request_from, share_keys, store, World, HOUR_MS};
 
 mod trial;
 
@@ -206,6 +207,7 @@ async fn test_allowance_resume_refuses_a_ledger_write_after_the_figures() {
     let backup = Box::pin(payer.backup()).await.unwrap();
     world.rail.set_history_payer(shop.identity());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     let first = offered(&mut restored, &key).await;
     assert_eq!(first.usage.lifetime().as_str(), "7");
     // The installation the backup came from pays on from its own lookups.
@@ -415,6 +417,7 @@ async fn test_allowance_resume_offered_for_a_ledger_moved_past_the_kept_version(
     let backup = Box::pin(payer.backup()).await.unwrap();
     world.rail.set_history_payer(shop.identity());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     for amount in ["2", "3"] {
         world.clock.advance_ms(60_001);
         Box::pin(assert_pays_under(
@@ -543,6 +546,7 @@ async fn restored_with_offer(paid: Option<&str>) -> (World, Paykit, Paykit, Payk
     let backup = Box::pin(payer.backup()).await.unwrap();
     world.rail.set_history_payer(shop.identity());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     assert_eq!(
         offered(&mut restored, &key).await.usage.lifetime().as_str(),
         paid.unwrap_or("0")
@@ -1489,6 +1493,9 @@ async fn test_allowance_resume_covers_a_compaction_the_backup_missed() {
             } else {
                 None
             };
+            if let Some(early) = early.as_ref() {
+                Box::pin(share_keys(&mut payer, early)).await;
+            }
             world.rail.set_history_payer(payer.identity());
             for amount in ["1", "2", "3"] {
                 world.clock.advance_ms(60_001);
@@ -1569,6 +1576,7 @@ async fn test_allowance_resume_reads_a_later_compaction_through_its_receipt() {
         let backup = Box::pin(payer.backup()).await.unwrap();
         world.rail.set_history_payer(shop.identity());
         let mut restored = Box::pin(restored_from(&world, &backup)).await;
+        Box::pin(share_keys(&mut payer, &restored)).await;
         let offer = offered(&mut restored, &key).await;
         assert_eq!(
             Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
@@ -1775,7 +1783,13 @@ async fn older_backup_with_a_complete_history(unlisted: bool) {
     world.rail.set_history_payer(world.alice_id());
     let mut second = Box::pin(restored_from(&world, &backup)).await;
     assert_eq!(lifetime(&mut second, &key).await, "3");
-    world.clock.advance_ms(60_001);
+    // Not clean, since the first copy acted after the backup: the user confirms once, and a
+    // request created less than the clock tolerance after the restore stays held.
+    let hold = second.allowance(&key).await.unwrap().hold;
+    Box::pin(second.confirm_allowance_executor(&hold, UserConfirmed::new()))
+        .await
+        .unwrap();
+    world.clock.advance_ms(CLOCK_TOLERANCE_MS);
     Box::pin(assert_pays_under(&world, &mut shop, &mut second, &key, "7")).await;
     assert_eq!(lifetime(&mut second, &key).await, "10");
     world.clock.advance_ms(60_001);
@@ -1790,6 +1804,70 @@ async fn older_backup_with_a_complete_history(unlisted: bool) {
         .map(|amount| amount.value.as_str().parse::<u64>().unwrap())
         .sum();
     assert_eq!(moved, 10);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_after_a_second_restore_pays_a_new_request_by_itself() {
+    // A backup restored on a second new device, after another copy restored from it acted,
+    // isn't clean. The user confirms once, whether or not the wallet has a complete history.
+    // A request created less than the clock tolerance after the restore can still be an old
+    // one and stays held; one created later is paid with no other confirmation (Paykit spec
+    // 7.2, What a restore loses; 8.3, Resuming on confirmation).
+    for complete in [false, true] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+        world.rail.set_history_payer(payer.identity());
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "3")).await;
+        world.clock.advance_ms(60_001);
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        drop(payer);
+        drop(Box::pin(restored_from(&world, &backup)).await);
+        world.rail.set_history_payer(if complete {
+            world.alice_id()
+        } else {
+            shop.identity()
+        });
+        let mut second = Box::pin(restored_from(&world, &backup)).await;
+        if complete {
+            let hold = second.allowance(&key).await.unwrap().hold;
+            Box::pin(second.confirm_allowance_executor(&hold, UserConfirmed::new()))
+                .await
+                .unwrap();
+        } else {
+            let offer = offered(&mut second, &key).await;
+            assert_eq!(
+                Box::pin(second.confirm_allowance_resume(&offer, UserConfirmed::new()))
+                    .await
+                    .unwrap(),
+                ResumeOutcome::Resumed
+            );
+        }
+        for (wait, held) in [(CLOCK_TOLERANCE_MS - 1, true), (1, false)] {
+            world.clock.advance_ms(wait);
+            let request = Box::pin(request_from(
+                &mut shop,
+                second.identity(),
+                draft("2", world.clock.now_ms()),
+            ))
+            .await;
+            Box::pin(second.receive(None)).await.unwrap();
+            assert_eq!(second.request(&request).await.unwrap().held.is_some(), held);
+            let paid = Box::pin(second.pay_under_allowance(&request, &key)).await;
+            if held {
+                assert!(
+                    matches!(
+                        paid.outcome.as_ref().map_err(|e| e.refusal()),
+                        Err(Some(Refusal::HeldAfterRestore { .. }))
+                    ),
+                    "{paid:?}"
+                );
+            } else {
+                assert!(
+                    matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+                    "{paid:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1934,6 +2012,7 @@ async fn test_allowance_resume_in_place_restore_keeps_what_was_counted_spent() {
     assert_eq!(lifetime(&mut first, &key).await, "15");
     drop(first);
 
+    let older = crate::common::taken_again(&older);
     let mut second = Box::pin(restore_funded_wallet(&world, installed, &older)).await;
     Box::pin(finish_restored_reconciliation(&mut second)).await;
     assert_held_for_resume(&mut second, &key).await;
@@ -2026,6 +2105,7 @@ async fn test_allowance_resume_in_place_restore_asks_again_under_a_complete_hist
     drop(first);
 
     world.rail.set_history_payer(world.alice_id());
+    let older = crate::common::taken_again(&older);
     let mut second = Box::pin(restore_funded_wallet(&world, installed, &older)).await;
     Box::pin(finish_restored_reconciliation(&mut second)).await;
     assert_held_for_resume(&mut second, &key).await;
@@ -2108,6 +2188,7 @@ async fn test_allowance_resume_counted_attempt_is_never_repeated_after_the_metho
     let backup = Box::pin(payer.backup()).await.unwrap();
     world.rail.set_history_payer(shop.identity());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     let offer = offered(&mut restored, &key).await;
     assert_eq!(
         Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
@@ -2233,6 +2314,7 @@ async fn test_allowance_resume_needed_again_once_the_continuation_no_longer_veri
     Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
     let backup = Box::pin(payer.backup()).await.unwrap();
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     assert_eq!(lifetime(&mut restored, &key).await, "7");
     assert!(!restored.allowance(&key).await.unwrap().resume_needed);
     for amount in ["2", "3"] {
@@ -2899,6 +2981,7 @@ async fn test_allowance_resume_reads_a_counted_compacted_payment_while_its_claim
             .unwrap();
         let obligation = obligation_of(&first, &open).await;
         let confirmed = Box::pin(first.backup()).await.unwrap();
+        Box::pin(share_keys(&mut payer, &first)).await;
         drop(first);
         // The installation that opened the attempt completes it, and its next payments
         // compact it into the paid totals.
@@ -2958,6 +3041,7 @@ async fn test_allowance_resume_needs_the_claim_of_an_uncounted_compacted_retry()
             .unwrap();
         let obligation = obligation_of(&first, &open).await;
         let confirmed = Box::pin(first.backup()).await.unwrap();
+        Box::pin(share_keys(&mut payer, &first)).await;
         drop(first);
         // The opening installation's attempt fails; it retries the request, which pays, and
         // its next payments compact the retry.
@@ -3200,6 +3284,7 @@ async fn test_allowance_resume_complete_history_keeps_another_installations_rese
     let backup = Box::pin(payer.backup()).await.unwrap();
     world.rail.set_history_payer(shop.identity());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(share_keys(&mut payer, &restored)).await;
     let offer = offered(&mut restored, &key).await;
     Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
         .await
@@ -3270,6 +3355,7 @@ async fn test_allowance_resume_complete_history_leaves_a_doubt_only_of_a_payment
         let backup = Box::pin(payer.backup()).await.unwrap();
         world.rail.set_history_payer(shop.identity());
         let mut restored = Box::pin(restored_from(&world, &backup)).await;
+        Box::pin(share_keys(&mut payer, &restored)).await;
         let offer = offered(&mut restored, &key).await;
         Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
             .await

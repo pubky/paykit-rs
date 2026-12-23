@@ -1,37 +1,32 @@
-//! After a restore over an entry of the app at its own Dispatch that doesn't verify, the user
-//! may go on from the record the installation holds. The go-ahead answers the
-//! `RecordBaseUnread` event told for that entry (Dispatch spec 4.2, 12.4).
+//! After a restore over an entry of the app at its own Dispatch that doesn't verify, the app
+//! goes on by itself from the record the installation holds, with nothing asked of the user
+//! (Dispatch spec 4.2, 12.4).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use paykit_sdk::{PayOutcome, Paykit, PaykitConfig, PaykitError};
-use pubky_dispatch_client::app::{
-    AppError, AppEvent, EventId, RecordBaseCause, Refusal, UserConfirmed,
-};
+use paykit_sdk::{PayOutcome, Paykit, PaykitConfig};
+use pubky_dispatch_client::app::{AppEvent, RecordBaseCause};
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use pubky_dispatch_core::enc::zbase32_encode;
-use pubky_dispatch_core::ops::OpKind;
 use serde_json::{json, Value};
 
 use super::{payload, publishing, publishing_shop};
 use crate::common::{endpoint, sign_again, store, World};
-use crate::finish_reconcile::{finish_after_refusals, finish_refused, not_listed};
+use crate::finish_reconcile::finish_after_refusals;
 use crate::restore_hold::backed_up_with_requests;
 
 /// A transport that shows the app's entry in its own identity's directory with a receive key
 /// record that doesn't verify, so the entry doesn't either (Dispatch spec 8.1), and signs
 /// that answer again with the service key, as an authentic answer of the Dispatch would be
 /// (Dispatch wire 7.4.10). The client reads every entry of its own app through that one
-/// call, so this one change is what each read sees, until `verifies` is set.
+/// call, so this one change is what each read sees.
 struct UnverifiableEntry {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
     directory_path: String,
     app_id: String,
-    verifies: AtomicBool,
 }
 
 /// An [`UnverifiableEntry`] over the world's router, for `signer`'s app `app_id`.
@@ -42,7 +37,6 @@ fn unverifiable_entry(w: &World, signer: &TestSigner, app_id: [u8; 16]) -> Arc<U
         service_secret: identity.service_secret(),
         directory_path: format!("/v1/{}/directory", zbase32_encode(&identity.public())),
         app_id: zbase32_encode(&app_id),
-        verifies: AtomicBool::new(false),
     })
 }
 
@@ -66,9 +60,8 @@ impl UnverifiableEntry {
 impl Transport for UnverifiableEntry {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let own_directory = (request.method == "GET"
-            && request.path_and_query == self.directory_path
-            && !self.verifies.load(Ordering::SeqCst))
-        .then(|| request.clone());
+            && request.path_and_query == self.directory_path)
+            .then(|| request.clone());
         Box::pin(async move {
             let mut response = self.inner.send(request).await?;
             if let Some(request) = own_directory {
@@ -122,49 +115,16 @@ async fn read_through(w: &World, shop: &mut Paykit) {
     panic!("the restore's first read isn't done");
 }
 
-/// The IDs of the `RecordBaseUnread` events for an entry that doesn't verify among the
-/// app's unacknowledged events, oldest first.
-async fn entry_unverified_told(shop: &mut Paykit) -> Vec<EventId> {
-    shop.app_mut()
-        .unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|event| match event {
-            AppEvent::RecordBaseUnread {
-                id,
-                cause: RecordBaseCause::EntryUnverified,
-                ..
-            } => Some(id),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The `app.put` operations bob's Dispatch applied so far.
-fn app_puts(w: &World) -> usize {
-    w.bob
-        .dispatch()
-        .applied()
-        .iter()
-        .filter(|op| matches!(op.body().kind, OpKind::AppPut { .. }))
-        .count()
-}
-
 #[tokio::test]
-async fn test_own_record_unverified_entry_refuses_the_finish_until_it_verifies() {
-    // No read lists the shared records while the app's own entry doesn't verify, so none
-    // gets to the feed. The finish waits for a few reads, then is refused for now rather than
-    // tell the host to read on for good: it asks nothing and ends nothing, and no payment
-    // goes, as the unread feed may show one made since the backup. Once the entry verifies
-    // the reads go on, the finish ends the mode by itself, and the request is paid once
-    // (Dispatch spec 4.2, 12.4; Paykit spec 7.3).
+async fn test_own_record_unverified_entry_does_not_hold_the_finish() {
+    // The app's own entry never verifies. The restored wallet goes on without it, so its
+    // reads get to the end of the feed, the finish ends reconcile mode by itself, and the
+    // request is paid once (Dispatch spec 4.2, 12.4; Paykit spec 7.3).
     let w = World::new();
     let (_shop, [first, _], backup, wallet, _) = backed_up_with_requests(&w).await;
     let entry = unverifiable_entry(&w, &w.alice, wallet);
     let mut app = Paykit::restore(
-        w.alice
-            .env_with(store(), Arc::clone(&entry) as Arc<dyn Transport>),
+        w.alice.env_with(store(), entry),
         PaykitConfig::default(),
         &backup,
         Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
@@ -172,33 +132,6 @@ async fn test_own_record_unverified_entry_refuses_the_finish_until_it_verifies()
     )
     .await
     .unwrap();
-    let refused = finish_refused(&w, &mut app).await;
-    assert_eq!(refused, not_listed());
-    for _ in 0..4 {
-        app.receive(None).await.unwrap();
-        w.clock.advance_ms(1_000);
-        let refused = app.finish_reconcile().await.unwrap_err();
-        assert_eq!(refused.refusal(), Some(&not_listed()));
-        let options = crate::common::over_hold(&app, &first).await;
-        let unpaid = app.pay_request(&first, options).await.outcome;
-        assert!(unpaid.is_err(), "{unpaid:?}");
-        assert!(app.app().reconcile_mode());
-    }
-    // The confirmed end waits for the same listing: the user can't end the mode over it.
-    let ended = app.end_reconcile(UserConfirmed::new()).await.unwrap_err();
-    assert!(
-        matches!(
-            ended.refusal(),
-            Some(paykit_sdk::Refusal::NotNow(
-                paykit_sdk::NotNowReason::RecordsUnlisted { .. }
-            ))
-        ),
-        "{ended:?}"
-    );
-    assert!(app.app().reconcile_mode());
-    assert!(w.rail.all_executions().is_empty());
-
-    entry.verifies.store(true, Ordering::SeqCst);
     finish_after_refusals(&w, &mut app).await;
     assert!(!app.app().reconcile_mode());
     let options = crate::common::over_hold(&app, &first).await;
@@ -208,39 +141,38 @@ async fn test_own_record_unverified_entry_refuses_the_finish_until_it_verifies()
 }
 
 #[tokio::test]
-async fn test_own_record_go_ahead_with_the_told_event_builds_on_the_held_record() {
-    // The restore's read can't take the entry the Dispatch shows as the base: the event that
-    // tells it is the one the user answers, and its ID lets the next change replace the
-    // entry (Dispatch spec 4.2, 12.4).
+async fn test_own_record_unverified_entry_is_told_and_replaced_by_itself() {
+    // The restore's read can't take the entry the Dispatch shows as the base. The app is told
+    // once, as information, and with nothing answered a change of the record goes out, built
+    // on the record this installation holds (Dispatch spec 4.2, 12.4).
     let w = World::new();
     let mut shop = restored_through(&w).await;
     read_through(&w, &mut shop).await;
-    let told = entry_unverified_told(&mut shop).await;
+    let told: Vec<_> = shop
+        .app_mut()
+        .unacknowledged_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AppEvent::RecordBaseUnread {
+                    cause: RecordBaseCause::EntryUnverified,
+                    ..
+                }
+            )
+        })
+        .collect();
     assert_eq!(told.len(), 1, "{told:?}");
 
-    // Until the user goes on from the record held, a change of the record is refused and
-    // nothing is sent. Paykit's own gates refuse as `PaykitError::Refused`, so this variant
-    // is the client's refusal.
-    let puts = app_puts(&w);
-    let refused = shop
-        .set_public_endpoint(endpoint("btc-lightning-bolt12"), payload("lno1tips"))
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(PaykitError::Client(AppError::Refused(Refusal::NotNow(_))))
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(app_puts(&w), puts);
-
-    // With the go-ahead the same change goes out, and bob's Dispatch holds the record it
-    // signed.
-    shop.app_mut().build_on_held_record(told[0]).await.unwrap();
     shop.set_public_endpoint(endpoint("btc-lightning-bolt12"), payload("lno1tips"))
         .await
         .unwrap();
-    assert_eq!(app_puts(&w), puts + 1);
+    assert!(shop
+        .own_public_endpoints()
+        .unwrap()
+        .contains_key(&endpoint("btc-lightning-bolt12")));
     assert_eq!(
         w.bob.dispatch().app(&shop.app_id()).record.as_ref(),
         Some(shop.app().record())

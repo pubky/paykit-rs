@@ -21,13 +21,6 @@ private fun compareKeys(a: ByteArray, b: ByteArray): Int {
 
 /** Enrollment needs only the store. A Homeserver or payment call here fails the test. */
 internal class EnrollmentStore : WalletStore {
-    enum class AnswerFailure { UNAVAILABLE, UNKNOWN_BEFORE_COMMIT, UNKNOWN_AFTER_COMMIT }
-    private var answerFailure: AnswerFailure? = null
-
-    @Synchronized fun interruptAnswer(failure: AnswerFailure) {
-        check(answerFailure == null)
-        answerFailure = failure
-    }
 
     fun reopen(namespace: String, entries: List<String>) {
         for (line in entries) {
@@ -86,13 +79,6 @@ internal class EnrollmentStore : WalletStore {
 
     @Synchronized override fun commitIf(namespace: String, owner: ByteArray, writes: List<StoreWrite>): Boolean {
         if (owners[namespace]?.contentEquals(owner) != true) return false
-        val failure = answerFailure?.takeIf {
-            val keys = writes.filterIsInstance<StoreWrite.Put>().map { it.key.decodeToString() }
-            keys.any { it.startsWith("reg/") } && keys.any { it.startsWith("kid/") }
-        }
-        if (failure != null) answerFailure = null
-        if (failure == AnswerFailure.UNAVAILABLE) throw StorageException.Unavailable()
-        if (failure == AnswerFailure.UNKNOWN_BEFORE_COMMIT) throw StorageException.Unknown()
         for (write in writes) {
             when (write) {
                 is StoreWrite.Put -> rows[key(namespace, write.key)] = write.value.copyOf()
@@ -103,7 +89,6 @@ internal class EnrollmentStore : WalletStore {
                 }
             }
         }
-        if (failure == AnswerFailure.UNKNOWN_AFTER_COMMIT) throw StorageException.Unknown()
         return true
     }
 }
@@ -201,7 +186,11 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
     WalletHost(original, method, method, testDeclaration, testEndpoints).use { device ->
         device.load(app).use { wallet ->
             check(wallet.appId().contentEquals(app) && wallet.identity().contentEquals(identity))
-            check(wallet.backup().isNotEmpty())
+            // The first backup after a load reads the Dispatch, which this fixture closed.
+            try {
+                wallet.backup()
+                error("backed up without the Dispatch")
+            } catch (error: WalletException.RetryLater) { check(error.failure.code() == "transport") }
             val receipt = wallet.requestReceipts(request).single()
             val entry = wallet.payments().single()
             val periodUsage = AllowancePeriodUsage(entry.amount.value, 1uL)
@@ -230,10 +219,11 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 AppReviewView(app, "wallet.example", listOf(AppScope.Pay), listOf(AppPermission.CLAIMS_READ, AppPermission.CLAIMS_WRITE),
                     "path:rw", listOf(), "https://dispatch.example", false) to "AppReviewView",
                 GrantPathView("/pub/path", PathAccessKind.READ, null) to "GrantPathView",
+                LocalSigner(ByteArray(16) { 97 }, listOf(), false) to "LocalSigner",
                 AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
                 RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
                 ResumedAppApproval(app, AppApprovalOutcome.PENDING) to "ResumedAppApproval",
-                ResumedAppApprovals(listOf(), walletError) to "ResumedAppApprovals",
+                ResumedAppApprovals(ByteArray(16) { 97 }, listOf(), walletError) to "ResumedAppApprovals",
             )
             for ((value, name) in descriptions) check(value.toString() == "$name(<redacted>)")
             check(entry.amount.value == "7" && entry.attemptId == values[4])

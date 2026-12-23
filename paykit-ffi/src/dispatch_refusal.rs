@@ -51,8 +51,9 @@ pub enum DispatchRefusalKind {
     Approval,
     /// No wallet is installed under the supplied App ID.
     NotJoined,
-    /// The host must resolve an outstanding restore question.
-    RestoreQuestionOpen,
+    /// Another copy of this app took over from this one, which does nothing until it is
+    /// restored on this device (Dispatch spec 3.6): show what `NativeWallet::paused` answers.
+    Paused,
     /// The backup's naming key could not be authenticated (Dispatch spec 12.4).
     BackupNamingKey,
     /// The current state prevents the operation.
@@ -119,7 +120,7 @@ impl From<&Refusal> for DispatchRefusalKind {
             },
             Refusal::Approval(_) => Self::Approval,
             Refusal::NotJoined => Self::NotJoined,
-            Refusal::RestoreQuestionOpen => Self::RestoreQuestionOpen,
+            Refusal::Paused => Self::Paused,
             Refusal::BackupNamingKey => Self::BackupNamingKey,
             Refusal::NotNow(_) => Self::NotNow,
             Refusal::Usage(_) => Self::Usage,

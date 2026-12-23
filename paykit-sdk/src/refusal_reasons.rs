@@ -60,11 +60,23 @@ pub enum NotNowReason {
     /// shared records is still owed or waits for a scope key. A read that stops under a
     /// certificate Paykit refuses returns [`crate::Refusal::CertificateRefused`] instead, and
     /// one stopped for good, such as by the app's removal, the client's refusal.
+    ///
+    /// Later edits wait too while the client signs no record: after a restore, until a read
+    /// settles the record the next one builds on (Dispatch spec 4.2, 12.4).
     #[error(
-        "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's record \
-         after a load waits for a read to the end of the feed (Paykit spec 4)"
+        "Dispatch spec 4.2: a change of the app's record waits for a read to the end of the \
+         feed (Paykit spec 4)"
     )]
     RecordReadOwed,
+    /// The app refused the renewed certificate its signer issued last, and the Dispatch takes
+    /// no record under the one the app presents: the signer's next renewal that the app runs
+    /// with clears this (Dispatch spec 3.5, 4.2). Only the app's own record waits, and the user
+    /// has nothing to answer. No read ends it.
+    #[error(
+        "Dispatch spec 4.2: a change of the app's record waits for the signer's next renewal, \
+         since the app refused the last one"
+    )]
+    RecordRenewalRefused,
     /// A raise of the block floor left unwritten waits before it is tried again; the same
     /// call once the wait has passed clears this (Paykit wire 5.6).
     #[error("Paykit wire 5.6: a block floor raise left unwritten waits before it is tried again")]
@@ -103,8 +115,6 @@ pub enum ListingRetry {
     OriginalAction,
     /// Call `reconcile` again.
     Reconcile,
-    /// Call `end_reconcile` again.
-    EndReconcile,
 }
 
 impl ListingRetry {
@@ -113,7 +123,6 @@ impl ListingRetry {
             Self::Receive => "Call receive again",
             Self::OriginalAction => "Retry the original action",
             Self::Reconcile => "Call reconcile again",
-            Self::EndReconcile => "Call end_reconcile again",
         }
     }
 }

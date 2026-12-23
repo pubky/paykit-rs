@@ -17,7 +17,7 @@ use pubky_dispatch_client::app::{AppError, LeaveMode, Refusal as ClientRefusal, 
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::START_MS;
 
-use crate::common::{btc, endpoint, list_version, store, World, HOUR_MS};
+use crate::common::{btc, endpoint, list_version, store, FinishRestore, World, HOUR_MS};
 use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
@@ -1104,7 +1104,7 @@ async fn test_period_destination_of_a_held_proposal_shown_on_the_users_confirmat
     crate::common::restore_with_unknown_cursor(&mut wallet).await;
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     let refused = not_shown(&mut wallet, &request, january(), PayOptions::default()).await;
     assert!(matches!(refused, Refusal::HeldAfterRestore { .. }));
     assert_eq!(not_accepted(&mut wallet, &request).await, refused);

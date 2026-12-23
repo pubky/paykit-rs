@@ -137,11 +137,11 @@ struct Own {
 /// client.
 pub struct PaykitProtocol {
     own: RwLock<Option<Own>>,
-    /// A copy of the client's continuity state (`identity.json`'s `recovery_from` and
-    /// whether the client holds an alarm), which the receive step reads to judge whether the
-    /// history is continuous (Paykit spec 6, "Continuous history"). [`crate::Paykit`] copies
-    /// it in around its own calls (`Paykit::sync_continuity`); a protocol a host registers
-    /// itself keeps the default: no `recovery_from` and no alarm.
+    /// A copy of the client's continuity state (`identity.json`'s `recovery_from`), which the
+    /// receive step reads to judge whether the history is continuous (Paykit spec 6,
+    /// "Continuous history"). [`crate::Paykit`] copies it in around its own calls
+    /// (`Paykit::sync_continuity`); a protocol a host registers itself keeps the default: no
+    /// `recovery_from`.
     continuity: RwLock<crate::loss::Continuity>,
     /// Whether the app publishes its record, which decides whether it holds public
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
@@ -2469,7 +2469,7 @@ pub(crate) fn restore_paykit_layer(
     // until then, whichever certificate the client lists under.
     // No new attempt until a reconcile has run the payer pass, under `paykit_pay`: the backup
     // doesn't hold the attempts made after it (`Paykit::payer_pass_owed`).
-    let owed = state::local_put(key::PAYER_PASS_OWED, &true)
+    let owed = state::local_put(key::PAYER_PASS_OWED, &crate::hold::PayerPass::Owed)
         .map_err(|_| String::from("the restore's payer pass mark can't be written"))?;
     writes.push(owed);
     // Check the restored records for original deliveries whose disposition the host must

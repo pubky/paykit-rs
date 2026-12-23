@@ -268,14 +268,10 @@ fn test_wallet_errors_categorize_each_failure_with_a_stable_code() {
         assert_eq!((found, failure.code.as_str()), (category, code));
         assert_eq!(failure.refusal.is_some(), refused);
     }
-    // The enrollment and restore answers keep their own variants.
+    // The enrollment answer keeps its own variant.
     assert!(matches!(
         WalletError::from(AppError::Refused(AppRefusal::NotJoined)),
         WalletError::NotJoined
-    ));
-    assert!(matches!(
-        WalletError::from(AppError::Refused(AppRefusal::RestoreQuestionOpen)),
-        WalletError::RestoreQuestionOpen
     ));
 }
 
@@ -860,7 +856,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
         AppRefusal::RecoveryRequired { generation: 1 },
         AppRefusal::Approval(reason()),
         AppRefusal::NotJoined,
-        AppRefusal::RestoreQuestionOpen,
+        AppRefusal::Paused,
         AppRefusal::BackupNamingKey,
         AppRefusal::NotNow(reason()),
         AppRefusal::Usage(reason()),
@@ -876,10 +872,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
         AppRefusal::DenyListFull { over: 1 },
         AppRefusal::WontDeliver(pubky_dispatch_client::app::WontDeliver::GivenUp),
     ] {
-        let enrollment = matches!(
-            refusal,
-            AppRefusal::NotJoined | AppRefusal::RestoreQuestionOpen
-        );
+        let enrollment = matches!(refusal, AppRefusal::NotJoined);
         match categorized(AppError::Refused(refusal).into()) {
             Some((case, failure)) => add(failure.code.clone(), case_name(case)),
             None => assert!(enrollment, "a refusal outside the table"),
@@ -1045,7 +1038,6 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
         ListingRetryKind::Receive,
         ListingRetryKind::OriginalAction,
         ListingRetryKind::Reconcile,
-        ListingRetryKind::EndReconcile,
         ListingRetryKind::Unknown,
     ]
     .into_iter()
@@ -1059,6 +1051,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
         R::FloorRaiseWaiting,
         R::EndpointChangeUntold,
         R::RecordReadOwed,
+        R::RecordRenewalRefused,
         R::NoServiceTime,
         R::ReadAgain,
         R::EarlierWriteUnresolved,
@@ -1078,6 +1071,7 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
             | R::FloorRaiseWaiting
             | R::EndpointChangeUntold
             | R::RecordReadOwed
+            | R::RecordRenewalRefused
             | R::NoServiceTime
             | R::ReadAgain
             | R::EarlierWriteUnresolved
@@ -1507,6 +1501,11 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
             Refusal::NotNow(paykit_sdk::NotNowReason::RecordReadOwed),
             "retry_later",
             "record_read_owed",
+        ),
+        (
+            Refusal::NotNow(paykit_sdk::NotNowReason::RecordRenewalRefused),
+            "retry_later",
+            "record_renewal_refused",
         ),
     ] {
         let (found, failure) = categorized(PaykitError::Refused(refusal).into()).unwrap();

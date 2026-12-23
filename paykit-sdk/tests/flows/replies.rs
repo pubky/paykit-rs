@@ -3113,7 +3113,7 @@ async fn test_reply_loss_acknowledgement_before_the_first_restored_receive_keeps
     let mut restored = Paykit::restore(
         w.env(&w.bob, storage),
         Default::default(),
-        &chosen,
+        &crate::common::taken_again(&chosen),
         w.rail.clone(),
         w.timer(),
     )

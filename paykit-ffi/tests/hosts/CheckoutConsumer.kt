@@ -69,6 +69,42 @@ internal suspend fun NativeWallet.finishReceive() {
     error("wallet did not complete its feed")
 }
 
+// Finish the reconciliation after each receive, as a host does after a restore.
+private suspend fun NativeWallet.finishedReconciliation(): WalletReconciliation {
+    repeat(8) {
+        finishReceive()
+        when (val end = finishReconciliation()) {
+            is ReconciliationFinish.Done -> return checkNotNull(end.report)
+            is ReconciliationFinish.Later -> {}
+        }
+    }
+    error("the reconciliation didn't finish")
+}
+
+// The copy left on the first device pauses at its next read: every call that pays, sends, reads
+// or backs up is refused, and it says so right after a load too.
+private suspend fun refusedWhilePaused(
+    source: WalletHost, app: ByteArray, request: RequestId, options: PaymentOptions,
+) {
+    fun paused(error: WalletException?) =
+        check((error as? WalletException.Recovery)?.failure?.code() == "paused") { "not refused as paused" }
+    source.load(app).use { left ->
+        check(left.paused() == null)
+        check(left.receive().stopped)
+        check(checkNotNull(left.paused()).n > 1uL)
+        left.shutdown()
+    }
+    source.load(app).use { left ->
+        check(left.paused() != null)
+        for (call in listOf<suspend () -> Unit>({ left.receive() }, { left.backup() })) {
+            paused(try { call(); null } catch (error: WalletException) { error })
+        }
+        paused((left.payRequest(request, options).decision as PaymentDecision.Error).error)
+        check(left.requests().entries.any { it.id.requestHash.contentEquals(request.requestHash) })
+        left.shutdown()
+    }
+}
+
 private suspend fun restoreCheckout(
     fixture: CheckoutFixture, source: WalletHost, app: ByteArray, reference: ByteArray,
     method: CheckoutMethod, action: String,
@@ -100,77 +136,39 @@ private suspend fun restoreCheckout(
         host.restore(app, backup).use { wallet ->
             check(wallet.appId().contentEquals(app))
             check(wallet.restoreState().reconciling)
-            var asked = false
+            // The first copy registered a key since the backup. The wallet takes it as its
+            // own, tells of the other device and asks nothing.
+            var told = false
             repeat(8) {
-                if (!asked) asked = wallet.receive().events.any {
-                    ((it.data as? WalletEventData.Recovery)?.event as? RecoveryEvent.RestoreQuestion)?.n == listOf(1uL)
+                if (!told) told = wallet.receive().events.any {
+                    ((it.data as? WalletEventData.Account)?.event as? AccountEvent.RegisteredElsewhere)?.n == 1uL
                 }
             }
-            check(asked && wallet.restoreState().registrations == listOf(1uL))
+            check(told && wallet.paused() == null)
             wallet.shutdown()
         }
         host.load(app).use { wallet ->
             val state = wallet.restoreState()
-            check(state.reconciling && state.cursor != null && state.registrations == listOf(1uL))
+            check(state.reconciling && state.cursor != null)
             check(state.toString() == "WalletRestoreState(<redacted>)")
-            try {
-                wallet.confirmRestoredRegistrations(emptyList())
-                error("the stale restore question was accepted")
-            } catch (error: WalletException.NotSent) {
-                checkNotNull(error.failure.refusal()).use { check(it.kind() is RefusalKind.Usage) }
-            }
-            check(wallet.restoreState().registrations == state.registrations)
-            suspend fun interruptConfirmation(failure: EnrollmentStore.AnswerFailure) {
-                destination.interruptAnswer(failure)
-                try {
-                    wallet.confirmRestoredRegistrations(state.registrations)
-                    error("registration answer unexpectedly reported a durable result")
-                } catch (error: WalletException.Storage) {
-                    if (failure == EnrollmentStore.AnswerFailure.UNAVAILABLE) check(error.failure is StorageException.Unavailable)
-                    else check(error.failure is StorageException.Unknown)
-                }
+            val report = wallet.finishedReconciliation()
+            check(!report.payerSkipped && !wallet.restoreState().reconciling)
+            if (action == "doubt") {
+                val charged = method.chargedAttempt()
+                val attempt = report.doubtful.flatMap { it.attempts }.single { it.attemptId() == charged }
+                wallet.resolveConfirmedAttempt(attempt, ConfirmedResolution.PAID)
+                check(wallet.reconcile().doubtful.isEmpty() && method.calls.get() == 1)
+            } else {
+                check(report.doubtful.isEmpty() && method.calls.get() == 0)
             }
             if (action == "refuse") {
-                interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_BEFORE_COMMIT)
-                try {
-                    wallet.refuseRestoredRegistrations(state.registrations)
-                    error("the unrecognized registration did not stop the wallet")
-                } catch (_: WalletException.Recovery) {}
-                val alarm = wallet.restoreState().alarm as DispatchAlarm.Compromise
-                check(alarm.n == 1uL && method.calls.get() == 0)
-                try {
-                    wallet.confirmRestoredRegistrations(state.registrations)
-                    error("a stopped registration was confirmed")
-                } catch (_: WalletException.Recovery) {}
-                check(wallet.restoreState().alarm == alarm)
-            } else {
-                if (action == "confirm") {
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNAVAILABLE)
-                    check(wallet.restoreState().registrations == state.registrations)
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_BEFORE_COMMIT)
-                    // Retry the same answer on the same handle without an intervening read.
-                    interruptConfirmation(EnrollmentStore.AnswerFailure.UNKNOWN_AFTER_COMMIT)
-                    check(wallet.restoreState().registrations.isEmpty())
-                    try {
-                        wallet.confirmRestoredRegistrations(state.registrations)
-                        error("an already committed answer was confirmed again")
-                    } catch (error: WalletException) {
-                        checkNotNull(error.categorized?.refusal())
-                    }
-                } else wallet.confirmRestoredRegistrations(state.registrations)
-                wallet.finishReceive()
-                val report = wallet.reconcile()
-                check(!report.payerSkipped && wallet.restoreState().registrations.isEmpty())
-                if (action == "doubt") {
-                    val charged = method.chargedAttempt()
-                    val attempt = report.doubtful.flatMap { it.attempts }.single { it.attemptId() == charged }
-                    wallet.resolveConfirmedAttempt(attempt, ConfirmedResolution.PAID)
-                    check(wallet.reconcile().doubtful.isEmpty() && method.calls.get() == 1)
-                } else {
-                    check(report.doubtful.isEmpty() && method.calls.get() == 0)
+                refusedWhilePaused(source, app, original, options)
+                check(method.calls.get() == 0)
+                source.restore(app, wallet.backup()).use { back ->
+                    check(back.paused() == null)
+                    back.finishReceive()
+                    back.shutdown()
                 }
-                wallet.endConfirmedReconciliation()
-                check(!wallet.restoreState().reconciling)
             }
             wallet.shutdown()
         }
@@ -241,7 +239,7 @@ private suspend fun NativeWallet.reviewLoss(
     val first = shown()
     followLoss(fixture, true)
     val current = shown()
-    endConfirmedReconciliation()
+    finishedReconciliation()
     check(current.obligation.contentEquals(first.obligation))
     val earlier = checkNotNull(first.beforeLoss)
     val latest = checkNotNull(current.beforeLoss)
@@ -321,7 +319,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         if (recovery == CheckoutReview.PROVIDER_LOSS) {
                             wallet.followLoss(fixture, false)
                             check(wallet.lossReport().doubtful.isEmpty())
-                            wallet.endConfirmedReconciliation()
+                            wallet.finishedReconciliation()
                             wallet.allowConnect(fixture.payee())
                         }
                         val sent = fixture.sendCheckout()

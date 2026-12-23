@@ -9,7 +9,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::{app_record_path, AppRecord};
 use serde_json::{json, Value};
 
-use crate::common::{btc, endpoint, World, HOUR_MS};
+use crate::common::{btc, endpoint, FinishRestore, World, HOUR_MS};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -1695,7 +1695,7 @@ async fn test_public_older_record_after_an_older_in_place_restore_not_used() {
     assert_eq!(listed(&mut wallet, &w).await, ["btc-lightning-bolt12"]);
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     assert_eq!(listed(&mut wallet, &w).await, ["btc-lightning-bolt12"]);
     // A record newer than both is used as usual.
     publish_at(
@@ -1750,7 +1750,7 @@ async fn test_public_conflict_seen_after_the_backup_kept_across_an_in_place_rest
     assert_eq!(listed(&mut wallet, &w).await, conflicted);
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     assert_eq!(listed(&mut wallet, &w).await, conflicted);
     assert_ne!(conflicted, ["btc-lightning-bolt11"]);
 }

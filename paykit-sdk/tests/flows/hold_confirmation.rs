@@ -10,7 +10,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, request_from, store, FinishRestore, World};
 
 async fn shown(app: &Paykit, request: &RequestRef) -> paykit_sdk::HeldRequest {
     assert_eq!(
@@ -38,7 +38,7 @@ async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut app).await;
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     app
 }
 
@@ -665,7 +665,7 @@ async fn restore_commit(after: bool) {
         .unwrap()
     };
     loaded.reconcile().await.unwrap();
-    loaded.end_reconcile(UserConfirmed::new()).await.unwrap();
+    loaded.finish_restore().await.unwrap();
     let current = shown(&loaded, &request).await;
     assert_ne!(current, confirmed);
     loaded
@@ -837,7 +837,7 @@ async fn test_hold_confirmation_applied_after_a_newer_hold_stays_held_after_a_cl
         Some(pubky_dispatch_client::app::HeldCursor::Clean)
     );
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     assert!(restored.request(&request).await.unwrap().held.is_some());
     for automatic in [false, true] {
         let refused = if automatic {

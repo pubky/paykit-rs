@@ -8,10 +8,10 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
-    AllowanceResume, AllowanceRole, AllowanceStatus, DispatchAlarm, HostRail, NativeWallet,
-    PaymentDecision, PaymentOutcome, PaymentResult, PaymentStage, RefusalKind, RequestId,
-    ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost,
-    WalletScopes,
+    AllowanceResume, AllowanceRole, AllowanceStatus, CursorStatus, DispatchAlarm, HostRail,
+    NativeWallet, PaymentDecision, PaymentOutcome, PaymentResult, PaymentStage, RefusalKind,
+    RequestId, ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure,
+    WalletHost, WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
@@ -489,20 +489,7 @@ async fn confirmation(world: &World) -> TestResult {
         .restore(id, backup)
         .await?;
     receive(&restored).await?;
-    let mut remaining = 8;
-    loop {
-        match restored.reconcile().await {
-            Ok(_) => break,
-            // The restored records are still being listed: a wait.
-            Err(WalletError::RetryLater { failure })
-                if failure.code() == "records_unlisted" && remaining > 1 =>
-            {
-                remaining -= 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    restored.end_confirmed_reconciliation().await?;
+    super::reconcile::finish(&restored).await?;
     let view = restored.allowance(record.clone()).await?;
     assert!(view.confirmation_needed && !view.consented);
 
@@ -558,19 +545,7 @@ async fn resume(world: &World) -> TestResult {
     restoring.rail = Arc::new(p.account.rail_without_restored_history());
     let restored = restoring.restore(id, backup).await?;
     receive(&restored).await?;
-    let mut remaining = 8;
-    loop {
-        match restored.reconcile().await {
-            Ok(_) => break,
-            Err(WalletError::RetryLater { failure })
-                if failure.code() == "records_unlisted" && remaining > 1 =>
-            {
-                remaining -= 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    restored.end_confirmed_reconciliation().await?;
+    super::reconcile::finish(&restored).await?;
     let view = restored.allowance(record.clone()).await?;
     assert!(view.resume_needed && view.confirmation_needed && !view.consented);
     let AllowanceResume::Offered { offer } = restored.allowance_resume(record.clone()).await?
@@ -613,6 +588,49 @@ async fn resume(world: &World) -> TestResult {
 fn test_allowance_resume_confirms_both_holds_after_a_restore() {
     run(Backend::Scripted, resume);
     run(Backend::Service, resume);
+}
+
+/// A wallet pays under an Allowance, reads its feed to the end and is backed up, and nothing
+/// reads the feed before it is restored into an empty store. The first read ends within the
+/// listing, seconds after the restore, and the restore is clean all the same (Dispatch spec
+/// 12.4, "The held cursor"), so no request waits for the user.
+async fn restored_after_payment(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept()).await?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let result = p
+        .payer
+        .pay_under_allowance(request, record, Some("btc-lightning-bolt11".into()))
+        .await?;
+    assert!(matches!(decision(result)?, PaymentOutcome::Paid { .. }));
+    receive(&p.payer).await?;
+    let id = p.payer.app_id().await?;
+    let backup = p.payer.backup().await?;
+    p.payer.shutdown().await?;
+
+    let directory = tempfile::tempdir()?;
+    let restoring = host(world, directory.path(), p.account.clone());
+    let restored = restoring.restore(id, backup).await?;
+    world.advance_ms(3_000);
+    let report = restored.receive().await?;
+    assert!(report.more && report.held_cursor.is_none());
+    assert!(restored.restore_state().await?.cursor.is_none());
+    for _ in 0..8 {
+        world.advance_ms(3_000);
+        if !restored.receive().await?.more {
+            break;
+        }
+    }
+    let state = restored.restore_state().await?;
+    assert!(matches!(state.cursor, Some(CursorStatus::Clean)));
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_payment_then_a_slow_restore_is_clean() {
+    run(Backend::Scripted, restored_after_payment);
+    run(Backend::Service, restored_after_payment);
 }
 
 async fn scopes(world: &World) -> TestResult {
@@ -866,18 +884,7 @@ async fn after_loss(wallet: &NativeWallet, generation: u64) -> TestResult {
     if !listed {
         return Err("the wallet did not list its records after the loss".into());
     }
-    for _ in 0..12 {
-        match wallet.reconcile().await {
-            // The records are still being listed: a wait.
-            Err(WalletError::RetryLater { failure }) if failure.code() == "records_unlisted" => {}
-            result => {
-                result?;
-                wallet.end_confirmed_reconciliation().await?;
-                return Ok(());
-            }
-        }
-    }
-    Err("the reconciliation after the loss did not finish its listing".into())
+    super::reconcile::finish(wallet).await
 }
 
 #[test]

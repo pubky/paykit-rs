@@ -279,6 +279,14 @@ async function stepApproveApp(): Promise<string> {
     'the grant was not asked for as reviewed'
   );
   await owned.appJoins();
+  // This device signs already, so the restore changes nothing.
+  const restored = await host.restoreOwnSigner(identity, own.signerId);
+  check(
+    sameBytes(restored.signerId, own.signerId) &&
+      restored.cutOff.length === 0 &&
+      !restored.recordsReplaced,
+    'the restore changed a signer that signs already'
+  );
   const left = await wallet.leaveDispatch(5_000n);
   check(left === LeaveOutcome.Left, 'the wallet did not leave');
   await wallet.shutdown();

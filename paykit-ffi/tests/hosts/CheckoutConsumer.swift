@@ -105,6 +105,52 @@ extension NativeWallet {
     }
 }
 
+private extension NativeWallet {
+    /// Finish the reconciliation after each receive, as a host does after a restore.
+    func finishedReconciliation() async throws -> WalletReconciliation {
+        for _ in 0..<8 {
+            try await finishReceive()
+            switch try await finishReconciliation() {
+            case let .done(report?): return report
+            case .later: continue
+            case .done(nil): preconditionFailure("the reconciliation had nothing to finish")
+            }
+        }
+        preconditionFailure("the reconciliation didn't finish")
+    }
+}
+
+/// The copy left on the first device pauses at its next read: every call that pays, sends, reads
+/// or backs up is refused, and it says so right after a load too.
+private func refusedWhilePaused(
+    source: WalletHost, app: Data, request: RequestId, options: PaymentOptions
+) async throws {
+    func paused(_ error: Error?) {
+        guard case let .Recovery(failure)? = error as? WalletError, failure.code() == "paused" else {
+            preconditionFailure("not refused as paused")
+        }
+    }
+    let first = try await source.load(appId: app)
+    let before = try await first.paused()
+    let read = try await first.receive()
+    let pause = try await first.paused()
+    precondition(before == nil && read.stopped && (pause?.n ?? 0) > 1)
+    try await first.shutdown()
+
+    let left = try await source.load(appId: app)
+    let still = try await left.paused()
+    precondition(still != nil)
+    do { _ = try await left.receive(); paused(nil) } catch { paused(error) }
+    do { _ = try await left.backup(); paused(nil) } catch { paused(error) }
+    guard case let .error(refused) = try await left.payRequest(id: request, options: options).decision else {
+        preconditionFailure("a paused wallet paid")
+    }
+    paused(refused)
+    let held = try await left.requests().entries
+    precondition(held.contains { $0.id.requestHash == request.requestHash })
+    try await left.shutdown()
+}
+
 private func restoreCheckout(
     fixture: CheckoutFixture, source: WalletHost, app: Data, reference: Data,
     method: CheckoutMethod, action: String
@@ -137,58 +183,46 @@ private func restoreCheckout(
     let restoredId = try await restored.appId()
     let initial = try await restored.restoreState()
     precondition(restoredId == app && initial.reconciling)
-    var asked = false
-    for _ in 0..<8 where !asked {
+    // The first copy registered a key since the backup. The wallet takes it as its own, tells
+    // of the other device and asks nothing.
+    var told = false
+    for _ in 0..<8 where !told {
         let report = try await restored.receive()
-        asked = report.events.contains {
-            if case let .recovery(.restoreQuestion(numbers)) = $0.data { return numbers == [1] }
+        told = report.events.contains {
+            if case let .account(.registeredElsewhere(n, _)) = $0.data { return n == 1 }
             return false
         }
     }
-    let shown = try await restored.restoreState()
-    precondition(asked && shown.registrations == [1])
+    let paused = try await restored.paused()
+    precondition(told && paused == nil)
     try await restored.shutdown()
 
     let reopen = try await host.load(appId: app)
     let state = try await reopen.restoreState()
-    precondition(state.reconciling && state.cursor != nil && state.registrations == [1])
+    precondition(state.reconciling && state.cursor != nil)
     precondition(String(describing: state) == "WalletRestoreState(<redacted>)")
     precondition(String(reflecting: state) == "WalletRestoreState(<redacted>)" && Mirror(reflecting: state).children.isEmpty)
-    do {
-        try await reopen.confirmRestoredRegistrations(registrations: [])
-        preconditionFailure("the stale restore question was accepted")
-    } catch let WalletError.NotSent(failure) {
-        guard case .usage? = failure.refusal()?.kind() else { preconditionFailure("unexpected restore refusal") }
-    }
-    let stillPending = try await reopen.restoreState()
-    precondition(stillPending.registrations == state.registrations)
-    if action == "refuse" {
-        do {
-            try await reopen.refuseRestoredRegistrations(registrations: state.registrations)
-            preconditionFailure("the unrecognized registration did not stop the wallet")
-        } catch WalletError.Recovery {}
-        let stopped = try await reopen.restoreState()
-        guard case let .compromise(n, _)? = stopped.alarm else { preconditionFailure("missing compromise alarm") }
-        precondition(n == 1 && method.calls == 0)
+    let report = try await reopen.finishedReconciliation()
+    let ended = try await reopen.restoreState()
+    precondition(!report.payerSkipped && !ended.reconciling)
+    if action == "doubt" {
+        let charged = try method.chargedAttempt()
+        let attempts = report.doubtful.flatMap(\.attempts).filter { $0.attemptId() == charged }
+        guard attempts.count == 1, let attempt = attempts.first else { preconditionFailure("missing charged attempt") }
+        try await reopen.resolveConfirmedAttempt(attempt: attempt, resolution: .paid)
+        let reviewed = try await reopen.reconcile()
+        precondition(reviewed.doubtful.isEmpty && method.calls == 1)
     } else {
-        try await reopen.confirmRestoredRegistrations(registrations: state.registrations)
-        try await reopen.finishReceive()
-        let report = try await reopen.reconcile()
-        let answered = try await reopen.restoreState()
-        precondition(!report.payerSkipped && answered.registrations.isEmpty)
-        if action == "doubt" {
-            let charged = try method.chargedAttempt()
-            let attempts = report.doubtful.flatMap(\.attempts).filter { $0.attemptId() == charged }
-            guard attempts.count == 1, let attempt = attempts.first else { preconditionFailure("missing charged attempt") }
-            try await reopen.resolveConfirmedAttempt(attempt: attempt, resolution: .paid)
-            let reviewed = try await reopen.reconcile()
-            precondition(reviewed.doubtful.isEmpty && method.calls == 1)
-        } else {
-            precondition(report.doubtful.isEmpty && method.calls == 0)
-        }
-        try await reopen.endConfirmedReconciliation()
-        let finished = try await reopen.restoreState()
-        precondition(!finished.reconciling)
+        precondition(report.doubtful.isEmpty && method.calls == 0)
+    }
+    if action == "refuse" {
+        try await refusedWhilePaused(source: source, app: app, request: original, options: options)
+        precondition(method.calls == 0)
+        let back = try await source.restore(appId: app, bytes: reopen.backup())
+        let ends = try await back.paused()
+        precondition(ends == nil)
+        try await back.finishReceive()
+        try await back.shutdown()
     }
     try await reopen.shutdown()
     if action == "confirm" {
@@ -313,7 +347,7 @@ private func reviewLoss(_ wallet: NativeWallet, _ fixture: CheckoutFixture, _ re
     let first = try await shown()
     try await wallet.followLoss(fixture, second: true)
     let current = try await shown()
-    try await wallet.endConfirmedReconciliation()
+    _ = try await wallet.finishedReconciliation()
     guard let earlier = first.beforeLoss, let latest = current.beforeLoss,
           let oldPayment = earlier.payment, let currentPayment = latest.payment else {
         preconditionFailure("missing original obligation and loss")
@@ -453,7 +487,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
         try await payer.followLoss(fixture, second: false)
         let report = try await payer.lossReport()
         precondition(report.doubtful.isEmpty)
-        try await payer.endConfirmedReconciliation()
+        _ = try await payer.finishedReconciliation()
         try await payer.allowConnect(payee: fixture.payee())
     }
     let request = try await fixture.sendCheckout()

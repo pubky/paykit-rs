@@ -11,7 +11,8 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
 use crate::common::{
-    btc, day_window, draft, endpoint, list_version, request_from, store, World, HOUR_MS,
+    btc, day_window, draft, endpoint, list_version, request_from, store, FinishRestore, World,
+    HOUR_MS,
 };
 
 /// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, with bob's request received,
@@ -391,10 +392,7 @@ async fn test_blocked_restore_reads_the_deny_list_again_before_a_payment() {
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let refused = restored
         .pay_request(&request, PayOptions::default())
         .await
@@ -984,10 +982,7 @@ async fn test_blocked_own_block_kept_unanswered_survives_a_restore_and_is_writte
     .await
     .unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     wallet.receive(None).await.unwrap();
     let lists = wallet.app_mut().allow_list().await.unwrap();
     assert!(lists.deny.contains(&w.bob_id()));
@@ -1694,10 +1689,7 @@ async fn test_blocked_own_unblock_kept_unanswered_not_restored() {
     .await
     .unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet
         .app()
@@ -6796,10 +6788,7 @@ async fn test_blocked_own_block_after_the_backup_survives_an_older_in_place_rest
     );
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     let lists = wallet.app_mut().allow_list().await.unwrap();
     assert!(lists.deny.contains(&w.bob_id()));
     let refused = wallet
@@ -6861,10 +6850,7 @@ async fn test_blocked_held_rejection_after_the_backup_survives_an_older_in_place
     assert_eq!(value["d"]["restored"], true, "{value}");
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     assert_eq!(
         wallet.request(&request).await.unwrap().status,
         paykit_sdk::RequestStatus::Rejected

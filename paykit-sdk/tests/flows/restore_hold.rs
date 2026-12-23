@@ -15,7 +15,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, list_version, request_from, store, World, HOUR_MS};
+use crate::common::{draft, list_version, request_from, store, FinishRestore, World, HOUR_MS};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 /// Restore with an unknown held cursor to exercise the confirmation paths.
@@ -31,7 +31,7 @@ async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut app).await;
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     app
 }
 
@@ -94,7 +94,7 @@ async fn test_restore_hold_cancellation_resent_after_the_restore_stops_for_good(
 }
 
 #[tokio::test]
-async fn test_restore_hold_asks_sent_when_reconcile_mode_ends_without_reconciling() {
+async fn test_restore_hold_asks_sent_once_when_the_finish_ends_reconcile_mode() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -112,9 +112,8 @@ async fn test_restore_hold_asks_sent_when_reconcile_mode_ends_without_reconcilin
     .await
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut app).await;
-    // The host ends reconcile mode at once: the counterparty is still asked to re-send,
-    // once (Paykit spec 7.2).
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    // The finish asks the counterparty to re-send, once (Paykit spec 7.2).
+    app.finish_restore().await.unwrap();
     let answered = shop.receive(None).await.unwrap();
     assert!(answered.resends >= 1, "no re-send request reached bob");
     app.receive(None).await.unwrap();
@@ -372,7 +371,7 @@ async fn test_restore_hold_stop_kept_before_the_backup_stops_after_it() {
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     cancel(&mut shop, &request).await;
-    refuse_writes(&w, 4);
+    refuse_writes(&w, 1);
     let _ = wallet.receive(None).await;
     assert_eq!(
         wallet
@@ -385,7 +384,19 @@ async fn test_restore_hold_stop_kept_before_the_backup_stops_after_it() {
     );
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    let mut app = restored_read_first(&w, &backup, store()).await;
+    // The restored app's placement is refused too, so only the carried stop refuses.
+    let mut app = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::first_client_read(&mut app).await;
+    refuse_writes(&w, 3);
+    app.receive(None).await.unwrap();
     reconciled(&mut app).await;
     let refused = app
         .pay_request(&request, crate::common::over_hold(&app, &request).await)
@@ -1459,7 +1470,7 @@ async fn restored_read_first(
 /// Reconcile `app` and end reconcile mode.
 async fn reconciled(app: &mut Paykit) {
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
 }
 
 /// The restore's hold as Paykit keeps it (`p/rh`).
@@ -2028,8 +2039,7 @@ async fn test_restore_hold_user_resolves_a_restored_wait() {
     }
 }
 
-/// `backup` restored over `storage`, in place when it holds an installation, its restored
-/// registrations confirmed, out of reconcile.
+/// `backup` restored over `storage`, in place when it holds an installation, out of reconcile.
 async fn restored_on(
     w: &World,
     backup: &PaykitBackup,
@@ -2045,23 +2055,6 @@ async fn restored_on(
     .await
     .unwrap_or_else(|error| panic!("the restore: {error:?}"));
     app.receive(None).await.unwrap();
-    // The other own app joined after the backup: its registration is a question the user
-    // answers before the reconcile goes on.
-    if let Err(error) = app.reconcile().await {
-        assert!(
-            matches!(
-                error,
-                paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                    pubky_dispatch_client::app::Refusal::RestoreQuestionOpen
-                ))
-            ),
-            "{error:?}"
-        );
-        app.app_mut()
-            .confirm_restored_registrations(UserConfirmed::new())
-            .await
-            .unwrap();
-    }
     reconciled(&mut app).await;
     app
 }

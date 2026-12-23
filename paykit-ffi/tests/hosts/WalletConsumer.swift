@@ -274,8 +274,12 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let reopened = try await sameDevice.load(appId: app)
     let checkedId = try await reopened.appId()
     let checkedIdentity = try await reopened.identity()
-    let backup = try await reopened.backup()
-    precondition(checkedId == app && checkedIdentity == bytes(1) && !backup.isEmpty)
+    precondition(checkedId == app && checkedIdentity == bytes(1))
+    // The first backup after a load reads the Dispatch, which this fixture closed.
+    do {
+        _ = try await reopened.backup()
+        preconditionFailure("backed up without the Dispatch")
+    } catch let WalletError.RetryLater(failure) { precondition(failure.code() == "transport") }
     let receipts = try await reopened.requestReceipts(id: id)
     let journal = try await reopened.payments()
     precondition(journal.count == 1 && journal[0].receipt?.messageId == receipts.first?.messageId)
@@ -306,10 +310,11 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (AppReviewView(appId: app, clientId: "wallet.example", scopes: [.pay], permissions: [.claimsRead, .claimsWrite],
             capabilities: "path:rw", grantPaths: [], dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
         (GrantPathView(path: "/pub/path", access: .read, purpose: nil), "GrantPathView"),
+        (LocalSigner(signerId: Data(repeating: 97, count: 16), cutOff: [], recordsReplaced: false), "LocalSigner"),
         (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
         (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
         (ResumedAppApproval(appId: app, outcome: .pending), "ResumedAppApproval"),
-        (ResumedAppApprovals(approvals: [], periodicWorkError: .NotSigner), "ResumedAppApprovals"),
+        (ResumedAppApprovals(signerId: Data(repeating: 97, count: 16), approvals: [], periodicWorkError: .NotSigner), "ResumedAppApprovals"),
     ]
     for (value, name) in descriptions {
         let expected = "\(name)(<redacted>)"

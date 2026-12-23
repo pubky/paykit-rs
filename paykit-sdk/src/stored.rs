@@ -1390,7 +1390,7 @@ impl Paykit {
     /// was forgotten and before its note and mark went carries the mark alone, which nothing
     /// else removes. A mark whose entry the client still holds stays, so that entry is still
     /// forgotten rather than judged again (Paykit spec 8.1, "When it is judged"). Run once
-    /// the restored entries are reconciled ([`Paykit::end_reconcile`]).
+    /// the restored entries are reconciled ([`Paykit::finish_reconcile`]).
     pub(crate) async fn drop_unbacked_left_out(&mut self) -> Result<()> {
         let marks = self.local_scan::<bool>(key::LEFT_OUT).await?;
         if marks.is_empty() {
