@@ -7,6 +7,116 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc7] - 2026-12-23
+
+Seventh published build of Paykit v0.2, for integration work. It is not the launch build.
+
+- Who paid is decided first for every kept proof of a payment without a request
+  (Paykit spec 8.4). Once the payment method states that its sender didn't pay, or no
+  longer declares that it can state it, the wallet keeps nothing of the proof at its
+  next receive, with no notice, also while another opening is pending, its sender is
+  blocked, or its record is divergent or doesn't read. A proof kept over a divergent
+  record that is gone and confirmed becomes an ordinary waiting proof, and holds up no
+  other payer's.
+- `Paykit::confirm_payment` (`confirm_payment` in the bindings) no longer refuses a
+  payment without a request with `Refusal::Divergent`. It returns `None` while a record
+  of the same payer that was divergent still holds a credit, and is never credited by
+  hand (Paykit spec 8.1).
+- The version of Paykit's local state is 8. State or a backup of an earlier release
+  candidate is refused.
+- A removal of the app stays known when the store fails to keep the
+  `identity.json` that shows it, and the next refused call stores it.
+  `Paykit::recovery_members` answers `Refusal::AppRemoved` when its own read
+  finds the removal.
+- `Paykit::verify_payment` and `Paykit::confirm_payment` answer
+  `Refusal::DispatchUnavailable` (`dispatch_unavailable`, `RetryLater`) while
+  the settlement's bucket can't be read for now, instead of
+  `Refusal::MaybeCredited` with a `CreditNeedsUser` notice. Nothing is credited
+  then, whatever the user confirmed, and the same call credits the payment once
+  the Dispatch answers (Paykit spec 8.1 step 4).
+- `Paykit::confirm_payment_with` refuses a settlement whose mark the app first
+  reads in a divergent bucket, also with `with_maybe_credited_confirmed`:
+  before, that call could credit it a second time (Paykit spec 8.1 step 4).
+- Wallet bindings: `shutdown()` beside `leaveDispatch` or another `shutdown()`
+  returns once the store is released, and a `feedWait` that ends at the moment
+  of the sign-out answers `Closed`.
+- Wallet bindings: a late "paid" of the host's `pay` stays in memory until its
+  proof is in the journal, also without `paykit_pay`, while the wallet waits
+  for its keys, and for a payment a restore lost, which the next `reconcile`
+  records. It is lost if the process ends first, and `leaveDispatch` drops it.
+- `Paykit::reconcile` sends the proof of an own payment marked failed that the
+  journal lacks, once the method's own answer says it was paid (Paykit spec
+  7.1).
+- `Paykit::resume_payments` takes a method's own late "paid" for a finished
+  payment without a proof also after it stopped asking the method's history.
+- `Paykit::allowances` and `Paykit::allowance` ignore a record under another
+  policy that waits for its scope key (Paykit spec 6).
+- `Paykit::lists_waiting_for_endpoints` names an undelivered list also when the
+  one before it arrived more than 60 days ago, and a single-use list whose
+  proof was stored and then opened no record (Paykit spec 8.4).
+- Host guide, "When the user signs out": how a host keeps the app for a
+  sign-out that the user can undo.
+- Breaking: a restore asks nothing about receive keys registered since the
+  backup. The restored copy takes them as its own, and the other copy of the app
+  pauses (Dispatch spec 3.6, 12.4). `Paykit::confirm_restored_registrations`,
+  `Paykit::refuse_restored_registrations`, `AccountEvent::RestoreQuestion` and
+  `DispatchAlarm::Compromise` are removed.
+- `AppEvent::AlarmEnded` says that a later generation ended an alarm, and
+  `AppEvent::RegisteredElsewhere` that another copy of the app took over. Both
+  stay among the unacknowledged events until the host acknowledges them.
+- A claim the lost service signed a settled proof of raises no alarm when the
+  next service shows it free. Its request stays refused as already paid. Without
+  such a proof, or once the app saw the claim settled at the next service too,
+  the alarm is raised as before.
+- Breaking: `buildOnHeldRecord` and the codes `own_record_held` and
+  `record_report_outdated` are removed. An edit of the app's record waits with
+  `record_read_owed`, or with the new `record_renewal_refused` while the app
+  refuses the renewed certificate the record is under; both are `RetryLater`.
+- `Paykit::restore` of the backup its store was already restored from opens the
+  wallet as `Paykit::load` does.
+- Wallet bindings: the first `backup()` after a load reads the Dispatch once,
+  and answers `RetryLater` offline.
+- Breaking: `WalletHost::restore_own_signer` and `take_over_signing` return
+  `LocalSigner` instead of the bare signer ID, which is its `signer_id`.
+  `cut_off` names the apps that have to connect again, and `records_replaced`
+  says whether this device's signer records were replaced. Both calls also go
+  on with the identity key alone where the signer's backup is missing, damaged
+  or old (Dispatch spec 12.8). A restore over records that are missing, damaged
+  or behind gives a new signer ID each time, so of two copies of one
+  installation the one restored last signs, and the other one answers
+  `NotSigner`. `ResumedAppApprovals.signer_id` returns the present ID at each
+  start. A restore that went through never fails because its note of replaced
+  records couldn't be cleared: at worst a later restore says `records_replaced`
+  once more.
+- `WalletHost::approve_own_enrollment` sets the identity up anew over records
+  of a first set-up that no longer read.
+- Signer records on the device that no longer read or verify answer
+  `WalletError::SignerRestoreRequired`, before `Storage`. The wallet repairs
+  them by itself with `restore_own_signer`.
+- `WalletError::UpdateRequired` is new: a newer version of the signer wrote this
+  device's signer records, the signer's backup or `identity.json`, and the user
+  has to update the app.
+- `Paykit::paused` (`paused()` in the bindings) tells whether another copy of
+  the app took over. Every call that would pay, send, read or back up is then
+  refused with the code `paused` (`Recovery`), and nothing the wallet holds is
+  lost. Only a restore on that device, which the user starts, takes it back.
+- Breaking: no confirmation ends a reconciliation any more. Call
+  `finishReconciliation`, and `finishSwapReconciliation` in a wallet that runs
+  `swap`, after each `receive` until each answers `Done`.
+  `endConfirmedReconciliation`, `endSwapReconciliation`,
+  `ReconciliationFinish.NeedsUser`, `ReconciliationNeeds`,
+  `ReconciliationCause`, `WalletRestoreState.registrations`,
+  `RestoreQuestionOpen` and `ListingRetryKind.EndReconcile` are gone, and in the
+  SDK `Paykit::end_reconcile`, `Paykit::prepare_end_reconcile` and
+  `Paykit::end_reconcile_every_protocol`.
+- A record sealed under a scope key the app doesn't hold stops only what it
+  holds: a payment of that request is refused with `value_awaits_key`, and all
+  others go on.
+- `leaveDispatch` on a wallet another copy took over from ends on that device
+  alone and answers `Left`. So does one under an expired certificate.
+- `Paykit::restore_from_store` and `Paykit::restore_from_store_with_protocols`
+  open the store of a server whose older database was put back.
+
 ## [0.2.0-rc6] - 2026-12-23
 
 Sixth published build of Paykit v0.2, for integration work. It is not the launch build.
