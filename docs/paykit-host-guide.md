@@ -779,7 +779,8 @@ then answers:
   held from every automatic payment and repeat, and paid by hand only over its
   doubt, until the user decides it, when they choose to (`resolve_attempt`). A
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
-  Billing Period's view its own (`PeriodView::may_be_paid`). An unrequested
+  Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
+  still being made too). An unrequested
   payment's is in the report. `Paykit::reconcile` lists the ones in doubt
   again, after the end too. The finish decides, acknowledges or clears nothing
   of them. A restore whose first read gave no verdict counts as not clean, and
@@ -1145,6 +1146,8 @@ every time. `first` returns an error only when the first period is out of range,
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
 attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
+`may_be_paid` is set while a payment of the period is being made, by this wallet or
+another own one, and while its outcome isn't known.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
@@ -1169,6 +1172,24 @@ authorized quote through `PayOptions::with_rate_authorized`.
 The SDK checks the automatic payment window, the request and period records, and the
 usual payment restrictions again before handoff. A missed period remains available for
 `pay_period` when its other payment conditions hold.
+
+### Cancelling a subscription
+
+`cancel_request` ends a subscription the user pays, also while one of its Billing Periods
+is being paid or its payment's outcome isn't known (Paykit spec 8.2, "Ending"). No payment
+of a period starts after it, by hand, automatically or under an Allowance, from any of
+the user's wallets. A payment already handed to the payment method goes on to its outcome,
+and its proof counts, with the subscription still cancelled. One that this wallet had not
+handed off yet is written `failed`, and `payment_outcomes` tells it.
+
+After the call, show each period whose `PeriodView::may_be_paid` is set as one that may
+still be paid. It is a status: ask the user nothing. It clears with the payment's outcome,
+so keep calling `receive` and `resume_payments` as before. A failed payment that another
+of the user's wallets made keeps it set here, since only that wallet's payment method can
+tell that nothing was paid (Paykit spec 7.1).
+
+A `PaykitError::Conflict` means that the user's other wallets kept writing the request
+through 3 tries: nothing was cancelled, so call it again.
 
 ## Blocked counterparties
 
@@ -1803,7 +1824,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::PricedByRate` | Obtain authorization for this exact quote from the user or their bounded policy (Scheduling a Billing Period). |
 | `Refusal::IdentityUnavailable` | Refresh the required identity before retrying. |
 | `Refusal::IdentityUnconfirmed` | Ask for explicit confirmation before using a public destination without Dispatch confirmation. |
-| `Refusal::PaymentInProgress` | Wait for the existing attempt before rejecting or cancelling. |
+| `Refusal::PaymentInProgress` | Wait for the existing attempt before rejecting the request or cancelling a one-time one. A payment under way never refuses a subscription's cancellation. |
 | `Refusal::NotCurrent` | Refresh authority and reconcile the existing attempt under the current provider and certificate. |
 | `Refusal::AppRemoved` | The user removed this app in the signer app. Say so once and offer to connect again, as under "After the signer removed this app". |
 | `Refusal::NotNow` | Wait as its `NotNowReason` names, then call again: a later call, a read or the signer coming online clears it. |

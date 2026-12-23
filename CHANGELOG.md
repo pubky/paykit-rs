@@ -7,6 +7,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- `Paykit::cancel_request` (`cancelRequest` in the bindings) cancels a subscription also
+  while one of its Billing Periods has an open or `unknown` attempt; it no longer
+  answers `Refusal::PaymentInProgress` or `Refusal::MayBePaid` for one. No attempt planned
+  before the cancellation applies after it, and an attempt already handed off goes on to
+  its outcome (Paykit spec 8.1, 8.2). A one-time request's cancellation is unchanged.
+- An attempt is conditioned on the version of the request record its plan judged. A
+  rejection or a cancellation that the app reads between the plan and the attempt now
+  fails it with `PaykitError::Conflict` (Paykit spec 7.2 step 1).
+- `PeriodView::may_be_paid` (`mayBePaid`) is set also while an attempt on the period is
+  open, and stays set after a cancellation until the attempt's outcome.
+- `Paykit::resolve_attempt` with `Resolution::Done` on a Billing Period reads the records
+  again and retries when only they changed meanwhile, as a cancellation changes them.
+
 ## [0.2.0-rc7] - 2026-12-23
 
 Seventh published build of Paykit v0.2, for integration work. It is not the launch build.
