@@ -254,16 +254,10 @@ async fn not_started(w: &World, wallet: &mut Paykit, how: NotStarted) -> Attempt
             wallet.resume_payments().await.unwrap().remove(0)
         }
         NotStarted::EndedInItsWait => {
-            let rail = w.rail.clone();
             let waiting = wallet
-                .pay_without_request_staged(
-                    to_bob(w, PayOptions::default()),
-                    move |staged| async move {
-                        // The host's own funding record, which the method lists as pending.
-                        rail.report_history_funding(&staged.attempt_id, staged.amount.clone());
-                        CommitOutcome::Pending
-                    },
-                )
+                .pay_without_request_staged(to_bob(w, PayOptions::default()), |_staged| async {
+                    CommitOutcome::Pending
+                })
                 .await
                 .outcome
                 .unwrap();
@@ -298,6 +292,10 @@ async fn test_list_after_failure_no_payment_started_paid_from_the_same_list() {
         let again = wallet.pay_without_request(to_bob(&w, options)).await;
         let second = paid(&w, again.outcome, 1);
         both_marked_and_nothing_asked(&w, &wallet, &shop, [first, second]).await;
+        if matches!(how, NotStarted::EndedInItsWait) {
+            // The method was never given it, so it isn't asked about it.
+            assert_eq!(w.rail.lookups_asked(&first), 0);
+        }
     }
 }
 
