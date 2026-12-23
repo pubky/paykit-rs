@@ -424,7 +424,7 @@ The payee sends period details only after the payer's acceptance, from an app th
 
 ### Single-use list consumption
 
-Paying a single-use endpoint consumes its list's version, and a payee answers a list request naming a used version, an expired one, or none (Section 8.4).
+Paying a single-use endpoint consumes its list's version, and a payee answers a list request naming a used version, an expired one, or none (Section 8.4). The app that made every attempt that used the version may pay it again once its payment method reported each of them failed (Section 8.4, After a definite failure). Required runtime cases: after such a failure, a request, a Billing Period and a payment without a request each pay the same version by a new attempt, to the destination their preview shows, the record then holds a `used` entry for each attempt, and no `private_payment_list_request` goes; the version stays consumed, and the payer asks for a newer list, while the attempt is open, once only the user said it failed, after a restore of the app, for another own app, while the method's history reports the attempt pending again or can't answer, and once the method shows it paid.
 
 ### Acceptance after resolving a payment
 
