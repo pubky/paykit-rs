@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::AttemptId;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, EndpointSelection};
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail, Refusal, RequestRef,
-    Resolution, ShownDestination, UnrequestedPayment,
+    ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail, Refusal,
+    RequestRef, Resolution, ShownDestination, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -21,6 +21,7 @@ use crate::destinations::list_requests_sent;
 use crate::finish_reconcile::finish_after_refusals;
 use crate::period_payments::{by_policy, by_user, january, monthly, subscribed_to};
 use crate::request_destination::{naming, LIGHTNING, ONCHAIN};
+use crate::single_use_lists::reserved;
 
 type Paid = paykit_sdk::Result<PayOutcome>;
 
@@ -393,19 +394,70 @@ async fn test_list_after_failure_found_paid_after_all_keeps_the_list_used() {
 }
 
 #[tokio::test]
-async fn test_list_after_failure_asks_for_a_newer_list_once_the_method_pays_none_of_it() {
-    // As once the invoice of the list has expired: a newer list may offer another.
+async fn test_list_after_failure_endpoint_no_longer_taken_asks_for_a_newer_list() {
+    // The invoice failed for good, as once it has expired or was paid otherwise: the method
+    // leaves it out of its choice. The list is used up again, the payee learns that it has to
+    // set a newer one, and that one is paid.
     let w = World::new();
-    let (mut wallet, shop) = listed(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.publish_list_to(w.alice_id(), reserved("lno1first"))
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
     w.rail.next(Behaviour::Fail);
     failed(pays(&w, &mut wallet).await);
-    w.rail
-        .set_endpoint_identifiers(vec![endpoint("usd-ach-account")]);
+    let shown = wallet
+        .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(shown.payload.as_str(), "lno1first");
+    assert!(list_requests_sent(&w, &wallet).await.is_empty());
+
+    w.rail.set_selection(|candidates, _| {
+        let taken = candidates
+            .iter()
+            .filter(|candidate| candidate.payload.as_str() != "lno1first");
+        Ok(EndpointSelection::new(
+            taken.map(|candidate| candidate.id).collect(),
+        ))
+    });
+    // The payment of what was shown, the next preview and the next payment all wait for the
+    // newer list, which is asked for once.
+    let refused = wallet
+        .pay_without_request(to_bob(&w, naming(&shown)))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
+    let refused = wallet
+        .contact_destination_preview(&to_bob(&w, PayOptions::default()))
+        .await
+        .unwrap_err();
+    assert!(waits(&refused), "{refused:?}");
     let refused = pays(&w, &mut wallet).await.unwrap_err();
     assert!(waits(&refused), "{refused:?}");
     assert_eq!(
         list_requests_sent(&w, &wallet).await,
         [(Some(shop.app_id()), Some(list_version(1, 1)))]
+    );
+
+    shop.receive(None).await.unwrap();
+    let waiting = shop.lists_waiting_for_endpoints().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].recipient, w.alice_id());
+    assert_eq!(waiting[0].reason, ListWaitReason::Used);
+    shop.publish_list_to(w.alice_id(), reserved("lno1second"))
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let outcome = pays(&w, &mut wallet).await.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(
+        w.rail.paid_payload(&outcome.attempt_id()).as_deref(),
+        Some("lno1second")
     );
 }
 
