@@ -523,9 +523,14 @@ impl Paykit {
     /// asked anything about it (Paykit spec 8.4, "Who paid"), unless a batch of its write is
     /// still kept ([`Paykit::keep_nothing_of`]).
     async fn undeclared(&mut self, at: &str, stored: &StoredMessage) -> Result<bool> {
-        let declared = unrequested_proof(stored)
-            .is_none_or(|proof| self.states_payer(&proof.payment_endpoint_identifier));
-        Ok(!declared && self.keep_nothing_of(at, stored).await?)
+        Ok(self.payer_unstated(stored) && self.keep_nothing_of(at, stored).await?)
+    }
+
+    /// Whether `stored` is a proof of a payment without a request at an endpoint whose payment
+    /// method doesn't declare that it states who paid (Paykit spec 8.4, "Who paid").
+    pub(crate) fn payer_unstated(&self, stored: &StoredMessage) -> bool {
+        unrequested_proof(stored)
+            .is_some_and(|proof| !self.states_payer(&proof.payment_endpoint_identifier))
     }
 
     /// Keep nothing of `stored`, a proof kept at `at`, with no notice (Paykit spec 8.4, "Who

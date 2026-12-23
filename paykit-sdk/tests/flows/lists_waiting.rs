@@ -11,8 +11,11 @@ use crate::single_use_lists::{reserved, reserved_with_shared, single_use};
 use paykit_lib::bodies::{
     PaymentProof, PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS,
 };
-use paykit_sdk::{ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
+use paykit_sdk::{
+    AppScopes, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal,
+};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, Seeds, TestIdentity};
 use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
@@ -714,4 +717,114 @@ async fn test_lists_waiting_names_none_without_the_plain_request_scope() {
     assert!(shop.receive(None).await.unwrap().applied.contains(&id));
     let after = shop.app().protocol_get("paykit", kept.as_bytes()).await;
     assert_eq!(after.unwrap().unwrap(), before);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_a_list_not_delivered_long_after_the_last_one_arrived() {
+    // The list before it arrived, and expired more than 30 days ago.
+    let w = World::new();
+    let (mut shop, buyer) = shared(&w).await;
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(2 * PRIVATE_LIST_MAX_AGE_MS + HOUR_MS);
+    shop.receive(None).await.unwrap();
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    shop.publish_list_to(buyer.identity(), reserved("lno1second"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::NotDelivered)]
+    );
+}
+
+/// What the shop's method says of a proof whose entry the client stored, when it is placed.
+#[derive(Clone, Copy, Debug)]
+enum Later {
+    NamesNoSettlementNow,
+    StatesNoPayer,
+    StatesSenderDidNotPay,
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_a_paid_list_by_a_stored_proof_that_opens_no_record() {
+    // The service refuses the write the proof goes with, and the receive ends before it places
+    // the entry stored for it. By the next one the method no longer lets the proof into a record.
+    // It says that the list was used all the same, as a proof read then would.
+    for later in [
+        Later::StatesSenderDidNotPay,
+        Later::StatesNoPayer,
+        Later::NamesNoSettlementNow,
+    ] {
+        let w = World::new();
+        let fault = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let kept = Arc::clone(&fault) as Arc<dyn StateStore>;
+        let mut buyer = w.wallet("wallet").await;
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut shop = w
+            .join_with(&w.bob, "shop", scopes, PaykitConfig::default(), kept)
+            .await;
+        let payer = buyer.identity();
+        shop.app_mut().invite(&payer).await.unwrap();
+        // A proof of the same settlement that names no list opened its record.
+        proof_naming(&w, shop.app_id(), None, "t1");
+        shop.receive(None).await.unwrap();
+        shop.publish_list_to(payer, reserved("lno1first"))
+            .await
+            .unwrap();
+        buyer.receive(None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, []);
+
+        crate::common::refuse_writes(&w.bob, 1);
+        fault.fail_scan(b"p/paykit/se/", 0);
+        proof_naming(&w, shop.app_id(), Some(version(1)), "t1");
+        shop.receive(None).await.unwrap_err();
+        assert_eq!(crate::stored::kept(&shop, "se/").await.len(), 1);
+        assert_eq!(waiting(&w, &shop).await, []);
+        match later {
+            Later::NamesNoSettlementNow => w.rail.settlement_not_now(true),
+            Later::StatesNoPayer => w.rail.declare_no_payer(true),
+            Later::StatesSenderDidNotPay => w.rail.state_no_payer(true),
+        }
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            waiting(&w, &shop).await,
+            [(payer, ListWaitReason::Used)],
+            "{later:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_bounds_the_asks_of_a_counterparty_that_refuses_every_list() {
+    // Each ask uses up an address, and nothing arrives: the bound on newer lists a day holds
+    // (Paykit spec 8.4, "Answering a list request").
+    let w = World::new();
+    let (mut shop, mut buyer) = shared(&w).await;
+    let publisher = shop.app_id();
+    let mut published = 0;
+    for ask in 0..23 {
+        w.clock.advance_ms(HOUR_MS);
+        request_list(&mut buyer, &mut shop, publisher, None).await;
+        if waiting(&w, &shop).await.is_empty() {
+            continue;
+        }
+        published += 1;
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        });
+        shop.publish_list_to(buyer.identity(), reserved(&format!("lno1next{ask}")))
+            .await
+            .unwrap();
+        shop.receive(None).await.unwrap();
+    }
+    // The four a day, and the one before the first of them is known as refused.
+    assert_eq!(published, 5);
 }
