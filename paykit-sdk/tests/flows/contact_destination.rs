@@ -326,7 +326,8 @@ async fn test_contact_destination_public_replaced_or_withdrawn_refused() {
 async fn test_contact_destination_public_endpoint_no_longer_payable_held() {
     // The method stops paying the public endpoint shown, and would pay bob's other one: the
     // payment naming it is refused as changed before any write, and a new preview shows the
-    // other. With neither payable, it is refused for that (Paykit spec 8.4).
+    // other. With neither payable, it is refused as changed too, and the new preview says that
+    // nothing is payable (Paykit spec 8.4).
     let w = World::new();
     w.rail
         .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ONCHAIN)]);
@@ -349,6 +350,8 @@ async fn test_contact_destination_public_endpoint_no_longer_payable_held() {
     w.rail
         .set_endpoint_identifiers(vec![endpoint("btc-lightning-bolt11")]);
     let refused = payment_refused(&w, &mut wallet, named).await;
+    assert!(held_changed(&refused), "{refused:?}");
+    let refused = preview(&w, &mut wallet, public()).await.unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
         "{refused:?}"

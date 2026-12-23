@@ -108,6 +108,11 @@ pub struct RequestDraft {
     /// each later one is paid only to the endpoints of its period details (Paykit spec 8.2).
     pub per_period_endpoints: bool,
     /// Where it is paid: endpoints of this app, an app of this identity, or any.
+    ///
+    /// For Bitcoin, an endpoint's payload is the bare address, BOLT11 invoice or LNURL, never
+    /// a payment URI or a JSON object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint
+    /// Payload"). Paykit carries it without reading it, so a wrong form shows only at the
+    /// payer.
     pub destination: RequestDestination,
     /// The only identifiers the payer may use.
     pub accepted_endpoint_identifiers: Option<Vec<PaymentEndpointIdentifier>>,

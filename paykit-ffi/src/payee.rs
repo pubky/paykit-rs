@@ -18,6 +18,7 @@ pub enum RequestDestination {
     /// Endpoints supplied by the sending app (Paykit wire 4.5).
     Endpoints {
         /// The request's identifiers and payloads (Paykit wire 1.4).
+        /// Paykit doesn't check a payload's form: see [`ListEndpoint::payload`].
         endpoints: Vec<ListEndpoint>,
     },
     /// Endpoints from a particular current app of the payee (Paykit spec 8.1).

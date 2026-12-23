@@ -12,9 +12,9 @@ private final class CallbackThreads: @unchecked Sendable {
 
 private final class DeviceMethod: CheckoutMethod, @unchecked Sendable {
     let threads = CallbackThreads()
-    override func selectEndpoints(candidates: [EndpointCandidate], amount: Amount?) throws -> SelectedEndpoints {
+    override func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?) throws -> SelectedEndpoints {
         threads.record()
-        return try super.selectEndpoints(candidates: candidates, amount: amount)
+        return try super.selectEndpoints(candidates: candidates, requestedAmount: requestedAmount)
     }
     override func transfer(endpoint: String, payload: String, amount: Amount) throws -> MethodTransfer {
         threads.record()

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use paykit_lib::app_record::PaykitMember;
 use paykit_sdk::{AppScopes, Notice, NoticeKind, Paykit, PaykitConfig, Rail};
 use pubky_dispatch_client::app::{AppError, AppEvent, Publication, Refusal};
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
@@ -716,10 +717,16 @@ async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails()
 /// put the other device's newer record behind more pages than the edit's reads take, with
 /// what it sends.
 async fn reloaded_behind_unread_entries(w: &World) -> (Paykit, Arc<Recorded>) {
+    reloaded_behind_reads(w, 8).await
+}
+
+/// As [`reloaded_behind_unread_entries`], with the newer record behind the pages `reads` reads
+/// take.
+async fn reloaded_behind_reads(w: &World, reads: u32) -> (Paykit, Arc<Recorded>) {
     use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
 
     // Each unrelated inbox entry fills one page.
-    let (kept, app_id) = b_changed_behind_unread_entries(w, 8 * FEED_PAGES_PER_READ).await;
+    let (kept, app_id) = b_changed_behind_unread_entries(w, reads * FEED_PAGES_PER_READ).await;
     let config = PaykitConfig::default().with_app(AppConfig {
         publishes_record: true,
         page_size: 1,
@@ -773,6 +780,29 @@ async fn test_own_record_edit_after_a_reload_waits_for_the_end_of_the_feed() {
     );
     read_to_the_end(&mut first).await;
     offers_a_over_the_newer_b(&mut first, &recorded).await;
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_reads_on_to_the_end_of_the_feed() {
+    // The other device's newer record is behind more pages than one read takes. The edit
+    // reads on by itself and goes at the first call, with no receive of the host's before it
+    // (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (mut first, recorded) = reloaded_behind_reads(&w, 2).await;
+    offers_a_over_the_newer_b(&mut first, &recorded).await;
+}
+
+#[tokio::test]
+async fn test_own_record_read_owed_holds_only_an_edit_of_the_app_record() {
+    // The read the first edit of the app record waits for holds no other call: a request goes
+    // out while that edit is still refused (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (mut first, _) = reloaded_behind_unread_entries(&w).await;
+    let draft = crate::common::draft("1", w.clock.now_ms());
+    let sent = first.send_request(w.alice_id(), draft).await.unwrap();
+    assert!(sent.request.is_some());
+    let edit = first.set_public_endpoint(a(), payload("lno1new")).await;
+    receive_first(&edit.unwrap_err());
 }
 
 /// The payment method of `w` now pays one more identifier, so the upkeep of a receive signs

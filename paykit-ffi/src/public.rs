@@ -12,6 +12,9 @@ pub struct PublicEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The opaque Payment Endpoint Payload (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
 }
 

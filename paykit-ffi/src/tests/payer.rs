@@ -4,12 +4,15 @@ use super::{
     method::Account,
     payee::{invalid, refused},
     signer,
-    wallet::{configured_shop_seller, enrolled_payer, receive, recorded_paid, run},
+    wallet::{
+        configured_shop_seller, enrolled_payer, enrolled_wallet, receive, recorded_paid, run,
+    },
     TestResult,
 };
 use crate::{
     Amount, NativeWallet, PayeePublicEndpoint, PaymentDecision, PaymentOptions, PaymentOutcome,
     PaymentResult, PublicFailureKind, RefusalKind, RuntimeTimer, WalletError, WalletHost,
+    WalletScopes,
 };
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
@@ -211,14 +214,26 @@ impl Transport for IdentityUnconfirmable {
 /// to a payee with no public endpoint has no destination, the payee's public endpoints read
 /// and a public payment the user chose pays one, a payment to the shared Private Payment List
 /// pays it, each paid once and recorded paid; previews show each destination, and a payment
-/// naming one replaced since is refused. A payee whose Dispatch can't confirm its apps is
+/// naming one replaced since is refused; a payee the user blocked is shown with the block to
+/// confirm, and paid with it. A payee whose Dispatch can't confirm its apps is
 /// read only on the user's confirmation, an expired record is reported as the app's failure
 /// (Paykit spec 4), and a method without a lookup is refused before anything is journaled.
 async fn pay_without_request(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (host, payer, app_id, _) =
-        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (host, payer, app_id, _) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account.clone(),
+        scopes,
+        None,
+    ))
+    .await?;
     let publishing = PaykitConfig::default().with_app(AppConfig {
         publishes_record: true,
         ..AppConfig::default()
@@ -558,6 +573,37 @@ async fn pay_without_request(world: &World) -> TestResult {
         assert!(recorded_paid(entry));
     }
 
+    // The user blocks the payee: the preview still shows the destination, with the block to
+    // confirm beside the transfer. A preview takes neither confirmation; the payment is
+    // refused without the block's and made with both, no unblock needed (Paykit spec 8.1).
+    payer.block(shop_id.clone()).await?;
+    let shown = only(Box::pin(preview(default())).await?)?;
+    let [transfer, blocked] = shown.confirmations.as_slice() else {
+        return Err("the transfer and the block are the confirmations".into());
+    };
+    assert!(matches!(transfer.kind(), RefusalKind::Transfer { .. }));
+    assert!(matches!(blocked.kind(), RefusalKind::Blocked { .. }));
+    let confirming = |confirmed: &[&Arc<crate::PaymentRefusal>], options| PaymentOptions {
+        confirmed_refusals: confirmed
+            .iter()
+            .map(|refusal| Arc::clone(refusal))
+            .collect(),
+        ..options
+    };
+    invalid(
+        Box::pin(preview(confirming(&[blocked], default()))).await,
+        "preview options",
+    );
+    let pay = |options| payer.pay_without_request(shop_id.clone(), btc("0.001"), options);
+    refused(
+        refusal(Box::pin(pay(confirming(&[transfer], naming(&shown)))).await),
+        "needs_user",
+        "blocked",
+    )?;
+    assert_eq!(calls(), 2);
+    paid(Box::pin(pay(confirming(&[transfer, blocked], naming(&shown)))).await?)?;
+    assert_eq!(calls(), 3);
+
     // The payee's Dispatch can't confirm its apps once the copy held is old: the read goes on
     // only on the user's confirmation (Dispatch spec 4.3).
     payer.shutdown().await?;
@@ -627,8 +673,8 @@ async fn pay_without_request(world: &World) -> TestResult {
         Box::pin(wallet.pay_without_request(shop_id, btc("0.001"), default())).await,
         Err(WalletError::PaymentMethodWithoutLookup)
     ));
-    assert_eq!(calls(), 2);
-    assert_eq!(wallet.payments().await?.len(), 2);
+    assert_eq!(calls(), 3);
+    assert_eq!(wallet.payments().await?.len(), 3);
     wallet.shutdown().await?;
     Ok(())
 }

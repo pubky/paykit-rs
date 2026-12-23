@@ -350,7 +350,7 @@ private final class ThrowingMethod: ReceiptReader, @unchecked Sendable {
     let declared: Bool
     init(declared: Bool) { self.declared = declared }
     private func fail() -> Error { declared ? MethodError.Unknown(reason: "callback failed") : Crash() }
-    override func selectEndpoints(candidates: [EndpointCandidate], amount: Amount?) throws -> SelectedEndpoints { throw fail() }
+    override func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?) throws -> SelectedEndpoints { throw fail() }
     override func transfer(endpoint: String, payload: String, amount: Amount) throws -> MethodTransfer { throw fail() }
     override func settlementId(endpoint: String, proofJson: Data) throws -> Data? { throw fail() }
 }
