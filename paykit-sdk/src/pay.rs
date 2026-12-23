@@ -168,8 +168,9 @@ pub struct PayOptions {
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
     /// claim again, and a doubt that changed since, such as another own app's attempt turned
-    /// `unknown` or flagged `possibly_duplicate`, is refused again with the new one.
-    /// A Billing Period with incomplete pre-loss payment history stays held.
+    /// `unknown` or flagged `possibly_duplicate`, is refused again with the new one. For a
+    /// Billing Period in doubt after a provider loss, the payment also confirms the
+    /// subscription's later periods (Paykit spec 7.3, Going on with a subscription).
     pub may_be_paid_confirmed: Option<PaymentDoubt>,
     /// The transfer the user was shown and chose to pay anyway, as a refusal for another
     /// amount gave it ([`Refusal::Transfer`]; Paykit spec 7.2
@@ -617,15 +618,16 @@ pub struct PaymentDoubt {
     /// service, and nothing of that reaches the new one (Paykit spec 7.3). It names the loss
     /// that decides the doubt now, so a confirmation of a doubt shown under an older loss
     /// is refused again once a newer one decides. The host shows the user that it may
-    /// already be paid. For a one-time request the user can pay over the doubt or state
-    /// that it wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
-    /// A Billing Period with incomplete pre-loss payment history stays held.
+    /// already be paid, or cancelled by the payee since, and for a Billing Period that a later
+    /// one may be too, and that paying goes on with the subscription. The user can pay a
+    /// one-time request or a Billing Period over the doubt, or state that a one-time request
+    /// wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
     pub before_loss: Option<crate::LossBoundary>,
     /// History continuity or the provider-loss boundary is unverified (for example, an app
     /// that joined after a provider loss without a local `LossBoundary`, or an active
     /// unverified chain gap): another own app may have paid the obligation before the gap or
     /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). No automatic payment runs;
-    /// a user can still confirm paying a one-time request by hand over this doubt.
+    /// a user can still confirm paying by hand over this doubt.
     pub unverified_history: bool,
 }
 
@@ -898,6 +900,9 @@ pub(crate) struct Plan {
     /// The restore or `missed` hold the user's confirmation ends, in the attempt's batch: a
     /// call refused before it keeps the hold.
     pub(crate) end_hold: Option<crate::hold::HoldEnd>,
+    /// Whether the user confirmed a provider loss's doubt about the Billing Period paid: the
+    /// attempt's batch keeps that for its subscription ([`Paykit::subscription_confirmed`]).
+    pub(crate) subscription_confirmed: bool,
     /// More conditions of the attempt, such as a Billing Period's `server_time_in`.
     pub(crate) conditions: Vec<Condition>,
     /// Record writes of the attempt's batch, such as a Billing Period's `attempted_periods`
@@ -3478,6 +3483,7 @@ impl Paykit {
             blocked_confirmed: options.blocked_confirmed,
             doubt_confirmed,
             end_hold,
+            subscription_confirmed: false,
             conditions: Vec::new(),
             record_writes: Vec::new(),
             orphan_after_s: options.orphan_after_s,
@@ -4098,6 +4104,7 @@ impl Paykit {
                     // Its obligation is its own, with no earlier attempt to doubt.
                     doubt_confirmed: Vec::new(),
                     end_hold: None,
+                    subscription_confirmed: false,
                     conditions: Vec::new(),
                     record_writes: Vec::new(),
                     orphan_after_s: options.orphan_after_s,
@@ -4945,8 +4952,7 @@ impl Paykit {
     /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
     /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
     /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
-    /// refused an automatic payment `by` whatever was confirmed. A Billing Period with
-    /// unresolved pre-loss history also holds a manual payment. Its callers have already
+    /// refused an automatic payment `by` whatever was confirmed. Its callers have already
     /// refused an obligation seen paid ([`Paykit::obligation_seen_paid`]), before any warning.
     ///
     /// With the claim, the earlier attempts of the doubt found here that the user confirmed,
@@ -5117,12 +5123,6 @@ impl Paykit {
         let loss_doubt = self
             .loss_doubt(obligation, Some(request), period, by)
             .await?;
-        if period.is_some() && loss_doubt.is_doubtful() {
-            return Err(Refusal::MayBePaid {
-                reason: "Paykit spec 7.3, 8.2: the Billing Period may have been paid early before the provider loss".into(),
-                doubt: None,
-            }.into());
-        }
         let (before_loss, unverified_history) = match loss_doubt {
             crate::loss::LossDoubt::None => (None, false),
             crate::loss::LossDoubt::Boundary(boundary) => (Some(boundary), false),
@@ -6985,6 +6985,7 @@ impl Paykit {
             blocked_confirmed,
             doubt_confirmed,
             end_hold,
+            subscription_confirmed,
             conditions: plan_conditions,
             record_writes,
             orphan_after_s: plan_orphan_after_s,
@@ -7081,6 +7082,9 @@ impl Paykit {
             // again may be applied after a newer hold, which this confirmation doesn't end.
             batch = batch.local(state::local_put(&end.confirmation(), &true)?);
         }
+        if subscription_confirmed {
+            batch = batch.local(self.subscription_confirmed(&entry)?);
+        }
         if let Some(under) = allowance {
             batch = Box::pin(under.reserve(self, &mut entry, batch)).await?;
         }
@@ -7120,7 +7124,8 @@ impl Paykit {
         let mut attempted = entry.clone();
         attempted.enter_stage(Stage::Attempted);
         batch = batch.local(self.journal_write(&attempted)?);
-        if on_heap(|| self.period_recovery_held(&entry)).await? {
+        // A payment by hand over the doubt goes: the plan checked the user's consent to it.
+        if by == Initiator::Automatic && on_heap(|| self.period_recovery_held(&entry)).await? {
             return Err(Refusal::MayBePaid {
                 reason: crate::loss::LOSS_DOUBT.into(),
                 doubt: None,
@@ -10471,13 +10476,13 @@ impl Paykit {
         Ok(Some(PayOutcome::Uncertain { attempt_id }))
     }
 
-    /// Whether a provider loss leaves `entry`'s one-time request in doubt for an automatic
-    /// payment ([`Paykit::loss_doubt`], the user's statement not counting; Paykit spec 7.3).
-    /// A Billing Period's doubt is [`Paykit::period_recovery_held`]; a payment without a
-    /// request has none.
+    /// Whether a provider loss leaves `entry`'s one-time request, or its Billing Period
+    /// ([`Paykit::period_recovery_held`]), in doubt for an automatic payment
+    /// ([`Paykit::loss_doubt`], for which only the confirmation of a subscription counts; Paykit
+    /// spec 7.3). A payment without a request has none.
     async fn automatic_loss_held(&self, entry: &JournalEntry) -> Result<bool> {
         if entry.period()?.is_some() {
-            return Ok(false);
+            return on_heap(|| self.period_recovery_held(entry)).await;
         }
         let Some(request) = entry.request.as_ref() else {
             return Ok(false);
@@ -11430,13 +11435,11 @@ impl Paykit {
             if let Some(stop) = self.handoff_held(entry, by, kind).await? {
                 return Ok(stop);
             }
-            if on_heap(|| self.period_recovery_held(entry)).await? {
-                return Ok(FinalCheck::Hold);
-            }
-            // A one-time request a provider loss leaves in doubt goes only by hand: an
+            // An obligation a provider loss leaves in doubt goes only by hand: an
             // automatic handoff and a resume's repeat, the repeat of an attempt the user
             // started over that doubt included, are held, whatever the user stated (Paykit
-            // spec 7.3, Consent to one attempt).
+            // spec 7.3, Consent to one attempt). A later period of a subscription the user
+            // confirmed after the loss is in no doubt from it.
             if by == Initiator::Automatic && self.automatic_loss_held(entry).await? {
                 return Ok(FinalCheck::Hold);
             }
