@@ -67,7 +67,7 @@ async fn restarted(
 }
 
 #[track_caller]
-fn told<T>(result: Result<T, WalletError>, case: &str, code: &str) {
+pub(super) fn told<T>(result: Result<T, WalletError>, case: &str, code: &str) {
     let Err(error) = result else {
         panic!("expected {code}");
     };

@@ -172,6 +172,15 @@ impl LeaseOwner {
             let _ = owner.release();
         }
     }
+
+    /// Give up a release that failed, once the host deletes the store at a sign-out.
+    pub(crate) fn forget(&self) {
+        FAILED_RELEASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|failed| failed.namespace != self.namespace);
+    }
+
     pub(crate) async fn first_release(&self) -> Result<(), StorageError> {
         let mut released = self.result.subscribe();
         let result = released

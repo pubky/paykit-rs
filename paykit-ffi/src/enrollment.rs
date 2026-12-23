@@ -21,7 +21,7 @@ use swap_protocol::SwapScope;
 pub struct EnrollmentInfo {
     /// The 16-byte Dispatch App ID.
     pub app_id: Vec<u8>,
-    /// The public path to include in the requested Homeserver capabilities.
+    /// The app's record, which the Homeserver capabilities always ask for: `path:rw`.
     pub app_record_path: String,
 }
 /// The original signed app request to deliver with the authentication exchange.
@@ -157,6 +157,13 @@ impl WalletEnrollment {
     }
     /// Sign the chosen scopes and bind them to the original Pubky authentication request
     /// (Paykit spec 3.1, 3.2, Dispatch wire 3.9). Retry with the same effective scope set.
+    ///
+    /// `capabilities` are those of the authentication request, joined by `,`: the app's record
+    /// (`EnrollmentInfo::app_record_path`) as `path:rw`, and every further file or folder of
+    /// the user's Homeserver the app needs, as `path:rw` to read and write it or `path:r` to
+    /// read it. The user approves them with the app (Dispatch spec 3.4). A path in the
+    /// Dispatch's own folders, one that covers another, and more than 32 in all are
+    /// `InvalidInput`, field `capabilities` (Dispatch wire 3.9 step 3).
     pub async fn prepare_enrollment(
         &self,
         reference: Vec<u8>,
@@ -202,11 +209,8 @@ impl WalletEnrollment {
                         req
                     }
                     None => {
-                        let further = check_caps(&auth.caps, &id)
+                        check_caps(&auth.caps, &id)
                             .map_err(|_| WalletError::invalid("capabilities"))?;
-                        if !further.is_empty() {
-                            return Err(WalletError::invalid("capabilities"));
-                        }
                         let body = AppRequestBody::new(&keys, scopes, &auth);
                         let req = AppRequest::sign(&keys, body)
                             .map_err(|_| WalletError::invalid("app request"))?;

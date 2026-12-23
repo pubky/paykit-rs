@@ -8,8 +8,9 @@ use super::{
 };
 use crate::{
     fixture_relay::sign_in_url, read_app_request, self_enroll::map_signer_error, AppPermission,
-    AppReviewView, AppScope, AppStandingView, NativeWallet, SelfEnrollmentApproval, StorageError,
-    StoreEntry, StoreWrite, WalletEnrollment, WalletError, WalletHost, WalletScopes, WalletStore,
+    AppReviewView, AppScope, AppStandingView, GrantPathView, NativeWallet, PathAccessKind,
+    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, WalletEnrollment, WalletError,
+    WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -20,7 +21,11 @@ use pubky_dispatch_client::{
 use pubky_dispatch_core::{
     enc::b64,
     keys::{AppKeys, IdentityKey},
-    records::{app_record_path, ApprovalClaim, AuthRequest, IdentityDoc, IDENTITY_PATH},
+    labels,
+    records::{
+        app_record_path, AppRequest, AppRequestBody, ApprovalClaim, AuthRequest, IdentityDoc,
+        IDENTITY_PATH,
+    },
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use pubky_dispatch_signer::{ApprovedRequest, Refusal, SignerError, UserConfirmed};
@@ -237,6 +242,7 @@ async fn review_shows_the_request(world: &World) -> TestResult {
         [AppPermission::ListsRead, AppPermission::ReplyAdd]
     );
     assert_eq!(review.capabilities, books.auth.caps);
+    assert!(review.grant_paths.is_empty());
     // The identity's own Dispatch, not the one the link proposes.
     assert_eq!(review.dispatch_origin, ORIGIN);
     assert!(!review.renews);
@@ -269,7 +275,35 @@ async fn review_shows_the_request(world: &World) -> TestResult {
         ]
     );
 
-    // Nothing was sent, and neither app is listed.
+    // An app that asks for further paths: each is shown with its access, in its order. No
+    // protocol here explains one.
+    let keys = world.app_keys(&own.id, "wallet")?;
+    let record = app_record_path(&keys.app_id_bytes());
+    let mut auth = books.auth.clone();
+    auth.caps = format!("{record}:rw,{}", super::FURTHER_PATHS);
+    let scopes = vec!["paykit_contacts".to_owned()];
+    let request = AppRequest::sign(&keys, AppRequestBody::new(&keys, scopes, &auth))?;
+    let signed = serde_json::to_vec(request.signed())?;
+    let review = own.review(&link(&auth, &signed, None, None)?).await?;
+    assert_eq!(review.capabilities, auth.caps);
+    let (edited, read) = (PathAccessKind::ReadWrite, PathAccessKind::Read);
+    let shown = [
+        ("/pub/pubky.app/profile.json", edited),
+        ("/pub/pubky.app/blobs/", edited),
+        ("/pub/pubky.app/files/", edited),
+        ("/pub/social/v1/profile.json", edited),
+        ("/pub/social/v1/files/", edited),
+        ("/priv/social/v1/_migrated.json", read),
+        ("/pub/paykit/", edited),
+    ]
+    .map(|(path, access)| GrantPathView {
+        path: path.into(),
+        access,
+        purpose: None,
+    });
+    assert!(review.grant_paths == shown);
+
+    // Nothing was sent, and no app is listed but the wallet's own.
     assert_eq!(world.requests_sent(), sent);
     let apps = own.host.apps(own.secret()).await?;
     assert_eq!(apps.len(), 1);
@@ -295,14 +329,16 @@ async fn review_refuses(world: &World) -> TestResult {
         let asking = asking(world, &own.id, "books", &scopes, sign_in)?;
         assert!(refused(&asking_link(&asking)?).await);
     }
-    // A Homeserver path the app chose itself: the review can't show it to the user.
-    let paths = Asking::for_scopes_with_paths(
-        world.app_keys(&own.id, "books")?,
-        LABELLED,
-        &["/pub/books.example/"],
-        [24; 32],
-    )?;
-    assert!(refused(&asking_link(&paths)?).await);
+    // A grant for another app's record, which the app signed in its request.
+    let foreign = world.app_keys(&own.id, "foreign")?.app_id_bytes();
+    let mut auth = books.auth.clone();
+    auth.caps = format!("{}:rw", app_record_path(&foreign));
+    let scopes = books.request.body().scopes.clone();
+    let request = AppRequestBody::new(&books.keys, scopes, &auth).to_json()?;
+    let signed_so = books.keys.sign_doc(labels::sig::APP_REQUEST, &[], request);
+    let foreign_record = link(&auth, &serde_json::to_vec(&signed_so)?, None, None)?;
+    read_app_request(foreign_record.clone())?;
+    assert!(refused(&foreign_record).await);
     // A link with no app request, and one whose capabilities aren't the signed ones.
     let whole = asking_link(&books)?;
     let without = whole.split("&x-pubky-dispatch").next().unwrap_or_default();
@@ -894,15 +930,27 @@ fn test_app_request_refuses_another_sign_in_and_another_apps_key() -> TestResult
     let keys = AppKeys::from_secrets([3; 32], [4; 32]);
     let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
     let whole = asking_link(&asking)?;
+    // The app's own key signs its request again, with the App ID given. The link carries the
+    // signature, and its reader builds the signed body again.
+    let signed_as = |app_id: [u8; 16]| -> TestResult<String> {
+        let mut body = asking.request.body().clone();
+        body.app_id = app_id;
+        let signed = asking
+            .keys
+            .sign_doc(labels::sig::APP_REQUEST, &[], body.to_json()?);
+        Ok(whole.replace(&asking.request.signed().sig, &signed.sig))
+    };
+    assert_eq!(signed_as(asking.keys.app_id_bytes())?, whole);
     read_app_request(whole.clone())?;
 
     let foreign = AppKeys::from_secrets([6; 32], [7; 32]);
-    let other_app = whole.replace(
+    let foreign_app = signed_as(foreign.app_id_bytes())?;
+    let other_key = whole.replace(
         &b64(&asking.keys.signing_public()),
         &b64(&foreign.signing_public()),
     );
     let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
-    for link in [other_app, other_sign_in] {
+    for link in [foreign_app, other_key, other_sign_in] {
         assert_ne!(link, whole);
         assert!(matches!(
             read_app_request(link),

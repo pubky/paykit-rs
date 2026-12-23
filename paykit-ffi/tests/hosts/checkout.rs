@@ -685,7 +685,9 @@ impl AppApprovalFixture {
             let identity = world.identity("keeper")?;
             world.add_dispatch(Self::ORIGIN, &[&identity]).await?;
             let keys = world.app_keys(&identity, "books")?;
-            (identity, Asking::for_scopes(keys, &["paykit_contacts"])?)
+            let paths = ["/pub/pubky.app/profile.json"];
+            let app = Asking::for_scopes_with_paths(keys, &["paykit_contacts"], &paths, [9; 32])?;
+            (identity, app)
         };
         Ok(Arc::new(Self {
             host: checkout.host_for_store(store),
