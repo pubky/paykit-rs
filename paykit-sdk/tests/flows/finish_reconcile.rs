@@ -630,7 +630,7 @@ async fn test_finish_reconcile_restored_attempt_shows_before_the_other_wallets_p
 #[tokio::test]
 async fn test_finish_reconcile_clock_behind_the_restore_ends_not_clean() {
     // The device clock steps back between the restore and its first read: no read brings
-    // the held cursor's verdict, so the finish ends as the confirmed end does, counting the
+    // the held cursor's verdict, so the finish ends the mode all the same, counting the
     // restore as not clean (Dispatch spec 12.4, "The held cursor"; Paykit spec 7.2).
     let w = World::new();
     let (_shop, _requests, backup, ..) = backed_up_with_requests(&w).await;
