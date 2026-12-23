@@ -88,10 +88,13 @@ impl NativeWallet {
     /// Reconcile the journal and claims against method history and shared records.
     /// Return the outcomes and payments still in doubt (Paykit spec 7.3).
     pub async fn reconcile(&self) -> Result<WalletReconciliation, WalletError> {
+        let flights = self.rail().flights().clone();
         self.with_wallet(move |app| {
             Box::pin(async move {
                 crate::swap_requests::ready_outbox(app).await?;
-                Ok(app.reconcile().await?.into())
+                let report = app.reconcile().await?;
+                flights.settle_kept(app.app_id());
+                Ok(report.into())
             })
         })
         .await
@@ -262,10 +265,12 @@ impl NativeWallet {
     /// the own directory entry doesn't verify: nothing ended and there is nothing to ask, so
     /// call again after a later `receive`.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
+        let flights = self.rail().flights().clone();
         self.with_wallet(move |app| {
             Box::pin(async move {
                 crate::swap_requests::ready_outbox(app).await?;
                 let end = app.finish_reconcile().await?;
+                flights.settle_kept(app.app_id());
                 crate::swap_requests::end_restored(app).await?;
                 Ok(end.into())
             })

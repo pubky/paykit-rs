@@ -200,19 +200,25 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// ([`paykit_sdk::Rail::handoff_answer`]) and asks the host's lookup about the rest.
 /// Any outcome this settle computes stays durably recorded in Paykit's local state until the
 /// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
-/// spec 7.2). A kept answer is let go only once the journal holds what it says ([`journaled`]),
-/// and a kept `Failed` also when the attempt is handed off again (a kept `Paid` answers that
-/// handoff and stays). Until then it stays kept and the settle is retried: after a resume that
-/// stopped early, on a lookup or a store write, with or without kept answers; while the wallet
-/// can't record it, as without `paykit_pay`; and while the journal doesn't hold the payment, as
-/// after a restore from an older backup, whose reconciliation takes the answer. Returns whether
-/// the settle is done. In a removed app it is: every later resume is refused, so none records an
-/// answer.
+/// spec 7.2). A kept answer is let go only once the journal holds what it says ([`journaled`])
+/// or the resume let the payment go, past the time the journal keeps it, and a kept `Failed`
+/// also when the attempt is handed off again (a kept `Paid` answers that handoff and stays).
+/// Until then it stays kept. Returns whether the settle is done. It isn't, and is retried, after
+/// a resume that stopped early, on a lookup or a store write, with or without kept answers, and
+/// while the wallet can't record an answer, as without `paykit_pay`. It is for a payment the
+/// journal lacks, as after a restore from an older backup: no resume records its answer, and the
+/// reconciliation that does settles again ([`Flights::settle_kept`]). It is in a removed app
+/// too: every later resume is refused.
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     if app.app_removed() {
         return true;
     }
     let kept = flights.late_of(id);
+    let before = if kept.is_empty() {
+        Ok(Vec::new())
+    } else {
+        app.payments().await
+    };
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
@@ -220,21 +226,25 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         return app.app_removed();
     }
     if kept.is_empty() {
-        return flights.late_of(id).is_empty();
+        return true;
     }
-    let Ok(journal) = app.payments().await else {
+    let (Ok(before), Ok(journal)) = (before, app.payments().await) else {
         return false;
     };
+    let mut done = true;
     for attempt in kept {
-        let entry = journal
-            .iter()
-            .find(|entry| entry.attempt_id.to_text() == attempt);
-        let answer = flights.own_late(&attempt, id);
-        if entry.is_some_and(|entry| answer.is_some_and(|answer| journaled(&answer, entry))) {
-            flights.recorded(&attempt);
+        let of_attempt = |entry: &&PaymentView| entry.attempt_id.to_text() == attempt;
+        match journal.iter().find(of_attempt) {
+            Some(entry) => match flights.own_late(&attempt, id) {
+                Some(answer) if journaled(&answer, entry) => flights.recorded(&attempt),
+                Some(_) => done = false,
+                None => {}
+            },
+            None if before.iter().any(|entry| of_attempt(&entry)) => flights.recorded(&attempt),
+            None => {}
         }
     }
-    flights.late_of(id).is_empty()
+    done
 }
 
 /// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
@@ -301,6 +311,9 @@ async fn work(
             None
         }
         Stopped::Left(outcome) => {
+            // No wallet of this App ID opens again to record a late answer.
+            let kept = flights.late_of(&id);
+            kept.iter().for_each(|attempt| flights.recorded(attempt));
             // The host deletes the store: nobody opens it again to retry its release.
             if let Some(owner) = ownership {
                 owner.forget();
@@ -391,7 +404,8 @@ impl NativeWallet {
     /// Finish the call in progress, refuse later calls and release writer ownership so
     /// another handle can load. Dropping the last handle does the same without waiting.
     /// Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns once that one
-    /// has released the store.
+    /// has released the store. It succeeds then: only the first shutdown reports a release that
+    /// failed.
     pub async fn shutdown(&self) -> Result<(), WalletError> {
         runtime::refuse_reentry()?;
         let (done, stopped) = oneshot::channel();

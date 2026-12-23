@@ -9,7 +9,7 @@ use super::{
 use crate::{
     flights::{AppId, Flights, Waited},
     wallet::settle,
-    ConfirmedResolution, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
+    ConfirmedResolution, MethodError, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
     PaymentOutcome, PaymentStage, RuntimeTimer,
 };
 use paykit_lib::{
@@ -57,11 +57,15 @@ fn draft() -> TestResult<RequestDraft> {
     ))
 }
 
-/// A request the shop sent to the buyer, held by `wallet`.
-async fn requested(world: &World, wallet: &NativeWallet) -> TestResult<RequestRef> {
+/// The request of `draft` the shop sent to the buyer, held by `wallet`.
+async fn requested(
+    world: &World,
+    wallet: &NativeWallet,
+    draft: RequestDraft,
+) -> TestResult<RequestRef> {
     receive(wallet, 0).await?;
     let mut shop = Box::pin(shop(world, wallet)).await?;
-    let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft()?))
+    let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft))
         .await?
         .request
         .ok_or("missing request")?;
@@ -97,7 +101,8 @@ async fn answer(account: &Account, attempt: &str) -> TestResult {
     Err("the held payment never answered".into())
 }
 
-/// Settle `wallet`'s late answers now, as its worker does. Whether none is left.
+/// Settle `wallet`'s late answers now, as its worker does. Whether it is done, with no resume to
+/// try again.
 async fn settled(wallet: &NativeWallet, app: &AppId) -> TestResult<bool> {
     let flights = Flights::process();
     Ok(wallet
@@ -199,7 +204,7 @@ async fn late_paid_without_the_pay_scope(world: &World) -> TestResult {
     let (_host, wallet, id, mut signer) =
         Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     let app: AppId = crate::fixed(id, "app id")?;
-    let request = Box::pin(requested(world, &wallet)).await?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
     world.advance_ms(DAY_MS);
     wallet
@@ -412,9 +417,10 @@ enum Restored {
 
 /// The wallet is restored in this process, into a new store, from a backup older than a
 /// payment whose `pay` still runs, so its journal doesn't hold the payment. The `pay` then
-/// answers that it was paid. The answer stays and no second payment goes, whatever the user
-/// said of the first, and the next reconciliation records a payment left in doubt with its
-/// proof (Paykit spec 7.1, No new attempt once paid; 7.2, "What a restore loses"; 7.3).
+/// answers that it was paid. The answer stays, with no resume to try again, and no second
+/// payment goes. The next reconciliation records the payment with its proof, whatever the user
+/// said of it, and lets the answer go (Paykit spec 7.1, No new attempt once paid; 7.2, "What a
+/// restore loses"; 7.3).
 async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(
@@ -424,7 +430,7 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     let (_host, wallet, id, _signer) =
         Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     let app: AppId = crate::fixed(id.clone(), "app id")?;
-    let request = Box::pin(requested(world, &wallet)).await?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
     let backup = wallet.backup().await?;
     let attempt = Box::pin(pay_held(&wallet, &request)).await?;
     wallet.shutdown().await?;
@@ -448,7 +454,7 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     assert!(restored.payments().await?.is_empty());
 
     answer(&account, &attempt).await?;
-    assert!(!settled(&restored, &app).await?);
+    assert!(settled(&restored, &app).await?);
     assert!(keeps_paid(&attempt), "the late answer was dropped");
     assert!(restored.payment_outcomes().await?.is_empty());
     if at != Restored::Read {
@@ -467,10 +473,14 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
         assert!(keeps_paid(&attempt));
         assert_eq!(account.calls.load(Ordering::SeqCst), 1);
     }
-    if at != Restored::MarkedFailed {
-        reconcile(&restored).await?;
-        recorded_once(&restored, &app, &account, &attempt).await?;
-    }
+    reconcile(&restored).await?;
+    // The wallet's worker settles after the reconciliation, before this next call.
+    assert_eq!(restored.payments().await?.len(), 1);
+    assert!(
+        Flights::process().late(&attempt).is_none(),
+        "the recorded answer was kept"
+    );
+    recorded_once(&restored, &app, &account, &attempt).await?;
     restored.shutdown().await?;
     Ok(())
 }
@@ -500,7 +510,79 @@ fn test_late_answer_paid_without_an_entry_recorded_by_a_later_reconciliation() {
 }
 
 #[test]
-fn test_late_answer_paid_without_an_entry_refuses_a_second_payment_once_marked_failed() {
+fn test_late_answer_paid_without_an_entry_recorded_once_marked_failed() {
     run(Backend::Scripted, late_paid_after_marked_failed);
     run(Backend::Service, late_paid_after_marked_failed);
+}
+
+/// The `pay` answers that it was paid only once its claim's window is over: the resume that
+/// finishes the payment prunes it from the journal too. The answer goes with it, and no resume
+/// is tried again.
+async fn late_paid_past_its_window(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let deadline = world.now_ms().saturating_add(DAY_MS);
+    let draft = draft()?.with_payment_deadline_ms(deadline);
+    let request = Box::pin(requested(world, &wallet, draft)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    world.advance_ms(32 * DAY_MS);
+    receive(&wallet, 0).await?;
+    assert_eq!(wallet.payments().await?.len(), 1);
+
+    answer(&account, &attempt).await?;
+    assert!(settled(&wallet, &app).await?);
+    assert!(wallet.payments().await?.is_empty());
+    assert!(
+        Flights::process().late(&attempt).is_none(),
+        "the answer of a pruned payment was kept"
+    );
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_past_its_window_goes_with_its_entry() {
+    run(Backend::Scripted, late_paid_past_its_window);
+}
+
+/// The user signs out while a late answer is kept: it goes with the wallet.
+async fn leave_with_a_late_answer(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    // Of a payment the journal lacks, so no resume records it.
+    let attempt = AttemptId::generate()?.to_text();
+    let (answered, pay) = oneshot::channel::<MethodOutcome>();
+    let pay = async move {
+        pay.await.map_err(|_| MethodError::Unknown {
+            reason: "gone".into(),
+        })
+    };
+    let flights = Flights::process();
+    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    assert!(matches!(waited.await, Waited::StillRunning));
+    assert!(answered.send(account.paid(&attempt)).is_ok());
+    for _ in 0..1000 {
+        if keeps_paid(&attempt) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled(&wallet, &app).await?);
+    assert!(keeps_paid(&attempt));
+    wallet.leave_dispatch(5_000).await?;
+    assert!(flights.late(&attempt).is_none());
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_goes_when_the_user_signs_out() {
+    run(Backend::Scripted, leave_with_a_late_answer);
 }

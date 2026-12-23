@@ -9482,7 +9482,11 @@ impl Paykit {
     /// Whether the call of the handoff of `attempt_id`, which the own app `maker` made, still
     /// runs, and the method's own answer to it. Asked in that order, so a call that ends in
     /// between shows either running or with its answer, never as over with none.
-    fn own_answer(&self, attempt_id: AttemptId, maker: [u8; 16]) -> (bool, Option<RailOutcome>) {
+    pub(crate) fn own_answer(
+        &self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+    ) -> (bool, Option<RailOutcome>) {
         let runs = self.rail.handoff_running(attempt_id);
         (runs, self.rail.handoff_answer(attempt_id, maker))
     }
