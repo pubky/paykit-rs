@@ -5,6 +5,7 @@
 mod receive_upkeep;
 mod restored_publication;
 mod saved_edits;
+mod stopped_edits;
 mod unread_entry;
 
 use std::collections::BTreeMap;
