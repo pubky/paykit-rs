@@ -4,11 +4,14 @@
 //! method that can't say now which settlement an earlier proof names hides no credit.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::{natural_key, settlement_bucket, settlement_tag};
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
+use paykit_lib::records::{OccurrenceKind, SettlementMark};
 use paykit_lib::{PaymentEndpointPayload, PaymentReference};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
@@ -19,11 +22,14 @@ use pubky_dispatch_client::app::{
     Collection as DispatchCollection, KeptReason, RecordRead, RecordTarget, UserConfirmed,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::{Fault, TestSigner, START_MS};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_core::http::header;
 
 use crate::common::{
-    btc, draft, endpoint, inject_raw_value, inject_value_sealed_at, request_from, store, World,
-    HOUR_MS,
+    btc, draft, endpoint, inject_raw_value, inject_value_sealed_at, request_from, sign_again,
+    store, World, HOUR_MS,
 };
 use crate::provider_loss::{activity_target, follow_loss, recover_activity_writes};
 use crate::waiting_proofs::{credited_elsewhere_told, no_credit_needs_user, paid};
@@ -342,6 +348,123 @@ async fn test_credit_once_mark_held_decides_with_the_bucket_out_of_reach() {
     assert_eq!(credited(&shop2).await, vec![other]);
 }
 
+/// A bucket's value with `marks` marks of other settlements, one more keeping all before.
+fn bucket_of(marks: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = (0..marks)
+        .flat_map(|n| {
+            SettlementMark {
+                settlement: [n; 12],
+                kind: OccurrenceKind::OneTimeRequest,
+                occurrence: [0; 8],
+            }
+            .to_bytes()
+        })
+        .collect();
+    let marks = pubky_dispatch_core::enc::b64(&bytes);
+    serde_json::to_vec(&serde_json::json!({ "v": 1, "marks": marks })).unwrap()
+}
+
+/// A transport that keeps the first answer to a read at `path`, and gives it again for the
+/// next such read once `overtaken` is set, signed for it: an answer the write the app has
+/// read since overtook on its way (Dispatch spec 10.3).
+struct EarlierAnswer {
+    inner: Arc<dyn Transport>,
+    service_secret: [u8; 32],
+    path: Mutex<Option<String>>,
+    kept: Mutex<Option<Response>>,
+    overtaken: AtomicBool,
+}
+
+impl Transport for EarlierAnswer {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let path = self.path.lock().unwrap().clone();
+            let read = path.is_some_and(|path| request.path_and_query.contains(&path));
+            let mut response = self.inner.send(request.clone()).await?;
+            if !read || response.status != 200 {
+                return Ok(response);
+            }
+            let mut kept = self.kept.lock().unwrap();
+            let Some(earlier) = kept.as_ref() else {
+                *kept = Some(response.clone());
+                return Ok(response);
+            };
+            if self.overtaken.swap(false, Ordering::SeqCst) {
+                response.body = earlier.body.clone();
+                let head = earlier.header(header::HEAD).unwrap().to_owned();
+                let shown = response
+                    .headers
+                    .iter_mut()
+                    .find(|h| h.name.eq_ignore_ascii_case(header::HEAD))
+                    .unwrap();
+                shown.value = head;
+                sign_again(self.service_secret, &request, &mut response);
+            }
+            Ok(response)
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_credit_once_overtaken_bucket_read_is_decided_again_later() {
+    // The answer to the bucket's read was overtaken by the write the app holds, so it says
+    // nothing of the bucket now: the request is credited nothing, whatever the user
+    // confirmed, with no notice, and is credited at the next read (Paykit spec 8.1 step 4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let transport = Arc::new(EarlierAnswer {
+        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+        service_secret: w.bob.identity().service_secret(),
+        path: Mutex::new(None),
+        kept: Mutex::new(None),
+        overtaken: AtomicBool::new(false),
+    });
+    let mut shop = w
+        .join_through(
+            &w.bob,
+            "shop",
+            selling(),
+            Default::default(),
+            store(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        )
+        .await;
+    let (_, record) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let target = bucket_target(&w, &shop, SETTLEMENT);
+    *transport.path.lock().unwrap() = Some(bucket_path(&w, &shop, SETTLEMENT));
+    for marks in [1, 2] {
+        inject_raw_value(&w.bob, "shop", &mut shop, &target, &bucket_of(marks)).await;
+        let read = shop.app_mut().read_record_fresh(&target).await.unwrap();
+        assert!(matches!(read, RecordRead::Fresh(_)), "{read:?}");
+    }
+    transport.overtaken.store(true, Ordering::SeqCst);
+    let read = shop.app_mut().read_record_fresh(&target).await.unwrap();
+    assert!(
+        matches!(
+            read,
+            RecordRead::Kept {
+                reason: KeptReason::Overtaken { .. },
+                ..
+            }
+        ),
+        "{read:?}"
+    );
+    for details in [ReceiptDetails::new(), all_confirmed()] {
+        transport.overtaken.store(true, Ordering::SeqCst);
+        let waits = shop
+            .confirm_payment_with(&record, details)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(waits.refusal(), Some(Refusal::DispatchUnavailable(_))),
+            "{waits:?}"
+        );
+    }
+    assert!(shop.notices().await.unwrap().is_empty());
+    assert!(credited(&shop).await.is_empty());
+    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+}
+
 /// What the Dispatch holds of a bucket that can't tell whether it marks a settlement.
 #[derive(Clone, Copy, Debug)]
 enum Doubtful {
@@ -384,16 +507,7 @@ async fn test_credit_once_doubtful_bucket_needs_the_user_once_it_is_read() {
                 inject_raw_value(&w.bob, "shop", &mut shop, &target, value).await;
             }
             Doubtful::Divergent => {
-                let marks = pubky_dispatch_core::enc::b64(
-                    &paykit_lib::records::SettlementMark {
-                        settlement: [0; 12],
-                        kind: paykit_lib::records::OccurrenceKind::OneTimeRequest,
-                        occurrence: [0; 8],
-                    }
-                    .to_bytes(),
-                );
-                let value = serde_json::json!({ "v": 1, "marks": marks }).to_string();
-                inject_raw_value(&w.bob, "shop", &mut shop, &target, value.as_bytes()).await;
+                inject_raw_value(&w.bob, "shop", &mut shop, &target, &bucket_of(1)).await;
                 let key = shop.app().record_key(&target).unwrap();
                 w.bob
                     .dispatch()
