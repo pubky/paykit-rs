@@ -1845,10 +1845,12 @@ impl Paykit {
         };
         // A payment by hand made over a provider loss's doubt goes on with the subscription
         // (Paykit spec 7.3).
+        // Not while the history is unverified: no loss decides the doubt then, so none is
+        // confirmed (Paykit spec 6, "Continuous history").
         let subscription_confirmed = by == Initiator::User
             && options
                 .may_be_paid_confirmed
-                .is_some_and(|doubt| doubt.before_loss.is_some());
+                .is_some_and(|doubt| doubt.before_loss.is_some() && !doubt.unverified_history);
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,

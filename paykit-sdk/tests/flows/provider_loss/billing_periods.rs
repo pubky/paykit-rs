@@ -4,19 +4,23 @@
 //! paid, and never automatically. The first period paid that way confirms the subscription,
 //! and its later periods are ordinary ones from then on.
 
+use std::sync::Arc;
+
 use paykit_lib::periods::PeriodRef;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitError, RailDeclaration, Refusal,
-    RequestRef,
+    CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
+    RailDeclaration, Refusal, RequestRef,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
+use pubky_dispatch_client::store::StateStore;
 
 use super::floor_rewrite::allowance;
 use super::{
-    declare_loss, declare_second_loss, doubt_of, executions, follow_loss, shown_generation,
+    declare_loss, declare_second_loss, doubt_of, executions, follow_loss, kept_loss,
+    shown_generation,
 };
-use crate::common::{request_from, store, World};
+use crate::common::{request_from, store, FinishRestore, World};
 use crate::period_payments::{
     by_policy, by_user, february, january, march, monthly, subscribed_to,
 };
@@ -573,4 +577,175 @@ async fn test_billing_periods_confirmed_after_a_loss_wait_for_their_allowance() 
         .unwrap();
     assert!(matches!(by_hand, PayOutcome::Paid { .. }), "{by_hand:?}");
     assert_eq!(executions(&w), 2);
+}
+
+/// Record `generation` as the newest provider loss the app knows of.
+async fn record_loss(app: &mut Paykit, generation: u64) {
+    app.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: b"rl".to_vec(),
+                value: format!(r#"{{"v":8,"d":{generation}}}"#).into_bytes(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_billing_periods_paid_over_an_unverified_history_confirm_no_subscription() {
+    // A newer loss is recorded than the one whose window the wallet keeps, so its history is
+    // unverified and no loss decides the doubt, which names the kept one all the same. The
+    // user pays January over it, once. That confirms nothing: February waits for the user
+    // then, and still once the kept loss decides.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let loss = kept_loss(&wallet).await;
+    record_loss(&mut wallet, loss.generation() + 1).await;
+    let shown = doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert_eq!(shown.before_loss, Some(loss));
+    assert!(shown.unverified_history, "{shown:?}");
+    let paid = by_user(
+        &mut wallet,
+        &request,
+        january(),
+        PayOptions::default().with_may_be_paid_confirmed(shown),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+    into(&w, february());
+    wallet.receive(None).await.unwrap();
+    let automatic = by_policy(&mut wallet, &request, february()).await;
+    assert!(doubt_of(&automatic).unverified_history, "{automatic:?}");
+    record_loss(&mut wallet, loss.generation()).await;
+    let automatic = by_policy(&mut wallet, &request, february()).await;
+    let held = doubt_of(&automatic);
+    assert_eq!(held.before_loss, Some(loss));
+    assert!(!held.unverified_history, "{held:?}");
+    assert_eq!(executions(&w), 1);
+}
+
+/// `backup` restored on `storage`, before its first read.
+async fn restored_on(w: &World, storage: Arc<dyn StateStore>, backup: &PaykitBackup) -> Paykit {
+    Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
+/// How many subscriptions and one-time requests the user answered the loss's doubt of.
+async fn answers_kept(app: &Paykit) -> usize {
+    let kept = app.app().protocol_scan("paykit", b"pn/").await.unwrap();
+    kept.len()
+}
+
+/// The user lets `request` go on over the hold a restore put on it, if any.
+async fn end_restore_hold(app: &mut Paykit, request: &RequestRef) {
+    if let Some(held) = app.request(request).await.unwrap().held {
+        app.confirm_possibly_cancelled(request, &held, UserConfirmed::new())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_billing_periods_restore_brings_only_the_confirmation_its_backup_holds() {
+    // A backup taken after the loss and before the confirmation brings none, restored on
+    // another device or in place over the wallet that has it: February waits for the user
+    // again. One taken after the confirmation brings it, and February is paid.
+    for (confirmed, in_place) in [(false, false), (false, true), (true, false)] {
+        let case = format!("confirmed {confirmed}, in place {in_place}");
+        let w = World::new();
+        let storage = store();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        let before = wallet.backup().await.unwrap();
+        let paid =
+            pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+        assert_eq!(answers_kept(&wallet).await, 1, "{case}");
+        let after = wallet.backup().await.unwrap();
+        drop(wallet);
+
+        let target = if in_place { storage } else { store() };
+        let backup = if confirmed { &after } else { &before };
+        let mut app = restored_on(&w, target, backup).await;
+        assert_eq!(answers_kept(&app).await, usize::from(confirmed), "{case}");
+        app.receive(None).await.unwrap();
+        app.reconcile().await.unwrap();
+        app.finish_restore().await.unwrap();
+        end_restore_hold(&mut app, &request).await;
+        into(&w, february());
+        app.receive(None).await.unwrap();
+        let automatic = by_policy(&mut app, &request, february()).await;
+        if confirmed {
+            assert!(
+                matches!(automatic, Ok(PayOutcome::Paid { .. })),
+                "{case}: {automatic:?}"
+            );
+        } else {
+            let held = doubt_of(&automatic);
+            assert_eq!(held.before_loss, Some(kept_loss(&app).await), "{case}");
+        }
+        assert_eq!(executions(&w), 1 + u64::from(confirmed), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn test_billing_periods_restore_brings_no_confirmation_of_an_older_loss() {
+    // The backup holds the confirmation after the first loss. Restored in place over the
+    // wallet that followed the second one, it brings none; restored on another device, the
+    // confirmation goes once the app follows that loss. February waits for the user.
+    for in_place in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        let paid =
+            pay_over_the_doubt(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        let backup = wallet.backup().await.unwrap();
+        w.clock.advance_ms(60_000);
+        declare_second_loss(&w);
+        follow_loss(&mut wallet).await;
+        let second = kept_loss(&wallet).await;
+        drop(wallet);
+
+        let target = if in_place { storage } else { store() };
+        let mut app = restored_on(&w, target, &backup).await;
+        assert_eq!(
+            answers_kept(&app).await,
+            usize::from(!in_place),
+            "in place {in_place}"
+        );
+        follow_loss(&mut app).await;
+        assert_eq!(answers_kept(&app).await, 0, "in place {in_place}");
+        end_restore_hold(&mut app, &request).await;
+        into(&w, february());
+        app.receive(None).await.unwrap();
+        let held = doubt_of(&by_policy(&mut app, &request, february()).await);
+        assert_eq!(held.before_loss, Some(second), "in place {in_place}");
+        assert_eq!(executions(&w), 1, "in place {in_place}");
+    }
 }
