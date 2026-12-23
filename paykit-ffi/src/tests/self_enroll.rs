@@ -1757,6 +1757,69 @@ async fn self_enrollment_records_of_another(world: &World) -> TestResult {
     Ok(())
 }
 
+/// With no signed copy left to go on from, neither the enrollment nor the restore writes over
+/// another identity's records on this device, whether or not the first set-up had finished. The
+/// wallet goes on with the same calls on another, empty store (Dispatch spec 12.8).
+async fn self_enrollment_records_of_another_with_no_copy(world: &World) -> TestResult {
+    let ids = [
+        (world.identity("other-records-alone")?, true),
+        (world.identity("other-first-records")?, false),
+    ];
+    let all: Vec<_> = ids.iter().map(|(id, _)| id).collect();
+    world.add_dispatch(ORIGIN, &all).await?;
+    let other = serde_json::to_string(&world.identity("friend")?.public())?;
+    for (id, finished) in &ids {
+        let first = Installation::new(world, id)?;
+        let asked = first.ask(1).await?;
+        let mut saved = [1; 16];
+        if *finished {
+            first.join(asked).await?.shutdown().await?;
+            saved = at_dispatch(world, id).await?.body().signer;
+            for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+                let files = world.files();
+                HomeserverWriter::delete(files.as_ref(), id.public(), path.to_owned()).await?;
+            }
+        } else {
+            world.unreachable("POST", "/enroll");
+            let failed = first.approve(&asked).await.map(drop);
+            assert!(failed.is_err() && world.faults_left() == 0, "{failed:?}");
+        }
+        first.set_state("$.identity", &other)?;
+        let records = first.signer_records()?;
+        let asked = first.ask(2).await?;
+        for _ in 0..2 {
+            let refused = first.approve(&asked).await;
+            assert!(
+                matches!(refused, Err(WalletError::SignerRestoreRequired)),
+                "{refused:?}, finished {finished}"
+            );
+            let refused = first.restore(&saved).await;
+            let stopped = match &refused {
+                Err(WalletError::Recovery { failure }) => *finished && failure.code() == "stopped",
+                Err(WalletError::RetryLater { failure }) => {
+                    !finished && failure.code() == "dispatch_unavailable"
+                }
+                _ => false,
+            };
+            assert!(stopped, "{refused:?}, finished {finished}");
+        }
+        assert!(first.signer_records()? == records);
+
+        let fresh = Installation::new(world, id)?;
+        let asked = fresh.ask(3).await?;
+        if *finished {
+            let refused = fresh.approve(&asked).await;
+            assert!(
+                matches!(refused, Err(WalletError::SignerRestoreRequired)),
+                "{refused:?}"
+            );
+            fresh.restore(&saved).await?;
+        }
+        fresh.join(asked).await?.shutdown().await?;
+    }
+    Ok(())
+}
+
 /// Where neither this device's records nor the signer's files on the Homeserver read, no signed
 /// copy says which service to restore from: the enrollment and the restore stop, and write over
 /// neither file. Once the files are removed, both go on (Dispatch spec 12.8).
@@ -1957,6 +2020,14 @@ fn test_self_enrollment_restores_over_damaged_records_on_postgresql() {
 #[test]
 fn test_self_enrollment_restores_over_records_of_another_identity() {
     run(Backend::Scripted, self_enrollment_records_of_another);
+}
+
+#[test]
+fn test_self_enrollment_goes_on_from_records_of_another_identity_on_an_empty_store() {
+    run(
+        Backend::Scripted,
+        self_enrollment_records_of_another_with_no_copy,
+    );
 }
 
 #[test]
