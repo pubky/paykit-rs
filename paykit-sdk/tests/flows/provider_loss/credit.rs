@@ -19,8 +19,10 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::{declare_loss, declare_second_loss, follow_loss};
-use crate::common::{btc, endpoint, World};
+use crate::common::{asked, btc, endpoint, possibly_delivered, World};
 use crate::credit_once::{all_confirmed, paid_request, payee_target, selling};
+use crate::period_payments::{by_user, january, monthly};
+use crate::periods::{payee_request_at, writes_value};
 
 const ON: &str = "btc-lightning-bolt12";
 
@@ -240,25 +242,26 @@ async fn test_provider_loss_payment_without_a_request_credited_after_two_losses(
     }
 }
 
-/// Alice's `shop` credits bob's payment, and the answer to its batch is lost. The till has
-/// read the receipt it wrote. Returns the shop's record and the receipt kept with the batch.
-async fn credit_unanswered(
-    w: &World,
-    shop: &mut Paykit,
-    till: &mut Paykit,
-    buyer: &mut Paykit,
-) -> ([u8; 32], QueuedMessage) {
-    let (settlement, _) = settlement(shop, 1);
-    let record = pays(w, shop, buyer, Occurrence::Request, settlement).await;
+/// Alice's `shop` credits the payment of `record`, and the answer to its batch is lost.
+/// Returns the receipt kept with the batch.
+async fn credit_unanswered(w: &World, shop: &mut Paykit, record: &[u8; 32]) -> QueuedMessage {
     let path = "/ops".into();
     w.alice.dispatch().fail_next(Fault::LoseAnswer { path });
-    let unanswered = shop.confirm_payment(&record).await.unwrap_err();
+    let unanswered = shop.confirm_payment(record).await.unwrap_err();
     let kept = unanswered.kept_batch();
     assert!(kept.is_some(), "{unanswered:?}");
     let queued = shop.app().queued_messages("paykit").await.unwrap();
-    let receipt = queued.into_iter().find(|m| m.kept_batch == kept).unwrap();
-    till.receive(None).await.unwrap();
-    (record, receipt)
+    queued.into_iter().find(|m| m.kept_batch == kept).unwrap()
+}
+
+/// The receipts `shop` was restored with whose delivery it hasn't told its host of yet.
+async fn receipts_waiting(shop: &Paykit) -> Vec<String> {
+    let markers = shop.app().protocol_scan("paykit", b"ir/").await.unwrap();
+    let id = |key: Vec<u8>| {
+        let key = String::from_utf8(key).unwrap();
+        key.rsplit('/').next().unwrap().to_owned()
+    };
+    markers.into_iter().map(|(key, _)| id(key)).collect()
 }
 
 #[tokio::test]
@@ -268,7 +271,11 @@ async fn test_provider_loss_restored_receipt_of_an_unanswered_credit_is_told_pos
         let mut shop = w.join(&w.alice, "shop", selling()).await;
         let mut till = w.join(&w.alice, "till", selling()).await;
         let mut buyer = buyer(&w, &mut shop).await;
-        let (record, receipt) = credit_unanswered(&w, &mut shop, &mut till, &mut buyer).await;
+        let (settlement, _) = settlement(&shop, 1);
+        let record = pays(&w, &mut shop, &mut buyer, Occurrence::Request, settlement).await;
+        let receipt = credit_unanswered(&w, &mut shop, &record).await;
+        // The till reads the receipt the shop wrote.
+        till.receive(None).await.unwrap();
         let backup = shop.backup().await.unwrap();
         drop(shop);
         lost(&w, &mut [&mut till], losses).await;
@@ -284,8 +291,59 @@ async fn test_provider_loss_restored_receipt_of_an_unanswered_credit_is_told_pos
             Some(receipt.msg_id.clone())
         );
         assert!(
-            crate::common::possibly_delivered(&shop, &receipt.msg_id).await,
+            possibly_delivered(&shop, &receipt.msg_id).await,
             "{losses} losses"
         );
     }
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_receipt_of_a_period_waits_while_its_request_doesnt_read() {
+    // A Billing Period's receipt is checked against its request, in a record of its own. While
+    // that one was refused, the receipt says nothing yet, and the receive goes on to its later
+    // steps (Paykit spec 6, "Verified receipts", and 7.2, "What a restore loses").
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let mut buyer = buyer(&w, &mut shop).await;
+    let sent = shop.send_request(w.bob_id(), monthly()).await.unwrap();
+    let subscription = sent.request.unwrap();
+    buyer.receive(None).await.unwrap();
+    buyer.accept_subscription(&subscription).await.unwrap();
+    let paid = by_user(&mut buyer, &subscription, january(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    let receipt = credit_unanswered(&w, &mut shop, &period).await.msg_id;
+    till.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    lost(&w, &mut [&mut till], 1).await;
+
+    // The till writes the subscription's request as a value no reader takes.
+    let target = payee_request_at(&subscription);
+    let held = till.app_mut().read_record(&target).await.unwrap().unwrap();
+    let readable = held.content.value().unwrap().to_vec();
+    let mut value: serde_json::Value = serde_json::from_slice(&readable).unwrap();
+    value["v"] = serde_json::json!(99);
+    writes_value(&mut till, &target, &serde_json::to_vec(&value).unwrap()).await;
+    let mut shop = super::restored(&w, &backup).await;
+    assert!(asked(&shop, &w.bob_id()).await.is_empty());
+    follow_loss(&mut shop).await;
+    shop.receive(None).await.unwrap();
+    let request = shop.app().record_key(&target).unwrap();
+    let request = shop.app().shared_record(&request).await.unwrap().unwrap();
+    assert!(request.flagged || request.not_taken, "{request:?}");
+    assert_eq!(receipts_waiting(&shop).await, [receipt.as_str()]);
+    assert!(!possibly_delivered(&shop, &receipt).await);
+    // The re-sends a loss asks for go out after the restored receipts are noted.
+    assert!(!asked(&shop, &w.bob_id()).await.is_empty());
+
+    // Once the request reads again, the next receive tells the host of the receipt.
+    writes_value(&mut till, &target, &readable).await;
+    shop.receive(None).await.unwrap();
+    assert!(receipts_waiting(&shop).await.is_empty());
+    assert!(possibly_delivered(&shop, &receipt).await);
+    buyer.receive(None).await.unwrap();
+    assert!(buyer.receipts(ReceiptsOf::All).await.unwrap().is_empty());
 }
