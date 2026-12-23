@@ -98,9 +98,10 @@ impl WalletHost {
     ///
     /// Save the returned signer ID as after a restore. Then the wallet calls
     /// `NativeWallet::receive` and `NativeWallet::finish_reconciliation`, as after every provider
-    /// loss. Money, contacts and history stay. A payment from before the loss is made again only
-    /// by hand, after the user saw that it may already be paid. Nothing pays by itself until the
-    /// user sets up a new Allowance.
+    /// loss. Money, contacts and history stay. A payment from before the loss is made only by
+    /// hand, after the user saw that it may already be paid. The first such payment of a
+    /// subscription confirms it for its later periods. An Allowance from before the loss pays
+    /// nothing: the user sets up a new one.
     ///
     /// The call goes on when the host stops waiting for it. The host's `WalletHomeserver`
     /// session and the identity secret are as for `WalletHost::restore_own_signer`.

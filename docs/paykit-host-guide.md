@@ -1589,7 +1589,7 @@ A wallet that enrolls again, here or because `cutOff` names it, may be the only 
 
 Money, contacts and history stay. What changes for the user:
 
-- A payment from before the loss, or a period of an earlier subscription, is paid only by hand, after a warning, as the next section says.
+- A payment from before the loss is made only by hand, after a warning, as the next section says. For a subscription, the first such payment confirms it, and its later periods go on as before.
 - A new request gets the same warning until about 40 minutes after the start, or after the wallet enrolled, if that was later, since an app that hadn't stopped yet may have paid it at the lost account. A later one is paid as ever.
 - An Allowance from before the loss pays nothing by itself. The user ends it and sets up a new one.
 - After the start, an open swap from before the loss goes on under swap spec 6 and 9.3: the user confirms a new claim or refund first. One that wasn't funded yet never is.
@@ -1599,7 +1599,7 @@ Recommended wording, for the host to adapt:
 - The pop-up, and the entry in the settings: "Your payment service lost your account's data. Your money, contacts and history are safe. Start your account again to go on paying and being paid." Buttons: "Start again", "Later". For `DataContradicts`, the first sentence can be "Your payment service shows wrong data for your account, so payments are paused."
 - While it runs: "Starting your account again..."
 - Afterwards: "Your account works again. Automatic payments are off until you set them up again."
-- On a payment from before the loss: "This may already be paid, or cancelled since. Check before you pay it again." Buttons: "Pay anyway", "Cancel".
+- On a payment from before the loss: "This may already be paid, or cancelled since. Check before you pay it again." Buttons: "Pay anyway", "Cancel". The next section has the text for a period of a subscription.
 - On `NotSigner`: "Another app manages your account, such as Pubky Ring. Open it to start your account again."
 - On a failure: "This didn't work yet. Nothing is lost. Try again."
 
