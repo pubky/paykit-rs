@@ -225,6 +225,9 @@ enum Crossing {
     /// No claim; then the Dispatch holds no request record (`404`), though the wallet keeps
     /// its copy.
     RecordNotFound,
+    /// No claim; then the Dispatch answers for the request record as it stood before it held
+    /// one, which says nothing of the record now.
+    RecordFromBefore,
     /// No claim; another own app wrote the request record over with a value the wallet
     /// refuses, keeping its copy.
     RecordRefused,
@@ -245,6 +248,7 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
     drop(wallet);
     let mut shop = w.shop().await;
     let now = w.clock.now_ms();
+    let before = w.alice.dispatch().tip_seq();
     let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
     let reads = Arc::new(crate::common::ScriptedIdentityReads::new(
         Arc::clone(&w.homeserver),
@@ -308,9 +312,10 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
             };
             serde_json::json!({ "claim": view.to_value() })
         }
-        Crossing::RecordUnreadable | Crossing::RecordNotFound | Crossing::RecordRefused => {
-            serde_json::Value::Null
-        }
+        Crossing::RecordUnreadable
+        | Crossing::RecordNotFound
+        | Crossing::RecordFromBefore
+        | Crossing::RecordRefused => serde_json::Value::Null,
     };
     w.alice.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
@@ -321,6 +326,18 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
         w.alice.dispatch().fail_next(Fault::Unreachable {
             path: "/records/".into(),
             after: 0,
+        });
+    }
+    if let Crossing::RecordFromBefore = crossing {
+        let key = wallet
+            .app()
+            .record_key(&crate::outcome_record::payer_record(&request))
+            .unwrap();
+        w.alice.dispatch().drop_record(&key).unwrap();
+        w.alice.dispatch().fail_next(Fault::Head {
+            path: "/records/".into(),
+            at: Some(before),
+            forked: false,
         });
     }
     if let Crossing::RecordNotFound = crossing {
@@ -385,6 +402,17 @@ async fn test_wallets_attempt_conflict_past_the_deadline_with_the_record_not_fou
     let error = attempt_answered_past_the_deadline(Crossing::RecordNotFound).await;
     assert!(
         matches!(error, paykit_sdk::PaykitError::Conflict(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_wallets_attempt_conflict_past_the_deadline_over_an_answer_from_before_the_record() {
+    // The record read again after the `409` answers as the Dispatch stood before the record: it
+    // says nothing of it now, so the payment is made again later, as for a read that fails.
+    let error = attempt_answered_past_the_deadline(Crossing::RecordFromBefore).await;
+    assert!(
+        matches!(error.refusal(), Some(Refusal::DispatchUnavailable(_))),
         "{error:?}"
     );
 }

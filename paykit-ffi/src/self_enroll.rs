@@ -1,7 +1,7 @@
 //! Self-enrollment approval for apps that hold the user's Pubky identity key
 //! (Paykit spec 3.1, 3.2; Dispatch spec 12.1).
 
-use crate::{fixed, runtime::SIGNER_TURN_LIMIT, SignerStore, WalletError, WalletHost};
+use crate::{fixed, runtime::SIGNER_TURN_LIMIT, AppScope, SignerStore, WalletError, WalletHost};
 use paykit_sdk::PaykitError;
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, HomeserverWriter, Refusal as AppRefusal},
@@ -176,6 +176,13 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         )
         | SignerError::InvalidData(_)
         | SignerError::Protocol(_) => WalletError::ApprovalRefused,
+        // Of the scopes this signer knows, only Paykit's selling labels are one app's at a time.
+        SignerError::Refused(SignerRefusal::ScopeTaken { scope, app_id }) => {
+            match AppScope::from(&scope) {
+                AppScope::RequestLabel { label } => crate::error::label_taken(label, app_id),
+                _ => WalletError::ApprovalRefused,
+            }
+        }
         SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
             crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
         }
@@ -295,7 +302,9 @@ impl WalletHost {
     /// records show that another installation signs, this returns `WalletError::NotSigner`,
     /// after which only the user starts a take-over. What a newer version of the signer wrote
     /// is answered as `WalletError::UpdateRequired`. Passing a different `dispatch_origin` than
-    /// the identity's stored origin returns `WalletError::EnrollmentConflict`. Repeating the
+    /// the identity's stored origin returns `WalletError::EnrollmentConflict`. A selling label
+    /// another app of the identity holds is refused as `WalletError::Permanent` with the code
+    /// `label_taken`. Repeating the
     /// call with the same `signed_request` and `dispatch_origin` after a crash or any failure
     /// resumes any unfinished signer step and returns the original approval claim
     /// idempotently. A first enrollment that failed or expired goes on this way too: each call

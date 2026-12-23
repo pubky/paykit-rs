@@ -2914,7 +2914,8 @@ impl Paykit {
     /// # Errors
     ///
     /// A read that fails: [`Refusal::DispatchUnavailable`] for a Dispatch that couldn't be read
-    /// now, the Dispatch's refusal for one it refused; never taken as the record unchanged.
+    /// now, or whose answer says nothing of the record now, the Dispatch's refusal for one it
+    /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
         Ok(self.fresh_request_stamped(target).await?.0)
     }
@@ -3770,11 +3771,15 @@ fn fresh_kept(reason: &KeptReason) -> Result<Fresh> {
 }
 
 /// The error of a read that showed nothing of the record, as the Dispatch couldn't be read
-/// for now or refused the read. `None` for every other reason, also an answer overtaken by the
-/// write held, which says nothing of the record now either.
+/// for now, gave an answer to read again later, or refused the read. `None` for every other
+/// reason, also an answer overtaken by the write held, which says nothing of the record now
+/// either.
 pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
         KeptReason::Unreachable(why) => Some(Refusal::DispatchUnavailable(why.clone()).into()),
+        KeptReason::Inconclusive => Some(
+            Refusal::DispatchUnavailable("its answer says nothing of the record now".into()).into(),
+        ),
         KeptReason::DispatchRefused { code } => Some(PaykitError::Client(AppError::Dispatch(
             ClientError::Dispatch {
                 status: code.status(),

@@ -31,7 +31,7 @@ This draft defines Paykit’s encodings and validation. The [specification](spec
 
 Paykit's documents follow the JSON rules of the Dispatch (Dispatch wire 1.1). What Paykit adds:
 
-- **Integers** follow the Dispatch's rule (Dispatch wire 1.1), outside the opaque members below. Paykit documents carry no other numbers. Times are never integers on the wire; period starts inside derivations use the specified integer encoding. A Private Payment List version is an ordering pair (4.13), and neither member is a time.
+- **Integers** follow the Dispatch's rule (Dispatch wire 1.1), outside the opaque members below. Paykit documents carry no other numbers. Times are never integers on the wire, except the start of a Billing Period where it names the period: inside derivations (1.5) and in an activity record's `attempted_periods` and `from_period` (5.3), in Unix seconds. A Private Payment List version is an ordering pair (4.13), and neither member is a time.
 - **Opaque members** of Paykit's message bodies, besides the Dispatch's:
   - a message body's `metadata` (Dispatch wire 1.1; Sections 4.5 and 4.11);
   - the `proof` of a `paykit.payment_proof` body (4.10);
@@ -602,7 +602,7 @@ For the same publisher identity, publisher App ID and recipient identity, a grea
 
 `created_at`, `expires_at`, accepted-at age and replay deadlines remain actual-time checks. A new UUID, changed expiry, renewal, changed endpoints or newly constructed withdrawal is a new publication and consumes another reservation; an unchanged retry keeps its pair and exact signed bytes. Pair fields impose no future-time exception. Sections 8.4 and 8.4.1 of the specification govern payment, including loss holds.
 
-**Renewal** (Dispatch spec 4.2): the same rule as for records (3.2). Once less than half a list's lifetime (publishing to `expires_at`) remains, the publishing app sends the counterparty a newer list at its next run, with a higher `version` and a new `expires_at`; like any newer list it carries fresh single-use payloads from the permitted methods for the chosen recipient (spec 8.4). A list with more than half its lifetime left is not sent again.
+**Renewal** (Dispatch spec 4.2): the same rule as for records (3.2). Once less than half a list's lifetime (publishing to `expires_at`) remains, the publishing app sends the counterparty a newer list at its next run, with a higher `version` and a new `expires_at`; like any newer list it carries fresh single-use payloads from the permitted methods for the chosen recipient (spec 8.4). A list with more than half its lifetime left isn't renewed; what else makes an app send a list is spec 8.4.
 
 ```json
 {
