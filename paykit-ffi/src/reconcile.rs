@@ -184,10 +184,10 @@ impl NativeWallet {
     /// steps: a later `receive` decides them.
     ///
     /// In a wallet that runs `swap` it is the same one operation as
-    /// [`Self::end_swap_reconciliation`]: Paykit's steps, then the swap's, then the end of
-    /// reconcile mode for both, so either call alone finishes both, and the host's own swap
-    /// steps come before either. A call stopped before its last write leaves reconcile mode
-    /// on: make it again.
+    /// [`Self::end_swap_reconciliation`]: Paykit's steps, then the end of reconcile mode for
+    /// both, then what the restore held of the swap's messages, so either call alone finishes
+    /// both, and the host's own swap steps come before either. A call that fails is made
+    /// again: it goes on from where it stopped.
     pub async fn end_confirmed_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -205,19 +205,21 @@ impl NativeWallet {
     /// claims and marked uncertain any own attempt missing from its journal
     /// (`specs/swap/spec.md` Section 9.3), through `swap_records`, `swap_read_record` and
     /// `swap_held`. It is the same one operation as [`Self::end_confirmed_reconciliation`]:
-    /// Paykit's own end steps, then the swap's, then the end of reconcile mode for both.
-    /// Either call alone finishes both.
+    /// Paykit's own end steps, then the end of reconcile mode for both, then the swap's
+    /// messages. Either call alone finishes both.
     ///
-    /// The swap's steps settle what the restore held of its messages, as Section 9.3 says: each
-    /// `swap.commit` from before the restore is withdrawn, if the restore or a load didn't
-    /// withdraw it already (`withdraw_swap_commits`), and so is each held `swap.status_request`
-    /// and `swap.list_request` that Section 6 doesn't keep open, such as one for a compacted
-    /// record. The next flush sends the other held requests, with the reply grant written first
-    /// only where a record read then shows a swap that still needs the provider, and never for one
-    /// the user blocked. Every step is safe to run again: a call stopped before its last write
-    /// leaves reconcile mode on, and is made again. Outside reconcile mode, with nothing the
-    /// restore held, it changes nothing. While a provider loss's evidence upload is owed it is
-    /// refused before it changes anything. A wallet that doesn't run `swap` refuses it as invalid input.
+    /// Once reconcile mode is over, what the restore held of the swap's messages is settled,
+    /// as Section 9.3 says: each `swap.commit` from before the restore is withdrawn, if the
+    /// restore or a load didn't withdraw it already (`withdraw_swap_commits`), and so is each
+    /// held `swap.status_request` and `swap.list_request` that Section 6 doesn't keep open,
+    /// such as one for a compacted record. The next flush sends the other held requests, with
+    /// the reply grant written first only where a record read then shows a swap that still
+    /// needs the provider, and never for one the user blocked. A refused end leaves them held.
+    /// A call that fails is made again: it goes on from where it stopped, also where reconcile
+    /// mode is over and the messages aren't settled yet. Outside reconcile mode, with nothing
+    /// the restore held, it changes nothing. While a provider loss's evidence upload is owed it
+    /// is refused before it changes anything. A wallet that doesn't run `swap` refuses it as
+    /// invalid input.
     pub async fn end_swap_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -313,8 +315,10 @@ impl NativeWallet {
 }
 
 /// The confirmed end of a wallet that runs Paykit and `swap` (Dispatch spec 8.3, 12.4 step
-/// 2.4): the user's confirmation ends reconcile mode for every protocol at once, so both
-/// protocols' own steps run first, in one operation, and the end is its last write.
+/// 2.4): the user's confirmation ends reconcile mode for every protocol at once, in one
+/// operation. What the restore held of the swap's messages goes only once the client agreed to
+/// the end, as in [`NativeWallet::finish_swap_reconciliation`]: a refused end leaves it held,
+/// and a call stopped after the end settles it when it is made again.
 async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), WalletError> {
     use pubky_dispatch_client::app::{AppError, RecoveryStep, Refusal};
     // Reload what a failed commit may have left stale before reading anything.
@@ -336,11 +340,9 @@ async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), Wal
         .into());
     }
     app.prepare_end_reconcile().await?;
-    settle_swap_held(app).await?;
     app.end_reconcile_every_protocol(paykit_sdk::UserConfirmed::new())
         .await?;
-    crate::swap_requests::end_restored(app).await?;
-    Ok(())
+    settle_swap_held(app).await
 }
 
 /// The swap's own restore steps (`specs/swap/spec.md` Section 9.3): each `swap.commit` from
