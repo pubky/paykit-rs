@@ -25,7 +25,7 @@ use pubky_dispatch_client::{Credentials, DispatchClient};
 use pubky_dispatch_core::records::{app_record_path, AppRecord};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use pubky_dispatch_signer::{Protocols, Signer};
+use pubky_dispatch_signer::{Protocols, Signer, UserConfirmed};
 use serde_json::Value;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -420,11 +420,17 @@ async fn two_sellers(world: &World) -> TestResult {
     assert_eq!(second.wallet.payee_activity().await?.len(), 1);
     assert_eq!(broad.wallet.payee_activity().await?.len(), 2);
 
+    // Another app takes the first seller's label once that one is disconnected, and reads the
+    // sales made under it.
+    let sold = first.wallet.payee_activity().await?;
+    let app_id = first.wallet.app_id();
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    Box::pin(seller_signer.revoke(app_id, None, confirmed)).await?;
     let mut mismatched = seller("wrong-label", "Another local checkout", "shop1")?;
     mismatched.config.selling_label = Some(Label::parse("shop2")?);
     let mut wrong = Box::pin(join(world, &mut seller_signer, "seller", mismatched, &rail)).await?;
     let before = wrong.wallet.payee_activity().await?;
-    assert_eq!(before, first.wallet.payee_activity().await?);
+    assert_eq!(before, sold);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].label.as_deref(), Some("shop1"));
     let other = second.wallet.payee_activity().await?;

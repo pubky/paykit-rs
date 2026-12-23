@@ -79,8 +79,8 @@ pub enum AppApprovalOutcome {
     /// again if it isn't connected.
     Unconfirmed,
     /// Ended without a grant: its hour is over, the app was revoked, what the user was shown
-    /// changed, the relay can't take the approval, or the signer raised an alarm once the
-    /// approval may have been sent. The user signs in from the app again. An
+    /// changed, another app was given its selling label meanwhile, the relay can't take the
+    /// approval, or the signer raised an alarm once the approval may have been sent. The user signs in from the app again. An
     /// app that is listed by then and never joined is revoked first: `ReviewedApp::approve`
     /// refuses it until it joins.
     Dropped,
@@ -198,7 +198,9 @@ impl ReviewedApp {
     /// joined, the identity has no room for another app, the secret is another identity's, or
     /// the signer is in a recovery or an erasure. The host guide's "Approve an app" says what to
     /// do. An app revoked since the review is answered `Dropped`. `NotSigner` answers a device
-    /// that isn't the identity's signer, where nothing is sent or changed.
+    /// that isn't the identity's signer, where nothing is sent or changed. `Permanent` with the
+    /// code `label_taken` answers a selling label that another app was given since the review,
+    /// which `WalletFailure::taken_label` names.
     ///
     /// After any error but `Storage` this yes isn't kept. An approval that an earlier yes to the
     /// same link saved may still be, and goes on within its own hour.
