@@ -1830,6 +1830,10 @@ impl Paykit {
         if first_read && self.certificate_refused().is_none() {
             // The refresh can take a renewal into the own record.
             let refreshed = self.refresh_own_identity().await;
+            // The version just taken may be the one that removes this app: nothing below signs
+            // or writes for it (Dispatch spec 12.2). Asked before the result, since the client
+            // takes the version first and then fails to fetch a removed app's keys.
+            self.refuse_removed()?;
             match refreshed {
                 Ok(IdentityRefresh::Current { .. } | IdentityRefresh::Newer { .. }) => {}
                 Ok(_) | Err(AppError::Transport(_)) => {

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
     RequestStatus,
@@ -346,6 +346,9 @@ async fn test_removed_app_is_refused_by_the_steps_its_calls_share() {
         assert_removed(wallet.update_own_record().await);
         assert_removed(wallet.allow_list().await);
         assert_removed(wallet.finish_reconcile().await);
+        assert_removed(wallet.counterparty_blocked_now(&w.bob_id()).await);
+        assert_removed(wallet.recovery_members().await);
+        assert_removed(wallet.reconcile_allowance(&[7; 32]).await);
         assert_removed(
             wallet
                 .protocol_reconcile_held("paykit_pay", "payer_activity")
@@ -418,6 +421,55 @@ async fn test_removed_app_is_refused_before_the_reload_of_a_failing_store() {
     assert!(wallet.confirm_removed().await.unwrap());
     fault.fail_scan(b"duty/", 0);
     assert_removed(wallet.finish_reconcile().await);
+}
+
+#[tokio::test]
+async fn test_removed_app_found_by_the_first_read_of_a_restore_does_nothing_more() {
+    // The app is removed between its restore and its first read, which confirms the own identity
+    // before anything else. That read learns of the removal, whether the client then asks for a
+    // new data epoch's keys, which the Dispatch refuses it, or not. The work after it never
+    // starts: its first step scans this app's block marks, and that scan would fail here.
+    for (blocks, epoch_rises) in [(false, false), (false, true), (true, false), (true, true)] {
+        let w = World::new();
+        let mut wallet = wallet_on(&w, "wallet", store()).await;
+        let backup = wallet.backup().await.unwrap();
+        let app_id = wallet.app_id();
+        drop(wallet);
+        let fault = Arc::new(FaultStore::new(store(), Fault::None));
+        let mut restored = Paykit::restore(
+            w.env(&w.alice, Arc::clone(&fault) as Arc<dyn StateStore>),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        let removed = RemovedApp {
+            app_id,
+            distrust_from: w.clock.now_ms(),
+        };
+        w.alice
+            .next_doc(|body| {
+                body.apps.retain(|listed| listed.app_id != app_id);
+                body.removed.push(removed);
+                body.data_epoch += u64::from(epoch_rises);
+            })
+            .unwrap();
+        assert!(restored.refuse_removed().is_ok());
+        let sent = w.router.log().len();
+        fault.fail_scan(b"p/paykit/bk/", 0);
+        if blocks {
+            assert_removed(restored.block(&w.bob_id()).await);
+        } else {
+            assert_removed(restored.receive(None).await);
+        }
+        assert!(restored.app_removed());
+        let after = w.router.log().split_off(sent);
+        let keys = |read: &String| read.starts_with("GET ") && read.ends_with("/keys");
+        assert_eq!(after.len(), usize::from(epoch_rises), "{after:?}");
+        assert!(after.iter().all(keys), "{after:?}");
+    }
 }
 
 #[tokio::test]
