@@ -382,10 +382,10 @@ pub enum Refusal {
     /// or, while the account may have been erased, the wait before the app takes it as gone
     /// (`AppError::NotAnsweringAsAccount`, Dispatch spec 12.7). Paykit spec 8.4 lets a payment
     /// without a request to a reusable public endpoint go ahead without it; this SDK doesn't
-    /// make one, and pays only attempt-first (Paykit spec 7.2). A credit answers it while the
-    /// settlement's bucket can't be read for now: nothing is credited, whatever the user
-    /// confirmed, and the same call decides again once the Dispatch answers (Paykit spec 8.1
-    /// step 4). Nothing was written or paid.
+    /// make one, and pays only attempt-first (Paykit spec 7.2). Nothing was written or paid. A
+    /// credit answers it while the settlement's bucket can't be read for now: nothing is
+    /// credited, whatever the user confirmed, and the same call decides again once the Dispatch
+    /// answers (Paykit spec 8.1 step 4).
     #[error("Paykit spec 8.4: the own Dispatch doesn't answer: {0}")]
     DispatchUnavailable(String),
     /// The identity's deny list holds the payee: what is open with it is paused, and its

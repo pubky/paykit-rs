@@ -3769,7 +3769,8 @@ fn fresh_kept(reason: &KeptReason) -> Result<Fresh> {
 }
 
 /// The error of a read that showed nothing of the record, as the Dispatch couldn't be read
-/// for now or refused the read. `None` for a reason that says something of the record.
+/// for now or refused the read. `None` for every other reason, also an answer overtaken by the
+/// write held, which says nothing of the record now either.
 pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
         KeptReason::Unreachable(why) => Some(Refusal::DispatchUnavailable(why.clone()).into()),
