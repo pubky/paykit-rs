@@ -247,6 +247,15 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
+/// Conflicting copies of a swap's record, where the one read, or the record a write would leave,
+/// shows the swap's end: no wait settles them.
+pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
+    (Category::NeedsUser, "swap_copies_conflict");
+
+/// The answers one call gives of its own ([`own_failure`]), for the host guide's table.
+#[cfg(test)]
+pub(crate) const OF_ONE_CALL: [(Category, &str); 1] = [SWAP_COPIES_CONFLICT];
+
 /// The action a failure calls for: the `WalletError` case it comes as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -317,6 +326,11 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
         Category::Permanent => WalletError::Permanent { failure },
         Category::Recovery => WalletError::Recovery { failure },
     }
+}
+
+/// A failure one call finds itself, with the case and the code it gives of its own.
+pub(crate) fn own_failure((category, code): (Category, &str)) -> WalletError {
+    into_error(failure(category, code))
 }
 
 /// The action and stable code of each payment refusal, the table of the host guide's

@@ -4,6 +4,7 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
+use crate::error::{own_failure, SWAP_COPIES_CONFLICT};
 use crate::swap_payment::fundable;
 use crate::swap_requests::{deleted, may_lack, pair_doubted};
 use crate::{NativeWallet, WalletError};
@@ -611,9 +612,9 @@ impl NativeWallet {
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
     /// A write over conflicting copies removes the others, so it sets `uploaded`: the record's
-    /// missing members prove nothing any more, and nobody funds it. `NeedsUser` where the
-    /// record would show the swap unfunded, refused or compacted, since a removed copy may show
-    /// its funding.
+    /// missing members prove nothing any more, and nobody funds it. `NeedsUser`
+    /// (`swap_copies_conflict`) where the record would show the swap unfunded, refused or
+    /// compacted, since a removed copy may show its funding.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
@@ -717,7 +718,7 @@ pub(crate) async fn write_record(
         // The copy this write would remove may show a funding, and with it gone nothing would
         // question an end this one shows (`swap_payment_outcome`).
         if conflicting && shows_end(&mine) {
-            return Err(not_now(ENDED_IN_CONFLICT));
+            return Err(own_failure(SWAP_COPIES_CONFLICT));
         }
         if !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
@@ -746,8 +747,6 @@ pub(crate) async fn write_record(
     // The record kept changing: the last conflict, for the host to retry.
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
-
-pub(crate) const ENDED_IN_CONFLICT: &str = "conflicting copies of an ended swap's record";
 
 /// Whether `record` still says by itself that nothing pays the payee once a write marks it
 /// `uploaded`: unfunded other than by a timeout pair, which the mark undoes unless the pair

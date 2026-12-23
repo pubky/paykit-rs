@@ -419,6 +419,12 @@ fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
 }
 
+/// Conflicting copies that no wait settles.
+fn conflicts<T>(result: Result<T, WalletError>) -> bool {
+    matches!(result, Err(WalletError::NeedsUser { failure })
+        if failure.code() == "swap_copies_conflict")
+}
+
 /// A refusal no repeat clears.
 fn needs_user<T>(result: Result<T, WalletError>) -> bool {
     matches!(result, Err(error) if refused_not_now(&error))
@@ -1259,11 +1265,11 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         let mut ended: Value = serde_json::from_slice(&json)?;
         ended["refusal"] = json!({"message": ended["commit"], "request": null});
         held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(needs_user(settled(&held)));
+        assert!(conflicts(settled(&held)));
         // So does a copy beside another write at its version.
         held.divergent = false;
         held.different_write_at_held_version = true;
-        assert!(needs_user(settled(&held)));
+        assert!(conflicts(settled(&held)));
         held.different_write_at_held_version = false;
         held.divergent = true;
         // A newer write may still come to be taken.
@@ -1278,6 +1284,10 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         ended["final_at"] = json!("2026-12-18T12:00:00.000Z");
         held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
         assert!(waits(settled(&held)));
+        // A pair the swap became final on after the mark is an end.
+        ended["uploaded"] = json!(true);
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(conflicts(settled(&held)));
         held.divergent = false;
         // A deleted record is none only while nothing about it is in doubt.
         held.content = RecordContent::Deleted;
