@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/1608299cefefc124b5aac461cc048b840c5498ae/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/bcbbd7a010743987854c3e11c3b4269dca129446/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1507,7 +1507,7 @@ In the copy left behind:
 
 - Any call can find it out: after a load the app looks before its first write or backup, which is then refused as below. The `receive` that finds it out reports `AppEvent::RegisteredElsewhere` (`AccountEvent.RegisteredElsewhere` in the wallet bindings), with the service's time of the registration where it is known. From then on `receive`, a payment, every send and every backup is refused with `AppRefusal::Paused` (code `paused`). Nothing is paid or sent. A payment already with the payment method goes on there; its outcome is recorded once this copy is taken back, and by the other copy when it reconciles.
 - `Paykit::paused` (`paused` in the bindings) tells it at any time, with no request. Ask it right after a load and after any call refused as `paused`, and show a status such as "Payments now run on your other phone". There is no question to answer, and no prompt.
-- What the wallet held stays readable, such as `requests` and `payments`, but no longer changes.
+- What the wallet held stays readable, such as `requests` and `payments`, but no longer changes. A copy that paused before it had listed its shared records, as soon after a restore, may lack some of them: `requests`, `allowances`, `receipts` and `payee_activity` are then refused as `paused` too.
 
 The user can take this device back, when they choose to: offer it as an action beside the status, never as a prompt. The host then calls `Paykit::restore` (`WalletHost.restore`) with this app's ID and the app's newest backup, over the same store. A paused copy takes no backup, so the newest one is the other copy's: fetch it from the Homeserver first. The restore keeps what only this store holds, such as the proof of a payment not sent yet, and the other copy pauses in its turn. It then goes as any restore: `receive`, `finish_reconcile`, and the lists below.
 

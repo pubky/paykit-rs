@@ -4,17 +4,20 @@
 
 use std::sync::Arc;
 
+use paykit_lib::allowances::AllowanceTerms;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
-    RequestStatus,
+    AllowanceRole, AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitBackup,
+    PaykitConfig, Rail, ReceiptsOf, Refusal, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
 use pubky_dispatch_client::testing::Fault;
 
-use crate::common::{draft, list_version, request_from, store, FinishRestore, World};
+use crate::common::{
+    draft, finish_listing, list_version, request_from, store, FinishRestore, World,
+};
 
 async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
@@ -152,6 +155,7 @@ async fn test_restore_elsewhere_pauses_the_old_copy_until_the_user_takes_it_back
     assert_eq!(w.router.log().len(), requests);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
     assert_eq!(old.payments().await.unwrap().len(), 1);
+    assert_eq!(old.requests().await.unwrap()[0].request, open);
     drop(old);
 
     // The restored copy goes on: it finds the payment by its claim and sends its proof.
@@ -181,6 +185,234 @@ async fn test_restore_elsewhere_pauses_the_old_copy_until_the_user_takes_it_back
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.all_pay_calls().len(), 2);
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+/// Alice's app on `storage` that buys, sells and holds Allowances, with bob's shop.
+async fn seller_and_buyer(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, Paykit) {
+    let scopes = AppScopes::new().pay().request().allowance();
+    let mut app = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            scopes.build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(storage),
+        )
+        .await;
+    app.app_mut().invite(&w.bob_id()).await.unwrap();
+    let scopes = AppScopes::new().request().allowance();
+    let mut shop = w.join(&w.bob, "shop", scopes.build().unwrap()).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    finish_listing(&mut app).await;
+    finish_listing(&mut shop).await;
+    (app, shop)
+}
+
+/// [`pauses_at_its_read`] for an `app` that lists its records first, over several reads.
+async fn pauses_once_listed(app: &mut Paykit) {
+    for _ in 0..8 {
+        let read = app.receive(None).await.unwrap();
+        if app.paused().is_some() {
+            assert!(read.report.stopped, "{read:?}");
+            return;
+        }
+        assert!(read.report.more, "{read:?}");
+    }
+    panic!("the old copy never paused");
+}
+
+/// Every call of `app` that only reads its shared records is refused as paused.
+async fn reads_refused_paused(app: &Paykit, request: &RequestRef) {
+    refused_paused(app.requests().await);
+    refused_paused(app.request(request).await);
+    refused_paused(app.receipts(ReceiptsOf::All).await);
+    refused_paused(Box::pin(app.allowances()).await);
+    refused_paused(Box::pin(app.allowance(&[7; 32])).await);
+    refused_paused(app.payee_activity().await);
+}
+
+/// `app` pays `request` neither by hand nor to show where it would, and sends nothing.
+async fn acts_refused_paused(w: &World, app: &mut Paykit, request: &RequestRef) {
+    let paid = app.pay_request(request, PayOptions::default()).await;
+    refused_paused(paid.outcome);
+    refused_paused(
+        app.request_destination_preview(request, PayOptions::default())
+            .await,
+    );
+    refused_paused(app.reject_request(request, None).await);
+    let sold = draft("3", w.clock.now_ms());
+    refused_paused(app.send_request(w.bob_id(), sold).await);
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_old_copy_still_shows_what_it_held() {
+    // The read that pauses the old copy also finds the feed read past its own position, and
+    // marks its records as unlisted, which only a listing ends. A paused copy lists nothing,
+    // so its payer's and payee's records stay readable as it held them, before and after a
+    // load, while it pays and sends nothing (Dispatch spec 3.6, 8.3).
+    let w = World::new();
+    let storage = store();
+    let (mut old, mut shop) = seller_and_buyer(&w, &storage).await;
+    let bought = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    old.receive(None).await.unwrap();
+    let paid = old.pay_request(&bought, PayOptions::default()).await;
+    assert!(
+        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    shop.confirm_payment(&sale).await.unwrap().unwrap();
+    let terms = AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc",
+        "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
+        "period_limits": [],
+        "lifetime_amount_limit": "0.10",
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    Box::pin(shop.propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms))
+        .await
+        .unwrap();
+    let open = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    old.receive(None).await.unwrap();
+    let sold = request_from(&mut old, w.bob_id(), draft("3", w.clock.now_ms())).await;
+    let backup = old.backup().await.unwrap();
+    // A key registered since the backup, so the other copy registers its own above it.
+    assert!(old.app_mut().rotate().await.unwrap());
+    request_from(&mut shop, w.alice_id(), draft("4", w.clock.now_ms())).await;
+    let allowance = Box::pin(old.allowances()).await.unwrap()[0].record;
+    // The other copy lists its records over several reads, then reads the feed to its end.
+    let mut new = restored(&w, &backup).await;
+    while new.receive(None).await.unwrap().report.more {}
+    pauses_once_listed(&mut old).await;
+    let missed = old.app().protocol_get("paykit", b"ml").await.unwrap();
+    assert!(missed.is_some());
+
+    for load in [false, true] {
+        if load {
+            let (app_id, clock) = (old.app_id(), Arc::clone(&w.clock));
+            drop(old);
+            old = w
+                .load_on_clock(&w.alice, Arc::clone(&storage), app_id, clock)
+                .await;
+        }
+        assert!(old.paused().is_some());
+        let requests = w.router.log().len();
+        let mut held: Vec<_> = old.requests().await.unwrap().entries;
+        held.sort_by_key(|view| view.request != bought);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].request, bought);
+        assert_eq!(held[0].status, RequestStatus::Paid);
+        assert_eq!(held[1].request, open);
+        assert_eq!(old.request(&open).await.unwrap().request, open);
+        assert_eq!(old.receipts(ReceiptsOf::All).await.unwrap().len(), 1);
+        assert_eq!(Box::pin(old.allowances()).await.unwrap().len(), 1);
+        let shown = Box::pin(old.allowance(&allowance)).await.unwrap();
+        assert_eq!(shown.record, allowance);
+        let sales = old.payee_activity().await.unwrap();
+        assert_eq!(sales.len(), 1);
+        assert_eq!(sales[0].request_hash, Some(sold.request_hash));
+        acts_refused_paused(&w, &mut old, &open).await;
+        assert_eq!(w.router.log().len(), requests);
+    }
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_copy_paused_before_its_listing_reads_as_paused() {
+    // A restored copy whose listing failed is restored again elsewhere and pauses. It may
+    // lack records and never lists them, so a read of them is refused as paused, never as
+    // one to call again, before and after a load (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let (mut first, mut shop) = seller_and_buyer(&w, &store()).await;
+    let open = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    first.receive(None).await.unwrap();
+    let backup = first.backup().await.unwrap();
+    drop(first);
+    let storage = store();
+    let mut old = crate::finish_reconcile::restore_on(&w, &backup, Arc::clone(&storage)).await;
+    w.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "records?collection=".into(),
+        after: 0,
+    });
+    old.receive(None).await.unwrap_err();
+    let unlisted = old.requests().await.unwrap_err();
+    assert_eq!(
+        unlisted.refusal(),
+        Some(&Refusal::NotNow(NotNowReason::RecordsNotListed))
+    );
+    let backup = old.backup().await.unwrap();
+    assert!(old.app_mut().rotate().await.unwrap());
+    let _new = restored(&w, &backup).await;
+    pauses_once_listed(&mut old).await;
+
+    reads_refused_paused(&old, &open).await;
+    acts_refused_paused(&w, &mut old, &open).await;
+    let app_id = old.app_id();
+    drop(old);
+    let mut old = w
+        .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+        .await;
+    reads_refused_paused(&old, &open).await;
+    acts_refused_paused(&w, &mut old, &open).await;
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_copy_paused_under_a_new_certificate_reads_as_paused() {
+    // The old copy took a certificate that reads more and hadn't listed its records under it,
+    // for want of its scope keys or of a read since, when another copy took over. It may lack
+    // what that certificate reads, also with a `missed` item's mark beside it (Paykit spec
+    // 8.1, "Records not listed yet"; Dispatch spec 3.6).
+    for keys in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let mut old = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        let open = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        old.receive(None).await.unwrap();
+        let backup = old.backup().await.unwrap();
+        let wider = AppScopes::new().pay().request().build().unwrap();
+        let (app_id, before) = (old.app_id(), old.app().cert().clone());
+        let renewed = crate::certificate::renew(&w, app_id, &wider, crate::common::HOUR_MS);
+        crate::certificate::list(&w, app_id, &before, &renewed);
+        if keys {
+            crate::certificate::store_bundle(&w, app_id, &renewed);
+        }
+        old.receive(None).await.unwrap();
+        assert_eq!(old.app().cert().hash(), renewed.hash());
+        let reason = if keys {
+            NotNowReason::RecordsNotListed
+        } else {
+            NotNowReason::ScopeKeysAwaited
+        };
+        let waits = old.requests().await.unwrap_err();
+        assert_eq!(waits.refusal(), Some(&Refusal::NotNow(reason)));
+        assert!(old.app_mut().rotate().await.unwrap());
+        request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+        let mut new = restored(&w, &backup).await;
+        while new.receive(None).await.unwrap().report.more {}
+        if keys {
+            pauses_once_listed(&mut old).await;
+            let missed = old.app().protocol_get("paykit", b"ml").await.unwrap();
+            assert!(missed.is_some());
+        } else {
+            // A read waits for the keys before it gets to the feed: the first backup after a
+            // load looks for another copy.
+            drop(old);
+            old = w
+                .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+                .await;
+            refused_paused(old.backup().await);
+        }
+
+        reads_refused_paused(&old, &open).await;
+        acts_refused_paused(&w, &mut old, &open).await;
+        assert!(w.rail.all_pay_calls().is_empty());
+    }
 }
 
 /// `store`'s state of `app_id` in a store of its own: an older database put back.

@@ -9,7 +9,8 @@ use paykit_sdk::{
     UserConfirmed,
 };
 use pubky_dispatch_client::app::{
-    AppEvent, LocalWrite, OpBatch, OutgoingMessage, RecordApplication,
+    AppError, AppEvent, LocalWrite, OpBatch, OutgoingMessage, RecordApplication,
+    Refusal as ClientRefusal,
 };
 use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
@@ -2117,6 +2118,43 @@ async fn two_wallets_with(w: &World, scopes: RequestedScopes) -> (Paykit, Paykit
     let wallet = Box::pin(alice_app(w, "wallet", scopes.clone())).await;
     let phone = Box::pin(alice_app(w, "phone", scopes)).await;
     (shop, wallet, phone)
+}
+
+#[tokio::test]
+async fn test_allowances_view_awaiting_a_key_in_a_paused_copy_refused_as_paused() {
+    // The wallet waits for the scope key of an Allowance's record when a copy of it restored
+    // elsewhere takes over. The paused wallet never gets the key, so its views are refused as
+    // paused, not as calls to make again (Dispatch spec 3.5, 3.6).
+    let w = World::new();
+    let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets(&w)).await;
+    let (_, mine, _) = Box::pin(sealed_allowance(&w, &mut shop, &mut wallet, &mut phone)).await;
+    assert!(is_not_now(
+        &Box::pin(wallet.allowances()).await.unwrap_err()
+    ));
+    let backup = wallet.backup().await.unwrap();
+    assert!(wallet.app_mut().rotate().await.unwrap());
+    let mut other = Box::pin(crate::finish_reconcile::restore_on(
+        &w,
+        &backup,
+        crate::common::store(),
+    ))
+    .await;
+    other.receive(None).await.unwrap();
+    assert!(wallet.receive(None).await.unwrap().report.stopped);
+    assert!(wallet.paused().is_some());
+
+    let paused = |error: PaykitError| {
+        assert!(
+            matches!(
+                error,
+                PaykitError::Client(AppError::Refused(ClientRefusal::Paused))
+            ),
+            "{error:?}"
+        );
+    };
+    paused(Box::pin(wallet.allowances()).await.unwrap_err());
+    paused(Box::pin(wallet.allowance(&mine)).await.unwrap_err());
+    paused(Box::pin(wallet.end_allowance(&mine)).await.unwrap_err());
 }
 
 #[tokio::test]
