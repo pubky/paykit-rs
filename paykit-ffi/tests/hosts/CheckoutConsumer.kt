@@ -100,7 +100,7 @@ private suspend fun refusedWhilePaused(
             paused(try { call(); null } catch (error: WalletException) { error })
         }
         paused((left.payRequest(request, options).decision as PaymentDecision.Error).error)
-        check(left.requests().any { it.id.requestHash.contentEquals(request.requestHash) })
+        check(left.requests().entries.any { it.id.requestHash.contentEquals(request.requestHash) })
         left.shutdown()
     }
 }

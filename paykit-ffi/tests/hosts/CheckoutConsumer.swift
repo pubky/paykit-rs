@@ -146,7 +146,7 @@ private func refusedWhilePaused(
         preconditionFailure("a paused wallet paid")
     }
     paused(refused)
-    let held = try await left.requests()
+    let held = try await left.requests().entries
     precondition(held.contains { $0.id.requestHash == request.requestHash })
     try await left.shutdown()
 }
