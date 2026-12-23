@@ -289,12 +289,19 @@ impl NativeWallet {
             .await
     }
 
-    /// Try queued outbox messages again (Dispatch spec 11). In a wallet that runs `swap`, each
+    /// Try queued outbox messages again (Dispatch spec 11), such as the Private Payment Lists a
+    /// receive queued. In a wallet that runs `swap`, each
     /// swap request waiting for its reply grant gets it first (`specs/swap/spec.md` Section
     /// 4.4); one whose grant can't be written now, or that isn't delivered, waits for the next
     /// flush, which checks it again. The messages and the swap requests have a time budget each,
     /// 20 seconds, after which no further one is started; what is left goes at the next flush.
-    pub async fn flush(&self) -> Result<(), WalletError> {
+    ///
+    /// One call tries at most four of the messages. It returns true while messages are left that
+    /// this pass over the queue hasn't tried: call it again at once, letting other calls go in
+    /// between. A pass tries each message once, so calling while it is true ends after one pass,
+    /// also with messages still queued. Swap requests don't count: each call tries them again,
+    /// the least tried first, so a loop that waited for them might never end.
+    pub async fn flush(&self) -> Result<bool, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {
                 if !crate::swap_requests::ready_outbox(app).await? {
@@ -303,8 +310,9 @@ impl NativeWallet {
                 }
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
-                app.flush().await?;
-                crate::swap_requests::send_requests(app).await
+                let more = app.flush().await?;
+                crate::swap_requests::send_requests(app).await?;
+                Ok(more)
             })
         })
         .await

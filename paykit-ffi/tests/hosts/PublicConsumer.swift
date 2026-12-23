@@ -24,7 +24,9 @@ func checkPublic(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     }
     let remaining = try await wallet.ownPublicEndpoints()
     precondition(remaining.isEmpty)
-    try await wallet.flush()
+    while try await wallet.flush() {
+        // Another part of the outbox is left.
+    }
     let delivery = try await wallet.messageDelivery(msgId: "00000000-0000-4000-8000-000000000000")
     precondition(delivery == nil)
 

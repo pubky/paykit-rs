@@ -2453,12 +2453,19 @@ impl Paykit {
         }
     }
 
-    /// Try every queued message once (Dispatch spec 11).
+    /// Try queued messages, at most four a call and within the client's time budget (Dispatch
+    /// spec 11). This is what sends the Private Payment Lists a receive queued.
+    ///
+    /// Returns `true` while the client's pass over the outbox has messages left that it hasn't
+    /// tried ([`OutboxReport::more`](pubky_dispatch_client::app::OutboxReport::more)): call
+    /// again at once. Each pass tries every queued message once, so a host that calls while it
+    /// is `true` ends after one pass, also with messages still queued because their recipient
+    /// can't be reached. Those go with a later flush.
     ///
     /// # Errors
     ///
     /// The client's errors.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub async fn flush(&mut self) -> Result<bool> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
         // A flush is a pass of its own, with or without a read.
@@ -2480,11 +2487,11 @@ impl Paykit {
             let summary = on_heap(|| self.receive(None)).await?;
             self.remember_read(summary);
         }
-        self.send_outbox().await?;
+        let more = self.send_outbox().await?.more;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
-        Ok(())
+        Ok(more)
     }
 }
 
