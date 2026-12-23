@@ -1313,7 +1313,7 @@ A selling app that publishes a Private Payment List keeps a counter for each rec
 
 `Paykit::receive` returns the events of its read in `ReceiveSummary::report.events`; `NativeWallet::receive` returns them in the report's `events`. Handle them in order. Among them, three need the host:
 
-- `AppEvent::ProtocolDeferred`: a prerequisite was missing for this input, such as an Allowance record that doesn't read yet. The input stays unprocessed. Make the prerequisite available, then call `receive` again.
+- `AppEvent::ProtocolDeferred`: a prerequisite was missing for this input, such as an Allowance record that doesn't read yet. The input stays unprocessed. Make the prerequisite available, then call `receive` again. Until a `receive` no longer reports it, what the wallet shows isn't complete: don't take a missing request, answer or proof as absent.
 - `AppEvent::StoreFailing`: the host's store keeps failing for an input. The client keeps the input; repair or free storage, then call `receive` again.
 - `AppEvent::SeenMarksIncomplete`: after a restore, the marks of records this app had seen were missing, unreadable or too large to keep, so a record it saw before is now checked as new. Show or log it.
 
