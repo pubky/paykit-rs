@@ -73,7 +73,7 @@ async fn requested(world: &World, wallet: &NativeWallet) -> TestResult<RequestRe
 /// its `pay` still running and counted as in flight.
 async fn pay_held(wallet: &NativeWallet, request: &RequestRef) -> TestResult<String> {
     let options = PaymentOptions::default();
-    let paying = Box::pin(wallet.pay_request(request.clone().into(), options)).await?;
+    let paying = Box::pin(wallet.pay_request((*request).into(), options)).await?;
     let PaymentDecision::Outcome {
         outcome: PaymentOutcome::Pending { attempt_id },
     } = paying.decision

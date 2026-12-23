@@ -10046,15 +10046,15 @@ impl Paykit {
                 }
                 continue;
             }
-            if entry.stage != Stage::Finished {
+            let asks = entry.failed_by_method || entry.ask_method;
+            if entry.stage != Stage::Finished || (!asks && entry.rail_proof.is_some()) {
                 continue;
             }
             let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
             let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
-            // Not asked about any more, unless the method's own answer says it was paid and the
-            // entry holds no proof of it: that answer needs no history, whenever it comes.
-            let unproved = own_paid && entry.rail_proof.is_none();
-            if !entry.failed_by_method && !entry.ask_method && !unproved {
+            // Not asked about any more, and without a proof: only the method's own `Paid` is
+            // still taken, which needs no history, whenever it comes.
+            if !asks && !own_paid {
                 continue;
             }
             let kept = declaration.history
