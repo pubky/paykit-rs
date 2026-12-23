@@ -67,6 +67,8 @@ impl WalletHost {
     /// the Dispatch refused it for good, no longer answers it under the key it was made for, or
     /// lost the account again. Called again after it returned, it changes nothing. `WalletError::RetryLater` means that the Dispatch or the
     /// Homeserver gave no usable answer for now, as in an outage.
+    /// `WalletError::UpdateRequired` means that a newer version of the signer wrote this device's
+    /// records or the signer's backup: nothing changes, and the updated app goes on.
     ///
     /// Save the returned signer ID as after a restore. Then the wallet calls
     /// `NativeWallet::receive` and `NativeWallet::finish_reconciliation`, as after every provider

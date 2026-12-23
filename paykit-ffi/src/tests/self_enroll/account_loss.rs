@@ -470,6 +470,53 @@ fn test_start_account_again_past_an_alarm_the_signer_holds() {
     run(Backend::Service, past_an_alarm_the_signer_holds);
 }
 
+/// What a newer version of the signer wrote, this device's records or the backup on the
+/// Homeserver, answers `UpdateRequired`, and nothing changes: the updated app starts the
+/// account again (Dispatch spec 12.8).
+async fn over_a_newer_signer(world: &World) -> TestResult {
+    let names = ["records", "backup"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let files = published(world, &id).await?;
+        let backup = files[1].as_deref().ok_or("no signer backup")?;
+        let new_phone = case == "backup";
+        let here = if new_phone {
+            let later = later_backup(&id, backup)?;
+            publish(world, &id, SIGNER_BACKUP_PATH, &later).await?;
+            Installation::new(world, &id)?
+        } else {
+            own.set_state("$.v", "2")?;
+            own
+        };
+        lose(world, &id, false).await?;
+        let (shown, records) = (published(world, &id).await?, here.signer_records()?);
+        let refused = here.start_again(&saved, FIRST).await;
+        assert!(
+            matches!(refused, Err(WalletError::UpdateRequired)),
+            "{case}: {refused:?}"
+        );
+        assert!(published(world, &id).await? == shown, "{case}");
+        assert!(here.signer_records()? == records, "{case}");
+
+        // The version that wrote it goes on.
+        if new_phone {
+            publish(world, &id, SIGNER_BACKUP_PATH, backup).await?;
+        } else {
+            here.set_state("$.v", "1")?;
+        }
+        let first = here.start_again(&saved, FIRST).await?;
+        started(world, &id, 2, &first.signer_id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_asks_for_an_update_where_a_newer_signer_wrote() {
+    run(Backend::Scripted, over_a_newer_signer);
+    run(Backend::Service, over_a_newer_signer);
+}
+
 /// The Dispatch loses the account again before the wallet read the first start: that start is
 /// lost too, so the call makes another one instead of answering that it is done. So it does
 /// where the Dispatch lost all it knew of the account, and then answers that it doesn't host it.
