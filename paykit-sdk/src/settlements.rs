@@ -366,19 +366,19 @@ impl Paykit {
     }
 }
 
-/// The error of a bucket's read that says nothing of the bucket now: it failed, or its answer
-/// was overtaken by the write the app holds (Dispatch spec 10.3). `None` where the Dispatch
-/// shows a write the app doesn't take, as the settlement may then be credited already (Paykit
-/// spec 8.1 step 4).
+/// The error of a bucket's read that says nothing of the bucket now: it failed, its answer
+/// was overtaken by the write the app holds (Dispatch spec 10.3), or its reason is one a later
+/// client names. `None` where the Dispatch shows a write the app doesn't take, or none, as the
+/// settlement may then be credited already (Paykit spec 8.1 step 4).
 fn bucket_unread(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
-        KeptReason::Overtaken { .. } => Some(
+        KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
+        _ => Some(crate::requests::read_failure(reason).unwrap_or_else(|| {
             Refusal::DispatchUnavailable(
-                "its answer is older than the settlement bucket the app holds".into(),
+                "its answer says nothing of the settlement's bucket now".into(),
             )
-            .into(),
-        ),
-        _ => crate::requests::read_failure(reason),
+            .into()
+        })),
     }
 }
 
