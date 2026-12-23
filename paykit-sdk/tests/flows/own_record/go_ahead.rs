@@ -12,16 +12,12 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
-use pubky_dispatch_core::enc::{b64, zbase32_encode};
-use pubky_dispatch_core::http::{
-    header, sign_response, BodyField, ReceivedHeaders, ReceivedRequest, ResponseParts,
-};
-use pubky_dispatch_core::keys::IdentityKey;
+use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::ops::OpKind;
 use serde_json::{json, Value};
 
 use super::{payload, publishing, publishing_shop};
-use crate::common::{endpoint, store, World};
+use crate::common::{endpoint, sign_again, store, World};
 use crate::finish_reconcile::{finish_after_refusals, finish_refused, not_listed};
 use crate::restore_hold::backed_up_with_requests;
 
@@ -63,36 +59,7 @@ impl UnverifiableEntry {
             .unwrap();
         entry["receive_key"] = json!({ "body": "e30", "sig": "AA" });
         response.body = serde_json::to_vec(&answer).unwrap();
-        let headers = ReceivedHeaders::of(
-            request
-                .headers
-                .iter()
-                .map(|h| (h.name.as_str(), h.value.as_bytes())),
-        );
-        let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
-        let head = response.header(header::HEAD).map(str::to_owned);
-        let sig = sign_response(
-            &IdentityKey::from_secret(self.service_secret),
-            &ResponseParts {
-                status: response.status,
-                request: ReceivedRequest {
-                    method: &request.method,
-                    path_and_query: &request.path_and_query,
-                    body: BodyField::read(&request.body),
-                    origin: &request.origin,
-                    headers: &headers,
-                },
-                server_time: &server_time,
-                head: head.as_deref(),
-                body: &response.body,
-            },
-        );
-        let signature = response
-            .headers
-            .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
-            .unwrap();
-        signature.value = b64(&sig);
+        sign_again(self.service_secret, request, response);
     }
 }
 
