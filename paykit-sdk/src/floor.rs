@@ -415,12 +415,11 @@ pub(crate) struct FloorKept {
     /// loss since may have lost it, so a lower floor after it needs rewriting.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) seen_in: Option<u64>,
-    /// The app's loss bound, in Unix milliseconds, once it followed a provider loss: the
-    /// later of the window it keeps then plus the clock tolerance and the declaration plus
-    /// the residual window with the largest offset between two services' times
-    /// ([`LossBoundary::bound_ms`]), never
-    /// lowered; the floor needs rewriting while it is below it (Paykit wire 5.6, Rewriting
-    /// the floor). An app added after a loss has none for it until it follows a later one.
+    /// The app's loss bound, in Unix milliseconds, once it followed a provider loss: the end
+    /// of the window it keeps then plus the clock tolerance ([`LossBoundary::bound_ms`]),
+    /// never lowered; the floor needs rewriting while it is below it (Paykit wire 5.6,
+    /// Rewriting the floor). An app added after a loss has none for it until it follows a
+    /// later one.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) loss_bound_ms: Option<u64>,
     /// The newest generation the app followed while it saw the record live: an absence in
@@ -2371,10 +2370,11 @@ mod tests {
     }
 
     #[test]
-    fn test_floor_apps_with_different_offsets_rewrite_to_the_higher_bound() {
-        // Paykit wire 5.6, Rewriting the floor: two apps follow one loss with different clock
-        // offsets, so different bounds. The first writes its bound; the second, whose bound
-        // is higher, finds it below and rewrites; then neither needs to.
+    fn test_floor_apps_with_different_bounds_rewrite_to_the_higher_one() {
+        // Paykit wire 5.6, Rewriting the floor: two apps follow one loss, one of them keeping
+        // a later window from another loss, so different bounds. The first writes its bound;
+        // the second, whose bound is higher, finds it below and rewrites; then neither needs
+        // to.
         let (low, high) = (100, 130);
         let first = held(value(low), true, false);
         assert_eq!(

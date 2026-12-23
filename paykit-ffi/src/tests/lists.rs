@@ -7,11 +7,18 @@ use super::{
     TestResult,
 };
 use crate::{
-    fixed, ListPublicationConflict, ListPublicationRecord, NativeWallet, PrivateListEndpoint,
-    RefusalKind, StorageError, WalletError,
+    fixed, ListPublicationConflict, ListPublicationRecord, ListWaitReason, ListWaitingForEndpoints,
+    NativeWallet, PrivateListEndpoint, RefusalKind, StorageError, WalletError,
 };
-use paykit_lib::{bodies::PrivatePaymentList, collections::Collection, derive::natural_key};
-use pubky_dispatch_client::app::{Collection as DispatchCollection, LocalWrite, RecordTarget};
+use paykit_lib::{
+    bodies::{PrivatePaymentList, PrivatePaymentListRequest},
+    collections::Collection,
+    derive::natural_key,
+    Kind,
+};
+use pubky_dispatch_client::app::{
+    Collection as DispatchCollection, LocalWrite, OutgoingMessage, RecordTarget,
+};
 use pubky_dispatch_core::{
     enc::{b64, pubky_id, zbase32_encode},
     ident::Policy,
@@ -391,6 +398,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     .await?;
     signer.claim_delivered(&approved.request).await?;
     let publisher = fixed(seller.identity().await?, "identity")?;
+    let publisher_app = fixed(seller.app_id().await?, "app_id")?;
     Box::pin(payer.allow_connect(&publisher)).await?;
     while seller.receive().await?.more {}
     let backup = seller.backup().await?;
@@ -458,6 +466,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         ]
     };
     seller.publish_list_to(to(), reserved("lnbc1one")).await?;
+    assert!(seller.lists_waiting_for_endpoints().await?.is_empty());
     let error = seller
         .publish_list_to(to(), reserved("lnbc1two"))
         .await
@@ -472,6 +481,35 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         failure.refusal().map(|refusal| refusal.kind()),
         Some(RefusalKind::EndpointReused { identifier }) if identifier == "btc-onchain"
     ));
+
+    // The recipient asks for a list, and the seller has none it may sign again.
+    let body = PrivatePaymentListRequest {
+        app_id: Some(publisher_app),
+        held_version: None,
+    }
+    .to_body()?;
+    payer.flush().await?;
+    let id = payer
+        .app_mut()
+        .queue(OutgoingMessage::new(
+            publisher,
+            Kind::PrivatePaymentListRequest.as_str(),
+            body,
+        ))
+        .await?;
+    payer.flush_message_in_delivery(&id).await?;
+    while seller.receive().await?.more {}
+    let waiting = seller.lists_waiting_for_endpoints().await?;
+    assert_eq!(
+        waiting,
+        [ListWaitingForEndpoints {
+            recipient: to(),
+            reason: ListWaitReason::Requested,
+        }]
+    );
+    let next = vec![single_use("btc-onchain", "next address")];
+    seller.publish_list_to(to(), next).await?;
+    assert!(seller.lists_waiting_for_endpoints().await?.is_empty());
     seller.shutdown().await?;
     Ok(())
 }

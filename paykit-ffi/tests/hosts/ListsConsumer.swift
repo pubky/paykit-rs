@@ -9,6 +9,8 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     )
     try await wallet.withdrawListFrom(recipient: recipient)
     let lists = try await wallet.heldLists()
+    let waiting: [ListWaitingForEndpoints] = try await wallet.listsWaitingForEndpoints()
+    precondition(waiting.isEmpty)
     let conflicts = try await wallet.publicationConflicts()
     precondition(lists.isEmpty && conflicts.isEmpty)
 

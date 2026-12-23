@@ -13,7 +13,7 @@ use paykit_sdk::{AppScopes, Paykit, PaykitConfig, Refusal, UserConfirmed};
 use pubky_dispatch_client::testing::Fault;
 use std::sync::Arc;
 
-fn single_use(payload: &str) -> ListEndpoint {
+pub(crate) fn single_use(payload: &str) -> ListEndpoint {
     ListEndpoint {
         single_use: true,
         ..reusable(payload)
@@ -21,14 +21,14 @@ fn single_use(payload: &str) -> ListEndpoint {
 }
 
 /// A list whose one endpoint can be paid once.
-fn reserved(payload: &str) -> Endpoints {
+pub(crate) fn reserved(payload: &str) -> Endpoints {
     [(endpoint("btc-lightning-bolt12"), single_use(payload))]
         .into_iter()
         .collect()
 }
 
 /// The list of [`reserved`], beside an endpoint that can be paid again.
-fn reserved_with_shared(payload: &str) -> Endpoints {
+pub(crate) fn reserved_with_shared(payload: &str) -> Endpoints {
     let mut list = reserved(payload);
     list.insert(endpoint("btc-onchain"), reusable("bc1shared"));
     list

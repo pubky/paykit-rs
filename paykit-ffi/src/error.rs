@@ -262,8 +262,8 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
     UNCLASSIFIED,
 ];
 
-/// `rotate_push_key` without a finished registration at the current service: `register_push`
-/// first, which also finishes one that was interrupted.
+/// `rotate_push_key` with no push key at the current service, refused before anything is sent:
+/// `register_push` first, which also finishes a registration interrupted before it got one.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
 /// A change of the app's own record that the Dispatch client doesn't sign now: a read may
 /// clear it, or the user or the signer first, and the client doesn't say which.
@@ -280,17 +280,22 @@ pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "back
 pub(crate) const BACKUP_UNUSABLE: (Category, &str) = (Category::NeedsUser, "backup_unusable");
 /// A swap quote the wallet committed to before: one commit per quote.
 pub(crate) const SWAP_QUOTE_USED: (Category, &str) = (Category::Permanent, "swap_quote_used");
-/// A swap's record nobody funds on any more, such as one from before a provider loss.
+/// A swap's record nobody funds on any more, such as one from before a provider loss. The call
+/// funded nothing, but the swap may have been funded before.
 pub(crate) const SWAP_NOT_FUNDABLE: (Category, &str) = (Category::NeedsUser, "swap_not_fundable");
 /// A swap with no contract that the user resolved: the attempt that waits on it stays open.
 pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_resolved");
 /// A swap's record this build can't read, such as one a newer app wrote.
 pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
     (Category::NeedsUser, "swap_record_unreadable");
+/// Conflicting copies of a swap's record, where the one read, or the record a write would leave,
+/// shows the swap's end: no wait settles them.
+pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
+    (Category::NeedsUser, "swap_copies_conflict");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 11] = [
     PUSH_NOT_REGISTERED,
     OWN_RECORD_HELD,
     RECORD_REPORT_OUTDATED,
@@ -301,6 +306,7 @@ pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     SWAP_NOT_FUNDABLE,
     SWAP_RESOLVED,
     SWAP_RECORD_UNREADABLE,
+    SWAP_COPIES_CONFLICT,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.

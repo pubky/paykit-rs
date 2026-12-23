@@ -280,6 +280,7 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         notices(),
         allowances(),
         held_lists(),
+        lists_waiting_for_endpoints(),
         publication_conflicts(),
         divergent_records(),
         blocked_counterparties(),
