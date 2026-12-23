@@ -239,7 +239,8 @@ pub enum Refusal {
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
     /// No usable Private Payment List from the payee: none held, or each one expired, of a
-    /// version used up by a single-use endpoint of it reserved, or of a generation above the
+    /// version used up by a single-use endpoint of it reserved (but for this app's own definite
+    /// failures, Paykit spec 8.4, "After a definite failure"), or of a generation above the
     /// payee's verified `identity.json` (Paykit spec 8.4, "No usable list"; Paykit wire
     /// 4.13); also when lists in use offer only endpoints the payment method, the conversion
     /// terms, the caller's endpoint or a request's accepted identifiers leave unusable,

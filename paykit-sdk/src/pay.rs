@@ -5466,9 +5466,10 @@ impl Paykit {
 
     /// A destination from the payee's Private Payment Lists (Paykit spec 8.4): of the lists
     /// in use, of the app asked for or of every current app, the endpoints the payment may
-    /// use, none of a list whose version a single-use endpoint was used at and, for a request
-    /// that restricts them, one of its accepted identifiers, `allowed` (Paykit wire 4.5),
-    /// are handed to the payment method, which chooses ([`Paykit::choose`]). In
+    /// use, none of a list whose version a single-use endpoint was used at, unless only this
+    /// app's own definite failures used it ([`Paykit::payable_after_failure`]), and, for a
+    /// request that restricts them, one of its accepted identifiers, `allowed` (Paykit wire
+    /// 4.5), are handed to the payment method, which chooses ([`Paykit::choose`]). In
     /// [`PaymentMode::Public`], the endpoints of the payee's public endpoints instead, from
     /// its current apps' records ([`crate::app_records`]), with the same restrictions. With
     /// no usable list, missing, expired or used up, the payee is asked for its current one
@@ -5876,7 +5877,9 @@ impl Paykit {
         // The endpoints of the lists in use that the payment may use, in the order above and
         // then by identifier. A single-use endpoint used at a list's version consumes that
         // whole version (Paykit wire 5.4, spec 8.4): every endpoint of the list, single-use or
-        // reusable, is left out, and the list is used up, whatever the method pays.
+        // reusable, is left out, and the list is used up, whatever the method pays. One that
+        // only this app's own definite failures used is paid again, and still counts as used
+        // up when the payment can use none of its endpoints, so a newer one is asked for.
         let mut gathered = Vec::new();
         let mut used_up = false;
         for record in lists {
@@ -5889,8 +5892,13 @@ impl Paykit {
             // A used-up list is used up whatever the payment would use of it, expired or not:
             // none of its endpoints is a candidate, and a newer list may offer what this one
             // lacks.
-            if record.used.iter().any(|u| u.version == list.version) {
+            let mut payable = true;
+            for used in record.used.iter().filter(|u| u.version == list.version) {
                 used_up = true;
+                payable = payable
+                    && on_heap(|| self.payable_after_failure(used, options.previewing)).await?;
+            }
+            if !payable {
                 continue;
             }
             let accepted = record.list.accepted_at().unwrap_or(0);
@@ -5983,6 +5991,72 @@ impl Paykit {
             used_up,
             device_clock_behind,
         })
+    }
+
+    /// Whether `used` leaves its list version payable by this app: its attempt is one this
+    /// installation made and its payment method reported failed (Paykit spec 8.4, "After a
+    /// definite failure"). Never one still open, failed only by the user's word, seen paid,
+    /// restored from a backup or missing from the journal, as another own app's is. Such an
+    /// attempt may be of any obligation, so the method is asked about it here, as before a new
+    /// payment of its own obligation (Paykit spec 7.1): one it shows running, or can't answer
+    /// for now, leaves the version used up, and so does one it shows made, which is kept to be
+    /// reported with its proof ([`Paykit::keep_paid_answer`]). A preview (`previewing`) asks
+    /// it nothing and goes by the journal.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a journal entry that doesn't read.
+    async fn payable_after_failure(
+        &mut self,
+        used: &UsedEndpoint,
+        previewing: bool,
+    ) -> Result<bool> {
+        use crate::journal::UserResolution;
+        let attempt = used.attempt_id;
+        let Some(entry) = self.journal_entry(&attempt).await? else {
+            return Ok(false);
+        };
+        let method_failed = self
+            .attempt_facts(&attempt)
+            .await?
+            .is_some_and(|facts| facts.method_failed);
+        if entry.stage != Stage::Finished
+            || entry.restored
+            || entry.rail_proof.is_some()
+            || !method_failed
+            || matches!(
+                entry.user_resolved,
+                Some(UserResolution::Done | UserResolution::Unknown)
+            )
+            || self.paid_seen(&attempt).await?.is_some()
+        {
+            return Ok(false);
+        }
+        if previewing {
+            return Ok(true);
+        }
+        let verdict = self
+            .verdict(
+                attempt,
+                self.app_id(),
+                &entry.obligation,
+                entry.restored_for_history(),
+                entry.handoff_journaled_at(),
+            )
+            .await;
+        match verdict {
+            Ok(Verdict::NotMade | Verdict::NoWord) => Ok(true),
+            Ok(Verdict::Running | Verdict::Doubt) | Err(PaykitError::Rail(_)) => Ok(false),
+            Ok(Verdict::Paid(paid)) => {
+                let obligation = entry.obligation;
+                let deadline = entry.deadline;
+                let failed = failed_on_claim_when_paid(&entry);
+                self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, failed)
+                    .await?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn finish_no_private_list(
