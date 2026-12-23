@@ -49,9 +49,10 @@ pub struct LocalSigner {
     /// certificate was left. The host shows that each must connect again, at once: only this
     /// answer names them.
     pub cut_off: Vec<Vec<u8>>,
-    /// Whether this device's signer records no longer read or verified and were replaced. The
-    /// host shows that an app's removal or approval that wasn't finished may be lost with them,
-    /// so the user can look at the list and do it again.
+    /// Whether this device's signer records no longer read or verified and were replaced, by
+    /// this call or by an earlier one that failed. The host shows that an app's removal or
+    /// approval that wasn't finished may be lost with them, so the user can look at the list and
+    /// do it again.
     pub records_replaced: bool,
 }
 
@@ -123,14 +124,15 @@ fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
 }
 
-/// The failure of a restore. An answer the service didn't sign, such as a proxy's `503`, is one
-/// to try again: the same call finishes whatever a request before it changed (Dispatch spec
-/// 12.8).
-fn map_restore_error(error: SignerError) -> WalletError {
+/// The failure of a restore. An answer that can't be checked to be the service's, such as a
+/// proxy's `503` or one whose signed headers don't read, is one to try again: the same call
+/// finishes whatever a request before it changed (Dispatch spec 12.8).
+pub(crate) fn map_restore_error(error: SignerError) -> WalletError {
     match error {
-        SignerError::Dispatch(ClientError::BadServiceSignature { .. }) => {
-            retry_later("no usable answer about the account came from the service")
-        }
+        SignerError::Dispatch(
+            ClientError::BadServiceSignature { .. }
+            | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
+        ) => retry_later("no usable answer about the account came from the service"),
         error => map_signer_error(error),
     }
 }
@@ -376,7 +378,11 @@ impl WalletHost {
                 Err(
                     SignerError::Refused(SignerRefusal::NotSetUp)
                     | SignerError::StoredData(_)
-                    | SignerError::Records(_),
+                    | SignerError::Records(
+                        RecordsFault::Undecodable { .. }
+                        | RecordsFault::Incomplete
+                        | RecordsFault::Damaged(_),
+                    ),
                 ) => {
                     // Drain any lease released by the failed open before acquiring for create.
                     let _ = signer_store.finish_leases().await;
@@ -404,22 +410,26 @@ impl WalletHost {
                     }
                 }
                 signer.resume().await.map_err(map_signer_error)?;
-                // Of a restore this call finished.
-                clear_records_replaced(&mut signer)
-                    .await
-                    .map_err(map_signer_error)?;
                 if let Some(existing_origin) = stored_origin(&signer).map_err(map_signer_error)? {
                     if existing_origin != dispatch_origin {
                         return Err(WalletError::EnrollmentConflict);
                     }
                 }
-                if let Some(existing) = signer.approved(&request_hash).map_err(map_signer_error)? {
-                    return Ok(existing);
-                }
-                let review = signer
-                    .review(&signed_doc, &auth)
+                let approved = match signer.approved(&request_hash).map_err(map_signer_error)? {
+                    Some(existing) => existing,
+                    None => {
+                        let review = signer
+                            .review(&signed_doc, &auth)
+                            .map_err(map_signer_error)?;
+                        signer.approve(review).await.map_err(map_signer_error)?
+                    }
+                };
+                // Of a restore this call finished. Only now: where the call fails, the restore
+                // made again still says it.
+                clear_records_replaced(&mut signer)
+                    .await
                     .map_err(map_signer_error)?;
-                signer.approve(review).await.map_err(map_signer_error)
+                Ok(approved)
             }
             .await;
             let signer_id = signer.install_id().to_vec();

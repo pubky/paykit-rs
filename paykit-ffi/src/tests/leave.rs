@@ -281,7 +281,9 @@ async fn leave_beside_a_shutdown(world: &World) -> TestResult {
     let (_host, wallet, _app, _signer) = wallet.await?;
     world.hold_back("POST", LEAVE);
     let closing = async {
-        while world.held_back_now() == 0 {
+        // On a busy machine the limit can pass before the leave is sent: nothing is held back
+        // then, and the shutdown comes after the leave.
+        while world.held_back_now() == 0 && wallet.left.borrow().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let closed = wallet.shutdown().await;

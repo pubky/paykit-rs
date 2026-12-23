@@ -348,6 +348,43 @@ async fn test_credit_once_mark_held_decides_with_the_bucket_out_of_reach() {
     assert_eq!(credited(&shop2).await, vec![other]);
 }
 
+#[tokio::test]
+async fn test_credit_once_mark_first_read_in_a_divergent_bucket_refuses_the_credit() {
+    // An app under another label credited the settlement, and this app reads its mark for the
+    // first time in a view that is divergent by then: the settlement is credited, whatever the
+    // user confirms (Paykit spec 8.1 step 4, wire 5.7, Reading).
+    for confirmed in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop1 = w.labelled_shop("shop1", "shop1").await;
+        let mut shop2 = w.labelled_shop("shop2", "shop2").await;
+        let (_, first) = paid_request(&w, &mut shop1, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        let (_, same) = paid_request(&w, &mut shop2, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        assert!(shop1.confirm_payment(&first).await.unwrap().is_some());
+        let key = shop2
+            .app()
+            .record_key(&bucket_target(&w, &shop2, SETTLEMENT))
+            .unwrap();
+        assert!(shop2.app().shared_record(&key).await.unwrap().is_none());
+        w.bob
+            .dispatch()
+            .make_divergent([0x5a; 16], key, [1; 32])
+            .unwrap();
+        let details = if confirmed {
+            all_confirmed()
+        } else {
+            ReceiptDetails::new()
+        };
+        let credit = shop2.confirm_payment_with(&same, details).await;
+        assert!(matches!(credit, Ok(None)), "{confirmed}: {credit:?}");
+        let held = shop2.app().shared_record(&key).await.unwrap().unwrap();
+        assert!(held.divergent, "{confirmed}");
+        assert!(credited_elsewhere_told(&shop2, &same).await, "{confirmed}");
+        assert!(no_credit_needs_user(&shop2).await, "{confirmed}");
+        assert!(credited(&shop2).await.is_empty(), "{confirmed}");
+    }
+}
+
 /// A bucket's value with `marks` marks of other settlements, one more keeping all before.
 fn bucket_of(marks: u8) -> Vec<u8> {
     let bytes: Vec<u8> = (0..marks)
@@ -367,12 +404,26 @@ fn bucket_of(marks: u8) -> Vec<u8> {
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
 /// read since overtook on its way (Dispatch spec 10.3).
-struct EarlierAnswer {
+pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
-    path: Mutex<Option<String>>,
+    pub(crate) path: Mutex<Option<String>>,
     kept: Mutex<Option<Response>>,
-    overtaken: AtomicBool,
+    pub(crate) overtaken: AtomicBool,
+}
+
+impl EarlierAnswer {
+    /// Over the service `w` reaches, whose key is of `service_secret`; it keeps nothing until
+    /// `path` is set.
+    pub(crate) fn new(w: &World, service_secret: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+            service_secret,
+            path: Mutex::new(None),
+            kept: Mutex::new(None),
+            overtaken: AtomicBool::new(false),
+        })
+    }
 }
 
 impl Transport for EarlierAnswer {
@@ -412,13 +463,7 @@ async fn test_credit_once_overtaken_bucket_read_is_decided_again_later() {
     // confirmed, with no notice, and is credited at the next read (Paykit spec 8.1 step 4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let transport = Arc::new(EarlierAnswer {
-        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
-        service_secret: w.bob.identity().service_secret(),
-        path: Mutex::new(None),
-        kept: Mutex::new(None),
-        overtaken: AtomicBool::new(false),
-    });
+    let transport = EarlierAnswer::new(&w, w.bob.identity().service_secret());
     let mut shop = w
         .join_through(
             &w.bob,

@@ -680,10 +680,6 @@ impl Paykit {
                 Box::pin(self.take_divergent_event(record, id)).await?;
                 true
             }
-            // Nothing is kept for an alarm, so nothing is left to drop: every payment asks the
-            // client whether it may go, and after a provider loss the client is in reconcile
-            // mode first (Dispatch spec 10.1, "What ends an alarm"; Paykit spec 7.3).
-            AppEvent::AlarmEnded { .. } => true,
             // The Dispatch owns the member and its expiry policy, including any pending
             // edit. Normal record upkeep runs after this receive completes.
             AppEvent::MemberChanged { protocol, .. }
@@ -1191,15 +1187,16 @@ impl Paykit {
                 // A kept message carries its entry's acceptance time; one without it is a
                 // corrupt store, never a message past its window.
                 let accepted_at = stored.accepted_at().ok_or_else(PaykitError::corrupt)?;
+                // Nothing is kept of a proof whose method doesn't state who paid (Paykit spec
+                // 8.4, "Who paid").
+                if self.undeclared(&note_key, &stored).await? {
+                    continue;
+                }
                 let place = self.place_of(&stored, order.1).await?;
                 // The entry's step was refused with all its effects, what a proof says of a
-                // list included: told now, wherever the proof goes, as the receive step does. A
-                // proof that names no settlement says nothing.
-                if match &place {
-                    Some(Place::Record { .. } | Place::AwaitsWrite) => true,
-                    Some(Place::Taken) => self.payer_unstated(&stored),
-                    _ => false,
-                } {
+                // list included: told now, also while the proof waits. A proof that names no
+                // settlement says nothing.
+                if matches!(place, Some(Place::Record { .. } | Place::AwaitsWrite)) {
                     Box::pin(self.note_kept_proof(&stored)).await?;
                 }
                 let placed = match place {

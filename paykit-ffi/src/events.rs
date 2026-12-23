@@ -1109,8 +1109,8 @@ project_event_families! {
             value: DispatchAlarm => value.into(),
         } as (Source::Alarm(value)),
         /// The alarm that stopped the app ended: it follows a later generation of the
-        /// identity (Dispatch spec 10.1). Stop showing the alarm. After a provider loss the
-        /// wallet reconciles first (Paykit spec 7.3).
+        /// identity (Dispatch spec 10.1). Stop showing the alarm, then acknowledge the event.
+        /// After a provider loss the wallet reconciles first (Paykit spec 7.3).
         AlarmEnded {
             /// The alarm that ended.
             alarm: DispatchAlarm => alarm.into(),
@@ -1174,9 +1174,9 @@ project_event_families! {
         /// the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
         /// every change of the app's record and its publication wait (`RetryLater`,
         /// `record_read_owed`); each receive looks again. Under a renewal the app refused they
-        /// wait for the signer (`Recovery`, `certificate_refused`). Information: acknowledge it
-        /// and ask the user nothing. It is reported again when the cause changes, and after a
-        /// load while the base is still unread.
+        /// wait for the signer's next one (`RetryLater`, `record_renewal_refused`).
+        /// Information: acknowledge it and ask the user nothing. It is reported again when the
+        /// cause changes, and after a load while the base is still unread.
         RecordBaseUnread {
             /// Why the record wasn't taken.
             cause: RecordBaseCause => cause.into(),

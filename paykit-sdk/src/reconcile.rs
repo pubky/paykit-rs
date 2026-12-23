@@ -56,7 +56,7 @@ use crate::hold::RestoreHold;
 use crate::journal::{Destination, JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{history_vouches, own_deadline, stops_resume, PayOutcome, Verdict, Written};
 use crate::paykit::Paykit;
-use crate::rail::RailPaid;
+use crate::rail::{RailOutcome, RailPaid};
 use crate::records::KeptMessage;
 use crate::requests::{cancelled, rejected, request_of};
 use crate::state::key;
@@ -324,7 +324,9 @@ impl Paykit {
 
     /// Reconcile (Paykit spec 7.3, Dispatch spec 12.4): read the records again, finish the
     /// journal's payments, resolve the own open attempts the payment method's history can,
-    /// and report what stays doubtful. The app stays in reconcile mode until
+    /// and report what stays doubtful. An own attempt the journal lacks that was marked `failed`
+    /// has its proof sent too, once the method's own answer to its handoff says it was paid
+    /// ([`crate::Rail::handoff_answer`]). The app stays in reconcile mode until
     /// [`Paykit::finish_reconcile`] ends it.
     ///
     /// # Errors
@@ -431,7 +433,15 @@ impl Paykit {
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
                 let id = AttemptId::from_bytes(attempt.attempt_id);
-                if !open {
+                // An own attempt written `failed`, as by the user, that no entry holds for a
+                // resume to ask about: once the method's own answer to the handoff says it was
+                // paid, its proof is sent all the same (Paykit spec 7.1, No new attempt once
+                // paid).
+                let paid_after_failure = attempt.outcome == Outcome::Failed
+                    && attempt.owner == me
+                    && !entry_restored.contains_key(&attempt.attempt_id)
+                    && matches!(self.own_answer(id, me).1, Some(RailOutcome::Paid(_)));
+                if !open && !paid_after_failure {
                     continue;
                 }
                 if journaled.contains(&attempt.attempt_id) {
@@ -505,7 +515,7 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Verdict::NotMade => {
+                        Verdict::NotMade if open => {
                             // Reported failed by the method, so asked again while its history
                             // keeps the handoff, and a payment that completed after all sends
                             // its proof (Paykit spec 7.2): only with an entry that can do it.
@@ -526,10 +536,12 @@ impl Paykit {
                         }
                         // A payment running or in doubt stays doubtful; the verdict kept
                         // the doubt beside the attempt for every later pass.
-                        Verdict::Running | Verdict::Doubt | Verdict::NoWord => {}
+                        Verdict::NotMade | Verdict::Running | Verdict::Doubt | Verdict::NoWord => {}
                     }
                 }
-                doubtful.push(id);
+                if open {
+                    doubtful.push(id);
+                }
             }
             // An outcome written here may have settled the claim: it is read again for the
             // doubt a provider loss leaves.

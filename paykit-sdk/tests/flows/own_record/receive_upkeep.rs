@@ -340,11 +340,15 @@ fn scopes_with_an_unowned_root() -> paykit_sdk::RequestedScopes {
     scopes
 }
 
-/// `error` says that only another certificate from the signer lets the app's record change.
+/// `error` says that only another certificate from the signer lets the app's record change,
+/// as a wait of the record alone.
 fn waits_for_the_signer(error: &paykit_sdk::PaykitError) {
-    use paykit_sdk::{PaykitError, Refusal};
+    use paykit_sdk::{NotNowReason, PaykitError, Refusal};
     assert!(
-        matches!(error, PaykitError::Refused(Refusal::CertificateRefused(_))),
+        matches!(
+            error,
+            PaykitError::Refused(Refusal::NotNow(NotNowReason::RecordRenewalRefused))
+        ),
         "{error:?}"
     );
 }
@@ -352,8 +356,8 @@ fn waits_for_the_signer(error: &paykit_sdk::PaykitError) {
 #[tokio::test]
 async fn test_own_record_change_under_a_refused_renewal_waits_for_the_signer() {
     // The app refused the renewal its `identity.json` lists. No later read ends that, so every
-    // call that changes its record says the certificate, also after a restart, and goes through
-    // once the signer's next one is taken (Dispatch spec 3.5, 4.2).
+    // call that changes its record says so, also after a restart, and goes through once the
+    // signer's next one is taken (Dispatch spec 3.5, 4.2).
     let w = World::new();
     let storage = crate::common::store();
     let runs_with = AppScopes::new().request().pay().build().unwrap();
@@ -431,7 +435,7 @@ async fn test_own_record_listed_renewal_the_app_refused_leaves_the_receive_work_
     // Every later receive goes on too, while the listing stands.
     let summary = wallet.receive(None).await.unwrap();
     assert!(summary.app_record_owed.is_some(), "{summary:?}");
-    // No receive ends this, so an update of the record names the certificate, not a wait.
+    // No receive ends this, so an update of the record names the signer's next renewal.
     waits_for_the_signer(&wallet.update_own_record().await.unwrap_err());
     // A renewal the wallet runs with, listed in its place, is taken at a read, and the
     // record goes again under it.
@@ -578,7 +582,7 @@ async fn test_own_record_restore_over_a_record_under_a_refused_renewal_waits_for
         w.alice.dispatch().app(&me).record.as_ref(),
         Some(third.app().record())
     );
-    // No receive ends this, so an update of the record names the certificate, not a wait.
+    // No receive ends this, so an update of the record names the signer's next renewal.
     waits_for_the_signer(&third.update_own_record().await.unwrap_err());
     let paid = third
         .pay_request(&to_pay, paykit_sdk::PayOptions::default())

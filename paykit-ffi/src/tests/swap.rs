@@ -13,8 +13,8 @@ use std::error::Error;
 /// A result whose error is any error.
 pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
-    NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment,
-    WalletError, WalletHost, WalletScopes,
+    AccountEvent, NativeWallet, ReconciliationFinish, SwapHeldKind, SwapRole, SwapWrite,
+    WalletEnrollment, WalletError, WalletEventData, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
@@ -2140,6 +2140,66 @@ fn test_swap_wallet_stopped_with_a_queued_commit_still_loads() {
         assert!(stopped.restore_state().await?.alarm.is_none());
         assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
         stopped.shutdown().await?;
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
+    // The wallet restored on another device took over, and this one paused with a swap commit
+    // queued. It still opens, so the host can tell the user, and sends nothing (Dispatch spec
+    // 3.6).
+    run(Backend::Scripted, async |world: &World| {
+        let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+        let scopes = WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        };
+        let enrolled = enrolled_wallet(world, root.path(), account, scopes, None);
+        let (wallet_host, wallet, app_id, _signer) = Box::pin(enrolled).await?;
+        wallet.receive().await?;
+        let backup = wallet.backup().await?;
+        let provider = world.identity("provider")?.public();
+        let commit = wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let commit = pubky_dispatch_client::app::OutgoingMessage::new(
+                        provider,
+                        "swap.commit",
+                        serde_json::Map::new(),
+                    );
+                    Ok(app.app_mut().queue(commit).await?)
+                })
+            })
+            .await?;
+        let account = Arc::new(Account::open(other.path(), world.clock().clone()));
+        let copy = host(world, other.path(), account)
+            .restore(app_id.clone(), backup)
+            .await?;
+        while copy.receive().await?.more {}
+        assert!(wallet.receive().await?.stopped);
+        wallet.shutdown().await?;
+
+        let paused = wallet_host.load(app_id).await?;
+        assert_eq!(swap_queue(&paused).await?.1, [commit]);
+        let told = paused.unacknowledged_events().await?;
+        assert!(
+            told.iter().any(|event| matches!(
+                event.data,
+                WalletEventData::Account {
+                    event: AccountEvent::RegisteredElsewhere { .. }
+                }
+            )),
+            "the pause isn't told"
+        );
+        assert!(matches!(
+            paused.flush().await,
+            Err(WalletError::Recovery { failure }) if failure.code == "paused"
+        ));
+        paused.shutdown().await?;
+        copy.shutdown().await?;
         Ok(())
     });
 }

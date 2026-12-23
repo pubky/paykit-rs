@@ -8,14 +8,17 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    self_enroll::map_signer_error, EndpointSupport, HomeserverError, LocalSigner, NativeWallet,
-    ResumedAppApprovals, SelfEnrollmentApproval, SignerStore, WalletEnrollment, WalletError,
-    WalletHomeserver, WalletHost, WalletScopes,
+    self_enroll::{map_restore_error, map_signer_error},
+    EndpointSupport, HomeserverError, LocalSigner, NativeWallet, ResumedAppApprovals,
+    SelfEnrollmentApproval, SignerStore, WalletEnrollment, WalletError, WalletHomeserver,
+    WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
+    error::ClientError,
     store::MemoryStore,
     testing::TestIdentity,
+    transport::TransportError,
 };
 use pubky_dispatch_core::{
     enc::zbase32_encode,
@@ -1038,6 +1041,27 @@ impl<'a> Installation<'a> {
         Ok(())
     }
 
+    /// Every record this device's signer holds, by its key.
+    fn signer_records(&self) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let db = connect(&self.root.path().join("wallet.sqlite"));
+        let mut rows =
+            db.prepare("SELECT k, v FROM wallet WHERE ns LIKE 'signer/%' ORDER BY ns, k")?;
+        let records = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(records.collect::<Result<_, _>>()?)
+    }
+
+    /// Damage this device's signer records, and stop the restore at its delivery.
+    async fn stop_a_restore(&self, saved: &[u8]) -> TestResult {
+        self.damage()?;
+        self.world.unreachable("PUT", "/identity");
+        let stopped = self.restore(saved).await;
+        assert!(
+            stopped.is_err() && self.world.faults_left() == 0,
+            "{stopped:?}"
+        );
+        Ok(())
+    }
+
     /// Run `work` with this installation's signer, opened on its records.
     async fn with_signer<T>(
         &self,
@@ -1654,7 +1678,8 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
     assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
     assert!(published(world, &id).await? == files);
 
-    // The device can't note yet that this answer says so: the same call says it again.
+    // The device can't note yet that this answer says so: the same call says it again, also
+    // once the call at a start went on with the signer.
     DeviceStore::keep_records_replaced(first.root.path(), true);
     let refused = first.restored(&saved).await.map(drop);
     assert!(
@@ -1662,6 +1687,7 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
         "{refused:?}"
     );
     DeviceStore::keep_records_replaced(first.root.path(), false);
+    first.at_start().await?;
     let restored = first.restored(&saved).await?;
     assert!(restored.records_replaced && restored.cut_off.is_empty());
     assert_ne!(restored.signer_id, saved);
@@ -1674,13 +1700,22 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
     first.join(asked).await?.shutdown().await?;
 
     // An approval finishes a restore that stopped, and no later restore says what that one did.
-    first.damage()?;
-    world.unreachable("PUT", "/identity");
-    let stopped = first.restore(&restored.signer_id).await;
-    assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
+    first.stop_a_restore(&restored.signer_id).await?;
     first.join(first.ask(3).await?).await?.shutdown().await?;
     let later = first.restored(&restored.signer_id).await?;
     assert!(!later.records_replaced);
+
+    // An approval that fails after it finished the restore leaves that to the restore made again.
+    let asked = first.ask(4).await?;
+    first.stop_a_restore(&later.signer_id).await?;
+    world.unreachable_after("PUT", "/identity", 1);
+    let failed = first.approve(&asked).await.map(drop);
+    assert!(failed.is_err() && world.faults_left() == 0, "{failed:?}");
+    let told = first.restored(&later.signer_id).await?;
+    assert!(told.records_replaced);
+    let later = first.restored(&told.signer_id).await?;
+    assert!(!later.records_replaced);
+    first.join(asked).await?.shutdown().await?;
 
     let other = Installation::new(world, &id)?;
     let taken = other.take_over().await?;
@@ -1715,6 +1750,69 @@ async fn self_enrollment_records_of_another(world: &World) -> TestResult {
     assert!(restored.records_replaced && restored.cut_off.is_empty());
     assert_ne!(restored.signer_id, saved);
     first.join(asked).await?.shutdown().await?;
+    Ok(())
+}
+
+/// With no signed copy left to go on from, neither the enrollment nor the restore writes over
+/// another identity's records on this device, whether or not the first set-up had finished. The
+/// wallet goes on with the same calls on another, empty store (Dispatch spec 12.8).
+async fn self_enrollment_records_of_another_with_no_copy(world: &World) -> TestResult {
+    let ids = [
+        (world.identity("other-records-alone")?, true),
+        (world.identity("other-first-records")?, false),
+    ];
+    let all: Vec<_> = ids.iter().map(|(id, _)| id).collect();
+    world.add_dispatch(ORIGIN, &all).await?;
+    let other = serde_json::to_string(&world.identity("friend")?.public())?;
+    for (id, finished) in &ids {
+        let first = Installation::new(world, id)?;
+        let asked = first.ask(1).await?;
+        let mut saved = [1; 16];
+        if *finished {
+            first.join(asked).await?.shutdown().await?;
+            saved = at_dispatch(world, id).await?.body().signer;
+            for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+                let files = world.files();
+                HomeserverWriter::delete(files.as_ref(), id.public(), path.to_owned()).await?;
+            }
+        } else {
+            world.unreachable("POST", "/enroll");
+            let failed = first.approve(&asked).await.map(drop);
+            assert!(failed.is_err() && world.faults_left() == 0, "{failed:?}");
+        }
+        first.set_state("$.identity", &other)?;
+        let records = first.signer_records()?;
+        let asked = first.ask(2).await?;
+        for _ in 0..2 {
+            let refused = first.approve(&asked).await;
+            assert!(
+                matches!(refused, Err(WalletError::SignerRestoreRequired)),
+                "{refused:?}, finished {finished}"
+            );
+            let refused = first.restore(&saved).await;
+            let stopped = match &refused {
+                Err(WalletError::Recovery { failure }) => *finished && failure.code() == "stopped",
+                Err(WalletError::RetryLater { failure }) => {
+                    !finished && failure.code() == "dispatch_unavailable"
+                }
+                _ => false,
+            };
+            assert!(stopped, "{refused:?}, finished {finished}");
+        }
+        assert!(first.signer_records()? == records);
+
+        let fresh = Installation::new(world, id)?;
+        let asked = fresh.ask(3).await?;
+        if *finished {
+            let refused = fresh.approve(&asked).await;
+            assert!(
+                matches!(refused, Err(WalletError::SignerRestoreRequired)),
+                "{refused:?}"
+            );
+            fresh.restore(&saved).await?;
+        }
+        fresh.join(asked).await?.shutdown().await?;
+    }
     Ok(())
 }
 
@@ -1802,23 +1900,28 @@ async fn self_enrollment_newer_signer(world: &World) -> TestResult {
     let files = published(world, &id).await?;
     let backup = files[1].as_deref().ok_or("no signer backup")?;
     publish(world, &id, SIGNER_BACKUP_PATH, &later_backup(&id, backup)?).await?;
+    let later = published(world, &id).await?;
     let fresh = Installation::new(world, &id)?;
     let answers = vec![
         fresh.restore(&saved).await.map(drop),
         fresh.take_over().await.map(drop),
         first.approve(&asked).await.map(drop),
     ];
-    unchanged(&published(world, &id).await?, answers).await?;
+    unchanged(&later, answers).await?;
 
     publish(world, &id, SIGNER_BACKUP_PATH, backup).await?;
     first.set_state("$.v", "2")?;
+    let records = first.signer_records()?;
     let answers = vec![
+        first.restore(&saved).await.map(drop),
+        first.take_over().await.map(drop),
         first.approve(&asked).await.map(drop),
         first.host.apps(secret()).await.map(drop),
         first.host.revoke_app(secret(), app_id).await.map(drop),
         first.at_start().await.map(drop),
     ];
     unchanged(&files, answers).await?;
+    assert!(first.signer_records()? == records);
     Ok(())
 }
 
@@ -1871,6 +1974,22 @@ fn test_self_enrollment_tells_an_update_from_a_restore() {
     }
 }
 
+/// An answer no one can check is one to try again, whether its signature doesn't verify or its
+/// signed headers don't read: the same restore finishes what a request before it changed.
+#[test]
+fn test_self_enrollment_restore_tries_an_unverified_answer_again() {
+    let unread = TransportError::UnreadableSignedHeader { status: 503 };
+    for unverified in [
+        ClientError::BadServiceSignature { status: 503 },
+        unread.into(),
+    ] {
+        assert!(matches!(
+            map_restore_error(SignerError::Dispatch(unverified)),
+            WalletError::RetryLater { failure } if failure.code() == "dispatch_unavailable"
+        ));
+    }
+}
+
 #[test]
 fn test_self_enrollment_restores_with_the_key_alone_on_scripted() {
     run(
@@ -1897,6 +2016,14 @@ fn test_self_enrollment_restores_over_damaged_records_on_postgresql() {
 #[test]
 fn test_self_enrollment_restores_over_records_of_another_identity() {
     run(Backend::Scripted, self_enrollment_records_of_another);
+}
+
+#[test]
+fn test_self_enrollment_goes_on_from_records_of_another_identity_on_an_empty_store() {
+    run(
+        Backend::Scripted,
+        self_enrollment_records_of_another_with_no_copy,
+    );
 }
 
 #[test]

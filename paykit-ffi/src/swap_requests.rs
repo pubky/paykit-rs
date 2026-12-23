@@ -217,8 +217,9 @@ pub(crate) async fn from_restore(app: &Paykit, queued: &QueuedMessage) -> Result
 /// Make the swap's queue ready before anything sends it: withdraw the commits a restore carried
 /// ([`crate::reconcile::withdraw_swap_commits`]) and finish what a stop left out
 /// ([`finish_queued`]). Run at the restore, at the load and before a flush. Returns `false`, with
-/// nothing done, while the client is stopped by an alarm, left, or is no longer current: it sends
-/// nothing then, and the wallet must still open for the host to recover it.
+/// nothing done, while the client is stopped by an alarm, is paused for another copy of the app,
+/// left, or is no longer current: it sends nothing then, and the wallet must still open for the
+/// host to recover it.
 pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
     let ready = async {
         crate::reconcile::withdraw_swap_commits(app).await?;
@@ -230,7 +231,7 @@ pub(crate) async fn ready_queue(app: &mut Paykit) -> Result<bool, PaykitError> {
     match ready {
         Ok(()) => Ok(true),
         Err(PaykitError::Client(AppError::Refused(
-            Refusal::Stopped | Refusal::Left | Refusal::Gone,
+            Refusal::Stopped | Refusal::Paused | Refusal::Left | Refusal::Gone,
         ))) => Ok(false),
         Err(error) => Err(error),
     }

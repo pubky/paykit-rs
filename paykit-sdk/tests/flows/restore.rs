@@ -9,9 +9,10 @@ use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
     RequestStatus,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
+use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{draft, list_version, request_from, store, FinishRestore, World};
 
@@ -46,7 +47,6 @@ fn refused_paused<T: std::fmt::Debug>(result: paykit_sdk::Result<T>) {
 /// `app` read the feed after another copy of it registered a receive key: it says so once and
 /// is paused.
 async fn pauses_at_its_read(app: &mut Paykit) {
-    use pubky_dispatch_client::app::AppEvent;
     assert_eq!(app.paused(), None);
     let read = app.receive(None).await.unwrap();
     assert!(read.report.stopped, "{read:?}");
@@ -57,6 +57,45 @@ async fn pauses_at_its_read(app: &mut Paykit) {
         "{read:?}"
     );
     assert!(app.paused().is_some());
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_shows_the_report_of_the_read_that_pauses_the_old_copy() {
+    // A restored shop still owes the listing of its Private Payment Lists when it is restored
+    // again elsewhere: the read that finds the other copy returns its report, whatever Paykit
+    // had left to do after it, and the listing stays owed (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    shop.receive(None).await.unwrap();
+    let copy = async |backup: &PaykitBackup| {
+        Paykit::restore(
+            w.env(&w.bob, store()),
+            PaykitConfig::default(),
+            backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap()
+    };
+    let mut old = copy(&shop.backup().await.unwrap()).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "records?collection=".into(),
+        after: 0,
+    });
+    old.receive(None).await.unwrap_err();
+    let owed = old.app().protocol_scan("paykit", b"ld").await.unwrap();
+    assert_eq!(owed.len(), 1);
+    let backup = old.backup().await.unwrap();
+    // A key registered since the backup, so the other copy registers its own above it.
+    assert!(old.app_mut().rotate().await.unwrap());
+    copy(&backup).await.receive(None).await.unwrap();
+
+    pauses_at_its_read(&mut old).await;
+    assert_eq!(
+        old.app().protocol_scan("paykit", b"ld").await.unwrap(),
+        owed
+    );
 }
 
 #[tokio::test]
