@@ -174,6 +174,14 @@ impl Paykit {
                 None
             }
             CreditDecision::NeedsUser | CreditDecision::Lost => {
+                // A read that failed says nothing of the bucket, and no credit could be
+                // written over it, by hand or not: it is decided again at a later read
+                // (Paykit spec 8.1 step 4).
+                if let RecordRead::Kept { reason, .. } = &read {
+                    if let Some(error) = crate::requests::read_failure(reason) {
+                        return Err(error);
+                    }
+                }
                 self.raise_settlement_notice(SettlementSubject::Tag(tag), payer)
                     .await?;
                 if !consent.maybe_credited || version.is_none() || decision == CreditDecision::Lost

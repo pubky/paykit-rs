@@ -71,6 +71,20 @@ pub async fn inject_raw_value(
     value: &[u8],
 ) {
     let key = writer.app().record_key(target).unwrap();
+    inject_value_sealed_at(signer, writer_name, writer, target, value, &key).await;
+}
+
+/// [`inject_raw_value`], the value sealed for the record key `sealed_at`: at any other key
+/// than `target`'s it doesn't open, so every app refuses the write.
+pub async fn inject_value_sealed_at(
+    signer: &TestSigner,
+    writer_name: &str,
+    writer: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+    sealed_at: &[u8; 32],
+) {
+    let key = writer.app().record_key(target).unwrap();
     let expected_version = signer
         .dispatch()
         .record(&key)
@@ -83,7 +97,7 @@ pub async fn inject_raw_value(
         &writer.identity(),
         epoch,
         scope,
-        &key,
+        sealed_at,
         value,
     )
     .unwrap();
