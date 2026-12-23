@@ -629,7 +629,10 @@ reconciliation on startup, reopen it with the SDK load constructors.
 Back up after a `Rotated` event and after the app's own changes. Also back up
 when the receive report's `generation` or `sequence` (`report.cursor.generation`
 or `report.cursor.seq` in Rust) differs from its value in the last uploaded
-backup. A receive can advance the cursor even without events.
+backup. A receive can advance the cursor even without events. The first backup
+after a load needs the network: until the Dispatch answers whether another copy
+of the app took over (Dispatch spec 3.6), it fails and exports nothing. Make it
+again once the network is back.
 
 A backup restored in place, into the store of the installation it came from, keeps
 what that installation still holds that stops a payment or records the payment
