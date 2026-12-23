@@ -916,6 +916,46 @@ async fn test_finish_reconcile_reads_a_record_once_its_key_comes() {
     assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
 }
 
+#[tokio::test]
+async fn test_finish_reconcile_payer_pass_not_owed_without_the_pay_scope() {
+    // The key of a sealed payer record came, so a payer pass is due for it, and the wallet was
+    // renewed without `paykit_pay`, under which none runs. The finish has nothing to do, however
+    // often it is called. Once the wallet has the scope back, the pass reports the payment the
+    // record leads to, once (Paykit spec 7.3).
+    let w = World::new();
+    let (mut app, _shop, _) =
+        restored_beside_a_record_awaiting_its_key(&w, Sealed::PaidAfterBackup, false).await;
+    done(finish_after_receives(&mut app).await);
+    crate::unrequested::store_bundle(&w, app.app_id(), &app.app().cert().clone());
+    app.receive(None).await.unwrap();
+
+    renewed_as(&w, &mut app, AppScopes::new().contacts()).await;
+    let requests = w.router.log().len();
+    for _ in 0..2 {
+        assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+    }
+    assert_eq!(w.router.log().len(), requests);
+
+    renewed_as(&w, &mut app, AppScopes::new().pay().manage_contacts()).await;
+    let report = finished(&mut app).await;
+    assert!(
+        matches!(report.resolved.as_slice(), [PayOutcome::Paid { .. }]),
+        "{report:?}"
+    );
+    assert_eq!(done(app.finish_reconcile().await.unwrap()), None);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The signer renews `app` with `scopes`, and the app runs under the new certificate.
+async fn renewed_as(w: &World, app: &mut Paykit, scopes: AppScopes) {
+    let held = app.app().cert().clone();
+    let next = renew(w, app.app_id(), &scopes.build().unwrap(), 1_000);
+    list(w, app.app_id(), &held, &next);
+    crate::unrequested::store_bundle(w, app.app_id(), &next);
+    crate::common::finish_listing(app).await;
+    assert_eq!(app.app().cert().hash(), next.hash());
+}
+
 /// Alice's wallet restored over `storage` more than 30 days behind a checkpoint, so its
 /// continuity can't be verified, and bob's request sent since (Dispatch spec 8.3).
 async fn restored_with_continuity_unverified(

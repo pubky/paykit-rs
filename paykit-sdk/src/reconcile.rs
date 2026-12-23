@@ -1464,8 +1464,10 @@ impl Paykit {
     async fn finish_reconcile_inner(&mut self) -> Result<ReconcileFinish> {
         self.refuse_removed_after_reload().await?;
         self.refuse_while_stopped().await?;
-        let pass_owed = self.holds("paykit_pay") && self.payer_pass_owed().await?;
-        if !self.app.reconcile_mode() && !pass_owed && !self.payer_pass_due_again().await? {
+        // Without `paykit_pay` no pass runs, so none is owed.
+        let pass_owed = self.holds("paykit_pay")
+            && (self.payer_pass_owed().await? || self.payer_pass_due_again().await?);
+        if !self.app.reconcile_mode() && !pass_owed {
             // An end whose store failure left unknown that it applied is found over here.
             self.sync_continuity();
             return Ok(ReconcileFinish::Done(None));
