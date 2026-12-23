@@ -26,12 +26,25 @@ fn loss(generation: u64) -> AccountLoss {
 
 impl Installation<'_> {
     async fn start_again(&self, saved: &[u8], lost: u64) -> Result<LocalSigner, WalletError> {
+        self.start(Some(saved), ORIGIN, Some(loss(lost))).await
+    }
+
+    /// The user's tap to manage the pubky here, whichever installation signed before, on a
+    /// device where nothing tells the loss.
+    async fn sign_again(&self) -> Result<LocalSigner, WalletError> {
+        self.start(None, ORIGIN, None).await
+    }
+
+    async fn start(
+        &self,
+        saved: Option<&[u8]>,
+        origin: &str,
+        loss: Option<AccountLoss>,
+    ) -> Result<LocalSigner, WalletError> {
+        let secret = self.id.key().secret_bytes().into();
+        let saved = saved.map(<[u8]>::to_vec);
         self.host
-            .start_account_again(
-                self.id.key().secret_bytes().into(),
-                saved.to_vec(),
-                loss(lost),
-            )
+            .start_account_again(secret, saved, origin.into(), loss)
             .await
     }
 }
@@ -611,12 +624,19 @@ async fn test_start_account_again_refuses_unusable_input() -> TestResult {
         dispatch_origin: "http://not-https.example".into(),
         ..loss(FIRST)
     };
-    for (secret, signer_id, loss, named) in [
-        (vec![1; 31], vec![1; 16], loss(FIRST), "identity secret"),
-        (secret(), vec![1; 15], loss(FIRST), "signer id"),
-        (secret(), vec![1; 16], elsewhere, "dispatch origin"),
+    let plain = "http://not-https.example";
+    let told = || Some(loss(FIRST));
+    for (secret, signer_id, origin, loss, named) in [
+        (vec![1; 31], None, ORIGIN, told(), "identity secret"),
+        (secret(), Some(vec![1; 15]), ORIGIN, told(), "signer id"),
+        (secret(), None, plain, None, "dispatch origin"),
+        (secret(), None, plain, told(), "dispatch origin"),
+        (secret(), None, ORIGIN, Some(elsewhere), "dispatch origin"),
     ] {
-        let refused = own.host.start_account_again(secret, signer_id, loss).await;
+        let refused = own
+            .host
+            .start_account_again(secret, signer_id, origin.into(), loss)
+            .await;
         assert!(
             matches!(&refused, Err(WalletError::InvalidInput { field }) if field == named),
             "{refused:?}"
@@ -624,6 +644,304 @@ async fn test_start_account_again_refuses_unusable_input() -> TestResult {
     }
     world.close().await?;
     Ok(())
+}
+
+/// What the Dispatch still knows of an account it lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Its mark, and the operator's word that the data stays lost.
+    Retired,
+    /// Nothing: it answers that it doesn't host the account.
+    Nothing,
+}
+
+async fn lose_all_but(world: &World, id: &TestIdentity, left: Left) -> TestResult {
+    if left == Left::Nothing {
+        Box::pin(world.lose_mark(ORIGIN, id)).await?;
+    }
+    lose(world, id, left == Left::Retired).await
+}
+
+/// The code of a failure.
+fn code<T>(answer: &Result<T, WalletError>) -> Option<String> {
+    Some(answer.as_ref().err()?.failure()?.code())
+}
+
+/// The phone that signed is lost, and so is the account. A new phone holds the identity key
+/// only: the user's tap takes over signing, which can't go on, and then starts the account again
+/// there. A wallet joins and pays. The lost phone, once found, no longer signs.
+async fn with_a_lost_phone(world: &World, left: Left, backup: bool) -> TestResult {
+    let [id] = identities(world, ["buyer"]).await?;
+    let (lost, before, saved) = joined(world, &id).await?;
+    if !backup {
+        world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+    }
+    lose_all_but(world, &id, left).await?;
+
+    let phone = Installation::new(world, &id)?;
+    let lasting = code(&phone.take_over().await).ok_or("took over a lost account")?;
+    let known = ["dispatch_recovery_required", "dispatch_unavailable"];
+    assert!(known.contains(&lasting.as_str()), "{lasting}");
+    let first = phone.sign_again().await?;
+    assert_ne!(first.signer_id, saved);
+    started(world, &id, 2, &first.signer_id).await?;
+
+    let wallet = phone.join(phone.ask(2).await?).await?;
+    let account = Account::open(phone.root.path(), world.clock().clone());
+    let mut shop = Box::pin(reconcile::shop(world, &wallet)).await?;
+    // The wallet joined after the loss, so its doubt runs from its first answer.
+    world.advance_ms(41 * 60_000);
+    while Box::pin(shop.receive(None)).await?.report.more {}
+    let new = asked_by(&mut shop, &id, &wallet, "new").await?;
+    let refused = pay(&wallet, &new, Vec::new()).await?;
+    assert!(
+        refused.is_none(),
+        "{left:?}, signer backup {backup}: {refused:?}"
+    );
+    assert_eq!(account.count(), 1);
+    wallet.shutdown().await?;
+
+    let held = at_dispatch(world, &id).await?;
+    for (call, refused) in [
+        ("start", lost.start_again(&saved, FIRST).await),
+        ("ask", lost.start(Some(&saved), ORIGIN, None).await),
+    ] {
+        assert!(
+            matches!(refused, Err(WalletError::NotSigner)),
+            "{left:?}, signer backup {backup}, {call}: {refused:?}"
+        );
+    }
+    assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash());
+    // Its wallet goes on as an app of the identity, which only the signer's backup still names.
+    if backup {
+        assert!(first.cut_off.is_empty(), "{left:?}");
+        goes_on(world, &before, 2).await?;
+    } else {
+        assert_eq!(first.cut_off, [before.app_id().await?], "{left:?}");
+        let read = before.receive().await;
+        assert_eq!(code(&read).as_deref(), Some("app_removed"), "{left:?}");
+    }
+    before.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_with_a_lost_phone() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, async |world: &World| {
+            with_a_lost_phone(world, Left::Retired, true).await
+        });
+        run(backend, async |world: &World| {
+            with_a_lost_phone(world, Left::Retired, false).await
+        });
+        run(backend, async |world: &World| {
+            with_a_lost_phone(world, Left::Nothing, true).await
+        });
+        run(backend, async |world: &World| {
+            with_a_lost_phone(world, Left::Nothing, false).await
+        });
+    }
+}
+
+/// With no saved ID, a start that stopped at any step is finished by the same call, again with
+/// none, on the device that began it or on another one: there is one new generation in all.
+async fn stopped_with_no_saved_id(world: &World) -> TestResult {
+    let mut cases = Vec::new();
+    for left in [Left::Retired, Left::Nothing] {
+        for elsewhere in [false, true] {
+            for step in ["enroll", "enrolled", "deliver", "delivered", "files"] {
+                let id = world.identity(&format!("{left:?} {elsewhere} {step}"))?;
+                cases.push((left, elsewhere, step, id));
+            }
+        }
+    }
+    let ids: Vec<_> = cases.iter().map(|(.., id)| id).collect();
+    world.add_dispatch(ORIGIN, &ids).await?;
+    for (left, elsewhere, step, id) in &cases {
+        let case = format!("{left:?}, elsewhere {elsewhere}, {step}");
+        let (_own, wallet, saved) = joined(world, id).await?;
+        wallet.shutdown().await?;
+        lose_all_but(world, id, *left).await?;
+        let phone = Installation::new(world, id)?;
+        match *step {
+            "enroll" => world.unreachable("POST", "/enroll"),
+            "enrolled" => world.lose_answer("POST", "/enroll"),
+            "deliver" => world.unreachable("PUT", "/identity"),
+            "delivered" => world.lose_answer("PUT", "/identity"),
+            _ => world.files().fail_writes(2, false),
+        }
+        let stopped = phone.sign_again().await;
+        assert!(
+            stopped.is_err() && world.faults_left() == 0,
+            "{case}: {stopped:?}"
+        );
+        let here = if *elsewhere {
+            Installation::new(world, id)?
+        } else {
+            phone
+        };
+        let first = here.sign_again().await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_ne!(first.signer_id, saved, "{case}");
+        assert_eq!(at_dispatch(world, id).await?.generation(), 2, "{case}");
+        started(world, id, 2, &first.signer_id).await?;
+        assert_eq!(here.sign_again().await?.signer_id, first.signer_id);
+        started(world, id, 2, &first.signer_id).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_finishes_a_start_with_no_saved_id() {
+    run(Backend::Scripted, stopped_with_no_saved_id);
+    run(Backend::Service, stopped_with_no_saved_id);
+}
+
+/// With no loss given, only a signed answer that the account is gone starts it again: not a
+/// notice its operator may still clear, nor an answer that is missing or that no key signs, nor
+/// an outage. An account its Dispatch serves is only signed for here.
+async fn only_on_a_signed_loss(world: &World) -> TestResult {
+    let names = ["served", "notice", "unsigned", "unanswered", "outage"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, saved) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let phone = Installation::new(world, &id)?;
+        if case == "served" {
+            let here = phone.sign_again().await?;
+            assert_ne!(here.signer_id, saved);
+            started(world, &id, FIRST, &here.signer_id).await?;
+            continue;
+        }
+        let (files, enrollments) = (published(world, &id).await?, world.enrollments_sent());
+        for (here, id_saved) in [(&own, Some(&saved)), (&phone, None)] {
+            match case {
+                "notice" if id_saved.is_some() => lose(world, &id, false).await?,
+                "unsigned" => world.refuse("GET", "/identity", 404, "not_found"),
+                "unanswered" => world.lose_answer("GET", "/identity"),
+                "outage" if id_saved.is_some() => world.lose_dispatch(ORIGIN),
+                _ => {}
+            }
+            let records = here.signer_records()?;
+            let refused = here.start(id_saved.map(Vec::as_slice), ORIGIN, None).await;
+            assert_eq!(world.faults_left(), 0, "{case}");
+            if case == "notice" {
+                let told = code(&refused);
+                assert_eq!(told.as_deref(), Some("dispatch_recovery_required"));
+            } else {
+                assert!(
+                    matches!(
+                        refused,
+                        Err(WalletError::RetryLater { .. } | WalletError::OutcomeUnknown { .. })
+                    ),
+                    "{case}: {refused:?}"
+                );
+            }
+            assert_eq!(here.signer_records()?, records, "{case}");
+            assert!(published(world, &id).await? == files, "{case}");
+            assert_eq!(world.enrollments_sent(), enrollments, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_with_no_loss_given_starts_only_on_a_signed_one() {
+    run(Backend::Scripted, only_on_a_signed_loss);
+    run(Backend::Service, only_on_a_signed_loss);
+}
+
+/// The Dispatch lost the account and its mark, so it gives no notice: the wallet's calls answer
+/// `dispatch_not_found`, and nothing tells a loss. The tap in the settings starts the account
+/// again on the device that signs, with the ID the wallet saved.
+async fn where_nothing_tells_the_loss(world: &World) -> TestResult {
+    let [id] = identities(world, ["untold"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    lose_all_but(world, &id, Left::Nothing).await?;
+    let read = wallet.receive().await;
+    assert_eq!(code(&read).as_deref(), Some("dispatch_not_found"));
+    assert_eq!(wallet.account_loss().await?, None);
+
+    let first = own.start(Some(&saved), ORIGIN, None).await?;
+    assert_eq!(first.signer_id, saved);
+    started(world, &id, 2, &saved).await?;
+    goes_on(world, &wallet, 2).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_where_nothing_tells_the_loss() {
+    run(Backend::Scripted, where_nothing_tells_the_loss);
+    run(Backend::Service, where_nothing_tells_the_loss);
+}
+
+/// The host's address is another Dispatch, which never held the account and says so. The one
+/// the identity is at decides: named by `identity.json`, by the signer's backup or by this
+/// device's records.
+async fn at_the_identitys_own_dispatch(world: &World) -> TestResult {
+    const ANOTHER: &str = "https://another.payments.test";
+    let names = ["both", "backup", "records"];
+    let ids = identities(world, names).await?;
+    let all: Vec<_> = ids.iter().collect();
+    world.add_dispatch(ANOTHER, &all).await?;
+    for (case, id) in names.into_iter().zip(&ids) {
+        let (own, wallet, _) = joined(world, id).await?;
+        if case != "both" {
+            world.files().remove(id.public(), IDENTITY_PATH);
+        }
+        if case == "records" {
+            world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+        }
+        let phone = Installation::new(world, id)?;
+        let here = if case == "records" { &own } else { &phone };
+        // Its own Dispatch serves the account, so nothing starts again.
+        let served = here.start(None, ANOTHER, None).await?;
+        let held = at_dispatch(world, id).await?;
+        assert_eq!(held.generation(), FIRST, "{case}");
+        assert_eq!(held.body().signer, *served.signer_id, "{case}");
+        if case == "records" {
+            assert!(world.files().identity_doc(&id.public()).is_none());
+            world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+        }
+        lose_all_but(world, id, Left::Nothing).await?;
+        let first = here.start(None, ANOTHER, None).await?;
+        started(world, id, 2, &first.signer_id).await?;
+        goes_on(world, &wallet, 2).await?;
+        wallet.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_at_the_identitys_own_dispatch() {
+    run(Backend::Scripted, at_the_identitys_own_dispatch);
+    run(Backend::Service, at_the_identitys_own_dispatch);
+}
+
+/// No copy of `identity.json` is left, and the Dispatch doesn't host the identity, as for one
+/// that never had an account: nothing starts, and the ordinary set-up gives it one.
+async fn with_no_copy_and_no_account(world: &World) -> TestResult {
+    let [id] = identities(world, ["nothing"]).await?;
+    let (_own, wallet, _) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    world.files().remove(id.public(), IDENTITY_PATH);
+    world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+    lose_all_but(world, &id, Left::Nothing).await?;
+    let phone = Installation::new(world, &id)?;
+    let enrollments = world.enrollments_sent();
+    let refused = phone.sign_again().await;
+    assert_eq!(code(&refused).as_deref(), Some("stopped"), "{refused:?}");
+    assert_eq!(world.enrollments_sent(), enrollments);
+    let wallet = phone.join(phone.ask(2).await?).await?;
+    assert_eq!(at_dispatch(world, &id).await?.generation(), FIRST);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_leaves_an_unknown_identity_to_its_set_up() {
+    run(Backend::Scripted, with_no_copy_and_no_account);
+    run(Backend::Service, with_no_copy_and_no_account);
 }
 
 /// Stop `wallet` as a feed that contradicts its records does.
@@ -815,7 +1133,10 @@ async fn from_the_loss_to_the_next_payment(world: &World) -> TestResult {
     let told = wallet.account_loss().await?.ok_or("no loss answered")?;
 
     let secret = id.key().secret_bytes().into();
-    own.host.start_account_again(secret, saved, told).await?;
+    let again = own
+        .host
+        .start_account_again(secret, Some(saved), ORIGIN.into(), Some(told));
+    again.await?;
     reconcile::receive(&wallet, 2).await?;
     reconcile::finish(&wallet).await?;
     assert_eq!(wallet.account_loss().await?, None);

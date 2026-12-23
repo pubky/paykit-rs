@@ -351,8 +351,9 @@ async fn own_key(world: &World) -> TestResult {
         generation: held.generation(),
         reason: crate::AccountLossReason::DataContradicts,
     };
+    let (id, origin) = (Some(signing.signer_id), loss.dispatch_origin.clone());
     call("start_account_again", move || {
-        block_on(restoring.start_account_again(secret, signing.signer_id, loss))
+        block_on(restoring.start_account_again(secret, id, origin, Some(loss)))
     })
     .await?;
     Ok(())

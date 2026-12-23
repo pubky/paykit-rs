@@ -59,14 +59,17 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     // The Dispatch serves the account, so there is nothing to start again.
     let loss = try await wallet.accountLoss()
     precondition(loss == nil)
-    let elsewhere = AccountLoss(
-        dispatchOrigin: "http://not-https.example", generation: 1, reason: .dataLost)
-    do {
-        _ = try await host.startAccountAgain(
-            identitySecret: identity, signerId: own.signerId, loss: elsewhere)
-        preconditionFailure("an unusable origin was taken")
-    } catch WalletError.InvalidInput(let field) {
-        precondition(field == "dispatch origin")
+    let elsewhere = "http://not-https.example"
+    let lost = AccountLoss(dispatchOrigin: elsewhere, generation: 1, reason: .dataLost)
+    let calls: [(Data?, AccountLoss?)] = [(own.signerId, lost), (nil, nil)]
+    for (saved, loss) in calls {
+        do {
+            _ = try await host.startAccountAgain(
+                identitySecret: identity, signerId: saved, dispatchOrigin: elsewhere, loss: loss)
+            preconditionFailure("an unusable origin was taken")
+        } catch WalletError.InvalidInput(let field) {
+            precondition(field == "dispatch origin")
+        }
     }
     let left = try await wallet.leaveDispatch(limitMs: 5_000)
     precondition(left == .left)

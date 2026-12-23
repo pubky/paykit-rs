@@ -1550,26 +1550,34 @@ Every later restore asks again; attempts counted spent before stay spent. After 
 When the Dispatch loses an account's data for good, or shows data that contradicts what it showed before, every app of the identity stops, so nothing is paid twice. No wait ends that: the user has the account start again, at a new generation, in the app that signs for the identity (Dispatch spec 12.6, 12.8). In the wallet bindings:
 
 1. After each `receive`, one that failed included, and after `load`, ask `accountLoss()`. It sends no request. It answers nothing while the Dispatch works, in an outage of any length, while the operator may still bring the data back, and in a wallet another copy took over from. Otherwise it answers an `AccountLoss`.
-2. While it answers a loss, and only then, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing.
-3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, loss)`, with the signer ID saved in the wallet's backup and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
+2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing.
+3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
 5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
 
-It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone, restore the wallet first, so that `accountLoss()` can answer.
+It works from whatever the device holds, a new phone with only the wallet's backup and the identity key included, and where the public `identity.json` or the signer's backup is missing. On a new phone with the wallet's backup, restore the wallet first, so that `accountLoss()` can answer.
+
+**A Dispatch that lost all it knew of the account.** It gives no notice then: it says that it doesn't hold the account, and `accountLoss()` answers nothing, so there is no pop-up. While the wallet's calls answer `dispatch_not_found`, show the same entry in the settings. Its tap makes the same call with no `loss`.
+
+**The phone that signed is gone.** The user taps to manage the pubky on this device, which may hold the identity key only. That button calls `takeOverSigning` first. When that fails with the code `dispatch_recovery_required`, `dispatch_unavailable` or `dispatch_not_found`, the same tap calls `startAccountAgain` with no `signerId` and no `loss`, and asks nothing more. That call decides by itself. Where the Dispatch says that the account is gone for good, it starts the account again and signs here from then on, whichever installation signed before. Save the `signerId` it returns. The wallet then enrolls here as on a first use. A phone that comes back no longer signs: with its saved `signerId`, `startAccountAgain` returns `NotSigner` there. Its wallet goes on as an app of the identity, unless `cutOff` named it here because the signer's backup was missing: then it enrolls again. Never call it with no `signerId` for anything but this button: it takes signing from the installation that has it.
+
+With no `loss`, the call asks the identity's Dispatch, and starts the account again only on a signed answer that the account is gone for good. In an outage, on an answer no one signed, or while the operator may still bring the data back, it starts nothing. Where the Dispatch serves the account, it only signs here, as the calls in "Replacing the signer" do. The address the host gives counts only where nothing else names the identity's Dispatch: not `identity.json`, the signer's backup or this device's records.
 
 An app that doesn't hold the identity key can't make the call. While `accountLoss()` answers a loss there, show a status that points the user to the app that signs for the identity.
 
 Its answers, beside those of the calls in "Replacing the signer":
 
 - `RetryLater`, or `OutcomeUnknown`: show that it didn't work yet, with a button to try again. The same call finishes what it began. It doesn't start the account twice.
+- `Recovery` with the code `dispatch_recovery_required`, only with no `loss`: the operator may still bring the data back. Nothing changed. Show it as a failure, and let the user try again later.
+- `Recovery` with the code `stopped`, only with no `loss`: no copy of `identity.json` is left and the Dispatch doesn't know the identity. Nothing changed. `approveOwnEnrollment` sets the identity up, as on a first use.
 - `NotSigner`: another app signs for the identity, such as Pubky Ring. Nothing changed. Point the user to that app, which offers the same start, and leave out the button here.
 
-Where no copy of `identity.json` is left anywhere, not on the Homeserver, in the signer's backup or on the device, the identity key alone starts the account. The new one then lists no app, and `cutOff` can't name them: the wallet itself enrolls again, as on a first use, and so does every other app.
+Where no copy of `identity.json` is left anywhere, not on the Homeserver, in the signer's backup or on the device, the identity key alone starts the account that the Dispatch says is lost. The new one then lists no app, and `cutOff` can't name them: the wallet itself enrolls again, as on a first use, and so does every other app.
 
 Money, contacts and history stay. What changes for the user:
 
 - A payment from before the loss, or a period of an earlier subscription, is paid only by hand, after a warning, as the next section says.
-- A new request gets the same warning until about 40 minutes after the start, since an app that hadn't stopped yet may have paid it at the lost account. A later one is paid as ever.
+- A new request gets the same warning until about 40 minutes after the start, or after the wallet enrolled, if that was later, since an app that hadn't stopped yet may have paid it at the lost account. A later one is paid as ever.
 - An Allowance from before the loss pays nothing by itself. The user ends it and sets up a new one.
 
 Recommended wording, for the host to adapt:
@@ -1620,7 +1628,7 @@ What the errors of the two calls mean:
 - `RetryLater` with the code `homeserver`: the Homeserver couldn't be read or written. Try again later.
 - `RetryLater` with the code `dispatch_unavailable`: the service gave no usable answer about the account, its answers changed while they were read, or an earlier step of the signer isn't finished, such as a first enrollment, which `approveOwnEnrollment` goes on with. Try again later. The signer can't tell a service that fails for now from one that no longer serves the account, so this can also last.
 - `OutcomeUnknown`: a request went out and no usable answer came back, so the service may have taken it. Make the same call again, with the saved ID: it goes on from what the service holds.
-- `Recovery` with the code `dispatch_recovery_required`: the service lost the account's data. Neither call helps while it says so. The account starts again as "Starting the account again after a provider loss" says, once `accountLoss()` answers a loss.
+- `Recovery` with the code `dispatch_recovery_required`: the service lost the account's data. Neither call helps while it says so. The account starts again as "Starting the account again after a provider loss" says: once `accountLoss()` answers a loss, or, after `takeOverSigning`, on the same tap. After `takeOverSigning`, the same goes for `dispatch_unavailable` and `dispatch_not_found`.
 - `UpdateRequired`: a newer version of the signer, in this app or another one, wrote what this version would build on. Nothing was changed. Tell the user to update the app; the updated one makes the same call. `approveOwnEnrollment` and the calls for the identity's other apps answer it too, also where this device's own signer records are a newer version's. From `revokeApp` it can come once the Dispatch has stopped serving the app: `apps` shows whether it has.
 - `Recovery` with the code `stopped`: trying again doesn't help. One cause is that neither the Homeserver nor this device has a copy of the `identity.json` that the identity signed: such an identity needs `approveOwnEnrollment`, which sets it up, also over records of an earlier set-up here that no longer read. That call stops the same way at a signer's file on the Homeserver that doesn't read, since it can be another installation's: it goes on once the user, sure that no other installation signs, had `identity.json` and the signer backup removed there. Another is that the service holds an older version than the one seen elsewhere, and building on it would undo what came after. Show that signing can't be restored here now, keep the saved ID, and let the user go on: an app enrolled here goes on working.
 
@@ -2024,7 +2032,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `dispatch_permission_missing` | Dispatch answer `permission_missing` | `NeedsUser` | The certificate lacks the permission: ask the user to approve a wider one in their signer. |
 | `dispatch_not_current` | Dispatch answer `not_current` | `Recovery` | The Dispatch doesn't take this app, and no removal is proven: the identity's document can't be read from the Homeserver, or still lists the app. Delete nothing, show that payments are paused and call `receive` again: it returns `app_removed` once it reads a published removal ("After the signer removed this app"). Recover where the Dispatch lost the identity's data. |
 | `dispatch_cert_expired` | Dispatch answer `cert_expired` | `Recovery` | The certificate expired: get a new one from the signer. |
-| `dispatch_not_found` | Dispatch answer `not_found` | `Permanent` | The service holds no such object. |
+| `dispatch_not_found` | Dispatch answer `not_found` | `Permanent` | The service holds no such object. From `receive`, it doesn't hold the account: offer the start in the settings ([Starting the account again](#starting-the-account-again-after-a-provider-loss)). |
 | `dispatch_conflict` | Dispatch answer `conflict` | `RetryLater` | The state changed and nothing applied: a later call reads it again. |
 | `dispatch_stale_epoch` | Dispatch answer `stale_epoch` | `NotSent` | Nothing applied: call again after `receive`. |
 | `dispatch_stale_generation` | Dispatch answer `stale_generation` | `NotSent` | Nothing applied: call again after `receive`. |

@@ -34,10 +34,11 @@ pub enum WalletError {
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
     /// another app or device: `identity.json` names it only by a random number. Show it as a
     /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
-    /// calls that by itself. From `WalletHost::start_account_again` it means the same, and the
-    /// user starts the account again there instead. `WalletHost::review_app`, `apps`, `revoke_app` and
-    /// `resume_app_approvals`, and `ReviewedApp::approve`, also answer it where this
-    /// installation holds no signer records for the identity.
+    /// calls that by itself. From `WalletHost::start_account_again` with a saved signer ID it
+    /// means the same, and the user starts the account again there instead.
+    /// `WalletHost::review_app`, `apps`, `revoke_app` and `resume_app_approvals`, and
+    /// `ReviewedApp::approve`, also answer it where this installation holds no signer records for
+    /// the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
     /// A newer version of the signer, in this app or another one, wrote this device's signer
