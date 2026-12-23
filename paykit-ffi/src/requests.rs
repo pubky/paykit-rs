@@ -528,7 +528,9 @@ impl NativeWallet {
     /// or its outcome is unknown, and no payment of a period starts after it (Paykit spec 8.2,
     /// "Ending"). Show each period whose `may_be_paid` is set as one that may still be paid,
     /// as a status, and ask the user nothing: a payment already handed to the method goes on
-    /// to its outcome, and its proof counts.
+    /// to its outcome, and its proof counts. When the call fails with a kept batch, don't
+    /// call it again: the subscription shows `Cancelled`, this app starts no payment of it,
+    /// and `receive` or `resume_payments` finishes the cancellation.
     pub async fn cancel_request(
         &self,
         id: RequestId,

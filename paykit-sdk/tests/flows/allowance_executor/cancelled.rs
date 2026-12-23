@@ -4,18 +4,20 @@
 
 use std::sync::{mpsc, Arc};
 
+use paykit_lib::derive::natural_key;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome, Paykit, PaykitError,
+    CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome, Paykit, PaykitError, Refusal,
     RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::Outcome;
 
 use super::{first_grant_in, terms};
 use crate::common::{draft, request_from, World};
-use crate::period_payments::StageStore;
+use crate::period_payments::{request_record, write_payer_record, StageStore};
 
 /// An hourly subscription for 5 btc that alice's wallet accepted under its Allowance.
 struct Funded {
@@ -177,5 +179,58 @@ async fn test_executor_cancellation_keeps_the_reservation_until_the_payments_out
         assert_eq!(f.usage().await, usage);
         assert_eq!(f.status().await, RequestStatus::Cancelled);
         assert_eq!(f.world.rail.pay_calls(&attempt), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_executor_cancellation_kept_refuses_payments_until_it_applies() {
+    // The executor's user cancels, the batch gets no answer, and the phone's write makes it
+    // refused later. No payment starts before the next receive, a staged one that waited
+    // before its handoff is never made and frees its reservation, and that receive cancels.
+    for staged in [false, true] {
+        let mut f = Box::pin(funded()).await;
+        let mut phone = f.phone.take().unwrap();
+        let mut attempt = None;
+        if staged {
+            let waiting = Box::pin(f.payer.pay_period_under_allowance_staged(
+                &f.request,
+                &f.period,
+                |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+                |_staged| async { CommitOutcome::Pending },
+            ))
+            .await
+            .outcome
+            .unwrap();
+            attempt = Some(waiting.attempt_id());
+            Box::pin(phone.receive(None)).await.unwrap();
+        }
+        f.world.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        let kept = Box::pin(f.payer.cancel_request(&f.request, None))
+            .await
+            .unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        let natural = natural_key::request_record(&f.request.payee, &f.request.request_hash);
+        let record = request_record(&f.world, &phone, &f.request).await;
+        Box::pin(write_payer_record(&mut phone, &natural, &record)).await;
+        Box::pin(f.payer.flush()).await.unwrap();
+        let refused = Box::pin(f.payer.pay_period_under_allowance(&f.request, &f.period))
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::Cancelled), "{refused:?}");
+        if let Some(attempt) = attempt {
+            let funded = Box::pin(f.payer.fund_staged_attempt(attempt)).await;
+            assert!(!matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+            assert_eq!(f.outcome().await, Outcome::Failed);
+        }
+        assert_eq!(f.usage().await, (0, 0, "0".to_owned()), "staged {staged}");
+        Box::pin(f.payer.receive(None)).await.unwrap();
+        let record = request_record(&f.world, &f.payer, &f.request).await;
+        assert!(record.cancellation.is_some());
+        assert_eq!(f.status().await, RequestStatus::Cancelled);
+        assert!(f.world.rail.all_pay_calls().is_empty());
     }
 }

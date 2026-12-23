@@ -1188,8 +1188,12 @@ so keep calling `receive` and `resume_payments` as before. A failed payment that
 of the user's wallets made keeps it set here, since only that wallet's payment method can
 tell that nothing was paid (Paykit spec 7.1).
 
-A `PaykitError::Conflict` means that the user's other wallets kept writing the request
-through 3 tries: nothing was cancelled, so call it again.
+When the call fails and the error's `kept_batch()` names a batch, don't call it again: the
+subscription already shows `RequestStatus::Cancelled`, with no `stopped_by` until it is
+recorded, this wallet starts no payment of it, and `receive` or `resume_payments` finishes
+the cancellation, with nothing to tell the user. A `PaykitError::Conflict` means that the
+user's other wallets kept writing the request through 3 tries: nothing was cancelled, so
+call it again.
 
 ## Blocked counterparties
 

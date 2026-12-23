@@ -164,7 +164,7 @@ pub(crate) fn early() -> PayOptions {
 }
 
 /// The payer's record target at `natural`.
-fn natural_target(natural: &[u8]) -> RecordTarget {
+pub(crate) fn natural_target(natural: &[u8]) -> RecordTarget {
     let collection = Collection::PayerActivity;
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.policy(None)),

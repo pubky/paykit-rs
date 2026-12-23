@@ -11,7 +11,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   while one of its Billing Periods has an open or `unknown` attempt; it no longer
   answers `Refusal::PaymentInProgress` or `Refusal::MayBePaid` for one. No attempt planned
   before the cancellation applies after it, and an attempt already handed off goes on to
-  its outcome (Paykit spec 8.1, 8.2). A one-time request's cancellation is unchanged.
+  its outcome (Paykit spec 8.1, 8.2). A cancellation that gets no answer shows the
+  subscription as `RequestStatus::Cancelled` at once and stops this app's payments of it;
+  `receive` and `resume_payments` finish it, also when another own app's write makes its
+  first batch fail. A one-time request's cancellation is unchanged.
 - An attempt is conditioned on the version of the request record its plan judged. A
   rejection or a cancellation that the app reads between the plan and the attempt now
   fails it with `PaykitError::Conflict` (Paykit spec 7.2 step 1).

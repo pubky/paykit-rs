@@ -15,19 +15,23 @@ use paykit_lib::records::StoredMessage;
 use paykit_lib::{derive, Body};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, CommitOutcome, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig,
-    PaykitError, Refusal, RequestRef, RequestStatus, Resolution, Stage,
+    AppScopes, CommitOutcome, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitBackup,
+    PaykitConfig, PaykitError, Rail, Refusal, RequestRef, RequestStatus, Resolution, Stage,
+    StoppedBy,
 };
 use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::ops::Condition;
 
-use crate::common::{endpoint, ReadHook, World};
+use crate::common::{draft, endpoint, request_from, FinishRestore, ReadHook, World};
 use crate::period_payments::{
-    by_policy, by_user, early, february, january, monthly, period_natural, period_record, proof_of,
-    request_puts, request_record, restored, subscribed_to, write_payer_record, StageStore,
+    by_policy, by_user, early, february, january, monthly, natural_target, period_natural,
+    period_record, proof_of, request_puts, request_record, restored, subscribed_to,
+    write_payer_record, StageStore,
 };
+use crate::periods::writes_value;
 
 /// Past the orphan age of an attempt on the fake rail.
 const ORPHANED_MS: u64 = 4201 * 1000;
@@ -74,6 +78,88 @@ async fn subscribed() -> Subscribed {
         reads,
         phone,
     }
+}
+
+impl Subscribed {
+    /// The wallet's user cancels, and the batch can't be delivered: the client keeps it, and
+    /// the wallet keeps the cancellation.
+    async fn cancels_with_no_answer(&mut self) {
+        self.unreachable();
+        let reason = Some(REASON.to_owned());
+        let kept = self.wallet.cancel_request(&self.request, reason).await;
+        let kept = kept.unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        assert_eq!(unanswered(&self.wallet).await.len(), 1);
+    }
+
+    /// The next batch to alice's Dispatch doesn't reach it.
+    fn unreachable(&self) {
+        self.w.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    }
+
+    /// The phone writes the request record again, its value the same, so a batch kept before
+    /// is refused and nothing the record holds refuses a payment.
+    async fn phone_writes(&mut self) {
+        let record = request_record(&self.w, &self.phone, &self.request).await;
+        write_payer_record(&mut self.phone, &request_natural(&self.request), &record).await;
+    }
+
+    /// A payment of January by hand, by policy and staged is each refused as cancelled, with
+    /// nothing attempted.
+    async fn refuses_every_payment(&mut self) {
+        let calls = all_pay_calls(&self.w);
+        for by in [By::Hand, By::Policy] {
+            let refused = by.pay(&mut self.wallet, &self.request, january()).await;
+            assert_eq!(refusal(&refused.unwrap_err()), Refusal::Cancelled, "{by:?}");
+        }
+        let staged = Box::pin(self.wallet.pay_period_staged(
+            &self.request,
+            &january(),
+            PayOptions::default(),
+            |_staged| async { CommitOutcome::Pending },
+        ))
+        .await
+        .outcome;
+        assert_eq!(refusal(&staged.unwrap_err()), Refusal::Cancelled);
+        assert!(claim(&mut self.wallet, &self.request, january())
+            .await
+            .is_none());
+        assert_eq!(all_pay_calls(&self.w), calls);
+    }
+
+    /// The payer's cancellation is in the request record, `app` waits for none any more, and
+    /// its user was told nothing.
+    async fn is_cancelled(&self, app: &Paykit) {
+        let record = request_record(&self.w, app, &self.request).await;
+        assert!(record.cancellation.is_some());
+        let view = app.request(&self.request).await.unwrap();
+        assert_eq!(view.status, RequestStatus::Cancelled);
+        assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
+        assert!(unanswered(app).await.is_empty());
+        assert!(app.notices().await.unwrap().is_empty());
+    }
+}
+
+/// Why the wallet's user cancels.
+const REASON: &str = "too many bills";
+
+/// The cancellations `app` keeps whose batch got no answer, as it stores them.
+async fn unanswered(app: &Paykit) -> Vec<serde_json::Value> {
+    let kept = app.app().protocol_scan("paykit", b"uc/").await.unwrap();
+    kept.iter()
+        .map(|(_, value)| serde_json::from_slice(value).unwrap())
+        .collect()
+}
+
+/// Alice's wallet restored from `backup` onto a fresh store, and reconciled: it may pay.
+async fn restored_to_pay(w: &World, backup: &PaykitBackup) -> Paykit {
+    let mut app = restored(w, backup).await;
+    app.reconcile().await.unwrap();
+    app.finish_restore().await.unwrap();
+    app
 }
 
 /// Who starts a payment that isn't under an Allowance.
@@ -283,39 +369,6 @@ async fn test_subscription_cancelled_before_a_kept_attempt_is_sent_again_pays_no
             RequestStatus::Cancelled
         );
     }
-}
-
-#[tokio::test]
-async fn test_subscription_cancellation_kept_goes_before_a_later_attempt() {
-    // The cancellation gets no answer and is kept. A payment the user starts then sends it
-    // first, and fails on the record it wrote.
-    let mut s = subscribed().await;
-    s.w.alice.dispatch().fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    let kept = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
-    assert!(kept.kept_batch().is_some(), "{kept:?}");
-    assert_eq!(
-        status(&s.wallet, &s.request).await,
-        RequestStatus::Subscribed
-    );
-    let error = By::Hand
-        .pay(&mut s.wallet, &s.request, january())
-        .await
-        .unwrap_err();
-    assert!(matches!(error, PaykitError::Conflict(_)), "{error:?}");
-    assert_eq!(all_pay_calls(&s.w), 0);
-    assert!(claim(&mut s.wallet, &s.request, january()).await.is_none());
-    assert_eq!(
-        status(&s.wallet, &s.request).await,
-        RequestStatus::Cancelled
-    );
-    let refused = By::Hand
-        .pay(&mut s.wallet, &s.request, january())
-        .await
-        .unwrap_err();
-    assert_eq!(refusal(&refused), Refusal::Cancelled);
 }
 
 #[tokio::test]
@@ -959,4 +1012,298 @@ async fn test_subscription_cancelled_before_a_provider_loss_stays_cancelled() {
         assert_eq!(refusal(&refused), Refusal::Cancelled, "{by:?}");
     }
     assert_eq!(s.w.rail.pay_calls(&attempt), 1);
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_then_refused_is_made_again() {
+    // The cancellation gets no answer, and the phone writes the request record before it goes
+    // again: the batch is refused, and the next receive or resume cancels over the phone's
+    // write, once, with nothing told to the user.
+    for resumes in [false, true] {
+        let mut s = subscribed().await;
+        let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+        s.cancels_with_no_answer().await;
+        // The user sees the subscription cancelled at once, with no message to name yet.
+        let view = s.wallet.request(&s.request).await.unwrap();
+        assert_eq!(view.status, RequestStatus::Cancelled);
+        assert_eq!((view.stopped_by, view.stop_reason), (None, None));
+        s.phone_writes().await;
+        if resumes {
+            s.wallet.resume_payments().await.unwrap();
+        } else {
+            s.wallet.receive(None).await.unwrap();
+        }
+        s.is_cancelled(&s.wallet).await;
+        s.wallet.receive(None).await.unwrap();
+        s.wallet.resume_payments().await.unwrap();
+        // The phone's write and the wallet's.
+        assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 2);
+        s.shop.receive(None).await.unwrap();
+        let sold = &s.shop.payee_activity().await.unwrap()[0];
+        assert_eq!(sold.status, PayeeStatus::Cancelled);
+        assert_eq!(sold.stop_reason.as_deref(), Some(REASON));
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_refuses_every_payment_until_it_applies() {
+    // No receive ran since the cancellation: whether the client still keeps its batch or it
+    // was refused already, the wallet starts no payment, and the next receive cancels.
+    for refused in [true, false] {
+        let mut s = subscribed().await;
+        s.cancels_with_no_answer().await;
+        s.phone_writes().await;
+        if refused {
+            s.wallet.flush().await.unwrap();
+        }
+        s.refuses_every_payment().await;
+        assert_eq!(unanswered(&s.wallet).await.len(), 1, "refused {refused}");
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.refuses_every_payment().await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_waits_while_it_cant_be_delivered() {
+    // The kept batch still doesn't reach the Dispatch at the next receive: it is the one that
+    // goes later, no other is made beside it, and nothing is paid meanwhile.
+    let mut s = subscribed().await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    s.cancels_with_no_answer().await;
+    let kept = unanswered(&s.wallet).await;
+    s.unreachable();
+    let _ = s.wallet.receive(None).await;
+    assert_eq!(unanswered(&s.wallet).await, kept);
+    s.refuses_every_payment().await;
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_again_waits_for_its_new_batch() {
+    // The first batch was refused, and the next try gets no answer either: the wallet waits
+    // for the new batch, which applies once.
+    let mut s = subscribed().await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    s.cancels_with_no_answer().await;
+    let first = unanswered(&s.wallet).await.remove(0);
+    s.phone_writes().await;
+    s.wallet.flush().await.unwrap();
+    s.unreachable();
+    let _ = s.wallet.receive(None).await;
+    let next = unanswered(&s.wallet).await.remove(0);
+    assert_ne!(first["d"]["batch"], next["d"]["batch"]);
+    assert_eq!(first["d"]["reason"], next["d"]["reason"]);
+    s.refuses_every_payment().await;
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    // The phone's write and the wallet's.
+    assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 2);
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_applied_without_its_answer_is_made_once() {
+    // The batch applied and only its answer was lost: nothing is written again, and the
+    // wallet's own attempt that waits before its handoff ends `failed` at the next resume.
+    let mut s = subscribed().await;
+    let attempt = waits_before_its_handoff(&mut s.wallet, &s.request).await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    s.w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let lost = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+    assert!(lost.kept_batch().is_some(), "{lost:?}");
+    assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    s.wallet.resume_payments().await.unwrap();
+    assert_eq!(
+        outcome(&mut s.wallet, &s.request, january()).await,
+        Outcome::Failed
+    );
+    assert_eq!(s.w.rail.pay_calls(&attempt), 0);
+    assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_ends_with_another_own_apps() {
+    // The phone cancelled the subscription meanwhile: the wallet's own is over, unsaid.
+    let mut s = subscribed().await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    s.cancels_with_no_answer().await;
+    s.phone.cancel_request(&s.request, None).await.unwrap();
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    // The phone's write alone.
+    assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_before_an_answer_refuses_one() {
+    // A subscription not accepted yet: its kept cancellation refuses the user's acceptance and
+    // rejection, and the phone's rejection ends it.
+    let mut s = subscribed().await;
+    s.request = request_from(&mut s.shop, s.w.alice_id(), monthly()).await;
+    s.wallet.receive(None).await.unwrap();
+    s.phone.receive(None).await.unwrap();
+    s.cancels_with_no_answer().await;
+    assert_eq!(
+        status(&s.wallet, &s.request).await,
+        RequestStatus::Cancelled
+    );
+    let accepted = s.wallet.accept_subscription(&s.request).await;
+    assert_eq!(refusal(&accepted.unwrap_err()), Refusal::Cancelled);
+    let rejected = s.wallet.reject_request(&s.request, None).await;
+    assert_eq!(refusal(&rejected.unwrap_err()), Refusal::Cancelled);
+    s.phone.reject_request(&s.request, None).await.unwrap();
+    s.wallet.receive(None).await.unwrap();
+    assert_eq!(status(&s.wallet, &s.request).await, RequestStatus::Rejected);
+    assert!(unanswered(&s.wallet).await.is_empty());
+    assert!(s.wallet.notices().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_ends_a_staged_attempt_before_its_handoff() {
+    // The host funds January's waiting attempt after its user cancelled, whether or not the
+    // cancellation's batch was refused by then: the method is never called.
+    for refused in [true, false] {
+        let mut s = subscribed().await;
+        let attempt = waits_before_its_handoff(&mut s.wallet, &s.request).await;
+        s.phone.receive(None).await.unwrap();
+        s.cancels_with_no_answer().await;
+        s.phone_writes().await;
+        if refused {
+            s.wallet.flush().await.unwrap();
+        }
+        let funded = s.wallet.fund_staged_attempt(attempt).await;
+        assert!(
+            !matches!(funded, Ok(PayOutcome::Paid { .. })),
+            "refused {refused}: {funded:?}"
+        );
+        s.wallet.resume_payments().await.unwrap();
+        assert_eq!(s.w.rail.pay_calls(&attempt), 0);
+        assert_eq!(
+            outcome(&mut s.wallet, &s.request, january()).await,
+            Outcome::Failed
+        );
+        s.is_cancelled(&s.wallet).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_waits_for_a_record_the_app_doesnt_hold() {
+    // After a restore the request record doesn't read, or isn't there: the cancellation stays
+    // through every run, no write of it is tried and nothing is paid, and it goes once the
+    // record is back.
+    for absent in [false, true] {
+        let mut s = subscribed().await;
+        s.cancels_with_no_answer().await;
+        let record = request_record(&s.w, &s.phone, &s.request).await;
+        let natural = request_natural(&s.request);
+        let target = natural_target(&natural);
+        let backup = s.wallet.backup().await.unwrap();
+        if absent {
+            let key = s.wallet.app().record_key(&target).unwrap();
+            s.w.alice.dispatch().drop_record(&key).unwrap();
+        } else {
+            writes_value(&mut s.phone, &target, br#"{"v":99}"#).await;
+        }
+        s.wallet = restored_to_pay(&s.w, &backup).await;
+        let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+        for _ in 0..2 {
+            s.wallet.receive(None).await.unwrap();
+            s.wallet.resume_payments().await.unwrap();
+            assert_eq!(unanswered(&s.wallet).await.len(), 1, "absent {absent}");
+            assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes);
+            let refused = By::Hand
+                .pay(&mut s.wallet, &s.request, january())
+                .await
+                .unwrap_err();
+            assert!(refused.refusal().is_some(), "{refused:?}");
+        }
+        let writer = if absent { &mut s.wallet } else { &mut s.phone };
+        write_payer_record(writer, &natural, &record).await;
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.refuses_every_payment().await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_goes_from_a_restored_backup() {
+    // The backup holds the cancellation and not its batch: the restored wallet judges it by
+    // the request record, which the phone wrote or cancelled meanwhile.
+    for phone_cancels in [false, true] {
+        let mut s = subscribed().await;
+        let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+        s.cancels_with_no_answer().await;
+        let backup = s.wallet.backup().await.unwrap();
+        if phone_cancels {
+            s.phone.cancel_request(&s.request, None).await.unwrap();
+        } else {
+            s.phone_writes().await;
+        }
+        s.wallet = restored_to_pay(&s.w, &backup).await;
+        s.is_cancelled(&s.wallet).await;
+        s.refuses_every_payment().await;
+        // The phone's write, and the wallet's unless the phone cancelled.
+        assert_eq!(
+            request_puts(&s.w, &s.wallet, &s.request).len(),
+            writes + 1 + usize::from(!phone_cancels)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_survives_an_older_in_place_restore() {
+    // The backup is older than the cancellation, whose batch the restore leaves out: the
+    // installation's own entry stays, and the next receive cancels.
+    let mut s = subscribed().await;
+    let backup = s.wallet.backup().await.unwrap();
+    s.cancels_with_no_answer().await;
+    let kept = unanswered(&s.wallet).await;
+    drop(s.wallet);
+    s.wallet = Box::pin(Paykit::restore(
+        s.w.env(&s.w.alice, s.stages.clone()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&s.w.rail) as Arc<dyn Rail>,
+        s.w.timer(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(unanswered(&s.wallet).await, kept);
+    s.wallet.receive(None).await.unwrap();
+    s.is_cancelled(&s.wallet).await;
+    s.wallet.reconcile().await.unwrap();
+    s.wallet.finish_restore().await.unwrap();
+    s.refuses_every_payment().await;
+}
+
+#[tokio::test]
+async fn test_one_time_cancellation_kept_then_refused_leaves_the_request_open() {
+    // A one-time request's cancellation keeps nothing of its own: refused later, the request
+    // is open as before, and the user may pay it.
+    let mut s = subscribed().await;
+    let one_time = draft("1", s.w.clock.now_ms());
+    s.request = request_from(&mut s.shop, s.w.alice_id(), one_time).await;
+    s.wallet.receive(None).await.unwrap();
+    s.phone.receive(None).await.unwrap();
+    s.unreachable();
+    let kept = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+    assert!(kept.kept_batch().is_some(), "{kept:?}");
+    assert!(unanswered(&s.wallet).await.is_empty());
+    assert_eq!(status(&s.wallet, &s.request).await, RequestStatus::Open);
+    s.phone_writes().await;
+    s.wallet.receive(None).await.unwrap();
+    s.wallet.resume_payments().await.unwrap();
+    assert_eq!(status(&s.wallet, &s.request).await, RequestStatus::Open);
+    let record = request_record(&s.w, &s.wallet, &s.request).await;
+    assert!(record.cancellation.is_none());
+    let paid = Box::pin(s.wallet.pay_request(&s.request, PayOptions::default()))
+        .await
+        .outcome;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
 }

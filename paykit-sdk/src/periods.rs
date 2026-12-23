@@ -427,8 +427,8 @@ pub(crate) enum Window {
 ///
 /// - **A subscription running:** only for a request the payer accepted, as v0.1 holds
 ///   details before acceptance invalid, and that neither side rejected or cancelled, nor
-///   is `stopped` by a payee's cancellation the app keeps and hasn't placed yet (Paykit
-///   spec 8.1, the kept-copy stop): a subscription that runs no more has no periods to pay.
+///   is `stopped` by a cancellation the app keeps and hasn't placed yet
+///   ([`crate::Paykit::kept_stop`]): a subscription that runs no more has no periods to pay.
 /// - **A period that takes details** on `t`, the highest service time verified
 ///   ([`takes_details`]). So a payee can make the payer hold period records only for
 ///   periods it may still pay.
@@ -1431,8 +1431,8 @@ impl Paykit {
         if rejected(&record) {
             return Err(Refusal::Rejected.into());
         }
-        // A cancellation either side recorded, or a payee's the app keeps, stops every
-        // period (Paykit spec 8.2, "Ending").
+        // A cancellation either side recorded, or one the app keeps, stops every period
+        // (Paykit spec 8.2, "Ending").
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
