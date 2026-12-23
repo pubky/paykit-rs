@@ -692,7 +692,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        it holds `user_resolved: true` and the wallet has accounted for earlier funding as below,
        with a contract or without one; otherwise `Pending` with a contract, and
        `Err(RailError::Unavailable)` without one. While its copies stand, an attempt it doesn't
-       name answers `Unavailable` too, unless another record names it, since another copy may.
+       name answers `Unavailable` too, unless another record names it, since another copy may. A `Failed` already answered on
+       `user_resolved: true` stays, as above.
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
@@ -711,12 +712,13 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        (Paykit spec 7.3), that is, the
        tip is past the latest timeout the quote allows, and: for a submarine swap, the commit's
        invoice has expired and the owner's on-chain history since the quote shows no spend,
-       confirmed or unconfirmed, that it can't place, and, where the record holds a contract,
-       neither the chain, the mempool nor that history ever showed a payment to its lockup,
-       refunded or not, and no `observed.funding_txid` is recorded; for a reverse swap, the owner's Lightning
+       confirmed or unconfirmed, that it can't place; for a reverse swap, the owner's Lightning
        history shows no payment of the commit's `payment_hash` at all, failed back or not, and
        neither the chain nor the mempool shows an output paying `paykit.pay_to`'s exact address and
-       amount since the quote. A wallet missing either history can't account for it. After that
+       amount since the quote; and for either, where the record holds a contract, neither the
+       chain, the mempool nor those histories ever showed a payment to its lockup, refunded or
+       not, `observed` holds no txid, and no claim was possibly broadcast (swap spec Section 6,
+       Record before revealing). A wallet missing either history can't account for it. After that
        answer, a contract recovered later changes it only with evidence of payment, which this check
        rules out (swap spec Section 6, Several devices). Until then it answers `Unavailable`. It
        never answers
