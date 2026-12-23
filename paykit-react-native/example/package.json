@@ -23,7 +23,7 @@
     "@react-native-community/cli-platform-ios": "20.2.0",
     "@react-native/babel-preset": "0.88.1",
     "@react-native/metro-config": "0.88.1",
-    "@react-native/typescript-config": "0.88.1",
+    "@react-native/typescript-config": "0.89.1",
     "@types/jest": "30.0.0",
     "@types/react": "19.3.0",
     "typescript": "5.8.3"
