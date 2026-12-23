@@ -2,6 +2,7 @@
 
 use super::{
     method::Account,
+    public::sign_again,
     reconcile::{finish, finish_with_swap},
     signer,
     storage::DeviceStore,
@@ -22,14 +23,18 @@ use pubky_dispatch_client::app::{
     SharedRecord, StoreFailure,
 };
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
+use pubky_dispatch_client::testing::Seeds;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
+use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{AppCert, AuthRequest};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use swap_protocol::client::{self, Received, Role};
 use swap_protocol::collection;
 use swap_protocol::frame::FrameDoc;
@@ -1886,10 +1891,52 @@ struct Case {
     asked_again: bool,
     /// A late lockup then reopens the swap, which ends again with the same contract.
     ended_again: bool,
+    /// The Dispatch first answers the reads of the record as it stood before the record.
+    answered_from_before: bool,
+}
+
+/// A transport that, while `on`, answers each read of one record as the Dispatch stood before
+/// it held any: none there, under `head`, the first the Dispatch gave. The app has seen the
+/// record since, so such an answer says nothing of it now (Dispatch spec 10.3).
+struct BeforeTheRecord {
+    inner: Arc<dyn Transport>,
+    service_secret: [u8; 32],
+    head: Arc<Mutex<Option<String>>>,
+    on: AtomicBool,
+}
+
+impl Transport for BeforeTheRecord {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let earlier = self.on.load(Ordering::SeqCst)
+            && request.method == "GET"
+            && request.path_and_query.contains("/records/");
+        Box::pin(async move {
+            let mut response = self.inner.send(request.clone()).await?;
+            if earlier {
+                response.status = 404;
+                response.body = br#"{"code":"not_found","message":"no record"}"#.to_vec();
+                let shown = response
+                    .headers
+                    .iter_mut()
+                    .find(|h| h.name.eq_ignore_ascii_case(header::HEAD))
+                    .unwrap();
+                shown.value = self.head.lock().unwrap().clone().unwrap();
+                sign_again(self.service_secret, &request, &mut response);
+            }
+            Ok(response)
+        })
+    }
 }
 
 /// [`settled_request`], as `case` says.
 async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res<(bool, bool)> {
+    let first_head = Arc::new(Mutex::new(None));
+    let seen = first_head.clone();
+    world.distort(move |_, response| {
+        if let Some(head) = response.header(header::HEAD) {
+            seen.lock().unwrap().get_or_insert_with(|| head.to_owned());
+        }
+    });
     let scopes = WalletScopes {
         pay: true,
         swap: true,
@@ -1958,17 +2005,46 @@ async fn settled_after(world: &World, change: fn(&mut Value), case: Case) -> Res
 
     let dir = tempfile::tempdir()?;
     let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
-    let restored_host = host(world, dir.path(), account);
+    let mut restored_host =
+        Arc::into_inner(host(world, dir.path(), account)).ok_or("unique host handle")?;
+    let before = Arc::new(BeforeTheRecord {
+        inner: restored_host.transport.clone(),
+        // Both backends sign every answer of a Dispatch with the key seeded from its origin.
+        service_secret: Seeds::default().seed("service/https://settler.payments.test"),
+        head: first_head,
+        on: AtomicBool::new(false),
+    });
+    restored_host.transport = before.clone();
+    let restored_host = Arc::new(restored_host);
     let restored = restored_host.restore(app_id, backup).await?;
     restored.receive().await?;
     assert!(swap_queue(&restored).await?.0.contains(&sent.msg_id));
     if case.blocked {
         restored.block(provider.into()).await?;
     }
+    if case.answered_from_before {
+        // The finish leaves the request held by the restore.
+        before.on.store(true, Ordering::SeqCst);
+        let unread = restored.finish_swap_reconciliation().await.err();
+        assert!(
+            matches!(unread, Some(WalletError::RetryLater { .. })),
+            "{unread:?}"
+        );
+        assert!(swap_queue(&restored).await?.0.contains(&sent.msg_id));
+        before.on.store(false, Ordering::SeqCst);
+    }
     assert!(matches!(
         restored.finish_swap_reconciliation().await?,
         ReconciliationFinish::Done { .. }
     ));
+    if case.answered_from_before {
+        // Settled, it still goes with no flush that can't tell whether it needs the grant.
+        before.on.store(true, Ordering::SeqCst);
+        restored.flush().await?;
+        assert!(waits(&restored, &sent.msg_id).await?);
+        assert!(!reply_granted(&restored, provider).await?);
+        before.on.store(false, Ordering::SeqCst);
+    }
     let (held, queued) = swap_queue(&restored).await?;
     assert!(held.is_empty(), "{held:?}");
     // Nothing the outbox does later adds a grant.
@@ -2109,6 +2185,20 @@ fn test_swap_finish_releases_a_blocked_providers_request_without_a_grant() {
             .await?,
             (true, false)
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_restored_request_waits_for_a_read_that_shows_the_record() {
+    // The Dispatch's answer for the swap's record is from before the record, so it says nothing
+    // of it now. Taken as no record, it would let the request go with no reply grant.
+    run(Backend::Scripted, async |world: &World| {
+        let case = Case {
+            answered_from_before: true,
+            ..Default::default()
+        };
+        assert_eq!(settled_after(world, funded, case).await?, (true, true));
         Ok(())
     });
 }

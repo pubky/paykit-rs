@@ -186,37 +186,43 @@ impl UnverifiableEntry {
             .unwrap();
         entry["receive_key"] = unverifiable_key();
         response.body = serde_json::to_vec(&answer).unwrap();
-        let headers = ReceivedHeaders::of(
-            request
-                .headers
-                .iter()
-                .map(|h| (h.name.as_str(), h.value.as_bytes())),
-        );
-        let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
-        let head = response.header(header::HEAD).map(str::to_owned);
-        let sig = sign_response(
-            &IdentityKey::from_secret(self.service_secret),
-            &ResponseParts {
-                status: response.status,
-                request: ReceivedRequest {
-                    method: &request.method,
-                    path_and_query: &request.path_and_query,
-                    body: BodyField::read(&request.body),
-                    origin: &request.origin,
-                    headers: &headers,
-                },
-                server_time: &server_time,
-                head: head.as_deref(),
-                body: &response.body,
-            },
-        );
-        let signature = response
-            .headers
-            .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
-            .unwrap();
-        signature.value = b64(&sig);
+        sign_again(self.service_secret, request, response);
     }
+}
+
+/// Sign `response` to `request` again with the service key `service_secret` makes, after a
+/// test changed it, as an authentic answer of the Dispatch would be.
+pub(super) fn sign_again(service_secret: [u8; 32], request: &Request, response: &mut Response) {
+    let headers = ReceivedHeaders::of(
+        request
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_bytes())),
+    );
+    let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
+    let head = response.header(header::HEAD).map(str::to_owned);
+    let sig = sign_response(
+        &IdentityKey::from_secret(service_secret),
+        &ResponseParts {
+            status: response.status,
+            request: ReceivedRequest {
+                method: &request.method,
+                path_and_query: &request.path_and_query,
+                body: BodyField::read(&request.body),
+                origin: &request.origin,
+                headers: &headers,
+            },
+            server_time: &server_time,
+            head: head.as_deref(),
+            body: &response.body,
+        },
+    );
+    let signature = response
+        .headers
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
+        .unwrap();
+    signature.value = b64(&sig);
 }
 
 impl Transport for UnverifiableEntry {
