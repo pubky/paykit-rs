@@ -993,8 +993,11 @@ spec 10.1). The signer ends it: it declares a provider loss, at the same
 service or another one, or moves the identity or changes the service key. Keep
 calling `receive` at the usual pause meanwhile. The receive that follows the
 later generation reports `AppEvent::AlarmEnded`: stop showing the alarm. After
-a provider loss, finish the reconciliation before payments go again. Paykit
-raises no such alarm at the new service from what the lost one showed.
+a provider loss, finish the reconciliation before payments go again. A payment
+whose claim this app saw settled at the lost service still counts as made, and
+the new service showing that claim free raises no alarm. Where the new service
+shows no claim for it at all, the Dispatch client can still raise one, which
+the signer ends the same way.
 
 Under an Allowance, a failed attempt gives its reservation back, amount and
 count, whichever of the user's apps recorded the failure (Paykit spec 8.3,
