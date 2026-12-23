@@ -5693,6 +5693,7 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             );
             assert_eq!(super::claim_read_after(&answer), later, "{code:?}");

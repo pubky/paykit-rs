@@ -2735,6 +2735,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         }))
     }
 

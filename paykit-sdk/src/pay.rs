@@ -610,7 +610,7 @@ pub struct PaymentDoubt {
     /// An entry by an app the own `identity.json` lists as removed, after its
     /// `distrust_from`.
     pub after_distrust: bool,
-    /// The pinned deadline is earlier than the app's own.
+    /// The pinned deadline is earlier than the app's own, or the app computes none.
     pub early_pin: bool,
     /// The provider loss, when the obligation was payable before it and its claim at the new
     /// service isn't SETTLED: another own app, or this one, may have paid it at the old
@@ -2060,6 +2060,7 @@ pub(crate) fn kept_read_stop(
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         },
     ));
     stops_resume(&error).then_some(error)
@@ -12868,6 +12869,7 @@ mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             }))
         };
         use pubky_dispatch_core::http::ErrorCode as E;
@@ -12970,6 +12972,7 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 })),
             }),
             transport(TransportError::FirstSendUnavailable),

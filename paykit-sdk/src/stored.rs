@@ -2566,6 +2566,7 @@ pub(crate) mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             ))
         };
@@ -2611,6 +2612,7 @@ pub(crate) mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             });
             let held = AppError::Kept {
                 batch_id: [7; 16],

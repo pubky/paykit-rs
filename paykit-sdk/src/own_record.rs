@@ -1762,6 +1762,7 @@ mod upkeep_tests {
             current,
             known_version: None,
             retry_after: None,
+            head_present: false,
         })
     }
 

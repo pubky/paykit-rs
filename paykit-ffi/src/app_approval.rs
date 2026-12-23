@@ -776,6 +776,7 @@ mod signer_state_tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after,
+            head_present: false,
         };
         for error in [
             SignerError::Homeserver(TransportError::Connect(String::new())),

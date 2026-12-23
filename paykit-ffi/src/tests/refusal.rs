@@ -106,6 +106,7 @@ fn dispatch_answer(code: ErrorCode, retry_after: Option<u64>) -> AppError {
         current: serde_json::Value::Null,
         known_version: None,
         retry_after,
+        head_present: false,
     })
 }
 
