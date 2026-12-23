@@ -926,7 +926,7 @@ Example (alice's `payer_activity` record of bob's request, certificate and plain
 - the key is the one derived from `payee` and `app_id`;
 - the stored list verifies, addressed to this identity, its sender identity is `payee` and its sender app is `app_id`.
 
-A `used` entry consumes the entire pair for this publishing app and recipient, not merely its named endpoint. The pair comparison of 4.13 also governs every held-to-later comparison of these versions.
+A `used` entry consumes the entire pair for this publishing app and recipient, not merely its named endpoint; spec 8.4 (After a definite failure) says when an app may pay that pair again, so two entries may name one version and endpoint, each with its own `attempt_id`. The pair comparison of 4.13 also governs every held-to-later comparison of these versions.
 
 **Seen lists** (Dispatch spec 8.2; Section 4.13): a reader that holds a `payment_lists` record ignores, and shows with its writer, a later write whose list has a lower `version`, or the same `version` and another hash, and one that drops a `used` entry it saw, whatever the newer list's `version`: a newer list doesn't reset `used`.
 
