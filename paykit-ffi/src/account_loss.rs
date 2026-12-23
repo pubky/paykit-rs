@@ -471,7 +471,7 @@ impl StartAgain {
             // Also of a restore these records hold that never told it.
             let records_replaced =
                 records_replaced || signer.alerts().contains(&Alert::RecordsReplaced);
-            clear_records_replaced(&mut signer).await?;
+            clear_records_replaced(&mut signer).await;
             cut_off.extend(survey.apps.iter().filter_map(|(app, fate)| {
                 matches!(fate, AppFate::CertificateNotFound).then_some(*app)
             }));

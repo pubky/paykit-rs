@@ -52,7 +52,7 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, DispatchCopy, Initiator, KeptBatch,
+    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchCopy, Initiator, KeptBatch,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
     Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
@@ -4833,13 +4833,27 @@ impl Paykit {
     /// it, where that shows the claim SETTLED: a proof from the answer to this app's own
     /// write or a feed item, or the signed answer of a read (Paykit spec 7.2, Kept proofs;
     /// Dispatch wire 6.8). The mark keeps the later of the bounds the two give, so a claim
-    /// later shown FREE or gone stays paid. Nothing is written where the evidence doesn't
-    /// show the claim SETTLED, so no mark stands without a settled claim behind it.
-    pub(crate) async fn keep_settled_mark(&mut self, claim_key: &[u8; 32]) -> Result<()> {
-        let Some(evidence) = self.app.claim_evidence(claim_key).await? else {
-            return Ok(());
-        };
-        let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) else {
+    /// later shown FREE or gone stays paid. Nothing is written where neither shows the claim
+    /// SETTLED, so no mark stands without a settled claim behind it.
+    ///
+    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
+    /// it says that this service held the claim SETTLED where the evidence is still a lost
+    /// one's: the client keeps the view with more steps ([`Paykit::settled_before_a_loss`]).
+    pub(crate) async fn keep_settled_mark(
+        &mut self,
+        claim_key: &[u8; 32],
+        read: Option<&ClaimView>,
+    ) -> Result<()> {
+        let generation = self.app.cursor().generation;
+        let shown =
+            read.and_then(|view| crate::state::SettledObligation::from_view(view, generation));
+        let kept = self
+            .app
+            .claim_evidence(claim_key)
+            .await?
+            .as_ref()
+            .and_then(crate::state::SettledObligation::from_evidence);
+        let Some(seen) = crate::state::SettledObligation::merge_opt(shown, kept) else {
             return Ok(());
         };
         let slot = key::settled_obligation(claim_key);
@@ -4852,6 +4866,21 @@ impl Paykit {
             self.local_put(&slot, &merged).await?;
         }
         Ok(())
+    }
+
+    /// The claim `claim_key` read now, with its SETTLED mark kept where the answer shows it
+    /// SETTLED ([`Paykit::keep_settled_mark`]).
+    pub(crate) async fn read_claim_and_keep_mark(
+        &mut self,
+        claim_key: &[u8; 32],
+    ) -> Result<Option<ClaimRead>> {
+        let read = self.app.read_claim(claim_key).await?;
+        if let Some(read) = &read {
+            if read.view.status == ClaimStatus::Settled {
+                self.keep_settled_mark(claim_key, Some(&read.view)).await?;
+            }
+        }
+        Ok(read)
     }
 
     /// The write of `obligation`'s SETTLED mark that goes in the batch carrying its `done`,

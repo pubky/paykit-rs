@@ -3490,7 +3490,7 @@ impl Paykit {
         };
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if !recurring {
-            if let Some(read) = self.app.read_claim(&obligation).await? {
+            if let Some(read) = self.read_claim_and_keep_mark(&obligation).await? {
                 refuse_on_claim(&read.view)?;
             }
         }

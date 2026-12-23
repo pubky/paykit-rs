@@ -6,6 +6,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef,
 };
@@ -388,16 +389,12 @@ async fn test_alarm_end_a_claim_settled_at_the_next_service_too_raises_the_alarm
     rolled_back(&w, &mut wallet, &asked).await;
 }
 
-#[tokio::test]
-async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raises_the_alarm() {
-    // The phone keeps the proof of the claim the lost service settled after six steps, by two
-    // apps the signer removes with the loss. The next one takes nothing of theirs, and the
-    // tablet settles the claim there after fewer. A finished claim is read without its entries,
-    // so what the phone keeps stays the lost service's; but the phone saw this one hold the
-    // claim settled too, so its answer that shows it free is a rollback (Paykit spec 7.2, Kept
-    // proofs; Dispatch spec 10.1, 12.6).
-    let w = World::new();
-    let transport = EarlierAnswer::new(&w, super::NEXT_SECRET);
+/// A phone that once failed to pay a request and keeps the proof of its claim, which the lost service
+/// settled after six steps, by two apps the signer removes with the loss. The next one takes
+/// nothing of theirs: it shows the phone the claim free, the answer `EarlierAnswer` keeps, and
+/// the tablet settles the claim there after fewer steps. The phone hasn't seen that yet.
+async fn settled_in_fewer_steps(w: &World) -> (Paykit, Requested, Arc<EarlierAnswer>) {
+    let transport = EarlierAnswer::new(w, super::NEXT_SECRET);
     let mut wallet = w.wallet("wallet").await;
     let mut spare = w.wallet("spare").await;
     let mut tablet = w.wallet("tablet").await;
@@ -411,15 +408,29 @@ async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raise
             Arc::clone(&transport) as Arc<dyn Transport>,
         )
         .await;
-    let asked = requested(&w, [&mut wallet, &mut phone]).await;
+    let mut asked = requested(w, [&mut wallet, &mut phone]).await;
     let distrust_from = w.clock.now_ms();
     let removed = [wallet.app_id(), spare.app_id()].map(|app_id| RemovedApp {
         app_id,
         distrust_from,
     });
     w.clock.advance_ms(60_000);
-    claim(&mut wallet, asked.attempt(0, [21; 16])).await;
-    claim(&mut wallet, ClaimOp::failed(asked.obligation, 1, [21; 16])).await;
+    // The phone's own payment fails, so its record has it look at this claim when it reconciles.
+    w.rail.next(Behaviour::Fail);
+    let failed = phone
+        .pay_request(&asked.request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        matches!(failed, Ok(PayOutcome::Failed { .. })),
+        "{failed:?}"
+    );
+    let read = phone.app_mut().read_claim(&asked.obligation).await.unwrap();
+    asked.deadline = read
+        .expect("the claim")
+        .view
+        .deadline
+        .expect("its deadline");
     let (paid, open) = ([31; 16], [32; 16]);
     claim(&mut wallet, asked.attempt(2, paid)).await;
     // The wallet's attempt is orphaned, and the user lets the spare app try: its attempt is
@@ -428,11 +439,11 @@ async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raise
     claim(&mut spare, ClaimOp::unknown(asked.obligation, 3, paid)).await;
     claim(&mut spare, asked.attempt(4, open)).await;
     claim(&mut wallet, asked.done(5, paid)).await;
-    refused_as_paid(&w, &mut phone, &asked.request).await;
+    refused_as_paid(w, &mut phone, &asked.request).await;
     assert!(keeps_a_proof(&phone, &asked).await);
 
     w.clock.advance_ms(60_000);
-    let next = declare_loss(&w);
+    let next = declare_loss(w);
     let doc = w
         .alice
         .sign_next(|body| {
@@ -449,7 +460,7 @@ async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raise
     follow_loss(&mut phone).await;
     // The first answer the transport keeps, which the service gives again after its rollback.
     *transport.path.lock().unwrap() = Some("/claims/".into());
-    refused_as_paid(&w, &mut phone, &asked.request).await;
+    refused_as_paid(w, &mut phone, &asked.request).await;
     // The phone's upload took a step of its own.
     let (_, step) = claim_shown(&mut tablet, &asked).await;
     claim(&mut tablet, asked.attempt(step, [34; 16])).await;
@@ -461,11 +472,42 @@ async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raise
         (ClaimStatus::Settled, 5)
     );
     assert!(read.entries.is_empty(), "{read:?}");
-    refused_as_paid(&w, &mut phone, &asked.request).await;
+    (phone, asked, transport)
+}
+
+/// The service gives its earlier answer, which shows the claim of `asked` free. The phone
+/// still keeps the lost service's proof, but saw this one hold the claim settled too.
+async fn settled_then_free(
+    w: &World,
+    phone: &mut Paykit,
+    asked: &Requested,
+    transport: &EarlierAnswer,
+) {
     let kept = phone.app().claim_evidence(&asked.obligation).await.unwrap();
     assert_eq!(kept.unwrap().view.step, 6);
     transport.overtaken.store(true, Ordering::SeqCst);
-    rolled_back(&w, &mut phone, &asked).await;
+    rolled_back(w, phone, asked).await;
+}
+
+#[tokio::test]
+async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raises_the_alarm() {
+    // A finished claim is read without its entries, so what the phone keeps stays the lost
+    // service's; but it saw this one hold the claim settled too, so its answer that shows it
+    // free is a rollback (Paykit spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
+    let w = World::new();
+    let (mut phone, asked, transport) = settled_in_fewer_steps(&w).await;
+    refused_as_paid(&w, &mut phone, &asked.request).await;
+    settled_then_free(&w, &mut phone, &asked, &transport).await;
+}
+
+#[tokio::test]
+async fn test_alarm_end_a_claim_a_reconciliation_saw_settled_in_fewer_steps_raises_the_alarm() {
+    // The same where only a reconciliation saw the claim settled at the next service, before
+    // any payment read it.
+    let w = World::new();
+    let (mut phone, asked, transport) = settled_in_fewer_steps(&w).await;
+    phone.reconcile().await.unwrap();
+    settled_then_free(&w, &mut phone, &asked, &transport).await;
 }
 
 /// The app takes the free claim of `asked` for a rollback: it stops, and pays nothing.
