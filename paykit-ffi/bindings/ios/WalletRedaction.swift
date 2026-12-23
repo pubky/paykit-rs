@@ -233,6 +233,12 @@ extension ListWaitingForEndpoints: CustomStringConvertible, CustomDebugStringCon
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension LocalSigner: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "LocalSigner(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension MethodDeclaration: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "MethodDeclaration(<redacted>)" }
     public var debugDescription: String { description }
@@ -391,12 +397,6 @@ extension Receipt: CustomStringConvertible, CustomDebugStringConvertible, Custom
 
 extension ReceiptDetails: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ReceiptDetails(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
-extension ReconciliationNeeds: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "ReconciliationNeeds(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -643,6 +643,12 @@ extension WalletHeldMessages: CustomStringConvertible, CustomDebugStringConverti
 
 extension WalletNotice: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "WalletNotice(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension WalletPause: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "WalletPause(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

@@ -1259,6 +1259,35 @@ async fn test_restore_held_flush_gives_up_past_thirty_days() {
     unknown(&mut wallet, &stop).await;
 }
 
+#[tokio::test]
+async fn test_restore_held_paused_wallet_gives_up_nothing_past_thirty_days() {
+    // The read that brings the service time past the window also finds that another copy took
+    // over: what the restore holds stays held, with nothing told of it, since only a restore
+    // on this device ends the pause (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let (mut wallet, _, stop, past) = Box::pin(rejection_before_dispatch_deadline(&w)).await;
+    let backup = wallet.backup().await.unwrap();
+    // A key registered since the backup, so the other copy registers its own above it.
+    assert!(wallet.app_mut().rotate().await.unwrap());
+    let mut other = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
+    Box::pin(other.receive(None)).await.unwrap();
+    w.clock.set_ms(past);
+    let read = Box::pin(wallet.receive(None)).await.unwrap();
+    assert!(read.report.stopped, "{:?}", read.report);
+    assert!(wallet.paused().is_some());
+    assert_eq!(wallet.app().highest_service_time(), Some(past));
+    assert!(held(&wallet, &stop).await);
+    let _ = Box::pin(wallet.receive(None)).await;
+    assert!(held(&wallet, &stop).await);
+    assert!(!wallet
+        .app_mut()
+        .pending_duty_events()
+        .await
+        .unwrap()
+        .iter()
+        .any(|d| matches!(&d.event, AppEvent::DeliveryUnknown { .. })));
+}
+
 // restore_held.rs:480 withdraws silently for the counterparty's stop.
 #[tokio::test]
 async fn test_restore_held_cancellation_withdrawn_silently_after_the_payer_rejects() {
