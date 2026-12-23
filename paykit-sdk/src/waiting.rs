@@ -21,7 +21,9 @@
 //! sender didn't pay it is judged so before anything that holds its opening, a pending
 //! opening, a blocked sender or a record held at its key ([`Paykit::judge`]). Nothing is kept
 //! of either, at once, with no notice (Paykit spec 8.4, "Who paid"). Each try judges again,
-//! so a proof that may not open doesn't hold up another payer's.
+//! so a proof that may not open doesn't hold up another payer's. One kept over a divergent
+//! record opens none there: once that record is gone it is filed under `pr/`, and waits as
+//! any other (`crate::divergent`).
 //!
 //! **The write that opens a record.** It is a write at version 0 (Paykit spec 6, First
 //! creation). It holds the proof alone, or the proof with its receipt and the settlement's
@@ -182,17 +184,9 @@ fn decides_settlement(placed: crate::stored::Placed) -> bool {
     placed == crate::stored::Placed::Done
 }
 
-/// A proof of a payment without a request kept over the divergent record `record` (`dw/`), as
-/// [`Paykit::place_divergent_writes`] read it at `kept_key`: judged with the waiting proofs.
-pub(crate) struct KeptOver {
-    pub(crate) kept_key: String,
-    pub(crate) record: [u8; 32],
-    pub(crate) stored: StoredMessage,
-    pub(crate) order: KeptOrder,
-}
-
-/// One proof waiting for its record: kept before it (`pr/`) or over it while it was divergent
-/// (`dw/`), or a stored entry's (`se/`) that isn't placed.
+/// One proof waiting for its record: kept before it (`pr/`), or a stored entry's
+/// (`se/`) that isn't placed. One kept over a divergent record (`dw/`) is read as one only
+/// to judge who paid ([`Paykit::keeps_nothing_kept_over`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Waiting {
     /// The kept copy's key; `None` for a stored entry's, which `stored.rs` places.
@@ -204,10 +198,9 @@ pub(crate) struct Waiting {
     pub(crate) record: [u8; 32],
     pub(crate) target: ActivityTarget,
     pub(crate) settlement: SettlementId,
-    /// Whether the app holds its record key, readable or not, or its user hasn't confirmed
-    /// the divergent record it was kept over: such a proof isn't listed or opened, but it goes
-    /// if its sender didn't pay ([`Paykit::judge`]), and a batch the client keeps of its write
-    /// still counts ([`Paykit::opening_kept`]).
+    /// Whether the app holds its record key, readable or not: such a proof isn't listed or
+    /// opened, but it goes if its sender didn't pay ([`Paykit::judge`]), and a batch the client
+    /// keeps of its write still counts ([`Paykit::opening_kept`]).
     pub(crate) held: bool,
 }
 
@@ -447,17 +440,12 @@ impl Paykit {
         Ok(out)
     }
 
-    /// Every proof waiting for its record ([`Paykit::waiting_with`]), none kept over a
-    /// divergent record among them.
-    pub(crate) async fn waiting(&mut self) -> Result<Pending> {
-        self.waiting_with(Vec::new()).await
-    }
-
-    /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`), stored
-    /// entries' not placed (`se/`), and `kept_over`, those kept over their record while it was
-    /// divergent (`dw/`), whose record key, as the method reads the proof now, is the one it
-    /// was kept for, each marked when the app holds that key ([`Waiting::held`]). Sorted by
-    /// the order the inbox accepted them.
+    /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`), and stored
+    /// entries' not placed (`se/`), whose record key, as the method reads the proof now,
+    /// is the one it was kept for, each marked when the app holds that key
+    /// ([`Waiting::held`]). Sorted by the order the inbox accepted them. A proof kept over a
+    /// divergent record (`dw/`) isn't one until that record is gone
+    /// ([`Paykit::file_proofs_of_gone_records`]).
     ///
     /// A proof whose method doesn't declare that it states who paid goes here, before the
     /// method is asked anything about it ([`Paykit::undeclared`]).
@@ -468,7 +456,7 @@ impl Paykit {
     /// the opening of kept proofs, the earliest the inbox accepted is among them when the
     /// opener is chosen (Paykit spec 8.4, "Opened once verified"). Outside a receive nothing
     /// is filed: the method is asked again after each later receive.
-    async fn waiting_with(&mut self, kept_over: Vec<KeptOver>) -> Result<Pending> {
+    pub(crate) async fn waiting(&mut self) -> Result<Pending> {
         let file = self.with_answers(|a| a.in_receive).unwrap_or(false);
         let own = self.identity();
         let mut out = Vec::new();
@@ -517,26 +505,6 @@ impl Paykit {
                 .await?
             {
                 one.note_key = Some(note_key);
-                out.push(one);
-            }
-        }
-        for KeptOver {
-            kept_key,
-            record,
-            stored,
-            order,
-        } in kept_over
-        {
-            if self.undeclared(&kept_key, &stored).await? {
-                continue;
-            }
-            if let Some(mut one) = self
-                .waiting_one(Some(kept_key), stored, order, Some(record), &mut unread)
-                .await?
-            {
-                // The record it was kept over is gone: it opens it as any waiting proof, but
-                // only once its user has confirmed the record (Paykit spec 6).
-                one.held |= self.pause_at(&record).await?.kept_writes_wait();
                 out.push(one);
             }
         }
@@ -974,6 +942,20 @@ impl Paykit {
         )
     }
 
+    /// Whether nothing is kept of `proof`, kept over a divergent record (`dw/`), since the
+    /// method rules its sender out ([`Paykit::method_says`]; Paykit spec 8.4, "Who paid"). It
+    /// goes at once, with no notice, whatever the record shows, unless a batch of its write is
+    /// still kept.
+    pub(crate) async fn keeps_nothing_kept_over(&mut self, proof: &Waiting) -> Result<bool> {
+        if self.held_write_kept(&proof.stored).await? || self.method_says(proof).await?.is_some() {
+            return Ok(false);
+        }
+        match &proof.kept_key {
+            Some(kept_key) => self.keep_nothing_of(kept_key, &proof.stored).await,
+            None => Ok(false),
+        }
+    }
+
     /// Why `one` waits, or that it may open its record now, judged anew; `None` when the
     /// method rules its sender out ([`Paykit::method_says`]), so the app keeps nothing of it
     /// (Paykit spec 8.4, "Who paid"). That is decided first, whatever else holds the opening:
@@ -990,15 +972,16 @@ impl Paykit {
         one: &Waiting,
         all: &Pending,
     ) -> Result<Option<ProofWait>> {
+        // A batch that opens the record with this very proof may still apply: the method is
+        // asked nothing about it meanwhile, as its answer could change nothing.
+        if self.held_write_kept(&one.stored).await? {
+            return Ok(Some(ProofWait::OpeningPending));
+        }
         let Some(wait) = self.method_says(one).await? else {
-            let at = one.kept_key.as_deref().or(one.note_key.as_deref());
-            return Ok(match at {
-                // A batch that opens the record with this very proof may still apply.
-                Some(at) if !self.keep_nothing_of(at, &one.stored).await? => {
-                    Some(ProofWait::OpeningPending)
-                }
-                _ => None,
-            });
+            if let Some(at) = one.kept_key.as_deref().or(one.note_key.as_deref()) {
+                self.keep_nothing_of(at, &one.stored).await?;
+            }
+            return Ok(None);
         };
         // A batch that opens a record of the settlement, kept by the client, decides before
         // any other opening, whichever proof it opens it with: that proof's own later write or
@@ -1077,16 +1060,10 @@ impl Paykit {
     /// by its own placement (`stored.rs`), through [`Paykit::may_open`]. A proof past its 30
     /// days is never opened (Paykit spec 8.1, 8.4).
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
-        self.open_waiting_with(Vec::new()).await
-    }
-
-    /// [`Paykit::open_waiting_proofs`], with `kept_over`, the proofs kept over divergent
-    /// records, judged among the others: [`Paykit::place_divergent_writes`] has read them.
-    pub(crate) async fn open_waiting_with(&mut self, kept_over: Vec<KeptOver>) -> Result<()> {
         // The proofs kept with no record yet the method now names are filed under their
         // records by this scan, if no earlier pass of the receive filed them, so the
         // earliest of a record is among those judged for it.
-        let all = self.waiting_with(kept_over).await?;
+        let all = self.waiting().await?;
         // A proof isn't judged on a copy of the lists behind them: one read comes first.
         self.read_lists_if_behind(!all.is_empty()).await?;
         // One record of a settlement opens per pass: the others are judged against it at the
@@ -1200,11 +1177,7 @@ impl Paykit {
                 | ProofWait::SenderHeld,
             ) => return Ok(StoredOpening::Waits),
         }
-        for one in all
-            .iter()
-            .take(index)
-            .filter(|w| w.record == own.record && !w.held)
-        {
+        for one in all.iter().take(index).filter(|w| w.record == own.record) {
             match self.judge(one, &all).await? {
                 Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
                 Some(ProofWait::Opens | ProofWait::OpeningPending) => {

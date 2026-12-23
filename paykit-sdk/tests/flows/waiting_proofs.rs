@@ -4494,6 +4494,27 @@ async fn test_waiting_proofs_undeclared_payer_asks_nothing_while_the_opening_is_
 }
 
 #[tokio::test]
+async fn test_waiting_proofs_kept_opening_asks_the_method_nothing() {
+    // The batch that opens alice's record is kept over a quota. While it may still apply, no
+    // answer of the method could change what becomes of her proof, so it is asked neither to
+    // verify the payment nor who paid it (Paykit spec 8.1, "Kept batch"; 8.4, "Who paid").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    over_quota(&w, 1);
+    assert!(shop.confirm_payment(&alice.record).await.is_err());
+    over_quota(&w, 20);
+    let asked = || (w.rail.proof_checks().len(), w.rail.paid_by_asked(&attempt));
+    let before = asked();
+    shop.receive(None).await.unwrap();
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].wait, ProofWait::OpeningPending);
+    assert_eq!(asked(), before);
+}
+
+#[tokio::test]
 async fn test_waiting_proofs_proof_kept_over_a_record_now_gone_opens_it_only_for_who_paid() {
     // Carol's copy of alice's proof was kept over a record shown divergent, which the shop no
     // longer holds. It opens that record only as any waiting proof does: not while the method
@@ -4516,14 +4537,14 @@ async fn test_waiting_proofs_proof_kept_over_a_record_now_gone_opens_it_only_for
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert!(sales.is_empty(), "{sales:?}");
-    assert_eq!(crate::stored::kept(&shop, "dw/").await.len(), 1);
+    assert_eq!(kept_copies(&shop, &copy).await, ["pr/"]);
 
     w.rail.state_payer(&attempt, w.alice_id());
     w.rail.set_paid_by_unanswered(w.carol_id(), false);
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert!(sales.is_empty(), "{sales:?}");
-    assert!(crate::stored::kept(&shop, "dw/").await.is_empty());
+    assert!(kept_copies(&shop, &copy).await.is_empty());
 
     w.rail.set_paid_by_unanswered(w.alice_id(), false);
     shop.receive(None).await.unwrap();
@@ -4533,7 +4554,6 @@ async fn test_waiting_proofs_proof_kept_over_a_record_now_gone_opens_it_only_for
         (sales[0].record, sales[0].payer),
         (alice.record, w.alice_id())
     );
-    assert!(crate::stored::kept(&shop, "dw/").await.is_empty());
     nothing_told(&shop, "carol didn't pay").await;
     assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
 }
@@ -4552,8 +4572,7 @@ async fn kept_over_its_record(shop: &mut Paykit, msg_id: &str, settlement: &[u8]
         panic!("{at}");
     };
     let mut value: serde_json::Value = serde_json::from_slice(&value).unwrap();
-    let mut message = value["d"].take();
-    message.as_object_mut().unwrap().remove("generation");
+    let message = value["d"].take();
     let settlement = paykit_lib::identifiers::SettlementId::new(settlement.to_vec()).unwrap();
     value["d"] = serde_json::json!({
         "record": record,
@@ -4570,4 +4589,420 @@ async fn kept_over_its_record(shop: &mut Paykit, msg_id: &str, settlement: &[u8]
         .protocol_commit("paykit", &[LocalWrite::Delete { key }, over])
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_from_a_gone_record_shows_its_kept_opening() {
+    // Alice's proof was kept over a record shown divergent, which the shop no longer holds,
+    // and the method states that she paid. The batch that opens the record with it is kept
+    // over a quota: the proof is one of those waiting, its opening pending, so nothing else
+    // of its settlement opens beside it (Paykit spec 8.4, "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    over_quota(&w, 20);
+    shop.receive(None).await.unwrap();
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    let waiting = shop.waiting_proofs().await.unwrap();
+    let waiting: Vec<_> = waiting.iter().map(|p| (&p.msg_id, &p.wait)).collect();
+    assert_eq!(waiting, [(&alice.msg_id, &ProofWait::OpeningPending)]);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_earlier_proof_from_a_gone_record_holds_up_no_other() {
+    // Alice's proof was kept over a record shown divergent, which the shop no longer holds,
+    // and the method can't say whether she paid. Carol's later proof of the payment, which the
+    // method states she made, opens the record all the same: a proof that may not open doesn't
+    // hold up another payer's (Paykit spec 8.4, "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    w.rail.state_payer(&attempt, w.carol_id());
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    w.clock.advance_ms(1_000);
+    copied_by_carol(&w, &shop, attempt).await;
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let opened: Vec<_> = sales.iter().map(|s| (s.record, s.payer)).collect();
+    assert_eq!(opened, [(alice.record, w.carol_id())]);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_kept_opening_from_a_gone_record_holds_its_settlement() {
+    // The batch that opens a record with alice's proof, kept before over that record while it
+    // was shown divergent, is kept over a quota. Her copy on another endpoint names the same
+    // settlement: it opens no second record while that batch may still apply (Paykit spec 8.4,
+    // "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    over_quota(&w, 1);
+    shop.receive(None).await.unwrap();
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    copy_on_endpoint(&w, &shop, attempt, &w.alice, "btc-onchain").await;
+    over_quota(&w, 1);
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(sales.iter().all(|s| s.record == alice.record), "{sales:?}");
+}
+
+/// The values `shop` keeps under `prefix`, each with its key.
+async fn kept_rows(shop: &Paykit, prefix: &str) -> Vec<(String, serde_json::Value)> {
+    let rows = shop
+        .app()
+        .protocol_scan("paykit", prefix.as_bytes())
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|(key, value)| {
+            let value = serde_json::from_slice(&value).unwrap();
+            (String::from_utf8(key).unwrap(), value)
+        })
+        .collect()
+}
+
+/// Where `shop` keeps the message `msg_id`: over a divergent record (`dw/`), or as a reply
+/// before its record (`pr/`); one entry for each copy.
+async fn kept_copies(shop: &Paykit, msg_id: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for prefix in ["dw/", "pr/"] {
+        let rows = kept_rows(shop, prefix).await;
+        out.extend(
+            rows.iter()
+                .filter(|(key, _)| key.ends_with(msg_id))
+                .map(|_| prefix),
+        );
+    }
+    out
+}
+
+/// Take the record `record` out of the copy `shop` holds on `store`, as if the service listed
+/// it no more: what it held there.
+fn without_its_record(
+    store: &std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    shop: &Paykit,
+    record: &[u8; 32],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let ns = pubky_dispatch_client::store::client_namespace(&shop.app_id());
+    let name = pubky_dispatch_core::enc::b64(record);
+    let mut held = Vec::new();
+    for prefix in ["rec/", "recc/", "rcdiv/"] {
+        held.extend(store.scan(&ns, prefix.as_bytes(), None, 1_000).unwrap());
+    }
+    held.retain(|(key, _)| key.ends_with(name.as_bytes()));
+    assert!(held.len() >= 3, "{held:?}");
+    let mut batch = pubky_dispatch_client::store::WriteBatch::new();
+    for (key, _) in &held {
+        batch.delete(&ns, key.clone()).unwrap();
+    }
+    store.commit(batch).unwrap();
+    held
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_kept_over_a_divergent_record_waits_as_any_once_it_is_gone() {
+    // Another proof of alice's payment comes while the shop's record of it is shown divergent,
+    // and is kept over the record. The record goes from the shop's copy. Until the user has
+    // confirmed it the proof stays where it is. Then it is one of the waiting proofs of that
+    // record: the same message, with the time and the feed position its inbox accepted it at.
+    // Where the record is there again first, the proof is written into it, as any message
+    // kept over it (Paykit spec 6; 8.4, "Opened once verified").
+    for again in [false, true] {
+        let w = World::new();
+        let base = crate::common::store();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = crate::divergent::shop_on(&w, std::sync::Arc::clone(&base)).await;
+        let attempt = paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        let record = shop.payee_activity().await.unwrap()[0].record;
+        crate::divergent::set_divergent(&base, &shop, &record, true);
+        let later = "123e4567-e89b-42d3-a456-426614174000";
+        copy_with_msg_id(&w, &shop, attempt, &w.alice, later).await;
+        shop.receive(None).await.unwrap();
+        let over = kept_rows(&shop, "dw/").await;
+        assert_eq!(over.len(), 1);
+        let message = over[0].1["d"]["message"].clone();
+        assert!(message["generation"].is_u64() && message["seq"].is_u64());
+
+        w.rail.set_paid_by_unanswered(w.alice_id(), true);
+        let held = without_its_record(&base, &shop, &record);
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept_copies(&shop, later).await, ["dw/"]);
+        if again {
+            let ns = pubky_dispatch_client::store::client_namespace(&shop.app_id());
+            let mut batch = pubky_dispatch_client::store::WriteBatch::new();
+            for (key, value) in held {
+                batch.put(&ns, key, value).unwrap();
+            }
+            base.commit(batch).unwrap();
+        }
+        crate::divergent::confirm(&mut shop, &record).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sales = shop.payee_activity().await.unwrap();
+        let waiting = shop.waiting_proofs().await.unwrap();
+        if again {
+            assert!(kept_copies(&shop, later).await.is_empty());
+            assert_eq!((sales.len(), waiting.len()), (1, 0));
+        } else {
+            assert_eq!(kept_copies(&shop, later).await, ["pr/"]);
+            assert_eq!(kept_rows(&shop, "pr/").await[0].1["d"], message);
+            assert!(sales.is_empty(), "{sales:?}");
+            let waiting: Vec<_> = waiting.iter().map(|p| (&p.msg_id[..], p.record)).collect();
+            assert_eq!(waiting, [(later, record)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_with_its_write_kept_stays_over_a_gone_record() {
+    // Another proof of alice's payment was kept over the shop's divergent record of it, and
+    // the batch that writes it there, once the user has confirmed the record, is kept over a
+    // quota. The record goes from the shop's copy: the proof stays where that batch removes
+    // it, and is gone once the batch applies, no other copy left (Paykit spec 8.1, "Kept
+    // batch").
+    let w = World::new();
+    let base = crate::common::store();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = crate::divergent::shop_on(&w, std::sync::Arc::clone(&base)).await;
+    let mut other = w
+        .join(&w.bob, "other", AppScopes::new().request().build().unwrap())
+        .await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    crate::divergent::set_divergent(&base, &shop, &record, true);
+    let later = "123e4567-e89b-42d3-a456-426614174000";
+    copy_with_msg_id(&w, &shop, attempt, &w.alice, later).await;
+    shop.receive(None).await.unwrap();
+    crate::divergent::confirm(&mut shop, &record).await.unwrap();
+    over_quota(&w, 1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(kept_copies(&shop, later).await, ["dw/"]);
+    assert_eq!(crate::stored::kept(&shop, "hw/").await.len(), 1);
+
+    without_its_record(&base, &shop, &record);
+    over_quota(&w, 20);
+    shop.receive(None).await.unwrap();
+    assert_eq!(kept_copies(&shop, later).await, ["dw/"]);
+    drain_ops_faults(&w, &mut other).await;
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    assert!(kept_copies(&shop, later).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_stays_over_a_record_not_listed_yet() {
+    // Alice's proof was kept over a record the shop's copy doesn't hold, and the shop's
+    // records aren't all listed: the listing the receive makes fails. The record may be there,
+    // so the proof stays where it is. Listed, the record is gone, and the proof opens it as
+    // any waiting proof (Paykit spec 8.1, "Records not listed yet"; 8.4, "Opened once
+    // verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    // The certificate its records were last listed under: none is kept, as after a join.
+    let unlisted = pubky_dispatch_client::app::LocalWrite::Delete {
+        key: b"lc".to_vec(),
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[unlisted])
+        .await
+        .unwrap();
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/records".into(),
+            after: 0,
+        });
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.records_unlisted.is_some(), "{summary:?}");
+    assert_eq!(kept_copies(&shop, &alice.msg_id).await, ["dw/"]);
+    for _ in 0..8 {
+        if shop.receive(None).await.unwrap().records_unlisted.is_none() {
+            break;
+        }
+    }
+    assert!(kept_copies(&shop, &alice.msg_id).await.is_empty());
+    let sales = shop.payee_activity().await.unwrap();
+    let opened: Vec<_> = sales.iter().map(|s| (s.record, s.payer)).collect();
+    assert_eq!(opened, [(alice.record, w.alice_id())]);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_from_a_gone_record_is_moved_in_one_commit() {
+    // The app stops right before the commit that files alice's proof, kept over a record now
+    // gone, as one of the waiting proofs, or right after it. Loaded again, it holds one copy
+    // of the proof either way, and the next receive leaves the one filed, the same message
+    // (Paykit spec 8.4, "Opened once verified").
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    for applied in [false, true] {
+        let w = World::new();
+        let store = std::sync::Arc::new(FaultStore::new(crate::common::store(), Fault::None));
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = crate::divergent::shop_on(&w, store.clone()).await;
+        let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+        w.rail.set_paid_by_unanswered(w.alice_id(), true);
+        kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+        let message = kept_rows(&shop, "dw/").await[0].1["d"]["message"].clone();
+        if applied {
+            store.apply_put_once_as_unknown(b"p/paykit/pr/");
+        } else {
+            store.fail_put_once(b"p/paykit/pr/");
+        }
+        assert!(shop.receive(None).await.is_err());
+        let app_id = shop.app_id();
+        drop(shop);
+        let mut shop = w
+            .load_on_clock(&w.bob, store.inner(), app_id, w.clock.clone())
+            .await;
+        let at = if applied { "pr/" } else { "dw/" };
+        assert_eq!(kept_copies(&shop, &alice.msg_id).await, [at]);
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept_copies(&shop, &alice.msg_id).await, ["pr/"]);
+        assert_eq!(kept_rows(&shop, "pr/").await[0].1["d"], message);
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_from_a_gone_record_waits_for_room_among_the_kept() {
+    // Alice's proof was kept over a record now gone, and 64 later proofs of hers fill the
+    // kept replies one sender may have. Her earlier proof stays where it is and drops none of
+    // them, receive after receive. Once one of them goes, it takes the place, and opens its
+    // record as any waiting proof (Paykit spec 8.1, "Replies before their record"; 8.4,
+    // "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
+        unconfirmed_proof(&w, &shop, &w.alice, &format!("later-{n}"));
+    }
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept_copies(&shop, &alice.msg_id).await, ["dw/"]);
+        let pool = kept_rows(&shop, "pr/").await;
+        assert_eq!(pool.len(), paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER);
+        assert!(crate::common::mark_senders(&shop, "pd/").await.is_empty());
+        assert!(shop.payee_activity().await.unwrap().is_empty());
+    }
+
+    let (key, _) = kept_rows(&shop, "pr/").await.remove(0);
+    let key = key.into_bytes();
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Delete { key }],
+        )
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(kept_copies(&shop, &alice.msg_id).await.is_empty());
+    let sales = shop.payee_activity().await.unwrap();
+    let opened: Vec<_> = sales.iter().map(|s| (s.record, s.payer)).collect();
+    assert_eq!(opened, [(alice.record, w.alice_id())]);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_without_room_from_a_gone_record_holds_up_no_other() {
+    // Alice's proof was kept over a record now gone, the method can't say whether she paid,
+    // and her later proofs leave it no room among the kept replies. Carol's later proof of the
+    // payment, which the method states she made, opens the record all the same (Paykit spec
+    // 8.4, "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    w.rail.set_paid_by_unanswered(w.alice_id(), true);
+    w.rail.state_payer(&attempt, w.carol_id());
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    for n in 0..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
+        unconfirmed_proof(&w, &shop, &w.alice, &format!("later-{n}"));
+    }
+    shop.receive(None).await.unwrap();
+    assert_eq!(kept_copies(&shop, &alice.msg_id).await, ["dw/"]);
+    copied_by_carol(&w, &shop, attempt).await;
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let opened: Vec<_> = sales.iter().map(|s| (s.record, s.payer)).collect();
+    assert_eq!(opened, [(alice.record, w.carol_id())]);
+}
+
+/// `shop`'s backup `bytes` restored into an empty store.
+async fn restored_from(w: &World, bytes: &[u8]) -> paykit_sdk::Result<Paykit> {
+    Paykit::restore(
+        w.env(&w.bob, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &paykit_sdk::PaykitBackup::from_bytes(bytes).unwrap(),
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_backup_with_a_proof_kept_over_its_record_restores() {
+    // A backup taken with alice's proof kept over a record now gone, and one taken right after
+    // it is filed among the waiting proofs, both restore, and the proof opens its record
+    // (Paykit spec 8.4, "Opened once verified").
+    for filed in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+        w.rail.set_paid_by_unanswered(w.alice_id(), true);
+        kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+        if filed {
+            shop.receive(None).await.unwrap();
+        }
+        let backup = shop.backup().await.unwrap().to_bytes().unwrap();
+        drop(shop);
+        let mut shop = restored_from(&w, &backup).await.unwrap();
+        let at = if filed { "pr/" } else { "dw/" };
+        assert_eq!(kept_copies(&shop, &alice.msg_id).await, [at]);
+        shop.receive(None).await.unwrap();
+        assert_eq!(kept_copies(&shop, &alice.msg_id).await, ["pr/"]);
+        w.rail.set_paid_by_unanswered(w.alice_id(), false);
+        shop.receive(None).await.unwrap();
+        assert!(kept_copies(&shop, &alice.msg_id).await.is_empty());
+        let sales = shop.payee_activity().await.unwrap();
+        let opened: Vec<_> = sales.iter().map(|s| (s.record, s.payer)).collect();
+        assert_eq!(opened, [(alice.record, w.alice_id())]);
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_backup_with_a_kept_proof_without_its_generation_is_refused() {
+    // A proof kept over a divergent record carries the whole feed position its entry was read
+    // at, which orders it among the kept replies once the record is gone (Paykit spec 8.4,
+    // "Opened once verified"). A backup that keeps one without its generation isn't restored.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+    kept_over_its_record(&mut shop, &alice.msg_id, &settlement_of(&w, attempt).await).await;
+    let backup = shop.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&backup).unwrap();
+    let mut state = crate::restore::layer_of(&good);
+    let kept = state.iter_mut().find(|(key, _)| key.starts_with(b"dw/"));
+    let message = kept.unwrap().1["d"]["message"].as_object_mut().unwrap();
+    assert!(message.remove("generation").is_some());
+    let bad = crate::restore::with_layer(&good, state);
+    let refused = restored_from(&w, &serde_json::to_vec(&bad).unwrap()).await;
+    assert!(refused.is_err_and(|error| crate::restore::is_refused(&error)));
 }

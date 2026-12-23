@@ -101,7 +101,7 @@ async fn mark_past_its_record(app: &mut Paykit) {
 }
 
 /// Bob's shop on `store`.
-async fn shop_on(w: &World, store: Arc<dyn StateStore>) -> Paykit {
+pub(crate) async fn shop_on(w: &World, store: Arc<dyn StateStore>) -> Paykit {
     w.join_with(
         &w.bob,
         "shop",

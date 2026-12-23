@@ -2051,6 +2051,15 @@ impl Paykit {
         }
         let pending_read = records_unlisted.is_none().then_some(&report);
         let keys = on_heap(|| self.scope_keys_awaited()).await?;
+        // A proof of a payment without a request kept over a divergent record that is gone is
+        // a waiting proof from here on (`divergent.rs`), before anything opens a record below,
+        // unless the payer's side waits, as for the steps that open one. With nothing kept
+        // over a divergent record, the step that writes what is has nothing to do: a message
+        // moved over one in between waits for the user's confirmation.
+        let mut kept_over = true;
+        if !on_heap(|| self.payer_waits(keys)).await? {
+            kept_over = on_heap(|| self.file_proofs_of_gone_records()).await?;
+        }
         // The entries the client stored for good: their messages, kept above, written into
         // their records as room frees (`stored.rs`), unless the payer's side waits for its
         // scope keys or its listing, as for the payees' cancellations below.
@@ -2102,7 +2111,9 @@ impl Paykit {
         // held list, are placed next (`divergent.rs`).
         if !payer_waits {
             on_heap(|| self.place_kept_replies()).await?;
-            on_heap(|| self.place_divergent_writes()).await?;
+            if kept_over {
+                on_heap(|| self.place_divergent_writes()).await?;
+            }
         }
         // Only then a pool of kept replies over its bounds comes back within them, so no
         // reply that goes into its record in this receive is dropped for them, and what was

@@ -72,8 +72,10 @@ pub(crate) struct KeptMessage {
     /// carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
-    /// The feed generation of a pooled reply or retained cancellation. Its sequence alone cannot
-    /// order entries on opposite sides of a provider loss.
+    /// The feed generation of a pooled reply or retained cancellation, and of a proof of a
+    /// payment without a request kept over a divergent record (`dw/`), which is one of the
+    /// pooled replies once that record is gone. Its sequence alone cannot order entries on
+    /// opposite sides of a provider loss.
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     /// The selected version of the pending proposal this answer was matched against.
