@@ -348,6 +348,43 @@ async fn test_credit_once_mark_held_decides_with_the_bucket_out_of_reach() {
     assert_eq!(credited(&shop2).await, vec![other]);
 }
 
+#[tokio::test]
+async fn test_credit_once_mark_first_read_in_a_divergent_bucket_refuses_the_credit() {
+    // An app under another label credited the settlement, and this app reads its mark for the
+    // first time in a view that is divergent by then: the settlement is credited, whatever the
+    // user confirms (Paykit spec 8.1 step 4, wire 5.7, Reading).
+    for confirmed in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop1 = w.labelled_shop("shop1", "shop1").await;
+        let mut shop2 = w.labelled_shop("shop2", "shop2").await;
+        let (_, first) = paid_request(&w, &mut shop1, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        let (_, same) = paid_request(&w, &mut shop2, &mut wallet, SECOND_ON, SETTLEMENT).await;
+        assert!(shop1.confirm_payment(&first).await.unwrap().is_some());
+        let key = shop2
+            .app()
+            .record_key(&bucket_target(&w, &shop2, SETTLEMENT))
+            .unwrap();
+        assert!(shop2.app().shared_record(&key).await.unwrap().is_none());
+        w.bob
+            .dispatch()
+            .make_divergent([0x5a; 16], key, [1; 32])
+            .unwrap();
+        let details = if confirmed {
+            all_confirmed()
+        } else {
+            ReceiptDetails::new()
+        };
+        let credit = shop2.confirm_payment_with(&same, details).await;
+        assert!(matches!(credit, Ok(None)), "{confirmed}: {credit:?}");
+        let held = shop2.app().shared_record(&key).await.unwrap().unwrap();
+        assert!(held.divergent, "{confirmed}");
+        assert!(credited_elsewhere_told(&shop2, &same).await, "{confirmed}");
+        assert!(no_credit_needs_user(&shop2).await, "{confirmed}");
+        assert!(credited(&shop2).await.is_empty(), "{confirmed}");
+    }
+}
+
 /// A bucket's value with `marks` marks of other settlements, one more keeping all before.
 fn bucket_of(marks: u8) -> Vec<u8> {
     let bytes: Vec<u8> = (0..marks)

@@ -1187,15 +1187,16 @@ impl Paykit {
                 // A kept message carries its entry's acceptance time; one without it is a
                 // corrupt store, never a message past its window.
                 let accepted_at = stored.accepted_at().ok_or_else(PaykitError::corrupt)?;
+                // Nothing is kept of a proof whose method doesn't state who paid (Paykit spec
+                // 8.4, "Who paid").
+                if self.undeclared(&note_key, &stored).await? {
+                    continue;
+                }
                 let place = self.place_of(&stored, order.1).await?;
                 // The entry's step was refused with all its effects, what a proof says of a
-                // list included: told now, wherever the proof goes, as the receive step does. A
-                // proof that names no settlement says nothing.
-                if match &place {
-                    Some(Place::Record { .. } | Place::AwaitsWrite) => true,
-                    Some(Place::Taken) => self.payer_unstated(&stored),
-                    _ => false,
-                } {
+                // list included: told now, also while the proof waits. A proof that names no
+                // settlement says nothing.
+                if matches!(place, Some(Place::Record { .. } | Place::AwaitsWrite)) {
                     Box::pin(self.note_kept_proof(&stored)).await?;
                 }
                 let placed = match place {
