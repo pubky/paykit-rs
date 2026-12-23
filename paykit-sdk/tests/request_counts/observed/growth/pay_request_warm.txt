@@ -12,13 +12,14 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
+  store calls: 177 at N, 177 at 8N
   entries read or scanned: 86 at N, 86 at 8N
   store bytes scanned: 61203 at N, 61203 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clloss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
@@ -59,13 +60,14 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
+  store calls: 177 at N, 177 at 8N
   entries read or scanned: 96 at N, 166 at 8N
   store bytes scanned: 69993 at N, 131525 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clloss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
@@ -106,13 +108,14 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
+  store calls: 177 at N, 177 at 8N
   entries read or scanned: 110 at N, 278 at 8N
   store bytes scanned: 112421 at N, 471061 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clloss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 472 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1243 at 8N
