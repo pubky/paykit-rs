@@ -815,44 +815,6 @@ async fn test_stored_refused_request_shown_unrecorded_then_written() {
     assert!(kept(&wallet, "dt/").await.is_empty());
 }
 
-#[tokio::test]
-async fn test_stored_request_waits_past_the_read_that_pauses_the_app() {
-    // The read that finds another copy of the app returns its report, whatever Paykit still
-    // had to write after it: the refused request's record isn't tried again, and stays kept
-    // (Dispatch spec 3.6, 12.4).
-    let w = World::new();
-    let mut old = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    old.receive(None).await.unwrap();
-    let backup = old.backup().await.unwrap();
-    // A key registered since the backup, so the restored copy registers its own above it.
-    assert!(old.app_mut().rotate().await.unwrap());
-    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    refuse_writes(&w.alice, 2);
-    old.receive(None).await.unwrap();
-    assert_eq!(old.app_mut().parked_entries().await.unwrap().len(), 1);
-    let mut new = Paykit::restore(
-        w.env(&w.alice, store()),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    new.receive(None).await.unwrap();
-
-    let read = old.receive(None).await.unwrap();
-    assert!(read.report.stopped, "{read:?}");
-    let told = |event: &&AppEvent| matches!(event, AppEvent::RegisteredElsewhere { .. });
-    assert_eq!(
-        read.report.events.iter().filter(told).count(),
-        1,
-        "{read:?}"
-    );
-    assert_eq!(old.app_mut().parked_entries().await.unwrap().len(), 1);
-}
-
 /// The keys of Paykit's local state under `prefix`.
 pub(crate) async fn kept(app: &paykit_sdk::Paykit, prefix: &str) -> Vec<Vec<u8>> {
     app.app()

@@ -9,8 +9,9 @@ use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, Refusal,
     RequestStatus,
 };
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{draft, list_version, request_from, store, World};
 
@@ -26,6 +27,53 @@ async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     .unwrap();
     app.receive(None).await.unwrap();
     app
+}
+
+#[tokio::test]
+async fn test_restore_elsewhere_shows_the_report_of_the_read_that_pauses_the_old_copy() {
+    // A restored shop still owes the listing of its Private Payment Lists when it is restored
+    // again elsewhere: the read that finds the other copy returns its report, whatever Paykit
+    // had left to do after it, and the listing stays owed (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    shop.receive(None).await.unwrap();
+    let copy = async |backup: &PaykitBackup| {
+        Paykit::restore(
+            w.env(&w.bob, store()),
+            PaykitConfig::default(),
+            backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap()
+    };
+    let mut old = copy(&shop.backup().await.unwrap()).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "records?collection=".into(),
+        after: 0,
+    });
+    old.receive(None).await.unwrap_err();
+    let owed = old.app().protocol_scan("paykit", b"ld").await.unwrap();
+    assert_eq!(owed.len(), 1);
+    let backup = old.backup().await.unwrap();
+    // A key registered since the backup, so the other copy registers its own above it.
+    assert!(old.app_mut().rotate().await.unwrap());
+    copy(&backup).await.receive(None).await.unwrap();
+
+    let read = old.receive(None).await.unwrap();
+    assert!(read.report.stopped, "{read:?}");
+    let told = |event: &&AppEvent| matches!(event, AppEvent::RegisteredElsewhere { .. });
+    assert_eq!(
+        read.report.events.iter().filter(told).count(),
+        1,
+        "{read:?}"
+    );
+    assert!(old.app().pause().is_some());
+    assert_eq!(
+        old.app().protocol_scan("paykit", b"ld").await.unwrap(),
+        owed
+    );
 }
 
 #[tokio::test]
