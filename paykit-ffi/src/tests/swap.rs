@@ -2171,7 +2171,7 @@ impl Transport for BeforeTheRecord {
             let mut response = self.inner.send(request.clone()).await?;
             if earlier {
                 response.status = 404;
-                response.body = br#"{"error":{"code":"not_found","message":"no record"}}"#.to_vec();
+                response.body = br#"{"code":"not_found","message":"no record"}"#.to_vec();
                 let shown = response
                     .headers
                     .iter_mut()
