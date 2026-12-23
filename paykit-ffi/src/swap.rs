@@ -4,7 +4,9 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
-use crate::error::{own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE};
+use crate::error::{
+    own_failure, SWAP_COPIES_CONFLICT, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE,
+};
 use crate::swap_payment::fundable;
 use crate::swap_requests::{deleted, may_lack, pair_doubted};
 use crate::{NativeWallet, WalletError};
@@ -613,9 +615,9 @@ impl NativeWallet {
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
     /// A write over conflicting copies removes the others, so it sets `uploaded`: the record's
-    /// missing members prove nothing any more, and nobody funds it. `RetryLater` where the
-    /// record would show the swap unfunded, refused or compacted, since a removed copy may show
-    /// its funding.
+    /// missing members prove nothing any more, and nobody funds it. `NeedsUser`
+    /// (`swap_copies_conflict`) where the record would show the swap unfunded, refused or
+    /// compacted, since a removed copy may show its funding.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
@@ -719,7 +721,7 @@ pub(crate) async fn write_record(
         // The copy this write would remove may show a funding, and with it gone nothing would
         // question an end this one shows (`swap_payment_outcome`).
         if conflicting && shows_end(&mine) {
-            return Err(later("conflicting copies of an ended swap's record"));
+            return Err(own_failure(SWAP_COPIES_CONFLICT));
         }
         if !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
@@ -749,12 +751,13 @@ pub(crate) async fn write_record(
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
 
-/// Whether `record`, marked `uploaded`, still says by itself that nothing pays the payee:
-/// unfunded other than by a timeout pair that isn't final, which the mark undoes, refused, or
-/// compacted.
+/// Whether `record` still says by itself that nothing pays the payee once a write marks it
+/// `uploaded`: unfunded other than by a timeout pair, which the mark undoes unless the pair
+/// became final after it, refused, or compacted.
 pub(crate) fn shows_end(record: &SwapRecord) -> bool {
     record.compacted.is_some()
-        || (record.unfunded && (record.final_at.is_some() || !pair_doubted(record, true)))
+        || (record.unfunded
+            && (record.uploaded && record.final_at.is_some() || !pair_doubted(record, true)))
         || (record.holds_refusal() && !record.holds_contract())
 }
 

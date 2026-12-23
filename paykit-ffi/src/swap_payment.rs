@@ -4,13 +4,14 @@
 //! swap it is, and every deadline, comes from what these calls keep and the swap's record.
 
 use crate::error::{
-    own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE, SWAP_RESOLVED,
+    own_failure, SWAP_COPIES_CONFLICT, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE,
+    SWAP_RESOLVED,
 };
 use crate::swap::{
     fresh, fresh_at, funding_deadline_ms, funding_evidence, later, other_identity, quote_of,
-    reconciling, refuse_blocked, refused_now, runs_swap, target, write_record,
+    reconciling, refuse_blocked, refused_now, runs_swap, shows_end, target, write_record,
 };
-use crate::swap_requests::{deleted, pair_doubted, trusted_record};
+use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
@@ -311,7 +312,8 @@ impl NativeWallet {
     /// refused, and `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
-    /// handoff, its swap's record holds conflicting copies, which a newer write to it settles,
+    /// handoff, its swap's record holds conflicting copies, which a newer write to it settles
+    /// (`swap_copies_conflict` where the copy read shows the swap's end),
     /// or the attempt ended and that record awaits its recovery; `swap_not_fundable` for a
     /// record that can't be funded on any more, such as one from before a provider loss: this
     /// call funded nothing, but the swap may have been funded before, and `swap_fail_payment`
@@ -470,7 +472,8 @@ impl NativeWallet {
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
     /// copies, which a newer write to it settles, also once the attempt ended. `swap_resolved`
-    /// for a swap with no contract that the user resolved; `swap_record_unreadable` for a
+    /// for a swap with no contract that the user resolved; `swap_copies_conflict` for conflicting
+    /// copies of which the one read shows the swap's end; `swap_record_unreadable` for a
     /// record this version can't read, which needs an update of the app. An attempt handed
     /// off, or one a restore brought back, is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
@@ -772,12 +775,22 @@ async fn read_swap(app: &mut Paykit, link: &Link) -> Result<Option<ReadSwap>, Wa
 /// The record that `held` shows, by the rules of [`read_swap`]. One this version can't read
 /// is the user's to see, since no wait changes it.
 pub(crate) fn settled(held: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
-    if matches!(&held.content, RecordContent::Value(json) if crate::swap::known_record(json).is_none())
-    {
-        return Err(own_failure(SWAP_RECORD_UNREADABLE));
-    }
-    if held.divergent {
-        return Err(later(AWAITS_RECOVERY));
+    let record = match &held.content {
+        RecordContent::Value(json) => Some(
+            crate::swap::known_record(json).ok_or_else(|| own_failure(SWAP_RECORD_UNREADABLE))?,
+        ),
+        _ => None,
+    };
+    if may_lack(held) {
+        // Waiting settles no copy that shows an end, the write over it needs the user, unless a
+        // newer write only waits to be taken.
+        return Err(
+            if !held.not_taken && record.as_ref().is_some_and(shows_end) {
+                own_failure(SWAP_COPIES_CONFLICT)
+            } else {
+                later(AWAITS_RECOVERY)
+            },
+        );
     }
     if deleted(held) {
         return Ok(None);
