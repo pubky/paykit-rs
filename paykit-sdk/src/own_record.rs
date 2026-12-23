@@ -206,8 +206,8 @@ impl Paykit {
     /// [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end of the
     /// feed; the host receives, then edits again later. The host treats a read's error
     /// returned here as a receive error: it takes the duty events from
-    /// [`pubky_dispatch_client::app::App::unacknowledged_events`] and acknowledges them only
-    /// as [`Paykit::receive`] says for an error.
+    /// [`Paykit::unacknowledged_events`] and acknowledges them only as [`Paykit::receive`]
+    /// says for an error.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,

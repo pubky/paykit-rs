@@ -637,8 +637,8 @@ const QUEUED: MessageDelivery = MessageDelivery::Queued {
 };
 
 /// The entries of an activity collection this app holds, and how many of its records they
-/// leave out, both from one read: what [`Paykit::payee_activity`] and [`Paykit::requests`]
-/// return. It reads as the slice of its entries.
+/// leave out, both from one read: what [`Paykit::payee_activity`], [`Paykit::requests`] and,
+/// for the Allowances, [`Paykit::allowances`] return. It reads as the slice of its entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ActivityList<T> {
@@ -1530,7 +1530,8 @@ impl Paykit {
                     crate::conversion::Priced::ByRate { amount, .. } => {
                         (amount, source.and_then(crate::periods::rate_window))
                     }
-                    crate::conversion::Priced::Unusable(_) => return Ok(None),
+                    crate::conversion::Priced::Unusable(_)
+                    | crate::conversion::Priced::AwaitsPeriodRates => return Ok(None),
                 };
                 // The last payment time the occurrence allows, inclusive: a Billing Period's
                 // deadline, or a one-time request's payment deadline (Paykit spec 7.1). The
@@ -1592,20 +1593,18 @@ impl Paykit {
         // that version offered its sender, while the app keeps the offer, and the method is
         // handed that payload. A receipt the record holds already stands: another own app
         // checks such a proof by its method alone (Paykit spec 8.4, "Only what it offered").
-        let payload = if bound.receipt.is_some() {
-            payload
-        } else {
-            match self.list_offer_of(proof_stored, proof).await? {
-                OfferNamed::None => payload,
-                OfferNamed::Payload(offered)
-                    if payload.as_ref().is_none_or(|named| *named == offered) =>
-                {
-                    Some(offered)
-                }
-                OfferNamed::Payload(_) | OfferNamed::NotOffered => return Ok(None),
+        let offered = match self.list_offer_of(proof_stored, proof).await? {
+            OfferNamed::Payload(offered)
+                if payload.as_ref().is_none_or(|named| *named == offered) =>
+            {
+                Some(offered)
             }
+            OfferNamed::Payload(_) | OfferNamed::NotOffered if bound.receipt.is_none() => {
+                return Ok(None)
+            }
+            _ => payload.clone(),
         };
-        let check = ProofCheck::of(proof_stored, proof, self.identity(), payload, amount);
+        let mut check = ProofCheck::of(proof_stored, proof, self.identity(), offered, amount);
         // A method that can't say now which settlement the proof names hasn't named none:
         // nothing is credited by the proof until it answers, and the user isn't asked to
         // credit it by hand meanwhile (Paykit wire 1.5).
@@ -1626,6 +1625,16 @@ impl Paykit {
         {
             return Ok(None);
         }
+        // With a receipt that stands, what the method doesn't confirm for the payload offered
+        // is asked without it, as the app that wrote the receipt may have asked. What it does
+        // confirm is its answer: it isn't asked the same again.
+        let mut confirmed_as_offered = None;
+        if bound.receipt.is_some() && check.payload != payload {
+            confirmed_as_offered = self.rail.verify(check.clone()).await?;
+            if confirmed_as_offered.is_none() {
+                check.payload = payload;
+            }
+        }
         // For a payment without a request, the method confirms the payment and states who
         // paid it before anything is told of its settlement: a proof whose sender it doesn't
         // state paid it is credited nothing and raises no notice, whether or not another
@@ -1644,7 +1653,7 @@ impl Paykit {
                 | crate::waiting::WhoPaid::NotNow => return Ok(None),
             }
         } else {
-            None
+            confirmed_as_offered
         };
         // The settlement this proof names is credited to another occurrence: the record keeps
         // the proof without a receipt, and the user is told, once per record and proof

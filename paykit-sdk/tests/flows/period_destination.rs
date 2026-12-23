@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use paykit_lib::bodies::{Conversion, PeriodDetails, RequestDestination};
+use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::{PaymentAmount, PaymentEndpointPayload};
 use paykit_sdk::rail::{Behaviour, EndpointSelection, PaymentEndpointCandidate};
@@ -21,7 +22,7 @@ use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, monthly, period_key, period_record,
-    priced_period_on, requested, subscribed_to,
+    priced_period_on, request_record, requested, subscribed_to, write_payer_record,
 };
 use crate::request_destination::{
     changed, confirming, contacts_wallet_unlisted, held_changed, kept, kept_by_preview,
@@ -895,6 +896,82 @@ async fn test_period_destination_before_accepting_waits_for_the_period_rates() {
         not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
         Refusal::UnsupportedEndpoint(_)
     ));
+}
+
+#[tokio::test]
+async fn test_period_destination_before_accepting_waits_for_rates_in_any_order() {
+    // The method names no smallest unit for the account, so it can't be paid at all. The
+    // invoice only awaits a rate: the user accepts first, wherever the method puts it.
+    let w = World::new();
+    w.rail.set_fraction_digits(endpoint(ACCOUNT), None);
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly_in_usd(false)).await;
+    for order in [[ACCOUNT, INVOICE], [INVOICE, ACCOUNT]] {
+        w.rail
+            .set_endpoint_identifiers(order.map(endpoint).to_vec());
+        assert_eq!(
+            not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+            Refusal::NotSubscribed,
+            "{order:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_period_destination_without_an_asset_never_waits_for_rates() {
+    // A list may offer an endpoint whose asset can't be told, and no rate can price it:
+    // accepting wouldn't help, so the preview refuses it as the payment does after the
+    // acceptance.
+    let w = World::new();
+    w.rail.set_endpoint_identifiers(vec![endpoint("voucher")]);
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut draft = monthly_in_usd(true);
+    draft.destination = RequestDestination::Any;
+    let request = requested(&w, &mut shop, &mut wallet, draft).await;
+    let wallets = [wallet.app_id()];
+    let offered = [("voucher", "code-1")];
+    list_with(&w, &mut shop, &wallets, list_version(1, 1), &offered).await;
+    wallet.receive(None).await.unwrap();
+    let before = not_shown(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(
+        matches!(before, Refusal::UnsupportedEndpoint(_)),
+        "{before:?}"
+    );
+    wallet.accept_subscription(&request).await.unwrap();
+    let refused = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&before));
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_period_destination_before_accepting_uses_no_period_details_held() {
+    // A provider loss can bring back an earlier request record, without the acceptance,
+    // beside a period record with details: their rate shows nothing before the user accepts.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly_in_usd(true)).await;
+    let mut offered = details(january(), "unused", START_MS + DAY_MS);
+    offered.payment_endpoints = None;
+    offered.rates = Some(vec![rate("0.0000123456")]);
+    send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
+    let shown = preview(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert_eq!(payloads(&shown.unwrap()), ["lnbc1usd"]);
+
+    let mut earlier = request_record(&w, &wallet, &request).await;
+    earlier.response = None;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    write_payer_record(&mut wallet, &natural, &earlier).await;
+    let held = period_record(&w, &wallet, &request, january()).await;
+    assert!(held.unwrap().period_details.is_some());
+    assert_eq!(
+        not_shown(&mut wallet, &request, january(), PayOptions::default()).await,
+        Refusal::NotSubscribed
+    );
 }
 
 #[tokio::test]

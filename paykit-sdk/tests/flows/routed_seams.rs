@@ -62,12 +62,12 @@ async fn setup_allowance(
             .await
             .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let accepted = payer.allowances().await.unwrap().pop().unwrap();
+    let accepted = payer.allowances().await.unwrap().entries.pop().unwrap();
     let key = accepted.record;
     // Grant executor authority so automatic payments can execute.
     Box::pin(payer.resume_allowance_executor(&key))
@@ -1193,12 +1193,19 @@ async fn test_executor_hook_excludes_consumed_private_list_version_from_eligibil
             .await
             .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     Box::pin(payer.resume_allowance_executor(&key))
         .await
         .unwrap();
@@ -2056,7 +2063,14 @@ async fn test_handoff_window_allowance_ended_by_another_app_fails_the_waiting_at
         AppScopes::new().allowance().build().unwrap(),
     ))
     .await;
-    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    let record = phone
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     phone.end_allowance(&record).await.unwrap();
     let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
     assert!(
@@ -2405,7 +2419,14 @@ async fn test_handoff_window_allowance_conflicted_by_another_app_fails_the_waiti
         AppScopes::new().allowance().build().unwrap(),
     ))
     .await;
-    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    let record = phone
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     let held = phone.app().shared_record(&record).await.unwrap().unwrap();
     let allowance = paykit_lib::records::AllowanceRecord::read(
         held.content.value().unwrap(),
@@ -2450,7 +2471,14 @@ async fn test_handoff_window_allowance_ended_by_another_app_closes_the_wait_at_t
         AppScopes::new().allowance().build().unwrap(),
     ))
     .await;
-    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    let record = phone
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     phone.end_allowance(&record).await.unwrap();
     payer.receive(None).await.unwrap();
     let resumed = payer.resume_payments().await.unwrap();

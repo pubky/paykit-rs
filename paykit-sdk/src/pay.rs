@@ -996,7 +996,8 @@ impl Found {
 enum ChoiceCheck {
     /// The payment is made to it.
     Pay(Pays),
-    /// The payment is made to it only once its user confirms this rate or transfer.
+    /// The payment is made to it only once its user confirms this rate or transfer, or
+    /// accepts the subscription ([`Refusal::NotSubscribed`]).
     Asks(Refusal),
     /// The conversion terms leave it unusable, and why.
     Unusable(&'static str),
@@ -1048,6 +1049,8 @@ pub(crate) struct Pricing<'a> {
     rates: Rates<'a>,
     by: Initiator,
     under_allowance: bool,
+    /// Whether the subscription isn't accepted yet, so its period rates are still to come.
+    unanswered: bool,
 }
 
 /// The signed sources of prices for the endpoints of a payment (Paykit wire 4.4, 4.9).
@@ -1067,6 +1070,7 @@ impl<'a> Pricing<'a> {
             rates: Rates::None,
             by: Initiator::User,
             under_allowance: false,
+            unanswered: false,
         }
     }
 
@@ -1089,11 +1093,17 @@ impl<'a> Pricing<'a> {
             rates,
             by,
             under_allowance: false,
+            unanswered: false,
         }
     }
 
     pub(crate) fn under_allowance(mut self) -> Self {
         self.under_allowance = true;
+        self
+    }
+
+    pub(crate) fn unanswered(mut self, unanswered: bool) -> Self {
+        self.unanswered = unanswered;
         self
     }
 
@@ -1136,7 +1146,13 @@ impl<'a> Pricing<'a> {
             && source.is_none()
             && matches!(price, Priced::ByHand(_))
         {
-            return (Priced::Unusable(conversion::NO_PERIOD_RATE), None);
+            // No rate can name an endpoint without an asset segment (Paykit wire 4.4).
+            let price = if self.unanswered && endpoint.asset_segment().is_some() {
+                Priced::AwaitsPeriodRates
+            } else {
+                Priced::Unusable(conversion::NO_PERIOD_RATE)
+            };
+            return (price, None);
         }
         (price, source)
     }
@@ -1241,7 +1257,7 @@ fn unpriced_now(
             conversion::BY_HAND_ONLY.into(),
         )),
         Priced::ByHand(now) => Ok((now, true)),
-        Priced::ByRate { .. } => return Err(PaykitError::corrupt()),
+        Priced::ByRate { .. } | Priced::AwaitsPeriodRates => return Err(PaykitError::corrupt()),
         Priced::Unusable(why) => Err(Refusal::UnsupportedEndpoint(format!("{why}, now"))),
     })
 }
@@ -5510,7 +5526,12 @@ impl Paykit {
         ) {
             Ok(Some(chosen)) => return Ok(chosen),
             Ok(None) => None,
-            Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
+            Err(error)
+                if matches!(
+                    error.refusal(),
+                    Some(Refusal::UnsupportedEndpoint(_) | Refusal::NotSubscribed)
+                ) =>
+            {
                 Some(error)
             }
             Err(error) => return Err(error),
@@ -6132,9 +6153,10 @@ impl Paykit {
     /// confirmed, and leaves out one whose transfer has no amount to show (Paykit spec 8.1,
     /// "Showing the destination"). With none taken: the error of a candidate the method
     /// couldn't judge, which may be payable once it can, so nothing is concluded from the
-    /// others; else the first rate or transfer refusal; else `None`, as when there are none or
-    /// the method pays none of them. The choice is journaled with the attempt, and a resume
-    /// pays it.
+    /// others; else the first rate or transfer refusal; else, with one that awaits period
+    /// rates, [`Refusal::NotSubscribed`]; else the first reason the conversion terms leave one
+    /// unusable; else `None`, as when there are none or the method pays none of them. The
+    /// choice is journaled with the attempt, and a resume pays it.
     pub(crate) fn choose(
         &self,
         payee: &[u8; 32],
@@ -6150,6 +6172,7 @@ impl Paykit {
         let mut gathered: Vec<Option<Choice>> = gathered.into_iter().map(Some).collect();
         let mut found: Option<Found> = None;
         let mut refused = None;
+        let mut awaits_rates = false;
         let mut unusable = None;
         for at in ordered.payable {
             let Some(choice) = gathered.get_mut(at).and_then(Option::take) else {
@@ -6162,6 +6185,10 @@ impl Paykit {
                     ChoiceCheck::Pay(pays) => break Some(pays),
                     ChoiceCheck::Unusable(why) => {
                         unusable.get_or_insert(why);
+                        break None;
+                    }
+                    ChoiceCheck::Asks(Refusal::NotSubscribed) => {
+                        awaits_rates = true;
                         break None;
                     }
                     ChoiceCheck::Asks(refusal) => {
@@ -6218,6 +6245,9 @@ impl Paykit {
         if let Some(refusal) = refused {
             return Err(refusal.into());
         }
+        if awaits_rates {
+            return Err(Refusal::NotSubscribed.into());
+        }
         // Only endpoints the conversion terms leave unusable: refused for that, not for a
         // method that pays none.
         unusable.map_or(Ok(None), |why| {
@@ -6242,7 +6272,9 @@ impl Paykit {
     ) -> Result<ChoiceCheck> {
         let asks = |error: PaykitError| match error {
             PaykitError::Refused(
-                refusal @ (Refusal::PricedByRate { .. } | Refusal::Transfer { .. }),
+                refusal @ (Refusal::PricedByRate { .. }
+                | Refusal::Transfer { .. }
+                | Refusal::NotSubscribed),
             ) => Ok(ChoiceCheck::Asks(refusal)),
             error => Err(error),
         };
@@ -6283,7 +6315,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::PricedByRate`] carries the quote when this payment lacks its authorization.
+    /// [`Refusal::PricedByRate`] carries the quote when this payment lacks its authorization;
+    /// [`Refusal::NotSubscribed`] for an endpoint that awaits period rates.
     fn price_choice(
         &self,
         choice: &Choice,
@@ -6330,6 +6363,7 @@ impl Paykit {
             }
             Priced::ByHand(amount) => return Ok(Taken::ByHand(amount)),
             Priced::Unusable(why) => return Ok(Taken::Unusable(why)),
+            Priced::AwaitsPeriodRates => return Err(Refusal::NotSubscribed.into()),
             Priced::ByRate { .. } if pricing.under_allowance => {
                 return Ok(Taken::Unusable(
                     "Paykit spec 8.3: an Allowance cannot pay at a rate",
@@ -6696,7 +6730,10 @@ impl Paykit {
                 shown.amount = amount;
                 false
             }
-            Priced::Plain(_) | Priced::ByHand(_) | Priced::Unusable(_) => false,
+            Priced::Plain(_)
+            | Priced::ByHand(_)
+            | Priced::Unusable(_)
+            | Priced::AwaitsPeriodRates => false,
         };
         if holds
             && shown.may_authorize_rate(entry.user_started)
