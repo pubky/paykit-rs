@@ -13,7 +13,7 @@ use paykit_lib::bodies::{
 };
 use paykit_sdk::{ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, Seeds, TestIdentity};
 use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
 
@@ -357,9 +357,7 @@ async fn test_lists_waiting_names_a_counterparty_that_refuses_every_list_once_a_
 async fn test_lists_waiting_leaves_out_a_contact_without_an_identity_until_its_list_expires() {
     let w = World::new();
     let mut shop = w.shop().await;
-    let contact = ed25519_dalek::SigningKey::from_bytes(&[77; 32])
-        .verifying_key()
-        .to_bytes();
+    let contact = TestIdentity::new(&Seeds::default(), "dave").public();
     shop.publish_list_to(contact, reserved("lno1first"))
         .await
         .unwrap();
