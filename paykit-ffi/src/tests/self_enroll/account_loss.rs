@@ -2,7 +2,16 @@
 //! 12.8; Paykit spec 7.3).
 
 use super::*;
-use crate::{AccountLoss, AccountLossReason, ReconciliationFinish};
+use crate::{
+    tests::reconcile, AccountLoss, AccountLossReason, PaymentDecision, PaymentOptions,
+    PaymentOutcome, PaymentRefusal, ReconciliationFinish, RefusalKind, RequestId,
+};
+use paykit_lib::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference,
+};
+use paykit_sdk::{Paykit, RequestDestination, RequestDraft};
+use std::collections::BTreeMap;
 
 /// The generation a first enrollment gives.
 const FIRST: u64 = 1;
@@ -650,4 +659,116 @@ async fn none_while_paused(world: &World) -> TestResult {
 fn test_account_loss_is_none_while_another_copy_took_over() {
     run(Backend::Scripted, none_while_paused);
     run(Backend::Service, none_while_paused);
+}
+
+/// The shop asks the wallet's identity for a payment, and the wallet reads the request.
+async fn asked_by(
+    shop: &mut Paykit,
+    id: &TestIdentity,
+    wallet: &NativeWallet,
+    reference: &str,
+) -> TestResult<RequestId> {
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("1")?,
+        },
+        PaymentReference::new(reference)?,
+        RequestDestination::Endpoints(BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new(&format!("lnbc1{reference}"))?,
+        )])),
+    );
+    let sent = Box::pin(shop.send_request(id.public(), draft)).await?;
+    let generation = wallet.receive().await?.generation;
+    reconcile::receive(wallet, generation).await?;
+    Ok(sent.request.ok_or("missing request")?.into())
+}
+
+/// The refusal of a payment, or none when it was paid.
+async fn pay(
+    wallet: &NativeWallet,
+    request: &RequestId,
+    confirmed: Vec<Arc<PaymentRefusal>>,
+) -> TestResult<Option<WalletError>> {
+    let options = PaymentOptions {
+        confirmed_refusals: confirmed,
+        ..Default::default()
+    };
+    match Box::pin(wallet.pay_request(request.clone(), options))
+        .await?
+        .decision
+    {
+        PaymentDecision::Outcome {
+            outcome: PaymentOutcome::Paid { .. },
+        } => Ok(None),
+        PaymentDecision::Outcome { .. } => Err("neither paid nor refused".into()),
+        PaymentDecision::Error { error } => Ok(Some(error)),
+    }
+}
+
+/// The whole way: the Dispatch loses its data, the wallet stops and answers the loss, the user
+/// taps, and the wallet goes on. A new request is paid as ever, and one from before the loss
+/// only by hand, after the user saw that it may already be paid (Paykit spec 7.3).
+async fn from_the_loss_to_the_next_payment(world: &World) -> TestResult {
+    let [id] = identities(world, ["buyer"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    let account = Account::open(own.root.path(), world.clock().clone());
+    let mut shop = Box::pin(reconcile::shop(world, &wallet)).await?;
+    let old = asked_by(&mut shop, &id, &wallet, "old").await?;
+
+    world.advance_ms(11 * 60_000);
+    lose(world, &id, true).await?;
+    assert!(wallet.receive().await?.stopped);
+    let refused = pay(&wallet, &old, Vec::new()).await?;
+    assert!(
+        matches!(&refused, Some(WalletError::Recovery { failure })
+            if failure.code == "recovery_required"),
+        "{refused:?}"
+    );
+    let told = wallet.account_loss().await?.ok_or("no loss answered")?;
+
+    let secret = id.key().secret_bytes().into();
+    own.host.start_account_again(secret, saved, told).await?;
+    reconcile::receive(&wallet, 2).await?;
+    reconcile::finish(&wallet).await?;
+    assert_eq!(wallet.account_loss().await?, None);
+
+    world.advance_ms(11 * 60_000);
+    while Box::pin(shop.receive(None)).await?.report.more {}
+    // Until 40 minutes after the start, another app may still have paid a request at the lost
+    // account.
+    let soon = asked_by(&mut shop, &id, &wallet, "soon").await?;
+    let warned = pay(&wallet, &soon, Vec::new()).await?;
+    let code = warned.as_ref().and_then(WalletError::failure);
+    assert_eq!(code.ok_or("paid with no warning")?.code(), "may_be_paid");
+    world.advance_ms(40 * 60_000);
+    while Box::pin(shop.receive(None)).await?.report.more {}
+    let new = asked_by(&mut shop, &id, &wallet, "new").await?;
+    let refused = pay(&wallet, &new, Vec::new()).await?;
+    assert!(refused.is_none(), "{refused:?}");
+    assert_eq!(account.count(), 1);
+
+    let warned = pay(&wallet, &old, Vec::new())
+        .await?
+        .ok_or("paid with no warning")?;
+    let failure = warned.failure().ok_or("no failure")?;
+    assert_eq!(failure.code(), "may_be_paid");
+    let refusal = failure.refusal().ok_or("nothing to confirm")?;
+    let RefusalKind::MayBePaid { doubt: Some(doubt) } = refusal.kind() else {
+        return Err("another refusal".into());
+    };
+    let before = doubt.before_loss.ok_or("no loss in the warning")?;
+    assert_eq!(before.generation, 2);
+    assert_eq!(account.count(), 1);
+    assert!(pay(&wallet, &old, vec![refusal]).await?.is_none());
+    assert_eq!(account.count(), 2);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_account_starts_again_and_an_earlier_request_is_paid_by_hand_only() {
+    run(Backend::Scripted, from_the_loss_to_the_next_payment);
+    run(Backend::Service, from_the_loss_to_the_next_payment);
 }
