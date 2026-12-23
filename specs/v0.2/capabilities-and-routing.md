@@ -722,8 +722,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        shows that nothing was ever locked, as swap spec Section 6, Several devices, asks before
        the word is written: no lockup means no claim that could still pay the payee. A wallet missing either history can't account for it. After that
        answer, a contract recovered later changes it only with evidence of payment, which this check
-       rules out (swap spec Section 6, Several devices). Until then it answers `Unavailable`. It
-       never answers
+       rules out (swap spec Section 6, Several devices). Until then it answers `Pending` on a
+       disputed record with a contract, as above, and `Unavailable` on any other. It never answers
        `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume keeps the entry
        for later and finishes the rest; a reconcile that asks about an attempt outside the journal
        stops with the error and runs again later.
