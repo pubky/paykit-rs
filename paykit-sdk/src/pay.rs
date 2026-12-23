@@ -1134,10 +1134,7 @@ impl<'a> Pricing<'a> {
             && source.is_none()
             && matches!(price, Priced::ByHand(_))
         {
-            return (
-                Priced::Unusable("Paykit spec 8.2: no period details price this endpoint"),
-                None,
-            );
+            return (Priced::Unusable(conversion::NO_PERIOD_RATE), None);
         }
         (price, source)
     }
