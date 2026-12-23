@@ -53,7 +53,7 @@ use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage};
 use crate::requests::{
-    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost,
+    accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
     refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
 };
 
@@ -599,9 +599,9 @@ impl Paykit {
                 record: None,
             } => return Ok(None),
             RecordRead::Kept {
-                reason: KeptReason::Unreachable(why),
+                reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                 ..
-            } => return Err(Refusal::DispatchUnavailable(why).into()),
+            } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
             RecordRead::Kept {
                 record: Some(held), ..
             } if held.content == RecordContent::Deleted => {
@@ -866,9 +866,9 @@ impl Paykit {
                     ..
                 } => {}
                 RecordRead::Kept {
-                    reason: KeptReason::Unreachable(why),
+                    reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                     ..
-                } => return Err(Refusal::DispatchUnavailable(why).into()),
+                } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
                 _ => return Err(period_record_unread()),
             }
             let held = self.app.shared_record(&self.activity_key(&into)?).await?;

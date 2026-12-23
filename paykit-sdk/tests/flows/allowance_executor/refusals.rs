@@ -1720,6 +1720,47 @@ async fn test_allowance_refusals_restore_before_the_acceptance_asks_no_confirmat
 }
 
 #[tokio::test]
+async fn test_allowance_refusals_subscription_answered_from_before_it_waits_for_a_read() {
+    // The Dispatch answers for the subscription's record as it stood before the record, which
+    // says nothing of it now: the acceptance waits, as while the Dispatch doesn't answer, and
+    // isn't a hold for the user over a record that doesn't read (Paykit spec 8.1).
+    use pubky_dispatch_client::testing::Fault;
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let before = w.alice.dispatch().tip_seq();
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", start).with_recurrence(schedule),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let record = payer
+        .app()
+        .record_key(&crate::outcome_record::payer_record(&request))
+        .unwrap();
+    w.alice.dispatch().drop_record(&record).unwrap();
+    w.alice.dispatch().fail_next(Fault::Head {
+        path: format!("/records/{}", pubky_dispatch_core::enc::b64(&record)),
+        at: Some(before),
+        forked: false,
+    });
+    let refused =
+        refusal_of(Box::pin(payer.accept_subscription_under_allowance(&request, &key)).await);
+    assert!(
+        matches!(refused, Refusal::DispatchUnavailable(_)),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
 async fn test_allowance_refusals_stale_subscription_copy_waits_for_a_read() {
     // Another wallet of alice's rejects the subscription after this wallet last read it.
     // Its answer under the Allowance starts from a copy older than the fresh record: a
