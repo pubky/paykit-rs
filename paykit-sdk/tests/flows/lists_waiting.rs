@@ -201,6 +201,8 @@ async fn test_lists_waiting_leaves_out_a_list_on_its_way_when_asked_for_one() {
         request_list(&mut buyer, &mut shop, None, held).await;
         assert_eq!(waiting(&w, &shop).await, [], "{held:?}");
         shop.app_mut().release_queued(&payer).await.unwrap();
+        shop.flush().await.unwrap();
+        // The next receive sees that it arrived.
         shop.receive(None).await.unwrap();
         assert_eq!(waiting(&w, &shop).await, [(payer, reason)], "{held:?}");
     }

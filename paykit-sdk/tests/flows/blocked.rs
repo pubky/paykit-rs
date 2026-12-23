@@ -2869,7 +2869,7 @@ async fn test_blocked_chosen_list_keeps_its_update_and_can_withdraw_while_held()
         if matches!(held, Held::Blocked) {
             shop.unblock(&recipient).await.unwrap();
         }
-        shop.receive(None).await.unwrap();
+        crate::common::receive_and_send(&mut shop).await;
         assert_eq!(w.record_writes(&w.bob, &key), 2);
         wallet.receive(None).await.unwrap();
         assert!(matches!(
@@ -6653,25 +6653,10 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     let w = World::new();
     let wallet = w.wallet("wallet").await;
     let recipient = wallet.identity();
-    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
     let mut shop = w
-        .join_through(
-            &w.bob,
-            "seller-wallet",
-            AppScopes::new()
-                .request()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            PaykitConfig::default(),
-            store(),
-            Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
-        )
-        .await;
-    let mut phone = w
         .join_with(
             &w.bob,
-            "phone",
+            "seller-wallet",
             AppScopes::new()
                 .request()
                 .manage_contacts()
@@ -6692,24 +6677,23 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     let [held] = held.as_slice() else {
         panic!("one list is queued: {held:?}")
     };
-    // A minute inside its window, the lists read again and the client's hold released. A
-    // flush, not a receive, which would renew the list first (Paykit wire 4.13, Renewal).
+    // Five seconds inside its window, the client's hold is released. The flush observes the
+    // time, then a slow read of the recipient's `identity.json` runs past the window: the
+    // window is judged on the time the call has run, not on the time it observed (Paykit spec
+    // 8.1, "Messages already queued").
     let cutoff = signed_at - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
         + pubky_dispatch_client::app::SENT_RETENTION_MS;
-    w.clock.advance_ms(cutoff - 60_000 - w.clock.now_ms());
-    shop.flush().await.unwrap();
+    w.clock.advance_ms(cutoff - 5_000 - w.clock.now_ms());
     shop.app_mut().release_queued(&recipient).await.unwrap();
-    // The receive observes the time, then a block the feed brings reads the lists again,
-    // and the call runs past the list's window meanwhile: the window is judged on the time
-    // the call has run, not on the time it observed (Paykit spec 8.1, "Messages already
-    // queued").
-    phone.block(&w.carol_id()).await.unwrap();
-    let clock = Arc::clone(&w.clock);
-    reads.after_read("/allow", move || clock.advance_ms(2 * 60_000));
-    shop.receive(None).await.unwrap();
-    assert!(reads.fired());
-    // Only the version that renews the list, signed after that, went.
-    let sent = sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList]).await;
+    w.homeserver
+        .slow_reads(recipient, Arc::clone(&w.clock), 10_000);
+    shop.flush().await.unwrap();
+    assert!(w.clock.now_ms() > cutoff, "the read ran past the window");
+    let lists = [paykit_lib::Kind::PrivatePaymentList];
+    assert!(sent_of(&shop, &recipient, &lists).await.is_empty());
+    // Only the version that renews the list, signed after that, goes.
+    crate::common::receive_and_send(&mut shop).await;
+    let sent = sent_of(&shop, &recipient, &lists).await;
     assert_eq!(sent.len(), 1);
     assert!(!sent.contains(&held.msg_id));
     drop(wallet);

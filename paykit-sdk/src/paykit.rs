@@ -1814,6 +1814,10 @@ impl Paykit {
     /// `resend_request`s received are answered and the re-sends the app needs are asked for
     /// (Paykit spec 9). `wait` is the long-poll wait in seconds.
     ///
+    /// A new version of a Private Payment List that is due, a renewal included, is signed,
+    /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
+    /// counterparty that can't be reached to deliver one.
+    ///
     /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge
     /// for Paykit the duty events up to the last one its summary's report shows, with
     /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,

@@ -30,7 +30,7 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::records::DAY_MS as DAY;
 
-use crate::error::{PaykitError, Refusal, Result};
+use crate::error::{Refusal, Result};
 use crate::state::{self, key, PublicationIds, PublicationKey, Tx};
 use crate::Paykit;
 use pubky_dispatch_core::enc::random_bytes;
@@ -709,28 +709,17 @@ fn bound_publication(
     Ok(publication)
 }
 
-/// What brings a counterparty its list, which decides what a failed try to deliver it says.
+/// What brings a counterparty its list, which decides whether it is tried at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishedBy {
-    /// A call of the host.
+    /// A call of the host, which tries to deliver the list at once.
     Host,
-    /// A pass over the lists, such as a receive's.
+    /// A receive's pass over the lists. It only queues them for the next flush: a try reads
+    /// the counterparty's `identity.json`, so a receive would wait for each one that can't be
+    /// reached.
     Pass,
-    /// The renewal of a list that is due.
+    /// The renewal of a list that is due, in the same pass and queued the same way.
     Renewal,
-}
-
-impl PublishedBy {
-    /// Whether it returns `error` of a try to deliver a list that stays queued. That is no
-    /// failure of the host's call. A pass over the lists returns the store's failure and an
-    /// alarm, and a renewal every failure, so its turn comes behind the others'.
-    fn reports(self, error: &PaykitError) -> bool {
-        match self {
-            Self::Host => false,
-            Self::Pass => crate::hold::local_failure(error),
-            Self::Renewal => true,
-        }
-    }
 }
 
 impl Paykit {
@@ -877,10 +866,11 @@ impl Paykit {
     /// does work already owed to it, such as delivering a queued list or answering a list
     /// request.
     ///
-    /// Once less than half of the list's 30 days is left, a receive sends the counterparty a
-    /// newer version with the same endpoints, at most 20 such renewals in one receive, and
-    /// none while sends to it are held or the list's delivery is unknown (Paykit wire 4.13,
-    /// Renewal). A list with a single-use endpoint is never renewed this way.
+    /// Once less than half of the list's 30 days is left, a receive queues for the counterparty
+    /// a newer version with the same endpoints, which the next [`Paykit::flush`] sends. It
+    /// queues at most 20 such renewals in one receive, and none while sends to the counterparty
+    /// are held or the list's delivery is unknown (Paykit wire 4.13, Renewal). A list with a
+    /// single-use endpoint is never renewed this way.
     ///
     /// While another copy of the app (the same App ID) reserved the counterparty's newest
     /// version, this one neither renews its list nor answers its list requests, and the same
@@ -903,8 +893,8 @@ impl Paykit {
     /// counterparty already chosen is kept and goes at a later receive, and a first share,
     /// to a counterparty not chosen, stores nothing: the host calls again once sharing is
     /// allowed. Once the set is stored, a failure of its publication leaves it stored, and a
-    /// later receive delivers it. Once its list is queued, a failed try to deliver it is no
-    /// failure of the call.
+    /// later receive queues it. This call tries at once to deliver its list; once that is
+    /// queued, a failed try is no failure of the call, and [`Paykit::flush`] tries it again.
     ///
     /// # Errors
     ///
@@ -1321,7 +1311,8 @@ impl Paykit {
             // whose delivery ended isn't tried: what is owed in its place is decided below.
             if same_list
                 && prior.delivery == FirstDelivery::Open
-                && !self.try_open_list(&prior.id, by).await?
+                && by == PublishedBy::Host
+                && !self.try_open_list(&prior.id).await?
             {
                 return Ok(None);
             }
@@ -1468,31 +1459,31 @@ impl Paykit {
             self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
                 .await?;
         }
-        // The list is recorded and queued: the next flush makes a try that failed, and the
-        // next look at the list sees its acceptance.
-        match self.try_new_list(&mut recipient, &issue).await {
-            Err(error) if by.reports(&error) => Err(error),
-            _ => Ok(None),
+        // The list is recorded and queued: a try that failed is no failure of the host's call.
+        // The next flush makes it, and the next look at the list sees its acceptance.
+        if by == PublishedBy::Host {
+            let _ = self.try_new_list(&mut recipient, &issue).await;
         }
+        Ok(None)
     }
 
     /// Try now to deliver `msg_id`, an earlier list or withdrawal whose delivery isn't known
     /// to have ended, and return whether the try could be made. One that couldn't is no
     /// failure of the call only while the client shows the message still queued, so that the
     /// next flush tries it: otherwise nothing would send it, and the call says so.
-    async fn try_open_list(&mut self, msg_id: &str, by: PublishedBy) -> Result<bool> {
+    async fn try_open_list(&mut self, msg_id: &str) -> Result<bool> {
         let Err(error) = self.send_message(msg_id).await else {
             return Ok(true);
         };
-        let error = error.into();
         let queued = matches!(
             self.app.delivery(msg_id).await,
             Ok(Some(Delivery::Queued { .. }))
         );
-        if by.reports(&error) || !queued {
-            return Err(error);
+        if queued {
+            Ok(false)
+        } else {
+            Err(error.into())
         }
-        Ok(false)
     }
 
     /// Try now to deliver `issue`, just recorded and queued, and note its acceptance.
