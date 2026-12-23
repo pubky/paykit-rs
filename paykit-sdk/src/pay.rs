@@ -4867,7 +4867,8 @@ impl Paykit {
         deadline: Option<u64>,
     ) -> Result<LocalWrite> {
         let slot = key::settled_obligation(obligation);
-        let at_done = state::SettledObligation::at_done(deadline, self.service_time());
+        let generation = self.app.cursor().generation;
+        let at_done = state::SettledObligation::at_done(deadline, self.service_time(), generation);
         let held = self.local_get::<state::SettledObligation>(&slot).await?;
         let mark = state::SettledObligation::merge_opt(held, Some(at_done)).unwrap_or(at_done);
         state::local_put(&slot, &mark)
@@ -4877,11 +4878,15 @@ impl Paykit {
     /// that a FREE view of it isn't a rollback by the service followed now, which never held
     /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
     /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
-    /// kept beyond what that proof shows. A view or a mark without one names no service, so it
-    /// may be the followed one's, and its loss of the claim still raises the alarm.
+    /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
+    /// which counts the proof's: the client keeps the lost service's proof also once the
+    /// followed one showed the claim SETTLED at a lower step. A view or a mark without a proof
+    /// names no service, so it may be the followed one's, and its loss of the claim still
+    /// raises the alarm.
     async fn settled_before_a_loss(
         &self,
         kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
+        mark: crate::state::SettledObligation,
     ) -> Result<bool> {
         let Some(kept) = kept else {
             return Ok(false);
@@ -4898,7 +4903,7 @@ impl Paykit {
             && self
                 .history_start()
                 .await?
-                .is_some_and(|start| proof.envelope().generation < start))
+                .is_some_and(|start| mark.settled_at_generation.is_some_and(|seen| seen < start)))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
@@ -4953,7 +4958,10 @@ impl Paykit {
                             fresh_evidence
                                 .as_ref()
                                 .and_then(crate::state::SettledObligation::from_evidence),
-                            crate::state::SettledObligation::from_view(view),
+                            crate::state::SettledObligation::from_view(
+                                view,
+                                self.app.cursor().generation,
+                            ),
                         ),
                     ),
                 );
@@ -4979,7 +4987,9 @@ impl Paykit {
             }
             if view.is_some()
                 && !settled.deletable(self.service_time())
-                && !self.settled_before_a_loss(before_evidence.as_ref()).await?
+                && !self
+                    .settled_before_a_loss(before_evidence.as_ref(), settled)
+                    .await?
             {
                 let alarm = self
                     .app
