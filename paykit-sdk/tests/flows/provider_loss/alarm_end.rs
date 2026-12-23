@@ -388,6 +388,86 @@ async fn test_alarm_end_a_claim_settled_at_the_next_service_too_raises_the_alarm
     rolled_back(&w, &mut wallet, &asked).await;
 }
 
+#[tokio::test]
+async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raises_the_alarm() {
+    // The phone keeps the proof of the claim the lost service settled after six steps, by two
+    // apps the signer removes with the loss. The next one takes nothing of theirs, and the
+    // tablet settles the claim there after fewer. A finished claim is read without its entries,
+    // so what the phone keeps stays the lost service's; but the phone saw this one hold the
+    // claim settled too, so its answer that shows it free is a rollback (Paykit spec 7.2, Kept
+    // proofs; Dispatch spec 10.1, 12.6).
+    let w = World::new();
+    let transport = EarlierAnswer::new(&w, super::NEXT_SECRET);
+    let mut wallet = w.wallet("wallet").await;
+    let mut spare = w.wallet("spare").await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut phone = w
+        .join_through(
+            &w.alice,
+            "phone",
+            AppScopes::new().pay().build().unwrap(),
+            Default::default(),
+            store(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        )
+        .await;
+    let asked = requested(&w, [&mut wallet, &mut phone]).await;
+    let distrust_from = w.clock.now_ms();
+    let removed = [wallet.app_id(), spare.app_id()].map(|app_id| RemovedApp {
+        app_id,
+        distrust_from,
+    });
+    w.clock.advance_ms(60_000);
+    claim(&mut wallet, asked.attempt(0, [21; 16])).await;
+    claim(&mut wallet, ClaimOp::failed(asked.obligation, 1, [21; 16])).await;
+    let (paid, open) = ([31; 16], [32; 16]);
+    claim(&mut wallet, asked.attempt(2, paid)).await;
+    // The wallet's attempt is orphaned, and the user lets the spare app try: its attempt is
+    // open when the wallet's is done, so the phone reads the claim with its entries.
+    w.clock.advance_ms(400_000);
+    claim(&mut spare, ClaimOp::unknown(asked.obligation, 3, paid)).await;
+    claim(&mut spare, asked.attempt(4, open)).await;
+    claim(&mut wallet, asked.done(5, paid)).await;
+    refused_as_paid(&w, &mut phone, &asked.request).await;
+    assert!(keeps_a_proof(&phone, &asked).await);
+
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            for app in removed {
+                body.apps.retain(|listed| listed.app_id != app.app_id);
+                body.removed.push(app);
+            }
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    follow_loss(&mut tablet).await;
+    claim(&mut tablet, asked.attempt(0, [33; 16])).await;
+    claim(&mut tablet, ClaimOp::failed(asked.obligation, 1, [33; 16])).await;
+    follow_loss(&mut phone).await;
+    // The first answer the transport keeps, which the service gives again after its rollback.
+    *transport.path.lock().unwrap() = Some("/claims/".into());
+    refused_as_paid(&w, &mut phone, &asked.request).await;
+    // The phone's upload took a step of its own.
+    let (_, step) = claim_shown(&mut tablet, &asked).await;
+    claim(&mut tablet, asked.attempt(step, [34; 16])).await;
+    claim(&mut tablet, asked.done(step + 1, [34; 16])).await;
+    let read = tablet.app_mut().read_claim(&asked.obligation).await;
+    let read = read.unwrap().expect("the claim");
+    assert_eq!(
+        (read.view.status, read.view.step),
+        (ClaimStatus::Settled, 5)
+    );
+    assert!(read.entries.is_empty(), "{read:?}");
+    refused_as_paid(&w, &mut phone, &asked.request).await;
+    let kept = phone.app().claim_evidence(&asked.obligation).await.unwrap();
+    assert_eq!(kept.unwrap().view.step, 6);
+    transport.overtaken.store(true, Ordering::SeqCst);
+    rolled_back(&w, &mut phone, &asked).await;
+}
+
 /// The app takes the free claim of `asked` for a rollback: it stops, and pays nothing.
 async fn rolled_back(w: &World, app: &mut Paykit, asked: &Requested) {
     let stopped = app

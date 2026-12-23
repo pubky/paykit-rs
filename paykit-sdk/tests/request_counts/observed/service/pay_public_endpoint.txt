@@ -18,7 +18,7 @@ totals
   rounds: 10
   wire bytes: up 11267, down 13344
   store calls: get 187, scan 65, commit 28, commit_if 0, acquire 0
-  store bytes: read 82288, scanned 87966, written 137581
+  store bytes: read 82288, scanned 88071, written 137677
   timers armed: 2000 ms (not fired)
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
@@ -31,7 +31,7 @@ marks
 store bytes scanned by key family
   chain/: 206
   ocert/: 1706
-  opq/: 76542
+  opq/: 76647
   out/: 7202
   p/paykit/bk/: 0
   p/paykit/bw/: 0

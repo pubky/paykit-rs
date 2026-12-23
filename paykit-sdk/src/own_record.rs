@@ -235,8 +235,15 @@ impl Paykit {
         on_heap(|| self.reads_before_record_edit()).await?;
         // Before this call's ask is kept over a held change's.
         Box::pin(self.held_change_settled()).await?;
+        on_heap(|| self.record_for_edit()).await
+    }
+
+    /// The record an edit builds on, after the edit's checks of the app's standing, in their
+    /// order: Paykit's of the certificate, then the client's refusal of an app stopped,
+    /// paused, left or gone.
+    async fn record_for_edit(&mut self) -> Result<ProtocolRecord> {
         self.refresh_own()?;
-        on_heap(|| self.desired_record()).await
+        self.desired_record().await
     }
 
     /// The reads an edit or an update of the record makes before it signs: a restore's first
@@ -245,11 +252,13 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// Those reads' own; the record's wait ([`Paykit::record_wait`]) when they end short.
+    /// Those reads' own; a stopped first read's own cause, as [`Paykit::read_before_record_edit`]
+    /// says for the later ones; the record's wait ([`Paykit::record_wait`]) when they end short.
     async fn reads_before_record_edit(&mut self) -> Result<()> {
         self.own_record_known()?;
         on_heap(|| self.make_first_read()).await?;
         if self.first_read_pending() {
+            on_heap(|| self.record_for_edit()).await?;
             return Err(self.record_wait());
         }
         on_heap(|| self.first_read_before_writing()).await?;
@@ -291,13 +300,9 @@ impl Paykit {
             self.remember_read(summary);
             self.kept_reads_for_record_edit_only = only_edit_reads;
             if stopped {
-                // The edit's own checks of the app's standing, in its order: Paykit's of the
-                // certificate, then the client's. A stop for good, such as the app's removal,
-                // reaches the host as itself, not as a wait.
-                self.refresh_own()?;
-                let read = self.app.protocol_record(PROTOCOL_NAME).await;
-                self.note_own_record_write(&read);
-                read?;
+                // A stop for good, such as the app's removal, reaches the host as itself, not
+                // as a wait.
+                on_heap(|| self.record_for_edit()).await?;
                 break;
             }
             // A read that leaves nothing more for the next one gets no further when made
