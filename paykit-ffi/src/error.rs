@@ -17,9 +17,6 @@ pub enum WalletError {
     /// The SDK has no installed wallet under this App ID.
     #[error("no wallet with this app id")]
     NotJoined,
-    /// The restored app awaits the host's answer about use after this backup.
-    #[error("the restore question is open")]
-    RestoreQuestionOpen,
     /// This enrollment reference has no pending request for the operation.
     #[error("the enrollment is absent or already complete")]
     EnrollmentUnavailable,

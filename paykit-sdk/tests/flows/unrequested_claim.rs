@@ -17,7 +17,7 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 
-use crate::common::{btc, endpoint, list_version, store, World, HOUR_MS};
+use crate::common::{btc, endpoint, list_version, store, FinishRestore, World, HOUR_MS};
 
 /// An online payment without a request: to the payee's Private Payment List, or to its
 /// public endpoint (Paykit spec 8.4, Destinations).
@@ -197,7 +197,7 @@ async fn restored(mode: Mode) {
         matches!(report.resolved.as_slice(), [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id),
         "{report:?}"
     );
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     assert_eq!(journaled_on(&app, &attempt_id).await, key);
     only_attempt(&mut app, &key, &attempt_id, Outcome::Done).await;
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
@@ -582,7 +582,7 @@ async fn test_unrequested_claim_offline_public_payment_never_takes_the_unblinded
     assert_eq!(restored.app_id(), app_id);
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.resume_payments().await.unwrap();
     restored.resume_payments().await.unwrap();
     assert!(read_of(&w, from, &key));

@@ -11,11 +11,27 @@ pub struct WalletRestoreState {
     pub reconciling: bool,
     /// The cursor verdict from the verified service read, when available.
     pub cursor: Option<CursorStatus>,
-    /// Registrations since the backup whose use the user must account for: always empty,
-    /// since a restore takes them as its own (Dispatch spec 12.4).
-    pub registrations: Vec<u64>,
-    /// An alarm that stopped the installation, including a refused registration.
+    /// An alarm that stopped the installation.
     pub alarm: Option<DispatchAlarm>,
+}
+
+/// The pause of a wallet that another copy of this app took over from (Dispatch spec 3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct WalletPause {
+    /// The number of the receive key the other copy registered.
+    pub n: u64,
+    /// This device's clock when this wallet learned of it. `AccountEvent.RegisteredElsewhere`
+    /// carries the service's time of the registration, when it is known.
+    pub seen_at_ms: u64,
+}
+
+impl From<paykit_sdk::Pause> for WalletPause {
+    fn from(pause: paykit_sdk::Pause) -> Self {
+        Self {
+            n: pause.n,
+            seen_at_ms: pause.seen_at_ms,
+        }
+    }
 }
 
 /// Original apps, verified reports and explicit removals for one provider loss (Paykit spec 7.3).
@@ -182,7 +198,6 @@ impl NativeWallet {
                 Ok(WalletRestoreState {
                     reconciling: app.reconcile_mode(),
                     cursor: app.restore_held_cursor().map(Into::into),
-                    registrations: Vec::new(),
                     alarm: app.alarm().cloned().map(Into::into),
                 })
             })
@@ -190,21 +205,26 @@ impl NativeWallet {
         .await
     }
 
-    /// Refused: a restore takes the registrations made since its backup as its own and asks
-    /// about none (Dispatch spec 12.4).
-    pub async fn confirm_restored_registrations(
-        &self,
-        _registrations: Vec<u64>,
-    ) -> Result<(), WalletError> {
-        Err(WalletError::invalid("registrations"))
-    }
-
-    /// Refused, as [`Self::confirm_restored_registrations`]. A user who doesn't recognize
-    /// another copy of the app removes the app in their signer (Dispatch spec 3.6).
-    pub async fn refuse_restored_registrations(
-        &self,
-        _registrations: Vec<u64>,
-    ) -> Result<(), WalletError> {
-        Err(WalletError::invalid("registrations"))
+    /// The wallet's pause: another copy of this app, such as one restored on the user's new
+    /// phone, took over from this one (Dispatch spec 3.6). It sends no request, so a host asks
+    /// right after `WalletHost::load`, and shows what it answers as a status, not a question.
+    ///
+    /// While it stands this wallet pays nothing, sends nothing and takes no backup: each call
+    /// that would is refused with the code `paused` ([`WalletError::Recovery`]), and nothing it
+    /// holds is lost. Lists such as `requests` and `payments` still answer what it held.
+    ///
+    /// Only the user ends it, by going on with this phone: the host then calls
+    /// `WalletHost::restore` with this app's ID and its newest backup, on the same store. The
+    /// other copy is paused in its turn. A user who doesn't recognize the other copy removes
+    /// the app in their signer.
+    pub async fn paused(&self) -> Result<Option<WalletPause>, WalletError> {
+        self.with_wallet(move |wallet| {
+            Box::pin(async move {
+                // Local inspection reloads a failed commit without handing duties to the host.
+                wallet.app_mut().pending_duty_events().await?;
+                Ok(wallet.paused().map(Into::into))
+            })
+        })
+        .await
     }
 }

@@ -6,7 +6,8 @@ use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{
-    btc, endpoint, inject_raw_value, list_version, single_use_payload, World, HOUR_MS,
+    btc, endpoint, inject_raw_value, list_version, single_use_payload, FinishRestore, World,
+    HOUR_MS,
 };
 
 /// How many `private_payment_list_request`s `shop` takes at its next receive. It publishes no
@@ -906,7 +907,7 @@ pub(crate) fn store_bundle_at(
         cert,
         first,
         epoch,
-        &|scope| protocol.has_keys(scope),
+        &|scope| scope == "chat" || protocol.has_keys(scope),
     )
     .unwrap();
     for part in parts {
@@ -1436,10 +1437,7 @@ async fn restored_onto(
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     restored
 }
 

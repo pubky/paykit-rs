@@ -443,27 +443,19 @@ pub(crate) async fn restored_list_seller(
     if !listed {
         return Err(WalletError::invalid("restored test seller listing"));
     }
-    // A restored app may list its shared records over several reconcile passes, each refused
-    // as not now until the listing is done (Paykit spec 6, 7.3).
+    // A restored app may list its shared records over several reads: the finish waits for them
+    // (Paykit spec 6, 7.3).
     let mut reconciled = false;
     for _ in 0..8 {
-        match seller.reconcile().await {
-            Ok(_) => {
-                reconciled = true;
-                break;
-            }
-            Err(WalletError::RetryLater { failure })
-                if failure
-                    .refusal
-                    .as_ref()
-                    .is_some_and(|r| matches!(r.0, paykit_sdk::Refusal::NotNow(_))) => {}
-            Err(error) => return Err(error),
+        if let crate::ReconciliationFinish::Done { .. } = seller.finish_reconciliation().await? {
+            reconciled = true;
+            break;
         }
+        seller.receive().await?;
     }
     if !reconciled {
         return Err(WalletError::invalid("restored test seller reconciliation"));
     }
-    seller.end_confirmed_reconciliation().await?;
     world.lose_answer("POST", "/inbox");
     seller
         .publish_list_to(

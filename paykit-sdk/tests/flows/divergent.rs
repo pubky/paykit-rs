@@ -22,7 +22,9 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{StateStore, WriteBatch};
 use pubky_dispatch_core::claims::ClaimStatus;
 
-use crate::common::{btc, draft, endpoint, list_version, request_from, store, World, HOUR_MS};
+use crate::common::{
+    btc, draft, endpoint, list_version, request_from, store, FinishRestore, World, HOUR_MS,
+};
 
 /// Set (`on`) or clear the client's flag that the latest view of `record` shows it divergent,
 /// in the namespace of `app` on `store`.
@@ -1235,7 +1237,7 @@ async fn test_divergent_held_request_shows_held_and_divergent() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut restored).await;
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     let record = restored.request(&request).await.unwrap().record;
     set_divergent(&restored_store, &restored, &record, true);
@@ -1414,7 +1416,7 @@ async fn test_divergent_ended_mark_stays_ended_through_a_restore_and_a_listing()
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     assert!(restored.divergent_records().await.unwrap().is_empty());
     assert!(restored

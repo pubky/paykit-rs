@@ -2469,7 +2469,7 @@ pub(crate) fn restore_paykit_layer(
     // until then, whichever certificate the client lists under.
     // No new attempt until a reconcile has run the payer pass, under `paykit_pay`: the backup
     // doesn't hold the attempts made after it (`Paykit::payer_pass_owed`).
-    let owed = state::local_put(key::PAYER_PASS_OWED, &true)
+    let owed = state::local_put(key::PAYER_PASS_OWED, &crate::hold::PayerPass::Owed)
         .map_err(|_| String::from("the restore's payer pass mark can't be written"))?;
     writes.push(owed);
     // Check the restored records for original deliveries whose disposition the host must

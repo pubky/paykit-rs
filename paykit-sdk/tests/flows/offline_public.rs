@@ -5,7 +5,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
 use pubky_dispatch_core::claims::Outcome;
 
-use crate::common::{btc, endpoint, store, World};
+use crate::common::{btc, endpoint, store, FinishRestore, World};
 
 mod recording;
 
@@ -268,7 +268,7 @@ async fn test_offline_public_paid_journal_after_restore_waits_on_silent_claim() 
     .unwrap();
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.resume_payments().await.unwrap();
     assert!(restored
         .app_mut()
@@ -806,7 +806,7 @@ async fn in_place_restore_after_a_submitted_recording(answered: bool) {
     // Nothing records the attempt again: the recording submitted before is the only one.
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.resume_payments().await.unwrap();
     restored.resume_payments().await.unwrap();
     assert_eq!(seen.recordings(&id), 1);
@@ -869,7 +869,7 @@ async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool
         .add_dispatch(world.alice.origin(), world.alice.dispatch());
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     let outcomes = restored.resume_payments().await.unwrap();
     assert!(
         matches!(

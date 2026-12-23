@@ -3,6 +3,7 @@
 use super::{
     method::Account,
     public::sign_again,
+    reconcile::{finish, finish_with_swap},
     signer,
     storage::DeviceStore,
     wallet::{enrolled_wallet, host, run},
@@ -1584,7 +1585,7 @@ async fn restored_swap_wallet(
 /// live as long.
 type Restored = (Arc<NativeWallet>, (Arc<WalletHost>, tempfile::TempDir));
 
-/// The restored wallet's queue is as each confirmed end leaves it: reconcile mode over with
+/// The restored wallet's queue is as both finishes leave it: reconcile mode over with
 /// the continuity, nothing the restore held, each request queued once, the commit gone.
 async fn assert_finished(restored: &NativeWallet, commit: &str, requests: &[String]) -> TestResult {
     assert!(!restored.restore_state().await?.reconciling);
@@ -1597,88 +1598,6 @@ async fn assert_finished(restored: &NativeWallet, commit: &str, requests: &[Stri
     assert!(held.is_empty(), "{held:?}");
     assert_eq!(queued, requests);
     assert!(!queued.iter().any(|id| id == commit));
-    Ok(())
-}
-
-/// Either confirmed call alone, in a restored wallet that runs Paykit and `swap` and
-/// continues unverified, finishes both protocols; the other call after it changes nothing.
-async fn confirmed_end_alone(world: &World, swap_call: bool) -> TestResult {
-    let ((restored, _host), phone, commit, requests) = restored_swap_wallet(world, true).await?;
-    let mut remaining = 8;
-    loop {
-        match restored.reconcile().await {
-            Ok(_) => break,
-            Err(WalletError::RetryLater { failure })
-                if failure.code() == "records_unlisted" && remaining > 1 =>
-            {
-                remaining -= 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    assert!(restored.restore_state().await?.reconciling);
-    let (held, queued) = swap_queue(&restored).await?;
-    assert_eq!(held, requests);
-    assert_eq!(queued, requests, "the restore withdrew the commit");
-    if swap_call {
-        restored.end_swap_reconciliation().await?;
-    } else {
-        restored.end_confirmed_reconciliation().await?;
-    }
-    assert_finished(&restored, &commit, &requests).await?;
-    // The other call, and the same one, after it: nothing left to do.
-    restored.end_confirmed_reconciliation().await?;
-    restored.end_swap_reconciliation().await?;
-    assert_finished(&restored, &commit, &requests).await?;
-    restored.shutdown().await?;
-    phone.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_swap_confirmed_end_alone_finishes_both() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_end_alone(world, false).await
-    });
-}
-
-#[test]
-fn test_swap_confirmed_swap_end_alone_finishes_both() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_end_alone(world, true).await
-    });
-}
-
-/// A confirmed call stopped by a store failure at the first release of a swap request the
-/// restore held, and the wallet reopened: reconcile mode is over with the requests still
-/// held, and the other call settles them.
-async fn stopped_at_the_first_release(world: &World, swap_call: bool) -> TestResult {
-    let ((restored, (restored_host, _dir)), phone, commit, requests) =
-        restored_swap_wallet(world, true).await?;
-    let app_id = restored.app_id().await?;
-    let faulty = failing_store(&restored_host, restored, |store, held| {
-        // The write that releases the first request the restore holds.
-        store.fail_put_once(format!("out/{}", held[0]).as_bytes());
-    })
-    .await?;
-    let stopped = if swap_call {
-        faulty.end_swap_reconciliation().await
-    } else {
-        faulty.end_confirmed_reconciliation().await
-    };
-    assert!(stopped.is_err(), "the release went through");
-    faulty.shutdown().await?;
-    let reopened = restored_host.load(app_id).await?;
-    assert!(!reopened.restore_state().await?.reconciling);
-    assert_eq!(swap_queue(&reopened).await?.0, requests);
-    if swap_call {
-        reopened.end_confirmed_reconciliation().await?;
-    } else {
-        reopened.end_swap_reconciliation().await?;
-    }
-    assert_finished(&reopened, &commit, &requests).await?;
-    reopened.shutdown().await?;
-    phone.shutdown().await?;
     Ok(())
 }
 
@@ -1713,189 +1632,13 @@ async fn failing_store(
     Ok(faulty)
 }
 
-#[test]
-fn test_swap_confirmed_end_stopped_at_the_first_release_finishes_on_reopen() {
-    run(Backend::Scripted, async |world: &World| {
-        stopped_at_the_first_release(world, false).await
-    });
-}
-
-#[test]
-fn test_swap_confirmed_swap_end_stopped_at_the_first_release_finishes_on_reopen() {
-    run(Backend::Scripted, async |world: &World| {
-        stopped_at_the_first_release(world, true).await
-    });
-}
-
-/// A wallet, beside the user's phone, is backed up at key 0; the phone writes on, and the
-/// wallet rotates its receive key three times, each after more of the phone's writes. It is
-/// restored on a new host that reads one item a page. An end the user confirms before the last
-/// page is refused and reconcile mode stays on: the registrations of keys 1 and 2 are still to
-/// come. The restore takes them as its own, so after the last page the same call goes, and so
-/// does every later one (Dispatch spec 12.4 step 2.4). With `swap`, the refused end settles
-/// nothing: the swap request the backup carried stays held until the call goes.
-async fn confirmed_end_waits_for_the_last_page(world: &World, swap: bool) -> TestResult {
-    let name = if swap { "later-swap" } else { "later" };
-    let scopes = WalletScopes {
-        pay: true,
-        swap,
-        ..Default::default()
-    };
-    let (wallet, _) = wallet_on(
-        world,
-        name,
-        scopes,
-        Some(pubky_dispatch::limits::Limits::default()),
-    )
-    .await?;
-    let phone_scopes = WalletScopes {
-        pay: true,
-        contacts: true,
-        manage_contacts: true,
-        ..Default::default()
-    };
-    let (phone, _) = wallet_with(world, name, phone_scopes, false).await?;
-    wallet.receive().await?;
-    let app_id = wallet.app_id().await?;
-    let mut requests = Vec::new();
-    if swap {
-        let provider = world.identity("provider")?.public();
-        let list = wallet.swap_request_list(pubky_id(&provider), None, None, true);
-        requests.push(list.await?.msg_id);
-    }
-    let backup = wallet.backup().await?;
-    for n in 1..=9u8 {
-        let peer = world.identity(&format!("peer{n}"))?.public();
-        phone.keep_peer(peer.into()).await?;
-        phone.receive().await?;
-        if n > 6 {
-            wallet.receive().await?;
-            let rotated = wallet
-                .with_wallet(|app| Box::pin(async move { Ok(app.app_mut().rotate().await?) }))
-                .await?;
-            assert!(rotated);
-        }
-    }
-    wallet.shutdown().await?;
-
-    let dir = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
-    let mut restored_host =
-        Arc::into_inner(host(world, dir.path(), account)).ok_or("the host is shared")?;
-    restored_host.config.app.page_size = 1;
-    let restored_host = Arc::new(restored_host);
-    let restored = restored_host.restore(app_id, backup).await?;
-    let mut more = restored.receive().await?.more;
-    assert!(more);
-    for _ in 0..12 {
-        let refused = if swap {
-            restored.end_swap_reconciliation().await
-        } else {
-            restored.end_confirmed_reconciliation().await
-        };
-        assert!(
-            matches!(&refused, Err(WalletError::RetryLater { failure }) if failure.code() == "client_not_now"),
-            "{refused:?}"
-        );
-        assert!(restored.restore_state().await?.reconciling);
-        if swap {
-            assert_eq!(swap_queue(&restored).await?.0, requests);
-        }
-        more = restored.receive().await?.more;
-        if !more {
-            break;
-        }
-    }
-    assert!(!more);
-    if swap {
-        restored.end_swap_reconciliation().await?;
-    } else {
-        restored.end_confirmed_reconciliation().await?;
-    }
-    assert!(!restored.restore_state().await?.reconciling);
-    if swap {
-        assert_eq!(swap_queue(&restored).await?, (Vec::new(), requests));
-    }
-    restored.end_confirmed_reconciliation().await?;
-    if swap {
-        restored.end_swap_reconciliation().await?;
-    }
-    restored.shutdown().await?;
-    phone.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_swap_confirmed_end_waits_for_the_last_page_without_swap() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_end_waits_for_the_last_page(world, false).await
-    });
-}
-
-#[test]
-fn test_swap_confirmed_end_waits_for_the_last_page() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_end_waits_for_the_last_page(world, true).await
-    });
-}
-
-/// A confirmed end stopped after Paykit's own steps and before the end, the wallet reopened:
-/// reconcile mode is still on, so a swap commit is still refused, and the swap's call, made
-/// after the reopen, finishes both.
-async fn stopped_before_the_end(world: &World) -> TestResult {
-    let ((restored, (restored_host, _dir)), phone, commit, requests) =
-        restored_swap_wallet(world, true).await?;
-    let app_id = restored.app_id().await?;
-    restored
-        .with_wallet(|app| Box::pin(async move { Ok(app.prepare_end_reconcile().await?) }))
-        .await?;
-    restored.shutdown().await?;
-    let reopened = restored_host.load(app_id).await?;
-    assert!(reopened.restore_state().await?.reconciling);
-    let provider = world.identity("provider")?.public();
-    let refused = reopened
-        .swap_commit(pubky_id(&provider), commit_body(), "{}".into(), None)
-        .await;
-    assert!(
-        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "dispatch_client_hold"),
-        "{refused:?}"
-    );
-    reopened.end_swap_reconciliation().await?;
-    assert_finished(&reopened, &commit, &requests).await?;
-    reopened.shutdown().await?;
-    phone.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_swap_confirmed_end_stopped_after_paykit_steps_finishes_on_reopen() {
-    run(Backend::Scripted, async |world: &World| {
-        stopped_before_the_end(world).await
-    });
-}
-
-/// Finish Paykit's part of `wallet`'s reconciliation as a host does after each receive,
-/// expecting no user step.
-async fn finish_paykit(wallet: &NativeWallet) -> Res<()> {
-    for _ in 0..8 {
-        match wallet.finish_reconciliation().await? {
-            ReconciliationFinish::Later => {
-                wallet.receive().await?;
-            }
-            ReconciliationFinish::Done { .. } => return Ok(()),
-            ReconciliationFinish::NeedsUser { .. } => panic!("Paykit's finish asked"),
-        }
-    }
-    panic!("Paykit's finish never got past Later")
-}
-
 /// Finish both protocols of a restored `swap` wallet with no user step, in either order.
 async fn finishes_in_either_order(world: &World, swap_first: bool) -> TestResult {
     let ((restored, _dir), phone, commit, requests) = restored_swap_wallet(world, false).await?;
     let (held, _) = swap_queue(&restored).await?;
     assert_eq!(held, requests);
     if !swap_first {
-        finish_paykit(&restored).await?;
+        finish(&restored).await?;
         assert!(
             restored.restore_state().await?.reconciling,
             "swap's part waits"
@@ -1910,7 +1653,7 @@ async fn finishes_in_either_order(world: &World, swap_first: bool) -> TestResult
             restored.restore_state().await?.reconciling,
             "Paykit's part waits"
         );
-        finish_paykit(&restored).await?;
+        finish(&restored).await?;
     }
     assert!(!restored.restore_state().await?.reconciling);
     let (held, queued) = swap_queue(&restored).await?;
@@ -1948,7 +1691,7 @@ async fn finishes_across_a_reopen(world: &World, swap_first: bool) -> TestResult
             ReconciliationFinish::Done { .. }
         ));
     } else {
-        finish_paykit(&restored).await?;
+        finish(&restored).await?;
     }
     restored.shutdown().await?;
     let reopened = restored_host.load(app_id).await?;
@@ -1960,7 +1703,7 @@ async fn finishes_across_a_reopen(world: &World, swap_first: bool) -> TestResult
             ReconciliationFinish::Done { .. }
         ));
     } else {
-        finish_paykit(&reopened).await?;
+        finish(&reopened).await?;
     }
     assert_finished(&reopened, &commit, &requests).await?;
     reopened.shutdown().await?;
@@ -2002,7 +1745,7 @@ fn test_swap_finish_before_a_read_waits_and_keeps_the_held_messages() {
             ));
             assert_eq!(swap_queue(&reopened).await?, before);
         }
-        finish_paykit(&reopened).await?;
+        finish(&reopened).await?;
         assert!(matches!(
             reopened.finish_swap_reconciliation().await?,
             ReconciliationFinish::Done { .. }
@@ -2028,7 +1771,7 @@ fn test_swap_finish_stopped_at_the_first_release_finishes_on_reopen() {
             store.fail_put_once(format!("out/{}", held[0]).as_bytes());
         })
         .await?;
-        finish_paykit(&faulty).await?;
+        finish(&faulty).await?;
         assert!(faulty.restore_state().await?.reconciling);
         let stopped = faulty.finish_swap_reconciliation().await;
         assert!(stopped.is_err(), "the release went through");
@@ -2619,7 +2362,7 @@ fn test_swap_request_made_while_reconciling_needs_evidence_after_it_too() {
         let sent = restored
             .swap_request_status(pubky_id(&other), QID2.into())
             .await?;
-        restored.end_swap_reconciliation().await?;
+        finish_with_swap(&restored).await?;
         assert!(!restored.restore_state().await?.reconciling);
         // It waits past the end for the evidence: no flush can read a record at first, for it
         // or for the restored request.
@@ -3167,7 +2910,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
         for id in &requests {
             assert!(waits(&restored, id).await?);
         }
-        restored.end_swap_reconciliation().await?;
+        finish_with_swap(&restored).await?;
         assert!(swap_queue(&restored).await?.0.is_empty());
         restored.flush().await?;
         for id in &requests {

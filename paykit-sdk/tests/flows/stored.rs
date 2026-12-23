@@ -13,7 +13,7 @@ use pubky_dispatch_core::http::ErrorCode;
 
 use crate::common::{
     asked, btc, draft, endpoint, list_version, mark_senders, refuse_writes, request_from,
-    seed_marks, store, World,
+    seed_marks, store, FinishRestore, World,
 };
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -2340,9 +2340,7 @@ pub(crate) async fn restored(w: &World, mut app: Paykit) -> Paykit {
     .await
     .unwrap();
     app.reconcile().await.unwrap();
-    app.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    app.finish_restore().await.unwrap();
     app.receive(None).await.unwrap();
     app
 }
@@ -2457,9 +2455,7 @@ async fn test_stored_lists_told_again_before_a_given_up_message_dont_stop_its_fo
         .unwrap();
     assert!(lists < parked);
     app.reconcile().await.unwrap();
-    app.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    app.finish_restore().await.unwrap();
     app.receive(None).await.unwrap();
     let owed = app.app_mut().pending_duty_events().await.unwrap();
     assert!(

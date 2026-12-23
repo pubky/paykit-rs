@@ -3,7 +3,7 @@
 
 use super::{
     method::Account,
-    reconcile::{receive, reconcile, shop},
+    reconcile::{finish, receive, reconcile, shop},
     wallet::{enrolled_payer, host, run},
 };
 use crate::{
@@ -404,6 +404,50 @@ fn test_late_answer_paid_while_the_payer_side_waits_stays_until_recorded() {
     run(Backend::Scripted, late_paid_while_the_payer_side_waits);
 }
 
+/// Another copy of the wallet, restored on another device, takes over while a `pay` still runs
+/// here, which then answers that it was paid. This wallet records nothing any more, so it stops
+/// trying and keeps the answer. The wallet a restore opens on this device records it with its
+/// proof (Dispatch spec 3.6; Paykit spec 7.2).
+async fn late_paid_once_another_copy_took_over(world: &World) -> TestResult {
+    let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    // Only the late answer says the payment was made.
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (here, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id.clone(), "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    let backup = wallet.backup().await?;
+    let copy = host(world, other.path(), account.clone())
+        .restore(id.clone(), backup)
+        .await?;
+    receive(&copy, 0).await?;
+    let newest = copy.backup().await?;
+    copy.shutdown().await?;
+    assert!(wallet.receive().await?.stopped);
+    assert!(wallet.paused().await?.is_some());
+
+    answer(&account, &attempt).await?;
+    assert!(settled(&wallet, &app).await?, "a paused wallet tries again");
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(proofs(&wallet, &attempt).await?.is_empty());
+    wallet.shutdown().await?;
+
+    let back = here.restore(id, newest).await?;
+    receive(&back, 0).await?;
+    reconcile(&back).await?;
+    recorded_once(&back, &app, &account, &attempt).await?;
+    back.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_in_a_paused_wallet_kept_for_the_restore_here() {
+    run(Backend::Scripted, late_paid_once_another_copy_took_over);
+    run(Backend::Service, late_paid_once_another_copy_took_over);
+}
+
 /// How far a restored wallet is when the late answer of a payment its journal lacks comes.
 #[derive(Clone, Copy, PartialEq)]
 enum Restored {
@@ -441,7 +485,7 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     receive(&restored, 0).await?;
     if at != Restored::Read {
         let report = reconcile(&restored).await?;
-        restored.end_confirmed_reconciliation().await?;
+        finish(&restored).await?;
         let [doubtful] = report.doubtful.as_slice() else {
             return Err("expected one payment in doubt".into());
         };

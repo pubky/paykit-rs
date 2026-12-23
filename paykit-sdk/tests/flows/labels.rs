@@ -9,7 +9,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::message::MessagePlaintext;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, request_from, store, FinishRestore, World};
 
 #[tokio::test]
 async fn test_labels_reply_reaches_only_the_labelled_app_and_request() {
@@ -240,10 +240,7 @@ async fn early_stops_after_renewal(restore: bool) {
     if restore {
         crate::common::finish_listing(&mut payer).await;
         payer.reconcile().await.unwrap();
-        payer
-            .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-            .await
-            .unwrap();
+        payer.finish_restore().await.unwrap();
     }
     w.deliver(&w.alice, "issuer", &w.bob, &[app_id], &request);
     let id = pubky_dispatch_core::message::Message::parse(request.json(), &[])

@@ -1038,7 +1038,6 @@ fn every_not_now_kind() -> Vec<NotNowKind> {
         ListingRetryKind::Receive,
         ListingRetryKind::OriginalAction,
         ListingRetryKind::Reconcile,
-        ListingRetryKind::EndReconcile,
         ListingRetryKind::Unknown,
     ]
     .into_iter()

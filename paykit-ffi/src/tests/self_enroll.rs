@@ -198,11 +198,7 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     assert_eq!(wallet.identity().await?, id.public().to_vec());
     assert_eq!(wallet.app_id().await?, info.app_id);
     wallet.receive().await?;
-    // A wallet without `swap` has no swap reconciliation to end.
-    assert!(matches!(
-        wallet.end_swap_reconciliation().await,
-        Err(WalletError::InvalidInput { field }) if field == "swap"
-    ));
+    // A wallet without `swap` has no swap reconciliation to finish.
     assert!(matches!(
         wallet.finish_swap_reconciliation().await,
         Err(WalletError::InvalidInput { field }) if field == "swap"
@@ -344,8 +340,8 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             Err(error) => return Err(error.into()),
         }
     }
-    // Swap has restore steps of its own: the app stays in reconcile mode until the
-    // confirmed end, which runs both protocols' steps, ends it.
+    // Swap has restore steps of its own: the app stays in reconcile mode until each of
+    // the two protocols has finished its part.
     assert!(restored.restore_state().await?.reconciling);
     // The restore withdrew the commit before anything could send it; the requests wait
     // under the restore's hold.
@@ -384,7 +380,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     let (held, queued) = swap_messages(&restored).await?;
     assert!(queued.contains(&left), "{queued:?}");
     assert_eq!(held, requests);
-    restored.end_swap_reconciliation().await?;
+    super::reconcile::finish_with_swap(&restored).await?;
     assert!(!restored.restore_state().await?.reconciling);
     // Section 9.3: the restore holds the requests no more; the commit queued since stays.
     let (held, queued) = swap_messages(&restored).await?;
@@ -407,7 +403,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             })
         })
         .await?;
-    restored.end_swap_reconciliation().await?;
+    super::reconcile::finish_with_swap(&restored).await?;
     let (_, queued) = swap_messages(&restored).await?;
     assert!(
         queued.contains(&later) && queued.contains(&status),

@@ -10,7 +10,9 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::Transport;
 
-use crate::common::{asked, draft, request_from, store, ListsStore, ReadHook, World};
+use crate::common::{
+    asked, draft, request_from, store, FinishRestore, ListsStore, ReadHook, World,
+};
 
 const MINUTE_MS: u64 = 60_000;
 
@@ -2481,7 +2483,7 @@ async fn test_blocked_return_floor_that_does_not_read_holds_every_one_time_reque
 }
 
 /// The identity's `block_floor` record.
-fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
+pub(crate) fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
     pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
             "paykit.block_floor",
@@ -3822,9 +3824,7 @@ async fn reconciled(app: &mut Paykit) {
         done = app.reconcile().await;
     }
     done.unwrap();
-    app.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    app.finish_restore().await.unwrap();
 }
 
 #[tokio::test]
@@ -6434,8 +6434,9 @@ async fn test_blocked_return_kept_floor_raise_holds_the_restore_verdict() {
     .await
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut restored).await;
-    // Every batch of this receive goes unanswered, the floor's raise among them.
-    for _ in 0..4 {
+    // Every batch from here on goes unanswered, the floor's raise among them: the finish sends
+    // the kept raise again too, and ends the mode once it lands.
+    for _ in 0..5 {
         w.alice
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
@@ -6446,10 +6447,11 @@ async fn test_blocked_return_kept_floor_raise_holds_the_restore_verdict() {
     let _ = restored.receive(None).await;
     let before = verdict(&restored).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .expect_err("reconcile mode waits for the kept raise");
+    assert_eq!(
+        restored.finish_reconcile().await.unwrap(),
+        paykit_sdk::ReconcileFinish::Later,
+        "reconcile mode waits for the kept raise"
+    );
     assert_eq!(verdict(&restored).await, before);
 }
 
@@ -6545,18 +6547,10 @@ async fn test_blocked_return_kept_floor_batch_holds_an_open_restore_verdict() {
         serde_json::json!("open"),
         "reconcile takes no verdict while the floor batch is kept"
     );
-    let refused = restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .expect_err("reconcile mode waits for the kept floor batch");
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::NotNow(
-                paykit_sdk::NotNowReason::FloorUnreadable
-            ))
-        ),
-        "{refused:?}"
+    assert_eq!(
+        restored.finish_reconcile().await.unwrap(),
+        paykit_sdk::ReconcileFinish::Later,
+        "reconcile mode waits for the kept floor batch"
     );
     assert_eq!(verdict(&restored).await, serde_json::json!("open"));
     // Once the batch lands, the verdict is decided. Faults left unused keep it a few reads
@@ -7680,9 +7674,7 @@ async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_
                 crate::common::finish_listing(&mut restored).await;
                 restored.receive(None).await.unwrap();
                 Box::pin(restored.reconcile()).await.unwrap();
-                Box::pin(restored.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new()))
-                    .await
-                    .unwrap();
+                Box::pin(restored.finish_restore()).await.unwrap();
                 restored.receive(None).await.unwrap();
                 restored
             }
@@ -8478,9 +8470,7 @@ async fn test_blocked_return_restore_after_a_lost_rewrite_answer_keeps_the_waiti
         crate::common::finish_listing(&mut restored).await;
         restored.receive(None).await.unwrap();
         Box::pin(restored.reconcile()).await.unwrap();
-        Box::pin(restored.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new()))
-            .await
-            .unwrap();
+        Box::pin(restored.finish_restore()).await.unwrap();
         restored.receive(None).await.unwrap();
         let floor = shared_floor(&restored).await;
         let paid = restored
@@ -8567,9 +8557,7 @@ async fn test_blocked_return_restore_keeps_a_settled_floor_check() {
         crate::common::finish_listing(&mut restored).await;
         restored.receive(None).await.unwrap();
         Box::pin(restored.reconcile()).await.unwrap();
-        Box::pin(restored.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new()))
-            .await
-            .unwrap();
+        Box::pin(restored.finish_restore()).await.unwrap();
         let paid = restored
             .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
             .await

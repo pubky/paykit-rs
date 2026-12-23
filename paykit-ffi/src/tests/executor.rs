@@ -489,20 +489,7 @@ async fn confirmation(world: &World) -> TestResult {
         .restore(id, backup)
         .await?;
     receive(&restored).await?;
-    let mut remaining = 8;
-    loop {
-        match restored.reconcile().await {
-            Ok(_) => break,
-            // The restored records are still being listed: a wait.
-            Err(WalletError::RetryLater { failure })
-                if failure.code() == "records_unlisted" && remaining > 1 =>
-            {
-                remaining -= 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    restored.end_confirmed_reconciliation().await?;
+    super::reconcile::finish(&restored).await?;
     let view = restored.allowance(record.clone()).await?;
     assert!(view.confirmation_needed && !view.consented);
 
@@ -558,19 +545,7 @@ async fn resume(world: &World) -> TestResult {
     restoring.rail = Arc::new(p.account.rail_without_restored_history());
     let restored = restoring.restore(id, backup).await?;
     receive(&restored).await?;
-    let mut remaining = 8;
-    loop {
-        match restored.reconcile().await {
-            Ok(_) => break,
-            Err(WalletError::RetryLater { failure })
-                if failure.code() == "records_unlisted" && remaining > 1 =>
-            {
-                remaining -= 1;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    restored.end_confirmed_reconciliation().await?;
+    super::reconcile::finish(&restored).await?;
     let view = restored.allowance(record.clone()).await?;
     assert!(view.resume_needed && view.confirmation_needed && !view.consented);
     let AllowanceResume::Offered { offer } = restored.allowance_resume(record.clone()).await?
@@ -909,18 +884,7 @@ async fn after_loss(wallet: &NativeWallet, generation: u64) -> TestResult {
     if !listed {
         return Err("the wallet did not list its records after the loss".into());
     }
-    for _ in 0..12 {
-        match wallet.reconcile().await {
-            // The records are still being listed: a wait.
-            Err(WalletError::RetryLater { failure }) if failure.code() == "records_unlisted" => {}
-            result => {
-                result?;
-                wallet.end_confirmed_reconciliation().await?;
-                return Ok(());
-            }
-        }
-    }
-    Err("the reconciliation after the loss did not finish its listing".into())
+    super::reconcile::finish(wallet).await
 }
 
 #[test]

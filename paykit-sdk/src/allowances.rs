@@ -2888,8 +2888,9 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::NotNow`] while the records aren't listed since a restore, a `missed` item
-    /// or another certificate, or while one of them waits for its scope key; a store
-    /// failure, also one reading a single record.
+    /// or another certificate, or while one of them waits for its scope key; as
+    /// [`Paykit::requests`] in a paused app; a store failure, also one reading a single
+    /// record.
     pub async fn allowances(&self) -> Result<ActivityList<AllowanceView>> {
         let mut views = Box::pin(self.allowances_inner()).await?;
         let mut writes = None;
@@ -2908,7 +2909,7 @@ impl Paykit {
             // A record waiting for its scope key would be left out: the list would be
             // partial, so it is refused for now instead.
             if waits_for_key(&held) {
-                return Err(crate::hold::value_awaits_key());
+                return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
             }
             if let Some(record) = Box::pin(self.held_allowance(&held.key)).await? {
                 out.push(Box::pin(self.allowance_view(held.key, &record)).await?);
@@ -2924,7 +2925,7 @@ impl Paykit {
         }
         let pending = Box::pin(self.pending_views(None)).await?;
         if pending.awaits_key {
-            return Err(crate::hold::value_awaits_key());
+            return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
         }
         out.extend(pending.views);
         Ok(ActivityList {
@@ -3011,7 +3012,9 @@ impl Paykit {
         match pending.views.pop() {
             Some(view) => Ok(view),
             // A record no view shows may be this Allowance's.
-            None if pending.awaits_key => Err(crate::hold::value_awaits_key()),
+            None if pending.awaits_key => {
+                Err(self.wait_unless_paused(crate::hold::value_awaits_key()))
+            }
             None if pending.left_out > 0 => Err(pending::not_current()),
             None => Err(Refusal::NotFound.into()),
         }
@@ -3201,11 +3204,12 @@ impl Paykit {
     }
 
     /// [`Refusal::NotNow`] while the record at `record` waits for its scope key: the app
-    /// can't say yet what it holds ([`crate::hold::value_awaits_key`]).
+    /// can't say yet what it holds ([`crate::hold::value_awaits_key`]); the client's `Paused`
+    /// in a paused app, which never gets the key ([`Paykit::wait_unless_paused`]).
     async fn refuse_while_awaiting_key(&self, record: &[u8; 32]) -> Result<()> {
         if let Some(held) = Box::pin(self.app.shared_record(record)).await? {
             if waits_for_key(&held) {
-                return Err(crate::hold::value_awaits_key());
+                return Err(self.wait_unless_paused(crate::hold::value_awaits_key()));
             }
         }
         Ok(())

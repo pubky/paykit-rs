@@ -853,7 +853,7 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
 /// (Paykit spec 7.2, 8.1). The calls they make are swap's own, on swap's messages only, and
 /// offer the host nothing to call: a request is held except while a flush that wrote its
 /// reply grant tries it, a commit is released with its grant already in its batch, and
-/// `end_swap_reconciliation` decides what a restore held.
+/// `finish_swap_reconciliation` decides what a restore held.
 #[test]
 fn test_bindings_expose_no_hold_of_one_message() {
     fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {

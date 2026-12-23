@@ -201,7 +201,7 @@ impl NativeWallet {
     /// its answers are kept. `invite_code` is the provider's code on first contact.
     ///
     /// Refused as invalid input for a body or record that doesn't fit the quote; with
-    /// `dispatch_client_hold` while the wallet reconciles, which the user ends
+    /// `dispatch_client_hold` while the wallet reconciles
     /// (`specs/swap/spec.md` Section 9.3); with `swap_quote_used` when a record for the quote
     /// exists already, since only one commit goes to a quote; with `counterparty_blocked` for a
     /// provider the user blocked; and with `RetryLater` (`read_again`) while the wallet can't

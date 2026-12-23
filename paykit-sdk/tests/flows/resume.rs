@@ -14,7 +14,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::testing::Fault;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, request_from, store, FinishRestore, World};
 
 /// Two payments left in flight, in the order a resume visits them.
 async fn two_in_flight(w: &World, wallet: &mut Paykit) -> [AttemptId; 2] {
@@ -180,10 +180,7 @@ async fn restored_attempt_with_history(
     crate::common::finish_listing(&mut restored).await;
     if resolved_failed {
         restored.reconcile().await.unwrap();
-        restored
-            .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-            .await
-            .unwrap();
+        restored.finish_restore().await.unwrap();
     }
     (w, restored, request, attempt_id)
 }
@@ -517,10 +514,7 @@ async fn restored_resolved_handoff(
     let (w, mut wallet, mut restored, request, attempt_id) =
         restored_open_handoff_with_backup(attempt_in_backup).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     let orphan_after_s = wallet
         .app_mut()
@@ -672,10 +666,7 @@ async fn current_failure_uses_paid_history(after_restore: bool) {
         .unwrap();
         restored.receive(None).await.unwrap();
         restored.reconcile().await.unwrap();
-        restored
-            .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-            .await
-            .unwrap();
+        restored.finish_restore().await.unwrap();
         wallet = restored;
     }
     w.rail.next(Behaviour::Hang);
@@ -763,10 +754,7 @@ async fn test_resume_other_app_current_failure_uses_paid_history_after_restore()
     .unwrap();
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
 
     w.rail.next(Behaviour::Hang);
     let PayOutcome::Pending { attempt_id, .. } = other
@@ -990,10 +978,7 @@ fn asked_as(w: &World, attempt: &AttemptId, maker: [u8; 16]) -> usize {
 }
 
 async fn reconcile_stale_paid_again(w: &World, restored: &mut Paykit, attempt_id: AttemptId) {
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let report = restored.reconcile().await.unwrap();
     assert_entry_less_doubtful(w, restored, &report, attempt_id).await;
 }
@@ -1030,10 +1015,7 @@ async fn test_resume_reconcile_acknowledged_uncertain_stays_doubtful() {
         .await
         .unwrap();
 
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let second = restored.reconcile().await.unwrap();
     assert!(second.resolved.is_empty(), "{second:?}");
     assert_eq!(second.doubtful.len(), 1, "{second:?}");
@@ -1231,10 +1213,7 @@ async fn unrebuildable_unresolved_history_allows_unrelated_payment(history: bool
     let report = restored.reconcile().await.unwrap();
     assert_entry_less_doubtful(&w, &restored, &report, attempt_id).await;
     assert!(crate::local_state::held(&restored, "pp").await.is_none());
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
 
     let mut shop = w
         .join(
@@ -1338,10 +1317,7 @@ async fn test_resume_reconcile_failed_history_after_a_past_restore_resolves_unkn
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
 
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     restored.receive(None).await.unwrap();
@@ -5532,10 +5508,7 @@ async fn test_resume_failed_attempt_doubt_kept_until_its_claim_settles() {
         .unwrap();
     let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let facts = format!("jf/{}", attempt_id.to_text());
     // The history shows the payment running: a new payment is refused as may be paid.
     let again = restored
@@ -5550,10 +5523,7 @@ async fn test_resume_failed_attempt_doubt_kept_until_its_claim_settles() {
         "{again:?}"
     );
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     assert!(
         crate::local_state::held(&restored, &facts).await.is_some(),
         "a reconcile kept the doubt of an attempt on a claim not settled"

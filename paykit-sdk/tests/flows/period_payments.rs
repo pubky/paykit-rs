@@ -27,7 +27,7 @@ use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimType};
 use pubky_dispatch_core::ops::{Condition, OpKind};
 
-use crate::common::{btc, endpoint, store, World, HOUR_MS};
+use crate::common::{btc, endpoint, store, FinishRestore, World, HOUR_MS};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -3027,7 +3027,7 @@ async fn test_period_payments_unknown_restore_holds_until_the_user_confirms() {
         Some(pubky_dispatch_client::app::HeldCursor::Unknown)
     );
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     let refused = by_user(&mut app, &request, january(), PayOptions::default())
         .await
         .unwrap_err();
@@ -3058,7 +3058,7 @@ async fn test_period_payments_clean_restore_pays_without_hold_confirmation() {
         Some(pubky_dispatch_client::app::HeldCursor::Clean)
     );
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     let outcome = by_user(&mut app, &request, january(), PayOptions::default())
         .await
         .unwrap();
@@ -3587,7 +3587,7 @@ async fn test_period_payments_prior_subscription_keeps_future_periods_in_doubt_a
     let feb_key = obligation(february().start_secs());
     assert_ne!(jan_key, feb_key);
     let report = wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     let loss = report
         .doubtful
         .iter()
@@ -4595,7 +4595,7 @@ async fn test_period_payments_missing_history_holds_the_period_after_claim_reten
             drop(wallet);
             wallet = restored(&w, backup.as_ref().unwrap()).await;
             wallet.reconcile().await.unwrap();
-            wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+            wallet.finish_restore().await.unwrap();
         }
     }
 }

@@ -12,13 +12,13 @@ use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     PayOptions, PayeeStatus, Paykit, PaykitBackup, PaykitConfig, Refusal, RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{HeldCursor, UserConfirmed};
+use pubky_dispatch_client::app::HeldCursor;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_harness::World;
 
 use super::{
-    app_env, btc, checkout, endpoint, invoice, on_both_backends, paid_and_receipted, Checkout,
-    Expected, HostTimer, TestResult,
+    app_env, btc, checkout, endpoint, finish_reconciling, invoice, on_both_backends,
+    paid_and_receipted, Checkout, Expected, HostTimer, TestResult,
 };
 
 #[tokio::test]
@@ -55,13 +55,12 @@ pub(super) async fn restore(
     Ok(restored)
 }
 
-/// The restored app reconciles, finding nothing in doubt, its payer pass run only for a
+/// The restored app finishes its reconciliation, finding nothing in doubt, its payer pass run only for a
 /// payer, and ends reconciling.
 pub(super) async fn reconciled(app: &mut Paykit, payer: bool) -> TestResult {
-    let report = Box::pin(app.reconcile()).await?;
+    let report = Box::pin(finish_reconciling(app)).await?;
     assert!(report.doubtful.is_empty(), "{report:?}");
     assert_eq!(report.payer_skipped, !payer, "{report:?}");
-    Box::pin(app.end_reconcile(UserConfirmed::new())).await?;
     Ok(())
 }
 

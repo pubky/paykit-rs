@@ -14,7 +14,9 @@ use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::enc::b64;
 use serde_json::json;
 
-use crate::common::{draft, request_from, send_request_again, store, World, HOUR_MS};
+use crate::common::{
+    draft, request_from, send_request_again, store, FinishRestore, World, HOUR_MS,
+};
 
 /// Bob's shop sends alice's `wallet` `n` one-time requests, each its own, as its inbox
 /// accepts them now.
@@ -384,7 +386,7 @@ async fn test_open_requests_restore_counts_the_listed_records() {
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     requests(&w, &restored, 1, "b");
     restored.receive(None).await.unwrap();
     assert_eq!(recorded(&restored).await, MAX_OPEN_REQUESTS_PER_SENDER);
@@ -1592,7 +1594,7 @@ async fn test_open_requests_stored_request_left_out_stays_out_across_a_backup() 
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     assert!(restored
         .app_mut()
@@ -1879,7 +1881,7 @@ async fn test_open_requests_restore_in_place_keeps_the_latest_notice_time() {
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     for notice in told(&restored).await {
         restored.acknowledge_notice(&notice.id).await.unwrap();
@@ -1954,7 +1956,7 @@ async fn test_open_requests_left_out_mark_without_its_entry_dropped_after_a_rest
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     assert!(restored
         .app()
@@ -1986,7 +1988,7 @@ async fn test_open_requests_left_out_mark_without_its_entry_dropped_after_a_rest
 }
 
 #[tokio::test]
-async fn test_open_requests_left_out_sweep_failing_leaves_reconcile_open_until_ended_again() {
+async fn test_open_requests_left_out_sweep_failing_leaves_reconcile_open_until_finished_again() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let backup = wallet.backup().await.unwrap();
@@ -2006,12 +2008,12 @@ async fn test_open_requests_left_out_sweep_failing_leaves_reconcile_open_until_e
     .await
     .unwrap();
     restored.reconcile().await.unwrap();
-    // The sweep of the left-out marks fails: reconcile mode stays open, and ending it
-    // again sweeps and ends it.
+    // The sweep of the left-out marks fails: reconcile mode stays open, and the next finish
+    // sweeps and ends it.
     failing.fail_next_scan(b"lo/");
-    assert!(restored.end_reconcile(UserConfirmed::new()).await.is_err());
+    assert!(restored.finish_restore().await.is_err());
     assert!(restored.app().reconcile_mode());
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     assert!(!restored.app().reconcile_mode());
 }
 
@@ -2045,7 +2047,7 @@ async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation(
     .unwrap();
     assert!(!holds_seeded(&restored, &seeded).await);
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     requests(&w, &restored, 1, "b");
     restored.receive(None).await.unwrap();
     assert_eq!(recorded(&restored).await, 2);

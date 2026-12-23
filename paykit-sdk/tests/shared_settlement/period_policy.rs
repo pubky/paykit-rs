@@ -150,10 +150,18 @@ async fn check_subscription_periods(
             Arc::new(TestTimer),
         ))
         .await?;
-        buyer.receive(None).await?;
-        let report = Box::pin(buyer.reconcile()).await?;
+        let mut finish = paykit_sdk::ReconcileFinish::Later;
+        for _ in 0..8 {
+            buyer.receive(None).await?;
+            finish = Box::pin(buyer.finish_reconcile()).await?;
+            if finish != paykit_sdk::ReconcileFinish::Later {
+                break;
+            }
+        }
+        let paykit_sdk::ReconcileFinish::Done(Some(report)) = finish else {
+            return Err(format!("the restore didn't finish: {finish:?}").into());
+        };
         assert!(report.doubtful.is_empty(), "{report:?}");
-        buyer.end_reconcile(UserConfirmed::new()).await?;
         if let Some(held) = buyer.request(&request).await?.held {
             buyer
                 .confirm_possibly_cancelled(&request, &held, UserConfirmed::new())

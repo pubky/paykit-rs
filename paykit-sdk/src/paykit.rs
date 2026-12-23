@@ -1348,7 +1348,7 @@ impl Paykit {
     /// restored, so their open attempts are resolved as a restore requires (Paykit spec
     /// 7.2), each request payment's claim key bound to its request under the backup's naming
     /// key. On an error, neither layer is in the store. The app is in reconcile mode until
-    /// [`Paykit::reconcile`] and [`Paykit::end_reconcile`].
+    /// [`Paykit::finish_reconcile`] ends Paykit's part.
     ///
     /// The host may call it again with the same backup, such as after a crash before it noted
     /// that the restore was done: over an app that still runs, the wallet then opens as
@@ -1422,33 +1422,107 @@ impl Paykit {
             // (Dispatch spec 12.4): its layer is read here as the restore would read it.
             crate::protocol::refuse_backup_of_other_version(&backup.app)?;
             let restored = App::restore(env, protocols, config.app.clone(), &backup.app).await;
-            // A store failure while Paykit's layer read the installation is the caller's
-            // to retry, whatever text the client's restore gives for the refused layer.
-            let restore_store_failure = protocol.take_restore_store_failure();
-            let app = match (restored, restore_store_failure) {
-                (Err(AppError::InvalidData(_)), Some(failure)) => {
-                    return Err(AppError::Store(failure).into())
-                }
-                (restored, _) => restored?,
-            };
-            if app.already_restored() {
-                // The store holds this very backup restored and what the app did since:
-                // nothing was restored now, so the wallet opens as a load opens it, with no
-                // new hold and no new restore mark (Dispatch spec 12.4).
-                return Self::open_loaded(app, protocol, config, rail, timer).await;
-            }
-            protocol.set_own(app.identity(), app.cert().clone());
-            let mut paykit = Self::assemble(app, protocol, config, rail, timer);
-            // The continuity copy starts from what the restore wrote.
-            paykit.start_floor_seen().await?;
-            paykit.sync_continuity();
-            paykit.bound_restored_cursor_time().await?;
-            paykit.stamp_restore_time().await?;
-            // An app restored opens as one loaded does.
-            paykit.settle_held_change_at_open().await;
-            Ok(paykit)
+            Self::open_restored(restored, protocol, config, rail, timer).await
         })
         .await
+    }
+
+    /// Go on as the same app after its store went back to an earlier state, such as a payment
+    /// server's older database put back (Dispatch spec 12.4). The host calls it once, instead
+    /// of [`Paykit::load`], when it knows that the store went back and that no other copy of
+    /// the app runs: what this app did after that state looks to a load like another copy's
+    /// work, and pauses it ([`Paykit::paused`]). It ends such a pause too.
+    ///
+    /// It restores the app in place from what the store holds, Paykit's part and its journal
+    /// included, as [`Paykit::restore`] does from a backup, so what applies after a restore
+    /// applies here: the app is in reconcile mode, and pays nothing, until
+    /// [`Paykit::finish_reconcile`] found the payments made since that state on their claims.
+    /// A stop before its one commit loses nothing: call it again.
+    ///
+    /// This convenience constructor registers only Paykit. Use
+    /// [`Paykit::restore_from_store_with_protocols`] for an app with other protocols.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::load`] and [`Paykit::restore`]. The store loses nothing it held: a failure
+    /// before the restore's one commit leaves the app as it was, but for the upkeep a load does,
+    /// and one after it leaves the restored app. Call it again in both cases.
+    pub async fn restore_from_store(
+        env: AppEnv,
+        config: PaykitConfig,
+        app_id: [u8; 16],
+        rail: Arc<dyn Rail>,
+        timer: Arc<dyn Timer>,
+    ) -> Result<Self> {
+        Self::restore_from_store_with_protocols(env, config, app_id, rail, timer, |p| Ok(p.into()))
+            .await
+    }
+
+    /// As [`Paykit::restore_from_store`], for an app that runs other protocols beside Paykit.
+    /// As at [`Paykit::join_with_protocols`], `register` must retain the supplied Paykit
+    /// instance.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::restore_from_store`], plus the host's registration error or the client's
+    /// `Usage` refusal if the set omits or replaces the supplied Paykit implementation.
+    pub async fn restore_from_store_with_protocols<F>(
+        env: AppEnv,
+        config: PaykitConfig,
+        app_id: [u8; 16],
+        rail: Arc<dyn Rail>,
+        timer: Arc<dyn Timer>,
+        register: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Arc<PaykitProtocol>) -> std::result::Result<ProtocolSet, AppError>,
+    {
+        // Keep the nested client future on the heap, as at `receive`.
+        Box::pin(async move {
+            check_orphan_window(&config, rail.as_ref())?;
+            let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
+            // The backup is the installation's own state, so nothing in it is bounded by the
+            // time a backup was taken (`PaykitProtocol::set_restore_unblock_bound`).
+            let restored =
+                App::restore_from_store(env, protocols, config.app.clone(), app_id).await;
+            Self::open_restored(restored, protocol, config, rail, timer).await
+        })
+        .await
+    }
+
+    /// The wallet over the app the client's restore answered with.
+    async fn open_restored(
+        restored: std::result::Result<App, AppError>,
+        protocol: Arc<PaykitProtocol>,
+        config: PaykitConfig,
+        rail: Arc<dyn Rail>,
+        timer: Arc<dyn Timer>,
+    ) -> Result<Self> {
+        // A store failure while Paykit's layer read the installation is the caller's to
+        // retry, whatever text the client's restore gives for the refused layer.
+        let restore_store_failure = protocol.take_restore_store_failure();
+        let app = match (restored, restore_store_failure) {
+            (Err(AppError::InvalidData(_)), Some(failure)) => {
+                return Err(AppError::Store(failure).into())
+            }
+            (restored, _) => restored?,
+        };
+        if app.already_restored() {
+            // The store holds this very backup restored and what the app did since: nothing
+            // was restored now, so the wallet opens as a load opens it, with no new hold and
+            // no new restore mark (Dispatch spec 12.4).
+            return Self::open_loaded(app, protocol, config, rail, timer).await;
+        }
+        protocol.set_own(app.identity(), app.cert().clone());
+        let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+        // The continuity copy starts from what the restore wrote.
+        paykit.start_floor_seen().await?;
+        paykit.sync_continuity();
+        paykit.bound_restored_cursor_time().await?;
+        paykit.stamp_restore_time().await?;
+        // An app restored opens as one loaded does.
+        paykit.settle_held_change_at_open().await;
+        Ok(paykit)
     }
 
     /// The app's backup: the client's state and Paykit's, the payment journal in it, read in
@@ -1478,6 +1552,21 @@ impl Paykit {
 
     // ---------------------------------------------------------------------------------
     // Accessors
+
+    /// The app's pause: another copy of it, such as one restored on another device, took over
+    /// (Dispatch spec 3.6). `None` while this copy goes on. It is read from the app's own
+    /// state, with no request, so a host can ask right after [`Paykit::load`].
+    ///
+    /// While it stands, no payment is handed off, nothing is written or sent and no backup is
+    /// taken: each such call is refused with the client's `Paused`, and what the app holds
+    /// stays as it is and readable. A read of records the app hadn't all listed when it paused,
+    /// as soon after a restore, is refused the same way rather than show a part of them. Only
+    /// [`Paykit::restore`] over the same store ends it, on the user's own choice to go on with
+    /// this device; there is nothing to ask them. A server whose own older store was put back
+    /// goes on with [`Paykit::restore_from_store`].
+    pub fn paused(&self) -> Option<crate::Pause> {
+        self.app.pause()
+    }
 
     /// The client's app, for what Paykit doesn't wrap.
     pub fn app(&self) -> &App {
@@ -2529,7 +2618,7 @@ mod tests {
         assert_send(&wallet.update_own_record());
         assert_send(&wallet.reconcile());
         assert_send(&wallet.resolve_attempt(&key, attempt, resolution, confirmed));
-        assert_send(&wallet.end_reconcile(confirmed));
+        assert_send(&wallet.finish_reconcile());
         assert_send(&wallet.request_resend(key, ResendSelection::default()));
         assert_send(&wallet.held_lists());
         let held_list = crate::HeldList {

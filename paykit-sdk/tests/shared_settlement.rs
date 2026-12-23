@@ -888,15 +888,10 @@ async fn follow_subscriber(wallet: &mut Paykit) -> TestResult<paykit_sdk::Reconc
     wallet.app_mut().refresh_identity().await?;
     wallet.app_mut().follow_provider().await?;
     for _ in 0..8 {
-        let summary = wallet.receive(None).await?;
-        if summary.report.more || summary.records_unlisted.is_some() {
-            continue;
+        wallet.receive(None).await?;
+        if let paykit_sdk::ReconcileFinish::Done(report) = wallet.finish_reconcile().await? {
+            return Ok(report.ok_or("nothing was to finish")?);
         }
-        let report = wallet.reconcile().await?;
-        wallet
-            .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-            .await?;
-        return Ok(report);
     }
     Err("subscriber did not finish reading its recovered records".into())
 }

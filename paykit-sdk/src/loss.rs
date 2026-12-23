@@ -559,7 +559,7 @@ impl Paykit {
     /// Whether an unproved stretch of the chain currently leaves history continuity
     /// unverified (Paykit spec 6, "Continuous history"; Dispatch spec 8.3). Read directly
     /// from the Dispatch client's durable chain-gap state, which clears when reconciliation
-    /// finishes ([`Paykit::end_reconcile`]).
+    /// finishes ([`Paykit::finish_reconcile`]).
     pub(crate) fn chain_gap(&self) -> bool {
         self.app.chain_gap()
     }

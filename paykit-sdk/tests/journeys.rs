@@ -46,7 +46,7 @@ use paykit_lib::{Asset, Decimal, PaymentAmount};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     AppScopes, AttemptId, PayOutcome, PayeeActivity, PayeeStatus, Paykit, PaykitConfig, ReceiptsOf,
-    RequestDraft, RequestedScopes, Stage, Timer,
+    ReconcileFinish, ReconcileReport, RequestDraft, RequestedScopes, Stage, Timer,
 };
 use pubky_dispatch_client::app::AppEnv;
 use pubky_dispatch_client::store::MemoryStore;
@@ -301,6 +301,20 @@ async fn finish_listing(wallet: &mut Paykit) -> TestResult {
         }
     }
     Err("the wallet's first listing did not finish".into())
+}
+
+/// Finish the reconciliation of a restored or recovered app as its host does, reading again
+/// while the finish waits for a read. Returns its report.
+async fn finish_reconciling(app: &mut Paykit) -> TestResult<ReconcileReport> {
+    for _ in 0..8 {
+        match Box::pin(app.finish_reconcile()).await? {
+            ReconcileFinish::Done(report) => return Ok(report.ok_or("nothing was to finish")?),
+            ReconcileFinish::Later => {
+                Box::pin(app.receive(None)).await?;
+            }
+        }
+    }
+    Err("the app's reconciliation never finished".into())
 }
 
 /// The environment of an app on `world`, with its own store.

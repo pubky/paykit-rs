@@ -20,7 +20,7 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde_json::json;
 
 use super::{first_grant_as, first_grant_in, terms};
-use crate::common::{draft, endpoint, request_from, store, World, HOUR_MS};
+use crate::common::{draft, endpoint, request_from, store, FinishRestore, World, HOUR_MS};
 
 /// The refusal a payment's result carries.
 fn refused(result: PayResult) -> Refusal {
@@ -707,10 +707,7 @@ async fn test_allowance_refusals_confirmation_needed_after_restore_until_confirm
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
-    Box::pin(payer.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    Box::pin(payer.finish_restore()).await.unwrap();
     let view = payer.allowance(&key).await.unwrap();
     assert!(!view.consented && view.confirmation_needed, "{view:?}");
     for _ in 0..2 {
@@ -1146,10 +1143,7 @@ async fn test_allowance_refusals_restore_after_a_payment_is_confirmed() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
-    Box::pin(payer.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    Box::pin(payer.finish_restore()).await.unwrap();
     assert!(payer.allowance(&key).await.unwrap().confirmation_needed);
     assert_eq!(
         refusal_of(Box::pin(payer.resume_allowance_executor(&key)).await),
@@ -1602,10 +1596,7 @@ async fn test_allowance_refusals_grant_after_the_backup_asks_no_confirmation() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
-    Box::pin(payer.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    Box::pin(payer.finish_restore()).await.unwrap();
     let view = payer.allowance(&key).await.unwrap();
     assert_eq!(view.executor_app_id, Some(payer.app_id()), "{view:?}");
     assert!(!view.consented && !view.confirmation_needed, "{view:?}");
@@ -1719,10 +1710,7 @@ async fn test_allowance_refusals_restore_before_the_acceptance_asks_no_confirmat
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut payer).await;
     Box::pin(payer.reconcile()).await.unwrap();
-    Box::pin(crate::common::finish_listing(&mut payer)).await;
-    Box::pin(payer.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    Box::pin(payer.finish_restore()).await.unwrap();
     let view = payer.allowance(&key).await.unwrap();
     assert!(!view.confirmation_needed, "{view:?}");
     assert!(!matches!(
@@ -1909,10 +1897,7 @@ async fn allowance_accepted_after(lost: Lost) {
             .unwrap();
             crate::common::restore_with_unknown_cursor(&mut payer).await;
             Box::pin(payer.reconcile()).await.unwrap();
-            Box::pin(payer.receive(None)).await.unwrap();
-            Box::pin(payer.end_reconcile(UserConfirmed::new()))
-                .await
-                .unwrap();
+            Box::pin(payer.finish_restore()).await.unwrap();
         }
         Lost::MissedItem => {
             let now = w.clock.now_ms();

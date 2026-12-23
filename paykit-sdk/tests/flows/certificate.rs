@@ -16,7 +16,7 @@ use pubky_dispatch_core::records::{AppCert, ListedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
-use crate::common::{store, World};
+use crate::common::{store, FinishRestore, World};
 
 /// `paykit_pay` with one Dispatch permission its scopes don't derive: the Dispatch takes such a
 /// certificate, and Paykit refuses it (Paykit wire 3.1).
@@ -1434,10 +1434,7 @@ async fn certificate_restore_without_pay_reconciles_paid_history(history_survive
     // that registration as its own (Dispatch spec 3.2, 12.4).
     let report = restored.reconcile().await.unwrap();
     assert!(report.payer_skipped, "{report:?}");
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let regranted = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 2_000);
     let _ = restored.receive(None).await;
     list(&w, me, &reduced, &regranted);
@@ -1498,8 +1495,8 @@ async fn test_certificate_restore_without_pay_keeps_non_surviving_paid_history_d
 
 #[tokio::test]
 async fn test_certificate_restore_ended_without_reconcile_pays_nothing_until_one() {
-    // Restored with `paykit_pay`, the host ends reconcile mode without reconciling: no payment goes
-    // until a reconcile has run the payer pass, and then one goes once.
+    // Restored with `paykit_pay`, reconcile mode ends without a reconcile: no payment goes until
+    // one has run the payer pass, and then one goes once.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1521,10 +1518,9 @@ async fn test_certificate_restore_ended_without_reconcile_pays_nothing_until_one
     )
     .await
     .unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    let ended = restored.app_mut().end_reconcile_for("paykit").await;
+    assert!(ended.unwrap());
     let refused = restored
         .pay_request(
             &request,
@@ -1572,10 +1568,7 @@ async fn test_certificate_restored_payee_ends_reconcile_and_requests() {
     .unwrap();
     let report = restored.reconcile().await.unwrap();
     assert!(report.payer_skipped, "{report:?}");
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     let mut wallet = w.wallet("wallet").await;
     let request = crate::common::request_from(
         &mut restored,

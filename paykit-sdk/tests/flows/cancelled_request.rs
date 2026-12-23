@@ -8,14 +8,14 @@ use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, RequestDraft,
     RequestStatus, SentRequest,
 };
-use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
+use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
-use crate::common::{draft, request_from, store, World, HOUR_MS};
+use crate::common::{draft, request_from, store, FinishRestore, World, HOUR_MS};
 
 /// Alice's wallet, which hasn't invited bob: her Dispatch admits none of his messages.
 async fn uninviting_wallet(w: &World) -> Paykit {
@@ -481,7 +481,7 @@ async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
         let summary = shop.receive(None).await.unwrap();
         assert!(!ends(&summary.report.events, &sent), "{:?}", summary.report);
         shop.reconcile().await.unwrap();
-        shop.end_reconcile(UserConfirmed::new()).await.unwrap();
+        shop.finish_restore().await.unwrap();
         wallet.app_mut().invite(&w.bob_id()).await.unwrap();
         shop.flush().await.unwrap();
         let summary = shop.receive(None).await.unwrap();
@@ -525,7 +525,7 @@ async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_messag
         let summary = shop.receive(None).await.unwrap();
         assert!(untold(&summary.report.events), "{:?}", summary.report);
         shop.reconcile().await.unwrap();
-        shop.end_reconcile(UserConfirmed::new()).await.unwrap();
+        shop.finish_restore().await.unwrap();
         let summary = shop.receive(None).await.unwrap();
         assert!(untold(&summary.report.events), "{:?}", summary.report);
         assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
