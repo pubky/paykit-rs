@@ -1149,8 +1149,11 @@ impl Paykit {
     /// - After payer-provider loss, a period of an earlier subscription may already have
     ///   been paid, early too, or cancelled by the payee since. It is refused
     ///   [`Refusal::MayBePaid`] until the user confirms that doubt
-    ///   ([`PayOptions::with_may_be_paid_confirmed`]), for this period alone; confirming to
-    ///   pay it early doesn't (Paykit spec 7.3, 8.2).
+    ///   ([`PayOptions::with_may_be_paid_confirmed`]); confirming to pay it early doesn't. The
+    ///   first period paid that way confirms the subscription after that loss: periods that
+    ///   start after the loss's window are ordinary from then on, automatic payments
+    ///   included, and one that started before its end keeps its own doubt (Paykit spec 7.3,
+    ///   Going on with a subscription).
     /// - A payee's cancellation prevents opening a new attempt. If it arrives after the
     ///   attempt batch succeeds, that attempt finishes and sends its proof (Paykit spec 8.1).
     ///
@@ -1840,6 +1843,12 @@ impl Paykit {
             user_resolved: None,
             billing_period: Some(KeptPeriod::of(&period)),
         };
+        // A payment by hand made over a provider loss's doubt goes on with the subscription
+        // (Paykit spec 7.3).
+        let subscription_confirmed = by == Initiator::User
+            && options
+                .may_be_paid_confirmed
+                .is_some_and(|doubt| doubt.before_loss.is_some());
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -1854,6 +1863,7 @@ impl Paykit {
             blocked_confirmed: options.blocked_confirmed,
             doubt_confirmed,
             end_hold,
+            subscription_confirmed,
             conditions,
             record_writes,
             orphan_after_s: options.orphan_after_s,
