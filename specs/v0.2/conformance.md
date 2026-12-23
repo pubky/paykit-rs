@@ -48,7 +48,7 @@ While the newest `identity.json` lists app A with a certificate naming `paykit_r
 
 ### Another app's certificate
 
-A reader takes a message, stored copy, record, grant or destination under a certificate with an unknown scope, an extra or missing permission, a missing required scope, a malformed extension scope or `paykit_prune` when it holds the exact scope needed, and refuses each when that scope is missing. An app refuses its own certificate only for a missing required scope or permission (Sections 3.1 and 3.2, wire 3.1).
+A reader takes a message, stored copy, record, grant or destination under a certificate with an unknown scope, an extra or missing permission, a missing required scope that the use doesn't name, a malformed extension scope or `paykit_prune` when it holds every scope the use names, and refuses each when one of those is missing: an extension message, an Allowance proposal, acceptance or rejection, or a `resend_request` from a sender without `paykit_contacts` is refused, and a `payment_request` from one is taken. An app refuses its own certificate only for a missing required scope or permission (Sections 3.1 and 3.2, wire 3.1).
 
 ### Mixed protocol certificate
 
