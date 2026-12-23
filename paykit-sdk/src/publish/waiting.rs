@@ -12,9 +12,8 @@ use paykit_lib::ListVersion;
 #[non_exhaustive]
 pub enum ListWaitReason {
     /// The counterparty used the list up: its payment proof names a single-use endpoint of
-    /// it, or its list request names the list as the one it holds. Paying a single-use
-    /// endpoint uses the list up even if the payment fails, so neither shows that money
-    /// arrived.
+    /// it, or its list request names the list as the one it holds. A payment that failed can
+    /// use the list up too, so neither shows that money arrived.
     Used,
     /// Less than half of the list's 30 days is left, or it has expired. The SDK renews a
     /// list of reusable endpoints from the same moment on.
