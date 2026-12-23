@@ -66,29 +66,24 @@ pub(super) fn believed_ledger(
                 )
     } else {
         shown.cert.holds_scope("paykit_allowance_execute")
-            && executor_named(&own, permanent_key, record, shown)
+            && built_on(permanent_key, shown)
+                .and_then(|at| record.executor_at(&own, at).ok()?)
                 .is_some_and(|executor| shown.op.body().app_id == Some(executor))
     };
     written.then_some(ledger).ok_or(Doubt::NotAccepted)
 }
 
-/// The executor `record` names at the version of itself that `write` was conditioned on.
-fn executor_named(
-    own: &[u8; 32],
-    permanent_key: &[u8; 32],
-    record: &AllowanceRecord,
-    write: &AppliedRecord,
-) -> Option<[u8; 16]> {
+/// The version of the Allowance record at `permanent_key` that `write` was conditioned on.
+fn built_on(permanent_key: &[u8; 32], write: &AppliedRecord) -> Option<RecordVersion> {
     let conditions = &write.op.body().conditions;
-    let at = conditions.iter().find_map(|condition| match condition {
+    conditions.iter().find_map(|condition| match condition {
         Condition::RecordCurrent {
             key,
             revision,
             deleted: false,
         } if key == permanent_key => Some(RecordVersion::new(revision.generation, revision.seq)),
         _ => None,
-    })?;
-    record.executor_at(own, at).ok()?
+    })
 }
 
 /// The record writes this app holds, by record key, read once for every view of a list.
@@ -124,6 +119,11 @@ impl Paykit {
             return Ok(None);
         };
         let key = self.app.record_key(&permanent)?;
+        // A copy of the Allowance record older than the one the ledger was built on can't say
+        // who the executor was there.
+        if built_on(&key, &shown).is_some_and(|at| at > allowance.version()) {
+            return Ok(None);
+        }
         let own = self.identity();
         let Ok(record) = AllowanceRecord::bind(&allowance.value, &own, self.app.naming_key(), &key)
         else {

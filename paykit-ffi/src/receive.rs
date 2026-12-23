@@ -64,7 +64,7 @@ pub struct WalletHeldMessages {
     pub released: u32,
     /// Held messages and carried lists withdrawn in this receive, each told as an unknown
     /// delivery, or as undelivered for one never tried or for a re-send of a message already
-    /// accepted.
+    /// accepted, except one a cancellation of its request gave up, which is told of nowhere.
     pub withdrawn: u32,
     /// Messages still held after this receive; null when the wallet couldn't list them.
     pub still_held: Option<u32>,

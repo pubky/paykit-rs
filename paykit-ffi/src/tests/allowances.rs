@@ -195,7 +195,7 @@ async fn proposals(world: &World) -> TestResult {
         assert!(view.executor_app_id.is_none() && !view.consented && !view.confirmation_needed);
         check_terms(&view)?;
         let listed = wallet.allowances().await?;
-        let [only] = listed.as_slice() else {
+        let [only] = &listed.entries[..] else {
             return Err("expected one pending proposal".into());
         };
         assert_eq!(only.record, sent.record);
@@ -225,7 +225,7 @@ async fn proposals(world: &World) -> TestResult {
         )?;
         Box::pin(receive_shop(&mut shop)).await?;
     }
-    assert!(wallet.allowances().await?.is_empty());
+    assert!(wallet.allowances().await?.entries.is_empty());
     wallet.shutdown().await?;
     Ok(())
 }
@@ -265,6 +265,7 @@ async fn incoming(
     let view = wallet
         .allowances()
         .await?
+        .entries
         .into_iter()
         .find(|answer| answer.allowance_id == sent.allowance_id.as_str())
         .ok_or("missing received proposal")?;
@@ -391,7 +392,7 @@ async fn reject_and_discard(world: &World) -> TestResult {
     refused(wallet.allowance(record).await, "permanent", "not_found")?;
     Box::pin(receive_shop(&mut shop)).await?;
     let offers = shop.allowances().await?;
-    let [pending] = offers.as_slice() else {
+    let [pending] = &offers[..] else {
         return Err("expected one unanswered proposal".into());
     };
     assert_eq!(pending.allowance_id.as_str(), proposal.allowance_id);
@@ -460,7 +461,7 @@ async fn refusals(world: &World) -> TestResult {
             .await,
         "to",
     );
-    assert!(wallet.allowances().await?.is_empty());
+    assert!(wallet.allowances().await?.entries.is_empty());
     wallet.shutdown().await?;
     Ok(())
 }

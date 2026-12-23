@@ -1052,10 +1052,12 @@ impl Paykit {
                 }
                 // A cancellation never sent keeps its entry as long as the client keeps what
                 // became of one sent, so a restore from a backup taken meanwhile raises no
-                // notice that it may have been delivered.
+                // notice that it may have been delivered; and past that, until such a
+                // restore has looked at its records.
                 if cancelled
                     && stop.held == HeldKind::Stop
-                    && !past_replay_window(stop.created_at_ms, now)
+                    && (!past_replay_window(stop.created_at_ms, now)
+                        || self.local_holds(key::OWN_RESEND_OWED).await?)
                 {
                     continue;
                 }
@@ -1212,7 +1214,8 @@ impl Paykit {
     }
 
     /// Whether `event` is the end of a delivery given up with its request, which the host is
-    /// never told of (Paykit spec 8.1, "Cancelled before delivery").
+    /// never told of (Paykit spec 8.1, "Cancelled before delivery"). One the host was told of
+    /// before the cancellation isn't.
     pub(crate) async fn ended_by_cancellation(&self, event: &AppEvent) -> Result<bool> {
         let Some((msg_id, _)) = first_delivery_end(event) else {
             return Ok(false);
@@ -1221,8 +1224,8 @@ impl Paykit {
             .local_get::<QueuedStop>(&key::queued_stop(msg_id))
             .await?
         {
-            Some(stop) => self.given_up_with_request(&stop).await,
-            None => Ok(false),
+            Some(stop) if !stop.told => self.given_up_with_request(&stop).await,
+            _ => Ok(false),
         }
     }
 
@@ -1233,8 +1236,12 @@ impl Paykit {
         for event in events {
             let show = match (first_delivery_end(&event), event.id()) {
                 (Some(_), Some(id)) => match self.local_get(&key::taken(&id)).await? {
+                    // Also once Paykit acknowledged it, when it has no owner any more.
                     Some(show) => show,
-                    None => !self.ended_by_cancellation(&event).await?,
+                    None if self.app.event_is_for(&event, crate::protocol::BACKUP_NAME) => {
+                        !self.ended_by_cancellation(&event).await?
+                    }
+                    None => true,
                 },
                 _ => true,
             };

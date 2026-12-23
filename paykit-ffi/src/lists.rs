@@ -147,7 +147,8 @@ pub enum ListWaitReason {
     Expiring,
     /// The counterparty asked for a list that this one doesn't answer.
     Requested,
-    /// The list never reached the counterparty, or may not have.
+    /// The list never reached the counterparty, or may not have. Not given while the list
+    /// before it didn't arrive either.
     NotDelivered,
     /// A reason this version of the bindings doesn't name: publish a new set as for any other.
     Other,

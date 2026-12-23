@@ -5214,12 +5214,19 @@ async fn aging_executor(
     .await
     .unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(executor.receive(None)).await.unwrap();
-    let key = executor.allowances().await.unwrap().pop().unwrap().record;
+    let key = executor
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     Box::pin(executor.resume_allowance_executor(&key))
         .await
         .unwrap();

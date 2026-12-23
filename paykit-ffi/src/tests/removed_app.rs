@@ -478,6 +478,9 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
         );
         assert_eq!(w.account.calls.load(Ordering::SeqCst), 0, "{payment:?}");
         assert!(w.payer.payments().await?.is_empty(), "{payment:?}");
+        // The Allowance the wallet holds still lists, from its store.
+        let held = w.payer.allowances().await?;
+        assert_eq!((held.entries.len(), held.left_out), (1, 0), "{payment:?}");
     }
     w.close().await
 }

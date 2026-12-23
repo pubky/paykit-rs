@@ -2705,7 +2705,7 @@ pub(crate) mod key {
     pub(crate) const APP_REMOVED: &str = "rm";
     pub(crate) const OWN_RESEND_OWED: &str = "ro";
     pub(crate) const HELD_ANSWERS: &str = "ha/";
-    /// `qs/<msg_id>`: the rejections and payer's cancellations this app queued.
+    /// `qs/<msg_id>`: the held messages this app queued (`crate::send_holds::QueuedStop`).
     pub(crate) const QUEUED_STOPS: &str = "qs/";
     /// `cr/<request hash>`: the own requests a cancellation gives up.
     pub(crate) const CANCELLED_REQUESTS: &str = "cr/";
@@ -3458,7 +3458,7 @@ pub(crate) enum StateKey {
     Side(String),
     /// `ex/<msg_id>`: why an acceptance the app sent may go while sends are held.
     SendExemption(String),
-    /// `qs/<msg_id>`: a rejection or payer's cancellation the app queued.
+    /// `qs/<msg_id>`: a held message the app queued.
     QueuedStop(String),
     /// `cr/<request hash>`: a request of this identity's whose record holds a cancellation.
     CancelledRequest([u8; 32]),
@@ -4674,6 +4674,10 @@ mod tests {
             &key::own_block(&[1; 32]),
             serde_json::json!(false)
         ));
+        // A cancelled request's mark is there or not: never one saying it isn't.
+        let cancelled = key::cancelled_request(&[1; 32]);
+        assert!(reads::<bool>(&cancelled, serde_json::json!(true)));
+        assert!(!reads::<bool>(&cancelled, serde_json::json!(false)));
         // An unblock is marked only with its batch: one without is no run's.
         assert!(!reads::<OwnBlockMark>(
             &key::own_block(&[1; 32]),

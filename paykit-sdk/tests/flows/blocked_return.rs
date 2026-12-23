@@ -6718,7 +6718,7 @@ async fn test_blocked_return_allowance_accepted_while_a_raise_is_owed_pays_nothi
     }
     wallet.receive(None).await.unwrap();
     assert!(unblock_raise_owed(&wallet).await);
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();

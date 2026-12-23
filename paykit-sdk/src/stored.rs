@@ -1226,6 +1226,9 @@ impl Paykit {
                         } else {
                             creates
                         };
+                        // The entry's step was refused with all its effects, what it says of
+                        // a list included.
+                        Box::pin(self.note_kept_proof(&stored)).await?;
                         self.place_note(
                             &target,
                             role,

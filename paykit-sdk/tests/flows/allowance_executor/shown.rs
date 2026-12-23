@@ -164,7 +164,14 @@ async fn test_allowance_totals_are_unknown_without_a_ledger_that_reads() {
     assert!(paid.outcome.is_ok(), "{paid:?}");
     assert_eq!(totals(&payer, &key).await, Some(("2".into(), "0".into())));
     // The seller holds no ledger.
-    let theirs = shop.allowances().await.unwrap().pop().unwrap().record;
+    let theirs = shop
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     assert_eq!(totals(&shop, &theirs).await, None);
     // Nor does a proposal not answered yet.
     let to = payer.identity();
@@ -274,6 +281,28 @@ async fn test_allowance_totals_are_unknown_for_a_ledger_another_app_wrote() {
             assert_eq!(totals(wallet, &key).await, None);
         }
     }
+}
+
+/// An app's copy of the Allowance record is older than the one the ledger was built on: it
+/// can't say who the executor was there, so no amount is shown until the copy catches up.
+#[tokio::test]
+async fn test_allowance_totals_are_unknown_on_an_older_copy_of_the_allowance() {
+    let (world, mut payer, _shop, key) = Box::pin(first_grant()).await;
+    let scopes = AppScopes::new().allowance().build().unwrap();
+    let mut tablet = Box::pin(world.join(&world.alice, "tablet", scopes)).await;
+    Box::pin(tablet.receive(None)).await.unwrap();
+    let nothing = Some(("0".to_owned(), "0".to_owned()));
+    assert_eq!(totals(&tablet, &key).await, nothing);
+    let allowance = allowance_target(&payer, &key).await;
+    let target = ledger_target(&payer, &key).await;
+    let value = held_value(&payer, &allowance).await;
+    Box::pin(crate::periods::writes_value(&mut payer, &allowance, &value)).await;
+    let ledger = held_value(&payer, &target).await;
+    Box::pin(writes_under(&mut payer, &allowance, &target, &ledger)).await;
+    tablet.app_mut().read_record(&target).await.unwrap();
+    assert_eq!(totals(&tablet, &key).await, None);
+    Box::pin(tablet.receive(None)).await.unwrap();
+    assert_eq!(totals(&tablet, &key).await, nothing);
 }
 
 /// Every own app that reads the ledger shows its amounts, one that joined after the payments

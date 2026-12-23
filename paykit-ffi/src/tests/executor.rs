@@ -172,6 +172,7 @@ impl Parties {
             .payer
             .allowances()
             .await?
+            .entries
             .into_iter()
             .find(|v| v.allowance_id == proposal.allowance_id.as_str())
             .ok_or("missing proposal")?;

@@ -307,6 +307,17 @@ impl AllowanceHold {
     }
 }
 
+/// The Allowances and how many records the list leaves out, from one read (Paykit spec 6, 8.3).
+#[derive(uniffi::Record)]
+pub struct AllowanceList {
+    /// Every Allowance and pending proposal the wallet can show.
+    pub entries: Vec<AllowanceView>,
+    /// How many Allowance records and pending proposals the wallet holds and can't read, bind
+    /// or verify as current (Paykit wire 5.4). Only while this is zero does an Allowance's
+    /// absence from `entries` show that the wallet holds no record of it.
+    pub left_out: u64,
+}
+
 /// The Allowance as this wallet's records show it (Paykit spec 6, 8.3).
 #[derive(uniffi::Record)]
 pub struct AllowanceView {
@@ -497,16 +508,17 @@ impl NativeWallet {
     }
 
     /// List pending and permanent Allowances that bind, including kept conflicts over
-    /// deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3).
-    pub async fn allowances(&self) -> Result<Vec<AllowanceView>, WalletError> {
+    /// deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3). A record
+    /// or pending proposal that can't be read or verified isn't in the entries; `left_out`
+    /// counts those, from the same read.
+    pub async fn allowances(&self) -> Result<AllowanceList, WalletError> {
         self.read_wallet(|app| {
             Box::pin(async move {
-                Ok(app
-                    .allowances()
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect())
+                let allowances = app.allowances().await?;
+                Ok(AllowanceList {
+                    left_out: crate::payee::count(allowances.left_out),
+                    entries: allowances.into_iter().map(Into::into).collect(),
+                })
             })
         })
         .await
