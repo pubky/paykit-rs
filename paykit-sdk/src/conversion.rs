@@ -116,6 +116,11 @@ macro_rules! by_hand_only_rule {
 /// whose text adds none ([`crate::Refusal::UnsupportedEndpoint`]).
 pub(crate) const BY_HAND_ONLY: &str = concat!("Paykit spec 7.2 step 1: ", by_hand_only_rule!());
 
+/// Why a payment under per-period conversion terms isn't made to an endpoint of another asset
+/// that no period details held give a rate for: the reason of a
+/// [`crate::Refusal::UnsupportedEndpoint`].
+pub(crate) const NO_PERIOD_RATE: &str = "Paykit spec 8.2: no period details price this endpoint";
+
 /// [`BY_HAND_ONLY`] without its citation: the reason of a [`crate::Refusal::Transfer`],
 /// whose text cites Paykit spec 7.2 step 1 itself.
 pub(crate) const BY_HAND_ONLY_RULE: &str = by_hand_only_rule!();
