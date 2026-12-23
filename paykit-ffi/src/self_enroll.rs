@@ -378,7 +378,11 @@ impl WalletHost {
                 Err(
                     SignerError::Refused(SignerRefusal::NotSetUp)
                     | SignerError::StoredData(_)
-                    | SignerError::Records(_),
+                    | SignerError::Records(
+                        RecordsFault::Undecodable { .. }
+                        | RecordsFault::Incomplete
+                        | RecordsFault::Damaged(_),
+                    ),
                 ) => {
                     // Drain any lease released by the failed open before acquiring for create.
                     let _ = signer_store.finish_leases().await;
