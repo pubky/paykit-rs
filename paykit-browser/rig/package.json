@@ -9,6 +9,6 @@
     "node": ">=20"
   },
   "dependencies": {
-    "playwright": "1.62.1"
+    "playwright": "1.66.0"
   }
 }
