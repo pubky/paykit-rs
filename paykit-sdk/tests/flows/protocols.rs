@@ -3,7 +3,7 @@
 
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::AppEvent;
-use pubky_dispatch_client::testing::AppSpec;
+use pubky_dispatch_client::testing::{AppSpec, START_MS};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
@@ -90,6 +90,40 @@ async fn test_protocols_payee_that_also_chats_request_recorded() {
     .await;
     assert!(!dropped);
     assert!(recorded);
+}
+
+#[tokio::test]
+async fn test_protocols_payment_list_needs_the_request_scope_alone() {
+    // Neither what the sender's certificate lacks beside `paykit_request` nor what it adds
+    // counts, and nothing stands in for that scope (Paykit spec 3.3, Paykit wire 3.1).
+    let endpoint = paykit_lib::bodies::ListEndpoint {
+        payload: paykit_lib::PaymentEndpointPayload::new("lno1reusable").unwrap(),
+        single_use: false,
+    };
+    let list = paykit_lib::bodies::PrivatePaymentList {
+        version: crate::common::list_version(1, 1),
+        payment_endpoints: [(crate::common::endpoint("btc-lightning-bolt12"), endpoint)].into(),
+        expires_at: START_MS + 24 * crate::common::HOUR_MS,
+    }
+    .to_body()
+    .unwrap();
+    for (scope, taken) in [("paykit_request", true), ("paykit_contacts", false)] {
+        let (events, _) = send_from_app(
+            &[scope, "paykit_future"],
+            &Permission::ALL,
+            "paykit.private_payment_list",
+            list.clone(),
+        )
+        .await;
+        let dropped = events
+            .iter()
+            .any(|e| matches!(e, AppEvent::MessageDropped { check: 8, .. }));
+        // A list taken is written to its `payment_lists` record.
+        let written = events
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecordChanged { .. }));
+        assert_eq!((dropped, written), (!taken, taken), "{scope}: {events:?}");
+    }
 }
 
 #[tokio::test]
