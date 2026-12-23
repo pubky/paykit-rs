@@ -333,6 +333,12 @@ impl ExecutorHistory {
         }
     }
 
+    /// Whether a provider loss ended the history any copy's grant applied in
+    /// ([`ExecutorCheckpoint::lost`]).
+    pub(super) fn lost(&self, app: &App) -> bool {
+        self.0.iter().any(|copy| copy.lost(app))
+    }
+
     pub(super) fn selected(
         &self,
         app: &App,
@@ -464,16 +470,30 @@ impl AcceptedLedger {
 }
 
 impl ExecutorCheckpoint {
+    /// Whether this app followed its own ledger up to now: never restored since the state was
+    /// written, or resumed since. A restored copy can be older than its last use, and nothing
+    /// in it tells.
+    pub(super) fn followed(&self) -> bool {
+        !self.restored
+            || self.same_executor
+            || self.resumed.as_ref().is_some_and(|resumed| resumed.current)
+    }
+
+    /// Whether this copy's grant applied before `generation`, so that a grant confirmed in it
+    /// is another copy's. `false` for a grant not read back yet.
+    pub(super) fn granted_before(&self, generation: u64) -> bool {
+        let GrantEvidence::Verified { write } = &self.grant else {
+            return false;
+        };
+        SignedOp::peek(&write.op).is_ok_and(|op| op.body().generation < generation)
+    }
+
     /// Whether the last provider loss ended the history this copy's grant applied in: no
     /// payment stands on it, and only the resume after that loss reads it on (Paykit spec
     /// 8.3, After provider loss). `false` for a grant not read back yet.
     pub(super) fn lost(&self, app: &App) -> bool {
-        let GrantEvidence::Verified { write } = &self.grant else {
-            return false;
-        };
         let lost = app.own_identity().body().recovery_from;
-        SignedOp::peek(&write.op)
-            .is_ok_and(|op| lost.is_some_and(|lost| op.body().generation <= lost))
+        lost.is_some_and(|lost| self.granted_before(lost.saturating_add(1)))
     }
 
     /// The grant and ledger this copy accepted, verified again from its signed originals:

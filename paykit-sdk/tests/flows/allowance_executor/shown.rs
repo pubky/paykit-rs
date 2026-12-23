@@ -219,16 +219,16 @@ async fn target_in(wallet: &Paykit, key: &[u8; 32], collection: Collection) -> R
     )
 }
 
-async fn allowance_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
+pub(super) async fn allowance_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
     target_in(wallet, key, Collection::Allowances).await
 }
 
-async fn ledger_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
+pub(super) async fn ledger_target(wallet: &Paykit, key: &[u8; 32]) -> RecordTarget {
     target_in(wallet, key, Collection::AllowanceLedgers).await
 }
 
 /// The value `wallet` holds of the record at `target`.
-async fn held_value(wallet: &Paykit, target: &RecordTarget) -> Vec<u8> {
+pub(super) async fn held_value(wallet: &Paykit, target: &RecordTarget) -> Vec<u8> {
     let key = wallet.app().record_key(target).unwrap();
     let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
     held.content.value().unwrap().to_vec()
@@ -236,7 +236,7 @@ async fn held_value(wallet: &Paykit, target: &RecordTarget) -> Vec<u8> {
 
 /// `app` writes `value` as the ledger at `ledger`, conditioned on the Allowance record at
 /// `allowance` as its executor's writes are (Paykit spec 8.3, Who wrote it).
-async fn writes_under(
+pub(super) async fn writes_under(
     app: &mut Paykit,
     allowance: &RecordTarget,
     ledger: &RecordTarget,

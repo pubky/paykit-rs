@@ -180,11 +180,14 @@ pub struct AllowanceView {
     /// Allowance is confirmed under it too, with `confirmation_needed` false. Where
     /// `confirmation_needed` is true, the host shows the Allowance before passing it back.
     pub hold: crate::AllowanceHold,
-    /// Whether this app executes the Allowance and was restored without a resume confirmed
-    /// since, so nothing is paid automatically under it until the user confirms a resume
-    /// (Paykit spec 8.3, Resuming on confirmation): always where the restored state holds an
-    /// earlier confirmation, and otherwise until a read verifies Resuming the same executor,
-    /// with the wallet's complete history and the ledger's continuation. False for a payment
+    /// Whether this app executes the Allowance and nothing is paid automatically under it
+    /// until the user confirms a resume (Paykit spec 8.3, Resuming on confirmation). After a
+    /// provider loss since its grant: where this app holds its own state for it, never restored
+    /// or resumed since its last restore, and the payment method has lasting history (After
+    /// provider loss). After a restore without a resume confirmed since: always where the
+    /// restored state holds an earlier confirmation, and otherwise until a read verifies
+    /// Resuming the same executor, with the wallet's complete history and the ledger's
+    /// continuation. False for a payment
     /// method with neither lasting history nor a complete history that survives a restore,
     /// which pays nothing automatically and for which no resume is offered
     /// ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
@@ -206,11 +209,8 @@ pub struct AllowanceView {
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
-    /// Whether its executor wrote its grant again after a provider loss, which pauses it
-    /// until its usage is repaired (Paykit spec 8.3, "After provider loss").
-    pub(crate) regranted_after_loss: bool,
     /// Whether a write over its record waits, divergent and not confirmed by the user, or
-    /// behind messages kept over it (Paykit spec 6): the regrant after a provider loss waits
+    /// behind messages kept over it (Paykit spec 6): the resume after a provider loss waits
     /// with it.
     pub(crate) record_write_waits: bool,
     /// Whether the counterparty is on the identity's deny list, as the app last read it
@@ -3075,7 +3075,6 @@ impl Paykit {
             resume_needed: false,
             totals: None,
             granted_before_loss: false,
-            regranted_after_loss: false,
             record_write_waits: false,
             hold: self.allowance_hold(record).await?,
             blocked: Box::pin(self.blocked_as_known(&stored.sender())).await?,
@@ -3114,30 +3113,6 @@ impl Paykit {
         view.granted_before_loss = confirmed
             .zip(self.app.own_identity().body().recovery_from)
             .is_some_and(|(confirmed, lost)| confirmed <= lost);
-        // Its grant written again after the loss, by the same app that held it before:
-        // that establishes no complete usage authority (Paykit spec 8.3).
-        view.regranted_after_loss = match (
-            held.current_grant(&self.identity()),
-            self.app.own_identity().body().recovery_from,
-        ) {
-            // The entry just before the current one, whose app executed up to it, is the
-            // same app's, last confirmed before the loss.
-            (Some((grant, _)), Some(lost)) => {
-                held.grants.iter().rev().nth(1).is_some_and(|before| {
-                    grant.confirmed_generation > lost
-                        && grant.confirmed_generation <= self.app.own_identity().generation()
-                        && before.grant.app_id == grant.app_id
-                        && before.grant.confirmed_generation <= lost
-                        && held
-                            .grants
-                            .last()
-                            .and_then(|last| held.executor_at(&self.identity(), last.built_on).ok())
-                            .flatten()
-                            == Some(grant.app_id)
-                })
-            }
-            _ => false,
-        };
         view.record_write_waits = Box::pin(self.pause_seen(&record))
             .await?
             .adds_no_stop_waits();
@@ -3186,7 +3161,6 @@ impl Paykit {
             resume_needed: false,
             totals: None,
             granted_before_loss: false,
-            regranted_after_loss: false,
             record_write_waits: false,
             hold: self.allowance_hold(&record).await?,
             blocked: Box::pin(self.blocked_as_known(&counterparty)).await?,
