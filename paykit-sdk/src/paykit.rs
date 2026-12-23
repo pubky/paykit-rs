@@ -1621,7 +1621,8 @@ impl Paykit {
     /// # Errors
     ///
     /// A store failure while keeping what was found. The removal is known all the same
-    /// ([`Paykit::app_removed`]), and the next call it refuses writes it again.
+    /// ([`Paykit::app_removed`]), and the next call of this writes it again, as does the next
+    /// [`Paykit::receive`], [`Paykit::send_request`] or payment, which is refused.
     pub async fn confirm_removed(&mut self) -> Result<bool> {
         if !self.app_removed() {
             // Known from here on, whatever the store answers below.

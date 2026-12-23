@@ -177,7 +177,7 @@ impl NativeWallet {
         let allowance = fixed(allowance, "allowance")?;
         let route = allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);

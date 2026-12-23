@@ -278,8 +278,11 @@ pub enum RefusalKind {
     /// The current identity does not authorize this installation or attempt.
     NotCurrent,
     /// The identity's signer removed this app: the newest `identity.json` no longer lists it
-    /// (Dispatch spec 12.2). It is final, also after a restart: the user connects again, with a
-    /// new enrollment. The call paid nothing and sends nothing.
+    /// (Dispatch spec 12.2). It is final, also after a restart: the App ID never comes back, and
+    /// the user connects again, with a new enrollment, which makes a new app. The call went no
+    /// further, and no later one signs, pays or sends. What it finished before it met the removal
+    /// stands, such as a payment that `resume_payments` settled first. A Dispatch that only
+    /// refuses the app, or can't be reached, never gives this.
     AppRemoved,
     /// The call waits: a later call, a read or a wait clears it, as `reason` names.
     NotNow {

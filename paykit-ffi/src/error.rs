@@ -225,6 +225,12 @@ impl WalletError {
         })
     }
 
+    /// Whether the failure is that the identity's signer removed this app.
+    pub(crate) fn is_app_removed(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == "app_removed")
+    }
+
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {

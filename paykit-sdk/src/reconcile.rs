@@ -1416,8 +1416,10 @@ impl Paykit {
 
     /// Whether the restore question is open, read from the local state reloaded first, as a
     /// failed commit may have left it stale. Every end of reconcile mode asks this before it
-    /// answers or ends anything, so a removed app is refused here ([`Paykit::refuse_removed`]).
+    /// answers or ends anything, so a removed app is refused here ([`Paykit::refuse_removed`]):
+    /// before the reload, which a failing store ends, and after it, which can show the removal.
     async fn restore_question_open(&mut self) -> Result<bool> {
+        self.refuse_removed()?;
         self.app.pending_duty_events().await?;
         self.refuse_removed()?;
         Ok(!self.app.restore_question().is_empty())

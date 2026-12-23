@@ -9,7 +9,7 @@ use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
     RequestStatus,
 };
-use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -358,6 +358,66 @@ async fn test_removed_app_is_refused_by_the_steps_its_calls_share() {
         assert!(wallet.requests().await.unwrap().entries.is_empty());
         wallet.unacknowledged_events().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn test_removed_app_reads_nothing_for_the_calls_it_refuses() {
+    // The removal is known and the network answers. The calls that would read the deny list, the
+    // recovery's directory or an Allowance's ledger refuse it first, and a delivery makes no read
+    // of the lists for the message that waits for one.
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let bob = w.bob_id();
+    wallet.app_mut().hold_queued(&bob).await.unwrap();
+    wallet.reject_request(&request, None).await.unwrap();
+    wallet.app_mut().release_queued(&bob).await.unwrap();
+    remove(&w, wallet.app_id());
+    assert!(wallet.confirm_removed().await.unwrap());
+
+    let sent = w.router.log().len();
+    let read = w.homeserver.identity_reads(&w.alice_id());
+    assert_removed(wallet.counterparty_blocked_now(&bob).await);
+    assert_removed(wallet.recovery_members().await);
+    assert_removed(wallet.reconcile_allowance(&[7; 32]).await);
+    let flushed = wallet.flush_outbox_in_delivery().await.unwrap_err();
+    assert!(
+        matches!(
+            flushed,
+            PaykitError::Client(AppError::Refused(ClientRefusal::Gone))
+        ),
+        "{flushed:?}"
+    );
+    assert_eq!(w.router.log().len(), sent);
+    assert_eq!(w.homeserver.identity_reads(&w.alice_id()), read);
+}
+
+#[tokio::test]
+async fn test_removed_app_without_the_lists_still_knows_of_no_block() {
+    // An app that doesn't read the lists needs no read to answer, so its removal changes nothing.
+    let w = World::new();
+    let scopes = AppScopes::new().allowance().build().unwrap();
+    let mut other = w.join(&w.alice, "other", scopes).await;
+    remove(&w, other.app_id());
+    assert!(other.confirm_removed().await.unwrap());
+    let blocked = other.counterparty_blocked_now(&w.bob_id()).await;
+    assert_eq!(blocked.unwrap(), Some(false));
+}
+
+#[tokio::test]
+async fn test_removed_app_is_refused_before_the_reload_of_a_failing_store() {
+    // Every end of reconcile mode reloads the local state first. A known removal is told all the
+    // same when the store fails that reload.
+    let w = World::new();
+    let fault = Arc::new(FaultStore::new(store(), Fault::None));
+    let kept = Arc::clone(&fault) as Arc<dyn StateStore>;
+    let mut wallet = wallet_on(&w, "wallet", kept).await;
+    remove(&w, wallet.app_id());
+    assert!(wallet.confirm_removed().await.unwrap());
+    fault.fail_scan(b"duty/", 0);
+    assert_removed(wallet.finish_reconcile().await);
 }
 
 #[tokio::test]

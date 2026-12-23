@@ -2,14 +2,16 @@
 
 use super::{
     method::Account,
-    periods::receive,
+    periods::{receive, Wallets},
     refusal::categorized,
     statement::reopen_faulty,
     swap::QID,
     wallet::{enrolled_payer, enrolled_wallet, run},
 };
 use crate::{
-    fixed, NativeWallet, PushPlatform, WalletError, WalletHost, WalletPushRelay, WalletScopes,
+    fixed, wallet::settle, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult,
+    PeriodPriceChoice, PrivateListEndpoint, PushPlatform, WalletError, WalletHost, WalletPushRelay,
+    WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, Refusal},
@@ -381,4 +383,164 @@ async fn mark_unknown(world: &World) -> TestResult {
 fn test_removed_app_signs_nothing_while_its_mark_is_unknown() {
     run(Backend::Scripted, mark_unknown);
     run(Backend::Service, mark_unknown);
+}
+
+/// The payment calls of the bindings.
+#[derive(Clone, Copy, Debug)]
+enum Payment {
+    Request,
+    WithoutRequest,
+    UnderAllowance,
+    Period,
+    PeriodAutomatically,
+    PeriodUnderAllowance,
+}
+
+/// The first call of `payment` after the removal finds it, and the second is refused before it
+/// runs. Both answer with the same [`PaymentResult`], and nothing is paid.
+async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult {
+    let mut w = Box::pin(Wallets::open(world, true)).await?;
+    let request = w.send_request("btc", false).await?;
+    let recurring = w.send_request("btc", true).await?;
+    let period = w.first()?;
+    let allowance = w.allowance().await?.to_vec();
+    match payment {
+        Payment::Period | Payment::PeriodAutomatically => {
+            w.payer.accept_subscription(recurring.clone(), None).await?;
+        }
+        Payment::PeriodUnderAllowance => {
+            w.payer
+                .accept_subscription_under_allowance(recurring.clone(), allowance.clone())
+                .await?;
+        }
+        Payment::WithoutRequest => {
+            let list = vec![PrivateListEndpoint {
+                identifier: "btc-lightning-bolt11".into(),
+                payload: "lnbc1list".into(),
+                single_use: false,
+            }];
+            let buyer = w.payer.identity().await?;
+            w.seller.publish_list_to(buyer, list).await?;
+            Box::pin(receive(&w.payer)).await?;
+        }
+        Payment::Request | Payment::UnderAllowance => {}
+    }
+    let payee = w.seller.identity().await?;
+    let id = fixed(w.app_id.clone(), "app id")?;
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    Box::pin(w.signer.revoke(id, None, confirmed)).await?;
+
+    for known in [false, true] {
+        let removed = w.payer.lend(async |app| app.app_removed()).await?;
+        assert_eq!(removed, known, "{payment:?}");
+        let options = PaymentOptions::default();
+        let (request, recurring) = (request.clone(), recurring.clone());
+        let (period, allowance) = (period.clone(), allowance.clone());
+        let payer = &w.payer;
+        let told = match payment {
+            Payment::Request => payer.pay_request(request, options).await,
+            Payment::WithoutRequest => {
+                let amount = crate::Amount {
+                    asset: "btc".into(),
+                    value: "1".into(),
+                };
+                payer
+                    .pay_without_request(payee.clone(), amount, options)
+                    .await
+            }
+            Payment::UnderAllowance => payer.pay_under_allowance(request, allowance, None).await,
+            Payment::Period => payer.pay_period(recurring, period, options).await,
+            Payment::PeriodAutomatically => {
+                let price = PeriodPriceChoice::RequestedAmount;
+                payer
+                    .pay_period_automatically(recurring, period, price)
+                    .await
+            }
+            Payment::PeriodUnderAllowance => {
+                payer
+                    .pay_period_under_allowance(recurring, period, None)
+                    .await
+            }
+        };
+        let told = told.map_err(|error| format!("{payment:?}, {known}: {error:?}"))?;
+        let PaymentResult {
+            decision: PaymentDecision::Error { error },
+            public_failures,
+        } = told
+        else {
+            return Err(format!("{payment:?}, {known}: not refused").into());
+        };
+        assert!(public_failures.is_empty(), "{payment:?}");
+        assert_eq!(
+            code::<()>(Err(error)).as_deref(),
+            Some("app_removed"),
+            "{payment:?}, {known}"
+        );
+        assert_eq!(w.account.calls.load(Ordering::SeqCst), 0, "{payment:?}");
+        assert!(w.payer.payments().await?.is_empty(), "{payment:?}");
+    }
+    w.close().await
+}
+
+#[test]
+fn test_removed_app_payments_answer_the_removal_as_their_result() {
+    for payment in [
+        Payment::Request,
+        Payment::WithoutRequest,
+        Payment::UnderAllowance,
+        Payment::Period,
+        Payment::PeriodAutomatically,
+        Payment::PeriodUnderAllowance,
+    ] {
+        for backend in [Backend::Scripted, Backend::Service] {
+            run(backend, async move |world: &World| {
+                payment_answers_removed(world, payment).await
+            });
+        }
+    }
+}
+
+async fn tidies_up(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (_, wallet, id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    Box::pin(receive(&wallet)).await?;
+    let provider = world.identity("provider")?.public();
+    let provider = pubky_dispatch_core::enc::pubky_id(&provider);
+    let asked = wallet.swap_request_status(provider, QID.into()).await?;
+    let id = fixed(id, "app id")?;
+    Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;
+    told(
+        Box::pin(wallet.receive()).await,
+        "needs_user",
+        "app_removed",
+    );
+
+    // No resume records a payment's late answer any more, so none is tried again.
+    let flights = wallet.rail().flights().clone();
+    let settled = wallet
+        .lend(async |app| settle(app, &flights, &id).await)
+        .await?;
+    assert!(settled);
+
+    // The client is gone too and gives up no message. The request is let go all the same.
+    let client = Box::pin(wallet.lend(async |app| app.app_mut().receive(None).await)).await??;
+    assert!(client.stopped);
+    assert_eq!(wallet.swap_held().await?.len(), 1);
+    wallet.swap_release(asked.hash).await?;
+    assert!(wallet.swap_held().await?.is_empty());
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_removed_app_settles_no_payment_and_releases_a_swap_request() {
+    run(Backend::Scripted, tidies_up);
+    run(Backend::Service, tidies_up);
 }

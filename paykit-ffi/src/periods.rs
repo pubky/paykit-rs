@@ -550,7 +550,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -574,7 +574,7 @@ impl NativeWallet {
         // The host's choice is checked before anything else (Paykit spec 7.2).
         price.price()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -601,7 +601,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let route = crate::executor::allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);

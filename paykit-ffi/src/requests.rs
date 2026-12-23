@@ -577,7 +577,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

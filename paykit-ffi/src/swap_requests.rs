@@ -286,9 +286,17 @@ pub(crate) async fn recover_queued(app: &mut Paykit) {
 pub(crate) async fn withdraw(app: &mut Paykit, hash: &[u8; 32]) -> Result<(), AppError> {
     for queued in app.app().queued_messages(PROTOCOL).await? {
         if is_request(&queued.kind) && queued.hash == *hash {
-            app.app_mut()
+            let withdrawn = app
+                .app_mut()
                 .withdraw_message(PROTOCOL, &queued.msg_id)
-                .await?;
+                .await;
+            match withdrawn {
+                // A removed app never sends it, so there is nothing to give up.
+                Err(AppError::Refused(Refusal::Gone)) if app.app_removed() => {}
+                told => {
+                    told?;
+                }
+            }
         }
     }
     app.app_mut()

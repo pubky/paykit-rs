@@ -219,6 +219,10 @@ impl Paykit {
         };
         kept.await.map_err(|error| match error {
             crate::error::PaykitError::Client(error) => error,
+            // The client's own word for an app that isn't current any more.
+            crate::error::PaykitError::Refused(crate::error::Refusal::AppRemoved) => {
+                AppError::Refused(Refusal::Gone)
+            }
             _ => AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt),
         })
     }
