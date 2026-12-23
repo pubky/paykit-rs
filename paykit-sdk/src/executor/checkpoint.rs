@@ -6,7 +6,7 @@ use paykit_lib::records::AllowanceRecord;
 use paykit_lib::{AllowanceId, AttemptId, Body, Collection};
 use pubky_dispatch_client::app::{App, KeptOp, RecordTarget};
 use pubky_dispatch_core::enc::{hash, serde_b64};
-use pubky_dispatch_core::ops::Condition;
+use pubky_dispatch_core::ops::{Condition, SignedOp};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -453,7 +453,34 @@ pub(super) struct AcceptedLedger {
     pub(super) ledger: Ledger,
 }
 
+impl AcceptedLedger {
+    /// Whether the grant was written again after a provider loss. The payments of the lost
+    /// history can no longer be dated, so no complete history of the wallet reconciles with
+    /// its ledger: the executor's own lookups answer instead, for the attempts made since
+    /// (Paykit spec 8.3, After provider loss).
+    pub(super) fn granted_again(&self) -> bool {
+        self.record.grants.len() > 1
+    }
+}
+
 impl ExecutorCheckpoint {
+    /// Whether the last provider loss ended the history this copy's grant applied in: no
+    /// payment stands on it, and only the resume after that loss reads it on (Paykit spec
+    /// 8.3, After provider loss). `false` for a grant not read back yet.
+    pub(super) fn lost(&self, app: &App) -> bool {
+        let GrantEvidence::Verified { write } = &self.grant else {
+            return false;
+        };
+        let lost = app.own_identity().body().recovery_from;
+        SignedOp::peek(&write.op)
+            .is_ok_and(|op| lost.is_some_and(|lost| op.body().generation <= lost))
+    }
+
+    /// The grant and ledger this copy accepted, verified again from its signed originals:
+    /// the first grant with its original ledger, or the grant written again after a provider
+    /// loss with the ledger of the same batch, and the last ledger accepted since under it
+    /// (Paykit spec 8.3, A grant implies a ledger, After provider loss). It says nothing of
+    /// a loss since: [`Self::lost`] does.
     pub(super) fn accepted(
         &self,
         app: &App,
@@ -473,10 +500,6 @@ impl ExecutorCheckpoint {
         };
         let grant = AppliedRecord::established(app, &target, write)?;
         let initial = &opening.ledger;
-        let predecessor = &opening.permanent;
-        if !grant.follows(predecessor) || !opening.grant_pins_pending(&grant) {
-            return None;
-        }
         let original = &opening.record;
         let record =
             AllowanceRecord::bind(&grant.value, &own, app.naming_key(), permanent_key).ok()?;
@@ -491,9 +514,38 @@ impl ExecutorCheckpoint {
             return None;
         };
         let grant_entry = record.grants.last()?;
-        if !initial.cert.holds_scope("paykit_allowance")
+        // Written again after a loss, over this app's own earlier grant, on a confirmed resume.
+        let again = record.grants.len() > 1;
+        let begins = if again {
+            self.resumed.is_some()
+                && self.later.is_some()
+                && record
+                    .grants
+                    .iter()
+                    .all(|entry| entry.grant.app_id == app.app_id())
+        } else {
+            grant.follows(&opening.permanent)
+                && opening.grant_pins_pending(&grant)
+                && opening.deletion.seq < grant.revision.seq
+                && grant
+                    .op
+                    .body()
+                    .conditions
+                    .contains(&Condition::RecordCurrent {
+                        key: ledger_key,
+                        revision: initial.revision,
+                        deleted: false,
+                    })
+        };
+        // No loss lies between a generation and the one the grant applied in.
+        let lost = app.own_identity().body().recovery_from;
+        let applied = grant.revision.generation;
+        let same_history = |generation: u64| {
+            generation <= applied && lost.is_none_or(|lost| (generation > lost) == (applied > lost))
+        };
+        if !begins
+            || !initial.cert.holds_scope("paykit_allowance")
             || !grant.cert.holds_scope("paykit_allowance_execute")
-            || record.grants.len() != 1
             || record.grant.as_ref() != Some(signed)
             || record.end.is_some()
             || record.conflicted.is_some()
@@ -504,26 +556,8 @@ impl ExecutorCheckpoint {
             // history, its batch kept and sent again after an orderly change: its
             // `confirmed_generation` stays the user's (Paykit spec 8.3, "After provider loss").
             || signed.confirmed_generation < proposed.allower_generation
-            || !super::in_grant_history(
-                signed.confirmed_generation,
-                grant.revision.generation,
-                app.own_identity().body().recovery_from,
-            )
-            || !super::in_grant_history(
-                proposed.allower_generation,
-                grant.revision.generation,
-                app.own_identity().body().recovery_from,
-            )
-            || opening.deletion.seq >= grant.revision.seq
-            || !grant
-                .op
-                .body()
-                .conditions
-                .contains(&Condition::RecordCurrent {
-                    key: ledger_key,
-                    revision: initial.revision,
-                    deleted: false,
-                })
+            || !same_history(signed.confirmed_generation)
+            || !(again || same_history(proposed.allower_generation))
         {
             return None;
         }
@@ -531,7 +565,7 @@ impl ExecutorCheckpoint {
         let mut application = initial.clone();
         if let Some(held) = &self.later {
             let newer = AppliedRecord::established(app, &ledger_target, held)?;
-            if !newer
+            let under_grant = newer
                 .op
                 .body()
                 .conditions
@@ -540,6 +574,8 @@ impl ExecutorCheckpoint {
                     revision: grant.revision,
                     deleted: false,
                 })
+                || again && newer.in_batch_of(&grant);
+            if !under_grant
                 || newer.op.body().app_id != Some(app.app_id())
                 || newer.revision.seq <= grant.revision.seq
             {

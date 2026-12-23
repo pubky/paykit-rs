@@ -866,6 +866,10 @@ impl Paykit {
             return Ok(None);
         };
         let mut checkpoint = Box::pin(self.finish_executor_grant(record, source, &opening)).await?;
+        // Before any read of the ledger: the one accepted is of a service that is gone.
+        if checkpoint.lost(&self.app) {
+            return Ok(None);
+        }
         let read = Box::pin(self.restore_executor_ledger(
             record,
             &checkpoint,
@@ -1360,6 +1364,7 @@ impl Paykit {
         // is asked once (Paykit spec 8.3, Resuming the same executor).
         let history_read = match complete {
             Some(complete) => Some(Some(complete)),
+            None if accepted.granted_again() => Some(None),
             None => self.read_wallet_history().await,
         };
         let inventory = match history_read {
