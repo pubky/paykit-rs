@@ -5193,8 +5193,9 @@ impl Paykit {
     /// judged as every reader judges it ([`Paykit::verdict`]): a failed attempt its payment
     /// may still be running for, a Paid answer that can't vouch for it or the doubt kept from
     /// a payment shown running before, is held as pending. This app's own finished attempts
-    /// of the obligation that still ask the method are judged as its `failed` ones, also
-    /// where the claim no longer lists them or is gone.
+    /// of the obligation that still ask the method, or whose payment it showed running
+    /// ([`AttemptFacts::running_seen`]), are judged as its `failed` ones, also where the claim
+    /// no longer lists them or is gone.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -5297,14 +5298,21 @@ impl Paykit {
                 Verdict::NotMade | Verdict::NoWord => {}
             }
         }
-        // This app's own finished attempts of the obligation that still ask the method and
-        // that the claim doesn't list, such as once it holds only stubs of them or is gone:
-        // judged as the claim's `failed` ones are.
+        // This app's own finished attempts of the obligation that still ask the method, or
+        // that it showed running, and that the claim doesn't list, such as once it is gone or
+        // a provider loss started it anew: judged as the claim's `failed` ones are. A payment
+        // the choice of a list found running ([`Paykit::payable_after_failure`]) is so the
+        // doubt the next payment shows to confirm, whether or not the recheck still asks.
         for earlier in self.journal_for_obligation(obligation).await? {
             let id = earlier.attempt()?;
             if earlier.stage != Stage::Finished
-                || !(earlier.ask_method || earlier.failed_by_method)
                 || view.is_some_and(|view| view.attempt(&id.to_bytes()).is_some())
+            {
+                continue;
+            }
+            let asks = earlier.ask_method || earlier.failed_by_method;
+            if !asks
+                && (earlier.rail_proof.is_some() || !self.seen_running(&id, obligation).await?)
             {
                 continue;
             }
@@ -5358,12 +5366,17 @@ impl Paykit {
         obligation: &[u8; 32],
         confirmed: Option<&PaymentDoubt>,
     ) -> Result<bool> {
-        let running_seen = self
-            .attempt_facts(attempt)
-            .await?
+        Ok(self.seen_running(attempt, obligation).await?
+            || confirmed.is_some_and(|d| d.pending_at_method.contains(attempt)))
+    }
+
+    /// Whether the doubt of a payment the method showed running is kept beside this app's
+    /// `attempt` on `obligation` ([`AttemptFacts::running_seen`]).
+    async fn seen_running(&self, attempt: &AttemptId, obligation: &[u8; 32]) -> Result<bool> {
+        let facts = self.attempt_facts(attempt).await?;
+        Ok(facts
             .and_then(|facts| facts.running_seen)
-            .is_some_and(|seen| seen.obligation == *obligation);
-        Ok(running_seen || confirmed.is_some_and(|d| d.pending_at_method.contains(attempt)))
+            .is_some_and(|seen| seen.obligation == *obligation))
     }
 
     /// Keep the method's answer that the failed or `unknown` `attempt` was paid, as the
@@ -5957,6 +5970,10 @@ impl Paykit {
             let period_start = pricing.period.map_or(0, |period| period.start_secs());
             self.obligation(&request.payee, &request.request_hash, period_start)
         });
+        // Only a user pays over a doubt, whatever the options carry (Paykit spec 7.1).
+        let confirmed = (pricing.by == Initiator::User)
+            .then_some(options.may_be_paid_confirmed.as_ref())
+            .flatten();
         for record in lists {
             let Body::PrivatePaymentList(list) = record.list.body() else {
                 continue;
@@ -5970,11 +5987,12 @@ impl Paykit {
             let mut payable = true;
             for used in record.used.iter().filter(|u| u.version == list.version) {
                 used_up = true;
-                payable = payable
-                    && on_heap(|| {
-                        self.payable_after_failure(used, paying.as_ref(), options.previewing)
-                    })
-                    .await?;
+                // Every attempt is judged, also after one that leaves the version used up: a
+                // later one may be of the obligation being paid.
+                payable &= on_heap(|| {
+                    self.payable_after_failure(used, paying.as_ref(), confirmed, options.previewing)
+                })
+                .await?;
             }
             if !payable {
                 continue;
@@ -6082,23 +6100,32 @@ impl Paykit {
     /// provider loss, says nothing of it: the journal and the method decide.
     ///
     /// Such an attempt may be of any obligation, so the method is asked about it here, as
-    /// before a new payment of its own obligation (Paykit spec 7.1): one it shows running, or
-    /// can't answer for now, leaves the version used up, and so does one it shows made, which
-    /// is kept to be reported with its proof ([`Paykit::keep_paid_answer`]). One that ended in
-    /// its wait before the handoff isn't asked about, as the method was never given it. A
-    /// preview (`previewing`) asks nothing and goes by the journal, also where the method
-    /// showed the payment running before it failed ([`AttemptFacts::running_seen`]): that is
-    /// kept after the failure, and the payment asks.
+    /// before a new payment of its own obligation (Paykit spec 7.1): one it shows running,
+    /// or can't answer for now, leaves the version used up, and so does one it shows made,
+    /// which is kept to be reported with its proof ([`Paykit::keep_paid_answer`]). Where the
+    /// attempt is of the obligation being paid, `paying`, each of the three ends the payment
+    /// instead: the method may answer otherwise than when the claim was read, and another
+    /// list would pay the obligation a second time. An attempt in the doubt the user
+    /// `confirmed` ends nothing by being in doubt still: the user pays over it, from another
+    /// list. One that ended in its wait before the handoff isn't asked about, as the method
+    /// was never given it. A preview (`previewing`) asks nothing and goes by the journal,
+    /// also where the method showed the payment running before it failed
+    /// ([`AttemptFacts::running_seen`]): that is kept after the failure, and the payment
+    /// asks.
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadyPaid`] when the method shows made an attempt of the obligation being
-    /// paid, `paying`, which no other list is paid for then (Paykit spec 7.1, No new attempt
-    /// once paid). A store failure, or a journal entry that doesn't read.
+    /// For an attempt of the obligation being paid: [`Refusal::AlreadyPaid`] when the method
+    /// shows it made (Paykit spec 7.1, No new attempt once paid); and, unless `confirmed`
+    /// names it pending, [`Refusal::MayBePaid`] with no doubt when the method shows it running
+    /// or leaves it in doubt, which the next payment shows to confirm
+    /// ([`Paykit::pending_at_method`]), or the [`RailError`] when it can't answer now. A store
+    /// failure, or a journal entry that doesn't read.
     async fn payable_after_failure(
         &mut self,
         used: &UsedEndpoint,
         paying: Option<&[u8; 32]>,
+        confirmed: Option<&PaymentDoubt>,
         previewing: bool,
     ) -> Result<bool> {
         use crate::journal::UserResolution;
@@ -6141,8 +6168,16 @@ impl Paykit {
                 entry.handoff_journaled_at(),
             )
             .await;
+        let own = paying == Some(&entry.obligation);
+        let stops = own && !confirmed.is_some_and(|d| d.pending_at_method.contains(&attempt));
         match verdict {
             Ok(Verdict::NotMade | Verdict::NoWord) => Ok(true),
+            Ok(Verdict::Running | Verdict::Doubt) if stops => Err(Refusal::MayBePaid {
+                reason: "Paykit spec 7.1: a failed attempt's payment became doubtful after its claim was read".into(),
+                doubt: None,
+            }
+            .into()),
+            Err(error @ PaykitError::Rail(_)) if stops => Err(error),
             Ok(Verdict::Running | Verdict::Doubt) | Err(PaykitError::Rail(_)) => Ok(false),
             Ok(Verdict::Paid(paid)) => {
                 let obligation = entry.obligation;
@@ -6151,7 +6186,7 @@ impl Paykit {
                 // `failed` of it (above).
                 self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, true)
                     .await?;
-                if paying == Some(&obligation) {
+                if own {
                     return Err(Refusal::AlreadyPaid.into());
                 }
                 Ok(false)

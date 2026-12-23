@@ -102,7 +102,9 @@ pub enum Refusal {
     /// app's orphaned open attempt, which is reconciled first, or a Billing Period with
     /// incomplete payment history after payer-provider loss. Once that orphaned attempt is
     /// reconciled as not paid, a request past its deadline is then refused
-    /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains.
+    /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains. `None` too
+    /// where the payment method showed an earlier payment running only after the claim was
+    /// read: the next preview or payment carries that doubt.
     #[error("may already be paid: {reason}")]
     MayBePaid {
         /// The rule that makes it doubtful.

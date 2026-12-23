@@ -4570,7 +4570,7 @@ async fn test_allowance_ledger_lookup_after_the_check_before_a_failure_is_asked_
 /// A store that can drop the evidence kept of one claim, as an installation restored from
 /// a backup taken before the claim's `done` holds it.
 #[derive(Default)]
-struct ForgetfulStore {
+pub(crate) struct ForgetfulStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     /// The namespace claims were last kept in.
     space: std::sync::Mutex<Option<String>>,
@@ -4578,7 +4578,7 @@ struct ForgetfulStore {
 
 impl ForgetfulStore {
     /// Drop the view and entries kept of the claim at `obligation`.
-    fn forget_claim(&self, obligation: &[u8; 32]) {
+    pub(crate) fn forget_claim(&self, obligation: &[u8; 32]) {
         use pubky_dispatch_client::store::StateStore;
         let ns = self.space.lock().unwrap().clone().unwrap();
         let claim = pubky_dispatch_core::enc::b64(obligation);
