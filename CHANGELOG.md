@@ -7,16 +7,195 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- Who paid is decided first for every kept proof of a payment without a request
-  (Paykit spec 8.4). Once the payment method states that its sender didn't pay, or no
-  longer declares that it can state it, the wallet keeps nothing of the proof at its
-  next receive, with no notice, also while another opening is pending, its sender is
-  blocked, or its record is divergent or doesn't read. A proof kept over a divergent
-  record that is gone opens a new one only once the method states that its sender paid.
-- `Paykit::confirm_payment` (`confirm_payment` in the bindings) no longer refuses a
-  payment without a request with `Refusal::Divergent`. It returns `None` while a record
-  of the same payer that was divergent still holds a credit, and is never credited by
-  hand (Paykit spec 8.1).
+## [0.2.0-rc5] - 2026-12-22
+
+Fifth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+- Paykit's local state is at schema version 7, and the Dispatch client's own at
+  3, whose records are now indexed by collection. A store or backup of another
+  version, such as one release candidate 4 wrote, is refused at every way in, as
+  before. Discard such a store and start from an empty one; the host guide's
+  section on stores and backups of another version has the details.
+- A request made after a restore isn't held for it any more (Paykit spec 7.2,
+  "What a restore loses"). After a restore that isn't clean, the hold reaches up
+  to the service time verified at the restore's first completed read: the
+  requests accepted by then stay held whatever their date, and so does one that
+  comes later but was created less than 5 minutes after that time. One created
+  at least 5 minutes after it shows no `RequestView::held` and is paid by hand
+  without the confirmation. It is paid or accepted automatically only if the
+  inbox accepted it within 5 minutes of its `created_at`. Any other may be an
+  old request dated ahead and sent again: it shows `RequestView::manual_only`,
+  and an automatic payment or acceptance of it is refused with
+  `Refusal::NotAutomatic`. That now applies after a `missed` item too.
+- The bound of a hold is set only from a feed page of the service the own
+  `identity.json` names, read again for it. While that can't be read, or names
+  another service, every open request stays held. A feed gap with an unknown end
+  takes its bound the same way.
+- A wallet can pay a Paykit payment with a swap through the bindings.
+  `swap_open_payment` opens the attempt before the commit and returns what the
+  swap's record names. `swap_fund_payment` reads the record from the Dispatch,
+  writes the funding evidence before its deadline and only then calls the
+  payment method; past the deadline it records `unfunded` and pays nothing.
+  `swap_fail_payment` ends the attempt only on proof that the swap wasn't and
+  can't be funded, and answers `RetryLater` until then (Swap spec 5, 6, 11;
+  Paykit spec 7.2). The new types are `SwapPayment`, `SwapOpening`,
+  `SwapAttempt`, `SwapLockup` and `SwapFunding`. `PaymentEntry.commit_pending`
+  says that the attempt waits for its swap's contract and nothing was paid yet. See "Paying with a
+  swap" in the host guide. Payments under an Allowance can't be funded this way
+  yet.
+- **Breaking:** `swap_write_record` sets the deadlines itself and no longer
+  takes `fence_end_ms`. `swap_commit` refuses a record that names an attempt not
+  opened for its quote, or that leaves out the attempt's `claim_key`. Waits of
+  `swap_write_record` and `swap_read_record` that end by themselves are
+  `RetryLater`, no longer `NeedsUser`.
+- `PaymentView::never_started` and `StagedAttempt::paid` are new in the SDK.
+- `Paykit::blocked_counterparties` (`blocked_counterparties` in the bindings)
+  lists the identities the user has blocked, sorted, from the app's own copy of
+  the deny list, with no network request. It holds those for which
+  `Paykit::counterparty_blocked` answers `true`: this app's own blocks and
+  unblocks count at once, and another app's once a `receive` reads the list
+  again. For a fresh answer use `allow_list`.
+- Payment methods are handed the payer's and the payee's identity (Paykit spec
+  7.2). `RailPayment` and `ProofCheck` gain `payer` and `payee`, and so do the
+  bindings' `MethodPayment` and `MethodProof`, as 32 bytes each. For a payment,
+  the payer is the app's own identity and the payee comes from the attempt's
+  journal entry, so a resumed or repeated call names the same one. For a proof,
+  the payer is the verified sender of the proof message, never an identity the
+  proof states. A method can use both to bind a signed proof to one payer and one
+  payee.
+- The payee's method is told what a payment is for (Paykit spec 7.2). `ProofCheck`
+  and the bindings' `MethodProof` gain `paid_for`, a new `PaidFor`: `Request`,
+  `BillingPeriod` or `Unrequested`, as the proof message says.
+- Breaking: a payment method says for each endpoint whether it can state who
+  paid there (Paykit spec 7.2, 8.4, "Who paid"). `RailDeclaration::states_payer`
+  and `with_states_payer`, one answer for all endpoints, are gone. A Rust `Rail`
+  implements `Rail::states_payer(endpoint_id)` instead, `false` by default.
+  `Rail::paid_by` answers "not now" by default instead of `false`, so a rail that
+  states the payer of an endpoint without implementing it drops no proof. A rail
+  that wraps another passes both on.
+  Through the bindings a method can state who paid now: `EndpointSupport` gains
+  the required `states_payer`, and every host implements
+  `PaymentMethod::paid_by(proof, sender)`, asked once `verify` has confirmed a
+  payment without a request to an endpoint declared so. `true` lets the wallet
+  credit it, `false` drops the proof for good, and a failure or an answer after
+  10 seconds means not now, so the proof waits. A host whose method can't state
+  who paid declares `false` everywhere and is never asked.
+- The Dispatch crates are pinned at `b1d14c5`. Two things change for a host that
+  holds the identity key. `WalletHost::approve_own_enrollment` goes on by itself
+  with a first enrollment that failed on an answer the signer couldn't check,
+  such as a proxy's error page, on a refusal by the service, or because its
+  request expired: each call sends it once and returns the service's own failure
+  while that lasts. Before, every later call answered `EnrollmentConflict`. And
+  where another installation finished the identity's first enrollment before this
+  one, the call now returns `SignerRestoreRequired`, as for any identity that is
+  set up already, so `take_over_signing` goes on from there; `review_app`,
+  `apps` and `revoke_app` answer `NotSigner` there.
+- The events `ListsUnverified` and `ListsDiffer` are for the log only: the host
+  records their counts, acknowledges them and asks the user nothing. Kept peers
+  they count stay in place until the user removes them.
+- A wallet that is its identity's signer can approve the app it reviewed:
+  `ReviewedApp::approve` in the bindings lists the app, delivers its approval
+  over the link's relay and has the host's `GrantApprover` make the Homeserver
+  grant, at most once for each approval. `WalletHost::resume_app_approvals`
+  finishes what was interrupted, within the approval's hour, and does the
+  signer's periodic work, such as renewing the apps' certificates: call it at
+  every start of the app. One review is one yes of the user: a second
+  `ReviewedApp::approve` of it is refused as `InvalidInput` with the field
+  `review`. While the signer holds an alarm, `WalletHost::review_app` and
+  `ReviewedApp::approve` answer `Recovery` with the code `stopped`.
+- `WalletHost::review_app` refuses a sign-in link whose relay isn't public HTTPS,
+  as `InvalidInput` with the field `sign-in link relay`. The calls that take the
+  identity secret now wait up to 5 seconds for each other instead of failing at
+  once.
+- A payment request its payee cancelled while it still waited to be delivered,
+  such as one to a payer who hadn't admitted the payee yet, no longer goes
+  once it can. It was delivered ahead of its cancellation, and could look
+  payable, or be paid under an Allowance, until that came. The app that owes
+  the request gives it up, with its period details, when it or another own
+  app cancels it, also while the batch that queues it is still unanswered
+  (Paykit spec 8.1, "Cancelled before delivery"). When no try of the request
+  can have reached the payer's Dispatch, its cancellation isn't sent either:
+  `Paykit::cancel_sent_request` still returns its message ID, and
+  `Paykit::message_delivery` answers `None` for it. The host is told nothing
+  of these deliveries: receive reports leave them out, and so does the new
+  `Paykit::unacknowledged_events`, to call in place of the client's.
+- A settlement is credited at most once per payee identity, whatever the payment
+  method can answer at that moment. A payee's record names the settlement its
+  receipt is for, in the new member `settlement_id` (Paykit wire 5.3), and a
+  record of a payment without a request names it from its opening. Before, while
+  a method couldn't say which settlement an earlier proof names, a credit made
+  without a mark could be missed, and a second request paid in the same
+  settlement credited too. Records of such payments, and the receipts an app
+  retained, now stay listed while the method can't answer, and the credit of a
+  payment without a request no longer waits for the method to name another
+  record's proof. `paykit-lib` gains `SettlementId` and `RecordedSettlement`,
+  `ActivityRecord` the member `settlement`; its `natural_key` replaces
+  `natural_key_with`, and `SettlementIdReader`, which `record_key` and `bind`
+  took too, is removed. A settlement ID is 1 to 1,024 bytes: an empty or longer
+  one is taken as an answer the method can't give now. Payee records holding a
+  receipt, or of a payment without a request, that earlier builds wrote have no
+  `settlement_id` and are refused.
+- `Paykit::lists_waiting_for_endpoints` (`lists_waiting_for_endpoints` in the
+  bindings) names each counterparty whose Private Payment List has a single-use
+  endpoint and needs a new set from the host, with one reason: `Used`,
+  `Expiring`, `Requested` or `NotDelivered` (Paykit spec 8.4). It reads the
+  local store only. A counterparty leaves the answer once `publish_list_to`
+  stored its next set; the host guide's "Single-use endpoints" has the steps.
+- A payment proof naming a single-use endpoint of an app's newest list is now
+  held as a list request naming that list, also where the payment method can't
+  state who paid (Paykit spec 8.4, "Answering a list request"). The host's next
+  set answers it, and counts within the bound of four such answers in 24 hours.
+- A payment says which Allowance it was made under, so a host can label it as
+  automatic. `PaymentView::allowance` has the Allowance's record key for each
+  entry of `Paykit::payments` (bindings `PaymentEntry.allowance`).
+  `RequestView::allowance` (bindings `OneTimeRequest.allowance`) and
+  `PeriodView::allowance` have it for a paid one-time request and a paid
+  Billing Period, from the stored payment proof (Paykit wire 4.10), so also
+  after a restore from an older backup. It is absent for a payment by hand.
+- `AllowanceView::totals`, the new `AllowanceTotals`, has the amounts `paid`
+  and `reserved` that the Allowance's ledger states (Paykit wire 5.5), in the
+  asset of its terms and without fees. It is absent where no amount is known,
+  such as on the Allowee's side or for a ledger that can't be read, believed
+  or added up.
+  `paykit-lib` computes them with `Ledger::totals`.
+- `Paykit::end_allowance` ends an accepted Allowance from its own record alone
+  (Paykit spec 8.3, "Ending"). It was refused while any pending proposal this
+  app holds couldn't be read, one of another Allowance included.
+- After a confirmed resume, a complete payment history that omits another
+  installation's later attempt, or lists it as failed, no longer leaves the
+  doubt of a payment seen running on it (Paykit spec 7.2, 8.3). The attempt
+  stays reserved as before.
+- The journal entry a restore brought back of a payment that ended unpaid
+  under an Allowance is pruned with the others. It was kept for good, though
+  only an entry of an attempt this installation made itself releases one
+  (Paykit spec 8.3, "Own lookups outside a restore").
+- A proof that names a version of the checking app's own Private Payment List
+  is credited only for an endpoint that version offered its sender (Paykit spec
+  8.4, "Only what it offered"). The app keeps what each version offered, with
+  its payloads, until 30 days after the list's expiry, in its local state and
+  its backups, and hands the offered payload to the payment method in
+  `ProofCheck::payload` (`MethodProof.payload` in the bindings), so a method
+  needs no record of its own of the addresses and invoices given to each payer.
+  A proof of an endpoint the version didn't offer, or of a version the app
+  hasn't signed for that payer, isn't credited: `verify_payment` and
+  `confirm_payment` return `None`, one without a request waits as
+  `ProofWait::NotConfirmed`, and no notice is raised. Once the offer is gone,
+  and for a list another own app shared, the method judges alone, as before.
+- New: `Paykit::period_destination_preview(request, period, options)`, and the
+  call of the same name on `NativeWallet`, list the destinations a payment of one
+  Billing Period can be made to, as `request_destination_preview` does for a
+  one-time request: those of the request, or of the period's latest signed
+  details the method can pay, each with its amount and what it needs confirmed
+  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
+  `expected_amount` for a period's signed details, the request's own endpoints
+  and a Private Payment List, no longer only the hash for a public endpoint: it
+  pays only the destination named and only that amount, or is refused with
+  `HeldForUserReason::DestinationChanged` before any write.
+- A Billing Period whose payment deadline has passed by the device's clock is
+  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
+  automatically and under an Allowance, as a one-time request is.
+- A preview for a contact leaves out a destination that turned out unusable
+  while the method chose, as a preview for a request does.
 
 ## [0.2.0-rc4] - 2026-12-22
 
@@ -98,8 +277,7 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   say isn't listed. A preview given a rate, a transfer or a blocked payee already
   confirmed is refused as a usage error (bindings: invalid input).
   In Swift, `ShownDestination` is no longer `Equatable` or `Hashable`: it now
-  holds objects. A preview for a contact leaves out a destination that turned
-  out unusable while the method chose, as a preview for a request does.
+  holds objects.
 - A payment naming a shown destination, with a rate authorized that now gives
   another amount, is refused with `HeldForUserReason::DestinationChanged`
   (bindings: `destination_changed`) before any write, no longer with
@@ -185,19 +363,6 @@ Fourth published build of Paykit v0.2, for integration work. It is not the launc
   an attempt the method doesn't know is still recorded in the ledger, so it
   outlives the attempt's claim.
 
-- New: `Paykit::period_destination_preview(request, period, options)`, and the
-  call of the same name on `NativeWallet`, list the destinations a payment of one
-  Billing Period can be made to, as `request_destination_preview` does for a
-  one-time request: those of the request, or of the period's latest signed
-  details the method can pay, each with its amount and what it needs confirmed
-  (Paykit spec 8.1, 8.2). `pay_period` now accepts `expected_payload_hash` and
-  `expected_amount` for a period's signed details, the request's own endpoints
-  and a Private Payment List, no longer only the hash for a public endpoint: it
-  pays only the destination named and only that amount, or is refused with
-  `HeldForUserReason::DestinationChanged` before any write.
-- A Billing Period whose payment deadline has passed by the device's clock is
-  refused with `Refusal::DeadlinePassed` before anything is recorded, by hand,
-  automatically and under an Allowance, as a one-time request is.
 
 ## [0.2.0-rc3] - 2026-12-22
 
