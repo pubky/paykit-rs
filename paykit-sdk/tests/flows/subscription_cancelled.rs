@@ -8,10 +8,11 @@
 use std::sync::{mpsc, Arc};
 
 use paykit_lib::bodies::PaymentProof;
-use paykit_lib::derive;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
 use paykit_lib::periods::PeriodRef;
+use paykit_lib::records::StoredMessage;
+use paykit_lib::{derive, Body};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, CommitOutcome, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig,
@@ -19,13 +20,13 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::testing::Fault;
-use pubky_dispatch_core::claims::{ClaimView, Outcome};
+use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::ops::Condition;
 
 use crate::common::{endpoint, ReadHook, World};
 use crate::period_payments::{
-    by_policy, by_user, early, february, january, monthly, request_puts, request_record, restored,
-    subscribed_to, write_payer_record, StageStore,
+    by_policy, by_user, early, february, january, monthly, period_natural, period_record, proof_of,
+    request_puts, request_record, restored, subscribed_to, write_payer_record, StageStore,
 };
 
 /// Past the orphan age of an attempt on the fake rail.
@@ -793,6 +794,105 @@ async fn test_subscription_cancelled_the_user_resolves_an_orphaned_attempt() {
     assert_eq!(
         status(&s.wallet, &s.request).await,
         RequestStatus::Cancelled
+    );
+}
+
+/// The phone's payment of January is in flight past its orphan age, and January's record
+/// holds that attempt's signed proof, so the user may state it paid (Paykit spec 8.2).
+async fn orphan_with_its_proof(s: &mut Subscribed) -> paykit_lib::AttemptId {
+    // February's own payment gives the body of a proof the record takes.
+    by_user(&mut s.phone, &s.request, february(), early())
+        .await
+        .unwrap();
+    s.w.rail.next(Behaviour::Hang);
+    let attempt = By::Hand
+        .pay(&mut s.phone, &s.request, january())
+        .await
+        .unwrap()
+        .attempt_id();
+    let paid = period_record(&s.w, &s.phone, &s.request, february())
+        .await
+        .unwrap();
+    let mut proof = proof_of(&paid).1.clone();
+    proof.attempt_id = attempt;
+    proof.billing_period = Some(january());
+    let signed = s.w.sign_as(
+        &s.w.alice,
+        "phone",
+        &s.w.bob,
+        Kind::PaymentProof.as_str(),
+        vec![s.request.request_hash],
+        proof.to_body(1).unwrap(),
+    );
+    let mut record = period_record(&s.w, &s.phone, &s.request, january())
+        .await
+        .unwrap();
+    record.proof = Some(
+        StoredMessage::new(
+            s.w.alice_id(),
+            s.phone.app().cert().signed(),
+            signed,
+            None,
+            &s.w.bob_id(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        record.proof.as_ref().unwrap().body(),
+        Body::PaymentProof(_)
+    ));
+    let natural = period_natural(&s.request, january());
+    write_payer_record(&mut s.phone, &natural, &record).await;
+    s.w.clock.advance_ms(ORPHANED_MS);
+    s.wallet.receive(None).await.unwrap();
+    attempt
+}
+
+#[tokio::test]
+async fn test_subscription_cancelled_beside_the_users_done_applies_both() {
+    // The phone cancels between the wallet's read of the claim and the batch of the user's
+    // `done`, which is conditioned on the request record: both records are read again, and
+    // the `done` applies over the cancellation.
+    let mut s = subscribed().await;
+    let attempt = orphan_with_its_proof(&mut s).await;
+    let key = obligation(&s.wallet, &s.request, january());
+    let (cancel, phone) = cancels(s.phone, s.request);
+    s.reads.after_read("/claims/", cancel);
+    s.wallet
+        .resolve_attempt(&key, attempt, Resolution::Done, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(phone.try_recv().is_ok());
+    let settled = claim(&mut s.wallet, &s.request, january()).await.unwrap();
+    assert_eq!(settled.status, ClaimStatus::Settled);
+    assert_eq!(
+        status(&s.wallet, &s.request).await,
+        RequestStatus::Cancelled
+    );
+    assert!(may_be_paid(&s.wallet, &s.request).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_subscription_users_done_isnt_tried_again_over_a_claim_that_changed() {
+    // The phone reports its payment failed between the wallet's read of the claim and the
+    // batch of the user's `done`: the call is refused, and the claim keeps the owner's word.
+    let mut s = subscribed().await;
+    let attempt = orphan_with_its_proof(&mut s).await;
+    let key = obligation(&s.wallet, &s.request, january());
+    s.w.rail.settle(&attempt, false);
+    let mut phone = s.phone;
+    s.reads.after_read("/claims/", move || {
+        aside(move || async move { phone.resume_payments().await.unwrap() });
+    });
+    let refused = s
+        .wallet
+        .resolve_attempt(&key, attempt, Resolution::Done, UserConfirmed::new())
+        .await;
+    assert!(refused.is_err());
+    assert!(s.reads.fired());
+    assert_eq!(
+        outcome(&mut s.wallet, &s.request, january()).await,
+        Outcome::Failed
     );
 }
 

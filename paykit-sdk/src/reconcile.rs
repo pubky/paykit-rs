@@ -42,10 +42,11 @@ use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, RecordBinding};
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
-    AppError, ClaimOp, ObligationDeadline, OpBatch, RecordContent, Refusal as ClientRefusal,
-    UserConfirmed,
+    claim_conflict, AppError, ClaimOp, ObligationDeadline, OpBatch, RecordContent,
+    Refusal as ClientRefusal, UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 
 use crate::activity::ActivityTarget;
@@ -67,6 +68,10 @@ use crate::state::key;
 /// its own. One that takes more only makes the finish a refusal the host tries again after,
 /// until a read gets to the feed.
 const READS_SHORT_OF_FEED: u32 = 5;
+
+/// How often a Billing Period's `done` by the user is written over records other own writes
+/// move meanwhile ([`Paykit::resolve_attempt`]).
+const DONE_TRIES: usize = 3;
 
 /// How the user resolves a doubtful attempt (Paykit spec 7.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -951,6 +956,11 @@ impl Paykit {
     ///   attempt. The claim expires, and a period's status does not establish payment;
     /// - a record this app can't find or rebuild holds too ([`Refusal::RecordHeld`]).
     ///
+    /// A Billing Period's `done` is also conditioned on its request record, which the payer's
+    /// own cancellation writes while the attempt is open (Paykit spec 8.2, "Ending"). When a
+    /// record changed meanwhile and the claim didn't, both records are read and it is tried
+    /// again, 3 times in all.
+    ///
     /// `unknown` and `failed` move no money toward the payee and need no record update. Neither
     /// is taken for an own attempt whose payment the method reported made, and `failed` is
     /// taken for no attempt this installation saw paid, whichever app made it.
@@ -975,8 +985,57 @@ impl Paykit {
     ) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        // The call's future goes on the heap, as `receive`'s does: it nests deep.
-        on_heap(|| self.resolve_attempt_inner(obligation, attempt, resolution, _confirmed)).await
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            // The call's future goes on the heap, as `receive`'s does: it nests deep.
+            let resolved =
+                on_heap(|| self.resolve_attempt_inner(obligation, attempt, resolution, _confirmed))
+                    .await;
+            match resolved {
+                // The user's word is on the attempt as shown: over a claim that changed since,
+                // it isn't tried again.
+                Err(PaykitError::Client(error))
+                    if resolution == Resolution::Done
+                        && tries < DONE_TRIES
+                        && error.code() == Some(ErrorCode::Conflict)
+                        && claim_conflict(error.unkept()).is_none() =>
+                {
+                    if !on_heap(|| self.period_records_read_again(obligation, &attempt)).await? {
+                        return Err(PaykitError::Client(error));
+                    }
+                }
+                resolved => return resolved,
+            }
+        }
+    }
+
+    /// Read again the two records the user's `done` of `attempt` on a Billing Period's
+    /// `obligation` is conditioned on: its period record and its request record
+    /// ([`Paykit::done_record`]). Returns whether the obligation is a Billing Period's.
+    async fn period_records_read_again(
+        &mut self,
+        obligation: &[u8; 32],
+        attempt: &AttemptId,
+    ) -> Result<bool> {
+        let entry = self.journal_entry_on(attempt, obligation).await?;
+        let target = self
+            .done_target(obligation, attempt, entry.as_ref())
+            .await?;
+        let Some(record) = self.held_activity(&target).await? else {
+            return Ok(false);
+        };
+        let RecordBinding::Period { request_hash, .. } = record.binding()? else {
+            return Ok(false);
+        };
+        let parent = ActivityTarget::payer(natural_key::request_record(
+            &record.counterparty,
+            &request_hash,
+        ));
+        for target in [&target, &parent] {
+            self.app.read_record(&target.record_target()).await?;
+        }
+        Ok(true)
     }
 
     async fn resolve_attempt_inner(
