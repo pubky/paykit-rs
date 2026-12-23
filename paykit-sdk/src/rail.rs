@@ -67,7 +67,7 @@ pub enum RailError {
     #[error("the payment method refused the call: {0}")]
     Refused(String),
     /// The method's answer to [`Rail::select_endpoints`] breaks that call's rules: an ID it
-    /// wasn't handed, or one ID returned twice, or both as payable and in error. The SDK
+    /// wasn't handed, or one ID returned twice, or both as payable and undecided. The SDK
     /// returns it, nothing written; the method's own failures come as the two above. The
     /// text names the rule, never a payload.
     #[error("the payment method's choice of endpoints is invalid: {0}")]
@@ -255,14 +255,14 @@ impl PaymentEndpointCandidate {
 /// payable": a candidate the method doesn't pay is left out of the answer instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct CandidateError {
+pub struct UndecidedCandidate {
     /// The candidate's ID.
     pub id: CandidateId,
     /// Why the method couldn't judge it.
     pub error: RailError,
 }
 
-impl CandidateError {
+impl UndecidedCandidate {
     /// The candidate `id` failed with `error`.
     pub fn new(id: CandidateId, error: RailError) -> Self {
         Self { id, error }
@@ -281,7 +281,7 @@ pub struct EndpointSelection {
     /// The candidates the method pays, best first, each once.
     pub payable: Vec<CandidateId>,
     /// The candidates it couldn't judge now, each once, none of them in `payable`.
-    pub errors: Vec<CandidateError>,
+    pub undecided: Vec<UndecidedCandidate>,
 }
 
 impl EndpointSelection {
@@ -289,14 +289,14 @@ impl EndpointSelection {
     pub fn new(payable: Vec<CandidateId>) -> Self {
         Self {
             payable,
-            errors: Vec::new(),
+            undecided: Vec::new(),
         }
     }
 
     /// The method couldn't judge the candidate `id` now, for `error`.
     #[must_use]
-    pub fn with_error(mut self, id: CandidateId, error: RailError) -> Self {
-        self.errors.push(CandidateError::new(id, error));
+    pub fn with_undecided(mut self, id: CandidateId, error: RailError) -> Self {
+        self.undecided.push(UndecidedCandidate::new(id, error));
         self
     }
 }
@@ -306,9 +306,9 @@ impl std::fmt::Debug for EndpointSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "EndpointSelection({} payable, {} in error)",
+            "EndpointSelection({} payable, {} undecided)",
             self.payable.len(),
-            self.errors.len()
+            self.undecided.len()
         )
     }
 }
@@ -565,9 +565,14 @@ pub trait Rail: Send + Sync {
     fn declaration(&self) -> RailDeclaration;
 
     /// Of `candidates`, the ones the method pays, in the order to try them, and the ones it
-    /// couldn't judge now, by their IDs ([`EndpointSelection`]; Paykit spec 7.2). `amount` is
-    /// the payment's amount, when there is one: a request's, or a payment without a
-    /// request's. A candidate it doesn't pay is left out of both.
+    /// couldn't judge now, by their IDs ([`EndpointSelection`]; Paykit spec 7.2). A
+    /// candidate it doesn't pay is left out of both.
+    ///
+    /// `requested_amount` is what the payee asked for, or the user entered for a payment
+    /// without a request, when there is one, in its own asset: dollars for a dollar request.
+    /// It isn't what a candidate gets, which its rate may price in another asset:
+    /// [`Rail::transfer`] is handed that amount. So a candidate isn't left out because its
+    /// asset is another one.
     ///
     /// The candidates are every Payment Endpoint the payment may take, across every payee
     /// app it may use, handed in at once, in this order:
@@ -593,9 +598,9 @@ pub trait Rail: Send + Sync {
     ///   falls to the next, and one a rate prices is taken only once its user confirmed
     ///   that amount, else it refuses as [`crate::Refusal::PricedByRate`] as a transfer
     ///   refusal does below. The order returned is the whole choice: of two apps offering the same
-    ///   identifier, the one returned first is paid. A candidate in error doesn't stop a
+    ///   identifier, the one returned first is paid. An undecided candidate doesn't stop a
     ///   later payable one from being paid.
-    /// - With none taken, a candidate in error decides: the payment fails with its error, the
+    /// - With none taken, an undecided candidate decides: the payment fails with its error, the
     ///   first by the order handed in, as [`crate::PaykitError::Rail`], so the caller may try
     ///   again; it is never refused as unsupported, nor is the payee asked for a newer list.
     /// - Otherwise, a payable candidate that failed the transfer check refuses the payment
@@ -614,7 +619,7 @@ pub trait Rail: Send + Sync {
     ///
     /// An error for the whole call (`Err`) fails the payment with it, as
     /// [`crate::PaykitError::Rail`]. An ID that isn't one of the candidates', or one returned
-    /// twice, or both as payable and in error, fails it as [`RailError::InvalidSelection`].
+    /// twice, or both as payable and undecided, fails it as [`RailError::InvalidSelection`].
     ///
     /// The call must have no effect the method relies on: the SDK may make it again for the
     /// same payment, and makes it with nothing written. The method must not call into the
@@ -629,7 +634,7 @@ pub trait Rail: Send + Sync {
     fn select_endpoints(
         &self,
         candidates: &[PaymentEndpointCandidate],
-        amount: Option<&PaymentAmount>,
+        requested_amount: Option<&PaymentAmount>,
     ) -> Result<EndpointSelection, RailError>;
 
     /// The Payment Endpoint Identifiers the method can pay to: what an app's record lists as
@@ -952,12 +957,12 @@ mod tests {
     #[test]
     fn test_rail_selection_debug_hides_the_order() {
         let selection = EndpointSelection::new(vec![CandidateId::new(7), CandidateId::new(3)])
-            .with_error(
+            .with_undecided(
                 CandidateId::new(5),
                 RailError::Unavailable("node offline".into()),
             );
         let text = format!("{selection:?}");
-        assert_eq!(text, "EndpointSelection(2 payable, 1 in error)");
+        assert_eq!(text, "EndpointSelection(2 payable, 1 undecided)");
     }
 
     #[test]

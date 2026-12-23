@@ -501,6 +501,7 @@ impl Paykit {
                 per_period_endpoints: request.per_period_endpoints,
                 acceptance_created_at_ms: None,
                 stop_reason: None,
+                stopped_by: None,
                 payment_deadline: request.payment_deadline,
                 accepted_endpoint_identifiers: request
                     .accepted_payment_endpoint_identifiers
@@ -1225,6 +1226,9 @@ impl Paykit {
                         } else {
                             creates
                         };
+                        // The entry's step was refused with all its effects, what it says of
+                        // a list included.
+                        Box::pin(self.note_kept_proof(&stored)).await?;
                         self.place_note(
                             &target,
                             role,

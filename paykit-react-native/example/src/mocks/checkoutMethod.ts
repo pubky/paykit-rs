@@ -7,13 +7,13 @@
 // it paid, with a fake proof that only `verify` here accepts. It pays only
 // the test checkout's one request, and fails anything else.
 import {
-  EndpointFailure,
   EndpointSupport,
   MethodDeclaration,
   MethodError,
   MethodOutcome,
   MethodTransfer,
   SelectedEndpoints,
+  UndecidedEndpoint,
   type Amount,
   type EndpointCandidate,
   type MethodHandoff,
@@ -91,8 +91,8 @@ export class CheckoutMethod implements PaymentMethod {
         .filter((candidate) => !unavailable.includes(candidate))
         .map((candidate) => candidate.id)
         .reverse(),
-      failures: unavailable.map(({ id }) =>
-        EndpointFailure.create({
+      undecided: unavailable.map(({ id }) =>
+        UndecidedEndpoint.create({
           id,
           error: new MethodError.Unknown({ reason: 'route unavailable' }),
         })

@@ -3,7 +3,6 @@ import path from 'node:path';
 import { format, inspect } from 'node:util';
 import paykit, {
   Amount,
-  EndpointFailure,
   EnrollmentInfo,
   HomeserverError,
   MethodError,
@@ -13,6 +12,7 @@ import paykit, {
   MethodProof,
   PaidFor,
   StorageError,
+  UndecidedEndpoint,
 } from '../generated/paykit';
 import { uniffiTypeNameSymbol } from 'uniffi-bindgen-react-native';
 import { redactLifted } from '../redaction';
@@ -45,7 +45,7 @@ const SECRET = 'wallet-secret-7f3a';
 const bytes = (text: string) => new TextEncoder().encode(text).buffer;
 const text = (buffer: ArrayBuffer) => new TextDecoder().decode(buffer);
 const {
-  FfiConverterTypeEndpointFailure,
+  FfiConverterTypeUndecidedEndpoint,
   FfiConverterTypeEnrollmentInfo,
   FfiConverterTypeHomeserverError,
   FfiConverterTypeMethodError,
@@ -163,12 +163,15 @@ describe('redaction of lifted wallet values', () => {
   });
 
   test('test_redaction_hides_error_nested_in_record', () => {
-    const failure = EndpointFailure.create({
+    const undecided = UndecidedEndpoint.create({
       id: 3,
       error: new MethodError.Unknown({ reason: SECRET }),
     });
-    const { value, lowered } = lifted(FfiConverterTypeEndpointFailure, failure);
-    expectRedacted(value, '<EndpointFailure redacted>');
+    const { value, lowered } = lifted(
+      FfiConverterTypeUndecidedEndpoint,
+      undecided
+    );
+    expectRedacted(value, '<UndecidedEndpoint redacted>');
     expect(value.id).toBe(3);
     expect(value.error.message).toBe('MethodError.Unknown');
     expect(MethodError.Unknown.instanceOf(value.error)).toBe(true);
@@ -176,7 +179,7 @@ describe('redaction of lifted wallet values', () => {
     for (const output of diagnostics(value.error)) {
       expect(output).not.toContain(SECRET);
     }
-    expect(FfiConverterTypeEndpointFailure.lower(value)).toEqual(lowered);
+    expect(FfiConverterTypeUndecidedEndpoint.lower(value)).toEqual(lowered);
   });
 
   test('test_redaction_leaves_public_types_readable', () => {

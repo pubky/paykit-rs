@@ -190,7 +190,11 @@ async fn payer_record(w: &World, app: &Paykit, natural: &[u8]) -> Option<Activit
     ActivityRecord::read(held.content.value()?, &w.alice_id(), ActivitySide::Payer).ok()
 }
 
-async fn request_record(w: &World, app: &Paykit, request: &RequestRef) -> ActivityRecord {
+pub(crate) async fn request_record(
+    w: &World,
+    app: &Paykit,
+    request: &RequestRef,
+) -> ActivityRecord {
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
     payer_record(w, app, &natural).await.unwrap()
 }
@@ -205,7 +209,7 @@ pub(crate) async fn period_record(
 }
 
 /// `app` writes `record` at the payer's `natural` key, built on the version it holds.
-async fn write_payer_record(app: &mut Paykit, natural: &[u8], record: &ActivityRecord) {
+pub(crate) async fn write_payer_record(app: &mut Paykit, natural: &[u8], record: &ActivityRecord) {
     let op = app
         .app_mut()
         .record_op(

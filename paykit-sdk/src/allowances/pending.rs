@@ -97,9 +97,35 @@ pub(super) enum Acceptance {
     Unconfirmed,
 }
 
+/// The pending proposals [`Paykit::pending_views`] shows, and what it holds beside them.
+#[derive(Default)]
+pub(super) struct PendingViews {
+    pub(super) views: Vec<AllowanceView>,
+    /// How many pending records can't be read or verified as current.
+    pub(super) left_out: usize,
+    /// Whether a pending record waits for its scope key ([`crate::hold::awaits_key`]): the
+    /// views are partial until it comes.
+    pub(super) awaits_key: bool,
+}
+
+impl PendingViews {
+    /// Note `held`, a pending record no view shows. One under another policy holds nothing of
+    /// Paykit's and is ignored (Paykit spec 6).
+    fn leave_out(&mut self, held: &SharedRecord) {
+        if held.policy != Collection::AllowanceProposals.fixed_policy() {
+            return;
+        }
+        if crate::hold::awaits_key(&held.content) {
+            self.awaits_key = true;
+        } else {
+            self.left_out += 1;
+        }
+    }
+}
+
 /// A pending proposal or Allowance that doesn't verify as current: a later read may show it,
 /// or a mismatch kept durably never clears, so it is shown.
-fn not_current() -> PaykitError {
+pub(super) fn not_current() -> PaykitError {
     Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
         "the current pending proposal and Allowance could not be verified",
     ))
@@ -357,13 +383,9 @@ impl Paykit {
     }
 
     /// Project a verified pending proposal at its canonical Allowance key. A retained
-    /// conflict still shows the original terms until its pending lifetime ends. Only the
-    /// resend inventory can use a partial list of already identified counterparties.
-    pub(super) async fn pending_views(
-        &self,
-        wanted: Option<&[u8; 32]>,
-        allow_partial: bool,
-    ) -> Result<Vec<AllowanceView>> {
+    /// conflict still shows the original terms until its pending lifetime ends. The records
+    /// no view shows are told beside the views ([`PendingViews`]).
+    pub(super) async fn pending_views(&self, wanted: Option<&[u8; 32]>) -> Result<PendingViews> {
         let mut by_key = BTreeMap::new();
         for (_, stop) in self
             .local_scan::<PendingConflict>(key::PENDING_CONFLICTS)
@@ -377,7 +399,7 @@ impl Paykit {
             );
             by_key.insert(self.app.record_key(&target)?, (pending, true));
         }
-        let mut unresolved = false;
+        let mut out = PendingViews::default();
         for held in self
             .app
             .records_of(Collection::AllowanceProposals.name())
@@ -391,10 +413,9 @@ impl Paykit {
                     let conflicted = pending.conflicted().is_some();
                     by_key.insert(held.key, (pending, conflicted));
                 }
-                Err(_) => unresolved = true,
+                Err(_) => out.leave_out(&held),
             }
         }
-        let mut out = Vec::new();
         for (pending_key, (pending, conflicted)) in by_key {
             let permanent = self.app.record_key(&allowance_target(
                 pending.counterparty(),
@@ -421,10 +442,8 @@ impl Paykit {
                 AllowanceStatus::Proposed
             };
             let status = super::shown_status(status, unresolved);
-            out.push(Box::pin(self.proposal_view(permanent, pending.proposal(), status)).await?);
-        }
-        if !allow_partial && unresolved && (wanted.is_none() || out.is_empty()) {
-            return Err(not_current());
+            out.views
+                .push(Box::pin(self.proposal_view(permanent, pending.proposal(), status)).await?);
         }
         Ok(out)
     }
@@ -602,7 +621,7 @@ impl Paykit {
                 .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
                 .await?;
             if allow_delivery {
-                on_heap(|| self.delivered(&msg_id)).await?;
+                on_heap(|| self.delivered(&msg_id)).await;
             }
         }
         Ok(())
@@ -649,7 +668,15 @@ impl Paykit {
             .into());
         }
         let msg_id = &previous.message().msg_id;
-        match self.send_message(msg_id).await? {
+        // A failed try leaves an answer already queued, or kept to be, on its way.
+        let delivery = match self.send_message(msg_id).await {
+            Ok(delivery) => delivery,
+            Err(error) => match self.app.delivery(msg_id).await {
+                Ok(Some(delivery)) => Some(delivery),
+                _ => return Err(error.into()),
+            },
+        };
+        match delivery {
             Some(
                 pubky_dispatch_client::app::Delivery::Kept { .. }
                 | pubky_dispatch_client::app::Delivery::Queued { .. }
@@ -1013,7 +1040,7 @@ impl Paykit {
                     self.local_commit(writes).await?;
                 }
                 if !is_fenced {
-                    on_heap(|| self.delivered(&msg_id)).await?;
+                    on_heap(|| self.delivered(&msg_id)).await;
                 }
             }
             Err(error) if error.kept_batch().is_some() => (),
@@ -1408,9 +1435,9 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_pending_awaits_its_key_only_when_the_current_write_needs_nothing_else() {
-        let sealed = SharedRecord {
+    /// A pending record whose value waits for its scope key.
+    fn sealed_record() -> SharedRecord {
+        SharedRecord {
             key: [4; 32],
             collection: Collection::AllowanceProposals.name().into(),
             policy: Collection::AllowanceProposals.fixed_policy(),
@@ -1424,7 +1451,34 @@ mod tests {
             not_taken: false,
             different_write_at_held_version: false,
             divergent: false,
+        }
+    }
+
+    #[test]
+    fn test_pending_record_under_another_policy_is_not_left_out() {
+        let sealed = sealed_record();
+        let unread = SharedRecord {
+            content: RecordContent::Value(b"{}".to_vec()),
+            ..sealed.clone()
         };
+        let mut policy = sealed.policy.clone();
+        policy.write_scopes.push("another_scope".into());
+        for (record, own) in [(sealed, (0, true)), (unread, (1, false))] {
+            let mut noted = PendingViews::default();
+            noted.leave_out(&record);
+            assert_eq!((noted.left_out, noted.awaits_key), own);
+            let mut noted = PendingViews::default();
+            noted.leave_out(&SharedRecord {
+                policy: policy.clone(),
+                ..record
+            });
+            assert_eq!((noted.left_out, noted.awaits_key), (0, false));
+        }
+    }
+
+    #[test]
+    fn test_pending_awaits_its_key_only_when_the_current_write_needs_nothing_else() {
+        let sealed = sealed_record();
         assert!(solely_awaits_key(&sealed));
         // A newer write the client follows without taking it, over that older sealed value:
         // the key wouldn't settle it.

@@ -1415,9 +1415,13 @@ impl Paykit {
     }
 
     /// Whether the restore question is open, read from the local state reloaded first, as a
-    /// failed commit may have left it stale.
+    /// failed commit may have left it stale. Every end of reconcile mode asks this before it
+    /// answers or ends anything, so a removed app is refused here ([`Paykit::refuse_removed`]):
+    /// before the reload, which a failing store ends, and after it, which can show the removal.
     async fn restore_question_open(&mut self) -> Result<bool> {
+        self.refuse_removed()?;
         self.app.pending_duty_events().await?;
+        self.refuse_removed()?;
         Ok(!self.app.restore_question().is_empty())
     }
 
@@ -1546,9 +1550,10 @@ impl Paykit {
     /// [`crate::Refusal::HeldForUser`], as [`Paykit::reconcile`] returns them; never as
     /// `Later`. While the wallet is stopped, the client's own refusal, as from any other
     /// call, since no read ends the wait: [`ClientRefusal::Stopped`],
-    /// [`ClientRefusal::Left`], [`ClientRefusal::Gone`] for an app removed or whose account
-    /// is gone, [`ClientRefusal::RecoveryRequired`]. While the certificate held is one Paykit
-    /// refuses, [`crate::Refusal::CertificateRefused`].
+    /// [`ClientRefusal::Left`], [`ClientRefusal::Gone`] for an app the Dispatch no longer
+    /// takes or whose account is gone, [`ClientRefusal::RecoveryRequired`]; and
+    /// [`crate::Refusal::AppRemoved`] for one its signer removed. While the certificate held is
+    /// one Paykit refuses, [`crate::Refusal::CertificateRefused`].
     ///
     /// Neither an error nor a `NeedsUser` ends reconcile mode, but the reconciliation and
     /// Paykit's own steps before the end ([`Paykit::prepare_end_reconcile`]) may have run by
@@ -1696,8 +1701,8 @@ impl Paykit {
     }
 
     /// Refused with the client's own refusal while the wallet is stopped: an alarm, an app
-    /// that left, was removed or whose account is gone, or a recovery its provider requires
-    /// (Dispatch spec 3.6, 12.2, 12.3, 12.7).
+    /// that left, that the Dispatch no longer takes or whose account is gone, or a recovery its
+    /// provider requires (Dispatch spec 3.6, 12.2, 12.3, 12.7).
     async fn refuse_while_stopped(&mut self) -> Result<()> {
         // The client tells a removed app, or a gone account, only by refusing a call. This one
         // reads its local state alone.
@@ -1904,7 +1909,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, and any client error other than a refusal for now.
+    /// [`crate::Refusal::AppRemoved`] in a removed app; a store failure, and any client error
+    /// other than a refusal for now.
     pub async fn end_protocol_reconcile(&mut self, protocol: &str) -> Result<ReconcileFinish> {
         if self.restore_question_open().await? {
             return Ok(self.answer(ReconcileWait::RestoreQuestion, None));

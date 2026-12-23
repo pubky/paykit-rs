@@ -192,15 +192,15 @@ class ReceiptReader: WalletHomeserver, PaymentMethod, @unchecked Sendable {
     func get(identity: Data, path: String) async throws -> Data? { nil }
     func put(identity: Data, path: String, bytes: Data) async throws { preconditionFailure("unexpected public write") }
     func delete(identity: Data, path: String) async throws { preconditionFailure("unexpected public delete") }
-    func selectEndpoints(candidates: [EndpointCandidate], amount: Amount?) throws -> SelectedEndpoints {
+    func selectEndpoints(candidates: [EndpointCandidate], requestedAmount: Amount?) throws -> SelectedEndpoints {
         var payable: [UInt32] = []
-        var failures: [EndpointFailure] = []
+        var undecided: [UndecidedEndpoint] = []
         for candidate in candidates.reversed() {
             if candidate.identifier == "btc-lightning-bolt12" {
-                failures.append(EndpointFailure(id: candidate.id, error: .Unknown(reason: "route unavailable")))
+                undecided.append(UndecidedEndpoint(id: candidate.id, error: .Unknown(reason: "route unavailable")))
             } else { payable.append(candidate.id) }
         }
-        return SelectedEndpoints(payable: payable, failures: failures)
+        return SelectedEndpoints(payable: payable, undecided: undecided)
     }
     func transfer(endpoint: String, payload: String, amount: Amount) throws -> MethodTransfer {
         try! MethodTransfer(amount: amount)
@@ -285,9 +285,9 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address"),
         EndpointCandidate(id: 2, identifier: "btc-lightning-bolt12", payload: "offer"),
         EndpointCandidate(id: 9, identifier: entry.endpoint, payload: "invoice"),
-    ], amount: entry.amount)
-    precondition(selection.payable == [9, 6] && selection.failures.count == 1)
-    let failure = selection.failures[0]
+    ], requestedAmount: entry.amount)
+    precondition(selection.payable == [9, 6] && selection.undecided.count == 1)
+    let failure = selection.undecided[0]
     guard case let .Unknown(reason) = failure.error else { preconditionFailure("wrong endpoint failure") }
     precondition(failure.id == 2 && reason == "route unavailable")
     precondition(failure.error.localizedDescription == "MethodError(<redacted>)")
@@ -298,13 +298,14 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
         (MethodHandoff(attemptId: entry.attemptId, amount: entry.amount, outcome: .pending), "MethodHandoff"),
         (periodUsage, "AllowancePeriodUsage"),
         (AllowanceUsage(lifetime: entry.amount.value, periods: [periodUsage], reserved: 0, spent: 1, released: 0), "AllowanceUsage"),
-        (selection, "SelectedEndpoints"), (failure, "EndpointFailure"), (failure.error, "MethodError"),
+        (selection, "SelectedEndpoints"), (failure, "UndecidedEndpoint"), (failure.error, "MethodError"),
         (testDeclaration, "MethodDeclaration"), (testEndpoints[0], "EndpointSupport"),
         (WalletError.InvalidInput(field: "amount"), "WalletError"),
         (AppRequestView(appId: app, clientId: "wallet.example", scopes: [.pay], expectedSigner: checkedIdentity,
             requestHash: Data(repeating: 7, count: 32)), "AppRequestView"),
         (AppReviewView(appId: app, clientId: "wallet.example", scopes: [.pay], permissions: [.claimsRead, .claimsWrite],
-            capabilities: "path:rw", dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
+            capabilities: "path:rw", grantPaths: [], dispatchOrigin: "https://dispatch.example", renews: false), "AppReviewView"),
+        (GrantPathView(path: "/pub/path", access: .read, purpose: nil), "GrantPathView"),
         (AppSummaryView(appId: app, standing: .revoking(atDispatch: true), scopes: [.pay], expiresAtMs: nil, appRecordPath: "path"), "AppSummaryView"),
         (RevokedApp(standing: .removed, appRecordPath: "path"), "RevokedApp"),
         (ResumedAppApproval(appId: app, outcome: .pending), "ResumedAppApproval"),

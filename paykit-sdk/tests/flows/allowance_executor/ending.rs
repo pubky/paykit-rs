@@ -166,7 +166,14 @@ async fn beside_an_earlier_answer(
         Box::pin(shop.receive(None)).await.unwrap();
         storage.fail_before_keep();
         assert!(Box::pin(payer.end_allowance(&sent.record)).await.is_err());
-        let offer = shop.allowances().await.unwrap().pop().unwrap().record;
+        let offer = shop
+            .allowances()
+            .await
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap()
+            .record;
         Box::pin(shop.accept_allowance(&offer)).await.unwrap();
         Box::pin(payer.receive(None)).await.unwrap();
         Box::pin(payer.resume_allowance_executor(&sent.record))
@@ -181,7 +188,14 @@ async fn beside_an_earlier_answer(
         for own in [&mut payer, &mut phone] {
             Box::pin(own.receive(None)).await.unwrap();
         }
-        let key = payer.allowances().await.unwrap().pop().unwrap().record;
+        let key = payer
+            .allowances()
+            .await
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap()
+            .record;
         storage.fail_before_keep();
         let accepted = Box::pin(payer.accept_executable_allowance(&key, UserConfirmed::new()));
         assert!(accepted.await.is_err());

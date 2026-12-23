@@ -154,7 +154,13 @@ async fn pays(w: &World, shop: &mut Paykit, payer: &mut Paykit, key: &[u8; 32]) 
 
 /// The shop's record of the one Allowance it holds.
 async fn shop_record(shop: &Paykit) -> [u8; 32] {
-    shop.allowances().await.unwrap().pop().unwrap().record
+    shop.allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record
 }
 
 #[tokio::test]
@@ -1685,12 +1691,19 @@ async fn test_allowance_refusals_restore_before_the_acceptance_asks_no_confirmat
         .unwrap();
     let backup = payer.backup().await.unwrap();
     Box::pin(shop.receive(None)).await.unwrap();
-    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
     Box::pin(shop.accept_allowance(&offer.record))
         .await
         .unwrap();
     Box::pin(payer.receive(None)).await.unwrap();
-    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
     drop(payer);
     let mut payer = Box::pin(Paykit::restore(
         w.env(&w.alice, store()),

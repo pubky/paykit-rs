@@ -4477,12 +4477,14 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// The outer error is the mark's commit; the inner one the read's.
+    /// The outer error is [`crate::Refusal::AppRemoved`] in a removed app, or the mark's
+    /// commit; the inner one the read's.
     pub(crate) async fn read_lists(
         &mut self,
     ) -> crate::error::Result<
         std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError>,
     > {
+        self.refuse_removed()?;
         if self.certificate_refused().is_none() {
             let mut behind = Tx::default();
             behind.put(key::FLAGGED_BEHIND, &true)?;
@@ -4519,9 +4521,14 @@ impl Paykit {
     /// The answer is a full read of both lists, so this app keeps it as its own read of
     /// them (`record_lists`, the one writer of its copy): the deny list, the
     /// flagged senders and the read's time in one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::AppRemoved`] in a removed app; the client's and the store's errors.
     pub async fn allow_list(
         &mut self,
     ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
+        self.refuse_removed()?;
         let keeps = self.certificate_refused().is_none() && reads_lists(self.app.cert().scopes());
         let now = self.now();
         let mut lists = self.read_lists().await??;
@@ -5277,27 +5284,26 @@ impl Paykit {
     ///
     /// A store failure.
     pub async fn blocked_counterparties(&self) -> crate::error::Result<Vec<[u8; 32]>> {
-        // The copy and this app's own marks name everyone `denied_with` can answer `true` for.
-        let mut named: std::collections::BTreeSet<[u8; 32]> = self
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(Vec::new());
+        }
+        let mut blocked: std::collections::BTreeSet<[u8; 32]> = self
             .local_get::<Vec<[u8; 32]>>(key::DENIED)
             .await?
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let mut denied = Some(named.iter().copied().collect());
-        for (rest, _) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
-            named.insert(
-                pubky_dispatch_core::enc::unb64_array::<32>(&rest)
-                    .map_err(|_| crate::error::PaykitError::corrupt())?,
-            );
-        }
-        let mut blocked = Vec::new();
-        for pubky in named {
-            if self.denied_with(&mut denied, &pubky).await? {
-                blocked.push(pubky);
+        // An own mark decides before the copy, as in `denied_with`.
+        for (rest, mark) in self.local_scan::<OwnBlockMark>(key::OWN_BLOCKS).await? {
+            let pubky = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
+                .map_err(|_| crate::error::PaykitError::corrupt())?;
+            if self.own_change(&mark).await?.unwrap_or(true) {
+                blocked.insert(pubky);
+            } else {
+                blocked.remove(&pubky);
             }
         }
-        Ok(blocked)
+        Ok(blocked.into_iter().collect())
     }
 
     /// As [`Paykit::counterparty_blocked`], on a copy of the deny list read again first when it
@@ -5307,7 +5313,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure or an alarm.
+    /// [`crate::Refusal::AppRemoved`] in a removed app that reads the lists; a store failure or
+    /// an alarm.
     pub async fn counterparty_blocked_now(
         &mut self,
         pubky: &[u8; 32],
@@ -5315,6 +5322,7 @@ impl Paykit {
         if !reads_lists(self.app.cert().scopes()) {
             return Ok(Some(false));
         }
+        self.refuse_removed()?;
         // An unblock that counts no more needs a read of the lists too.
         self.drop_unblocks_not_kept().await?;
         self.refresh_lists_when_due().await?;

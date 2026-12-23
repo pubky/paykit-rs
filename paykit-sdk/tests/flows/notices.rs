@@ -753,7 +753,7 @@ async fn test_notices_late_receipt_raised_by_an_own_app_after_a_crossing_cancell
     let mut other = w.wallet("second").await;
     let (_wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
     other.receive(None).await.unwrap();
-    let request = other.requests().await.unwrap().remove(0).request;
+    let request = other.requests().await.unwrap().entries.remove(0).request;
     w.inject(
         &w.bob,
         "shop",
@@ -781,7 +781,7 @@ async fn receipt_again(
     attempt_id: paykit_lib::AttemptId,
     targets: &[[u8; 16]],
 ) {
-    let view = other.requests().await.unwrap().remove(0);
+    let view = other.requests().await.unwrap().entries.remove(0);
     let held = other
         .app()
         .shared_record(&view.record)
@@ -845,7 +845,7 @@ async fn test_notices_second_receipt_after_the_window_raises_none_where_one_is_h
     other.receive(None).await.unwrap();
     // Past the window, another receipt of the same proof: the record holds one already.
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
-    let view = other.requests().await.unwrap().remove(0);
+    let view = other.requests().await.unwrap().entries.remove(0);
     let held = other
         .app()
         .shared_record(&view.record)
@@ -915,7 +915,7 @@ async fn test_notices_late_receipt_raises_none_at_an_app_without_the_claim_or_th
     receipt(&mut shop).await;
     late.receive(None).await.unwrap();
     assert!(late.notices().await.unwrap().is_empty());
-    let view = late.requests().await.unwrap().remove(0);
+    let view = late.requests().await.unwrap().entries.remove(0);
     assert!(view.receipt.is_some());
     wallet.receive(None).await.unwrap();
     let notices = wallet.notices().await.unwrap();
@@ -1484,7 +1484,7 @@ async fn test_notices_later_copy_of_a_held_receipt_reads_no_claim() {
     receipt(&mut shop).await;
     other.receive(None).await.unwrap();
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
-    let view = other.requests().await.unwrap().remove(0);
+    let view = other.requests().await.unwrap().entries.remove(0);
     let held = other
         .app()
         .shared_record(&view.record)

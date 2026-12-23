@@ -124,9 +124,10 @@ pub struct PayOptions {
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
     /// record or a journal entry is made; the newer signed record is still kept (Paykit
     /// spec 4). One withdrawn before the attempt is recorded is refused with
-    /// [`Refusal::NoDestination`]. With `expected_amount` set, one the payment method no longer
-    /// pays is refused with [`crate::HeldForUserReason::DestinationChanged`] when it would pay
-    /// another public endpoint of the payee. A replacement or a withdrawal found by a check
+    /// [`Refusal::NoDestination`]. One the payment method no longer pays is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] when `expected_amount` is set, whether
+    /// or not it pays another public endpoint of the payee, and with
+    /// [`Refusal::UnsupportedEndpoint`] without it. A replacement or a withdrawal found by a check
     /// after the attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`]
     /// for [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff
     /// that may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
@@ -140,8 +141,9 @@ pub struct PayOptions {
     /// made only when the destination selected offers that payload under that app and
     /// identifier; otherwise it is refused before an attempt, an activity record or a journal
     /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], whatever the
-    /// destination offered instead needs, or, when a payment naming nothing would find no
-    /// destination to pay either, with that answer (Paykit spec 8.1, 8.4). `rate_authorized`
+    /// destination offered instead needs, also when the method now pays nothing the payee
+    /// offers. When the payee offers nothing to pay any more, it is refused as a payment naming
+    /// nothing is (Paykit spec 8.1, 8.4). `rate_authorized`
     /// and `transfer_confirmed` count only for the destination named. Naming never widens
     /// what may be paid: every check runs as without it, and a resumed attempt pays the
     /// destination its journal entry holds. A payment to public endpoints binds the read as above.
@@ -994,7 +996,8 @@ impl Found {
 enum ChoiceCheck {
     /// The payment is made to it.
     Pay(Pays),
-    /// The payment is made to it only once its user confirms this rate or transfer.
+    /// The payment is made to it only once its user confirms this rate or transfer, or
+    /// accepts the subscription ([`Refusal::NotSubscribed`]).
     Asks(Refusal),
     /// The conversion terms leave it unusable, and why.
     Unusable(&'static str),
@@ -1046,6 +1049,8 @@ pub(crate) struct Pricing<'a> {
     rates: Rates<'a>,
     by: Initiator,
     under_allowance: bool,
+    /// Whether the subscription isn't accepted yet, so its period rates are still to come.
+    unanswered: bool,
 }
 
 /// The signed sources of prices for the endpoints of a payment (Paykit wire 4.4, 4.9).
@@ -1065,6 +1070,7 @@ impl<'a> Pricing<'a> {
             rates: Rates::None,
             by: Initiator::User,
             under_allowance: false,
+            unanswered: false,
         }
     }
 
@@ -1087,11 +1093,17 @@ impl<'a> Pricing<'a> {
             rates,
             by,
             under_allowance: false,
+            unanswered: false,
         }
     }
 
     pub(crate) fn under_allowance(mut self) -> Self {
         self.under_allowance = true;
+        self
+    }
+
+    pub(crate) fn unanswered(mut self, unanswered: bool) -> Self {
+        self.unanswered = unanswered;
         self
     }
 
@@ -1134,7 +1146,13 @@ impl<'a> Pricing<'a> {
             && source.is_none()
             && matches!(price, Priced::ByHand(_))
         {
-            return (Priced::Unusable(conversion::NO_PERIOD_RATE), None);
+            // No rate can name an endpoint without an asset segment (Paykit wire 4.4).
+            let price = if self.unanswered && endpoint.asset_segment().is_some() {
+                Priced::AwaitsPeriodRates
+            } else {
+                Priced::Unusable(conversion::NO_PERIOD_RATE)
+            };
+            return (price, None);
         }
         (price, source)
     }
@@ -1239,7 +1257,7 @@ fn unpriced_now(
             conversion::BY_HAND_ONLY.into(),
         )),
         Priced::ByHand(now) => Ok((now, true)),
-        Priced::ByRate { .. } => return Err(PaykitError::corrupt()),
+        Priced::ByRate { .. } | Priced::AwaitsPeriodRates => return Err(PaykitError::corrupt()),
         Priced::Unusable(why) => Err(Refusal::UnsupportedEndpoint(format!("{why}, now"))),
     })
 }
@@ -1334,9 +1352,9 @@ fn first_handoff_hold(held: Held) -> FirstHold {
     match held {
         // Writes still go on in reconcile mode and with the clocks apart: the attempt is
         // closed, so a later payment of the obligation isn't held behind it.
-        Held::Client(refusal @ ClientRefusal::NotNow(_)) => FirstHold::Fail(Refusal::HeldForUser(
-            crate::HeldForUserReason::DispatchClient(refusal.to_string()),
-        )),
+        Held::Client(refusal @ ClientRefusal::NotNow(_)) => {
+            FirstHold::Fail(attempt_not_now(&refusal))
+        }
         Held::Client(refusal) => FirstHold::Return(held_back(refusal)),
         Held::Check(refusal @ Refusal::NotCurrent(_)) => FirstHold::Return(refusal.into()),
         Held::OwnIdentity(refusal) | Held::Check(refusal) => FirstHold::Fail(refusal),
@@ -1396,8 +1414,10 @@ fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
 /// pruned.
 pub(crate) fn stops_resume(error: &PaykitError) -> bool {
     use pubky_dispatch_core::http::ErrorCode as E;
-    let PaykitError::Client(client) = error else {
-        return false;
+    let client = match error {
+        PaykitError::Client(client) => client,
+        PaykitError::Refused(Refusal::AppRemoved) => return true,
+        _ => return false,
     };
     if matches!(
         error.code(),
@@ -1483,7 +1503,8 @@ pub(crate) fn unless_local_stop(error: impl Into<PaykitError>) -> Result<()> {
 /// unavailable for now (Paykit spec 4, 8.4), a conflict a later resume reads again, and the
 /// payment method's history unreachable for now (Paykit spec 7.2).
 ///
-/// The resume leaves such an entry for the next one and reports it as its outcome. Any other
+/// The resume leaves such an entry for the next one and reports it as its outcome, but for
+/// the Dispatch client's refusal for now ([`left_for_next_resume`]). Any other
 /// failure of one entry, which a later resume would meet again until the user or the host
 /// acts, also leaves only that entry, and the call returns it once every entry is visited,
 /// so the caller learns the reason rather than seeing the entry pending at every resume.
@@ -1498,6 +1519,7 @@ pub(crate) fn entry_waits(error: &PaykitError) -> bool {
         PaykitError::Rail(RailError::Refused(_) | RailError::InvalidSelection(_))
         | PaykitError::SettlementNoticeUnavailable { .. }
         | PaykitError::PublicEndpointChangePending(_)
+        | PaykitError::MaybeSent(_)
         | PaykitError::Lib(_)
         | PaykitError::Homeserver(_) => false,
     }
@@ -1531,6 +1553,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::PaymentTimeOutside { .. }
         | Refusal::SettlementBucketFull { .. }
         | Refusal::Subscribed
+        | Refusal::AlreadyAccepted
         | Refusal::NotSubscribed
         | Refusal::PeriodNotStarted
         | Refusal::ManualOnly
@@ -1548,6 +1571,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::IdentityUnconfirmed
         | Refusal::PaymentInProgress
         | Refusal::NotCurrent(_)
+        | Refusal::AppRemoved
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
         | Refusal::Usage(_)
@@ -1590,13 +1614,15 @@ fn judged_at_resume(error: &PaykitError) -> bool {
 /// doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
 /// which the client handles as a rollback; a refused origin, an answer too large, a request
 /// that can't be built; a body over its cap, no pinned
-/// key, a client usage error; data that doesn't verify or read; the client's refusal for
-/// now (`NotNow`), whose text alone tells reconcile mode, which the user ends, or a display
-/// read the host owes (`DisplayReadPending`, which the client turns into one) from the
-/// clocks apart; and the client's other refusals. A wallet-wide stop is decided first ([`stops_resume`]): the store, the
-/// protocol's store, an alarm, and the client's word that the app stopped, left, is gone,
-/// holds a recovery notice (its own `OwnRecoveryRequired` included, which the client turns
-/// into one) or has a restore question open.
+/// key, a client usage error; data that doesn't verify or read; a display read the host owes
+/// (`DisplayReadPending`); and the client's refusals but for two. Its refusal for now
+/// (`NotNow`) and a batch behind kept ones are waits: the refusal that waits for the user, of
+/// an attempt in reconcile mode, is [`may_not_attempt`]'s before anything is written, and it
+/// is no wait. A resume still returns the client's refusal for now ([`left_for_next_resume`]). A
+/// wallet-wide stop is decided first ([`stops_resume`]): the store, the protocol's store, an
+/// alarm, and the client's word that the app stopped, left, is gone, holds a recovery notice
+/// (its own `OwnRecoveryRequired` included, which the client turns into one) or has a restore
+/// question open.
 pub(crate) fn client_waits(error: &AppError) -> bool {
     use pubky_dispatch_client::error::ClientError as C;
     use pubky_dispatch_core::http::Retry;
@@ -1629,7 +1655,7 @@ pub(crate) fn client_waits(error: &AppError) -> bool {
             // named above, and one a later pin adds is no wait until it is classified here.
             _ => false,
         },
-        AppError::Refused(ClientRefusal::KeptBatchesAhead(_)) => true,
+        AppError::Refused(ClientRefusal::KeptBatchesAhead(_) | ClientRefusal::NotNow(_)) => true,
         AppError::Refused(_)
         | AppError::Store(_)
         | AppError::Protocol(_)
@@ -2045,6 +2071,51 @@ pub(crate) fn kept_read_stop(
 /// the caller tells them apart by the refusal.
 pub(crate) fn held_back(refusal: ClientRefusal) -> PaykitError {
     PaykitError::Client(AppError::Refused(refusal))
+}
+
+/// The Dispatch client's refusal for now of an attempt: reconcile mode, a display read still
+/// open, or for an automatic attempt the clocks apart (Dispatch spec 10.1, 12.4). It waits for
+/// the user or the host, not for time.
+fn attempt_not_now(refusal: &ClientRefusal) -> Refusal {
+    Refusal::HeldForUser(crate::HeldForUserReason::DispatchClient(
+        refusal.to_string(),
+    ))
+}
+
+/// The Dispatch client's refusal of an attempt this app would make now
+/// ([`pubky_dispatch_client::app::App::may_attempt`]), before anything of it is written: held
+/// for the user where the client refuses it for now, as at the first handoff, and
+/// [`held_back`] otherwise.
+pub(crate) fn may_not_attempt(refusal: ClientRefusal) -> PaykitError {
+    match refusal {
+        ClientRefusal::NotNow(_) => attempt_not_now(&refusal).into(),
+        refusal => held_back(refusal),
+    }
+}
+
+/// The Dispatch client's refusal of an attempt's batch, which left nothing kept. The app may
+/// have come to a hold on attempts since the gate before the batch, such as a reconcile that
+/// began at a read between them: `now`, what the client says of an attempt after the refusal,
+/// tells that from a refusal for now of another cause.
+fn attempt_refused(
+    refusal: ClientRefusal,
+    now: std::result::Result<(), ClientRefusal>,
+) -> PaykitError {
+    match (refusal, now) {
+        (ClientRefusal::NotNow(_), Err(held)) => may_not_attempt(held),
+        (refusal, _) => held_back(refusal),
+    }
+}
+
+/// Whether a resume leaves an entry that failed with `error` for the next one without a word:
+/// a wait ([`entry_waits`]), but for the Dispatch client's refusal for now. That one carries
+/// its reason as text only, and a few of its causes last until someone acts, such as a
+/// display read the host owes, or a counterparty whose `identity.json` equivocated: the call
+/// returns it, so no entry waits on one unseen.
+fn left_for_next_resume(error: &PaykitError) -> bool {
+    let not_now = matches!(error, PaykitError::Client(client)
+        if matches!(client.unkept(), AppError::Refused(ClientRefusal::NotNow(_))));
+    entry_waits(error) && !not_now
 }
 
 /// How old, on the device clock, the highest service time verified may be and still be
@@ -2981,7 +3052,7 @@ impl Paykit {
         self.require_pay()?;
         self.app
             .may_attempt(by == Initiator::Automatic)
-            .map_err(held_back)?;
+            .map_err(may_not_attempt)?;
         self.refuse_while_payer_pass_owed().await
     }
 
@@ -3769,8 +3840,8 @@ impl Paykit {
     /// to it and for that amount. When that can't be paid as shown any more, it is refused
     /// before any write with [`crate::HeldForUserReason::DestinationChanged`], or
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
-    /// nothing can be paid any more, it is refused as a payment naming nothing is, such as with
-    /// [`Refusal::WaitingForList`] once the payee was asked for a list, or
+    /// the payee offers nothing to pay any more, it is refused as a payment naming nothing is,
+    /// such as with [`Refusal::WaitingForList`] once the payee was asked for a list, or
     /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
     /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
     /// never changes between private and public on its own: the caller passes the mode it
@@ -5458,7 +5529,12 @@ impl Paykit {
         ) {
             Ok(Some(chosen)) => return Ok(chosen),
             Ok(None) => None,
-            Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
+            Err(error)
+                if matches!(
+                    error.refusal(),
+                    Some(Refusal::UnsupportedEndpoint(_) | Refusal::NotSubscribed)
+                ) =>
+            {
                 Some(error)
             }
             Err(error) => return Err(error),
@@ -6026,7 +6102,7 @@ impl Paykit {
     /// # Errors
     ///
     /// The method's error for the whole call; [`RailError::InvalidSelection`] for an ID that
-    /// isn't one of the candidates', or one returned twice, or both as payable and in error:
+    /// isn't one of the candidates', or one returned twice, or both as payable and undecided:
     /// the method answered about something it wasn't asked.
     fn rail_order(&self, gathered: &[Choice], amount: Option<&PaymentAmount>) -> Result<Ordered> {
         let mut candidates = Vec::with_capacity(gathered.len());
@@ -6057,15 +6133,15 @@ impl Paykit {
             }
             payable.push(at);
         }
-        let mut errors: Vec<(usize, RailError)> = Vec::new();
-        for failed in selection.errors {
+        let mut undecided: Vec<(usize, RailError)> = Vec::new();
+        for failed in selection.undecided {
             let at = place(failed.id)?;
-            if payable.contains(&at) || errors.iter().any(|(e, _)| *e == at) {
+            if payable.contains(&at) || undecided.iter().any(|(e, _)| *e == at) {
                 return Err(RailError::InvalidSelection("a candidate ID twice".into()).into());
             }
-            errors.push((at, failed.error));
+            undecided.push((at, failed.error));
         }
-        let error = errors
+        let error = undecided
             .into_iter()
             .min_by_key(|(at, _)| *at)
             .map(|(_, error)| error);
@@ -6080,9 +6156,10 @@ impl Paykit {
     /// confirmed, and leaves out one whose transfer has no amount to show (Paykit spec 8.1,
     /// "Showing the destination"). With none taken: the error of a candidate the method
     /// couldn't judge, which may be payable once it can, so nothing is concluded from the
-    /// others; else the first rate or transfer refusal; else `None`, as when there are none or
-    /// the method pays none of them. The choice is journaled with the attempt, and a resume
-    /// pays it.
+    /// others; else the first rate or transfer refusal; else, with one that awaits period
+    /// rates, [`Refusal::NotSubscribed`]; else the first reason the conversion terms leave one
+    /// unusable; else `None`, as when there are none or the method pays none of them. The
+    /// choice is journaled with the attempt, and a resume pays it.
     pub(crate) fn choose(
         &self,
         payee: &[u8; 32],
@@ -6098,6 +6175,7 @@ impl Paykit {
         let mut gathered: Vec<Option<Choice>> = gathered.into_iter().map(Some).collect();
         let mut found: Option<Found> = None;
         let mut refused = None;
+        let mut awaits_rates = false;
         let mut unusable = None;
         for at in ordered.payable {
             let Some(choice) = gathered.get_mut(at).and_then(Option::take) else {
@@ -6110,6 +6188,10 @@ impl Paykit {
                     ChoiceCheck::Pay(pays) => break Some(pays),
                     ChoiceCheck::Unusable(why) => {
                         unusable.get_or_insert(why);
+                        break None;
+                    }
+                    ChoiceCheck::Asks(Refusal::NotSubscribed) => {
+                        awaits_rates = true;
                         break None;
                     }
                     ChoiceCheck::Asks(refusal) => {
@@ -6166,6 +6248,9 @@ impl Paykit {
         if let Some(refusal) = refused {
             return Err(refusal.into());
         }
+        if awaits_rates {
+            return Err(Refusal::NotSubscribed.into());
+        }
         // Only endpoints the conversion terms leave unusable: refused for that, not for a
         // method that pays none.
         unusable.map_or(Ok(None), |why| {
@@ -6190,7 +6275,9 @@ impl Paykit {
     ) -> Result<ChoiceCheck> {
         let asks = |error: PaykitError| match error {
             PaykitError::Refused(
-                refusal @ (Refusal::PricedByRate { .. } | Refusal::Transfer { .. }),
+                refusal @ (Refusal::PricedByRate { .. }
+                | Refusal::Transfer { .. }
+                | Refusal::NotSubscribed),
             ) => Ok(ChoiceCheck::Asks(refusal)),
             error => Err(error),
         };
@@ -6231,7 +6318,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::PricedByRate`] carries the quote when this payment lacks its authorization.
+    /// [`Refusal::PricedByRate`] carries the quote when this payment lacks its authorization;
+    /// [`Refusal::NotSubscribed`] for an endpoint that awaits period rates.
     fn price_choice(
         &self,
         choice: &Choice,
@@ -6278,6 +6366,7 @@ impl Paykit {
             }
             Priced::ByHand(amount) => return Ok(Taken::ByHand(amount)),
             Priced::Unusable(why) => return Ok(Taken::Unusable(why)),
+            Priced::AwaitsPeriodRates => return Err(Refusal::NotSubscribed.into()),
             Priced::ByRate { .. } if pricing.under_allowance => {
                 return Ok(Taken::Unusable(
                     "Paykit spec 8.3: an Allowance cannot pay at a rate",
@@ -6644,7 +6733,10 @@ impl Paykit {
                 shown.amount = amount;
                 false
             }
-            Priced::Plain(_) | Priced::ByHand(_) | Priced::Unusable(_) => false,
+            Priced::Plain(_)
+            | Priced::ByHand(_)
+            | Priced::Unusable(_)
+            | Priced::AwaitsPeriodRates => false,
         };
         if holds
             && shown.may_authorize_rate(entry.user_started)
@@ -6876,9 +6968,9 @@ impl Paykit {
                 self.set_stage(&mut entry, Stage::Finished).await?;
                 return Err(Refusal::AttemptFailed(Box::new(Refusal::Destination(why))).into());
             }
-            Err(error @ AppError::Refused(_)) => {
+            Err(AppError::Refused(refusal)) => {
                 self.set_stage(&mut entry, Stage::Abandoned).await?;
-                return Err(error.into());
+                return Err(attempt_refused(refusal, self.app.may_attempt(false)));
             }
             // The answer may have been lost: the batch is kept and the journal says no money
             // moved, so a resume reads the claim and writes `failed` if the attempt is ours.
@@ -7087,7 +7179,7 @@ impl Paykit {
         };
         self.app
             .may_attempt(by == Initiator::Automatic)
-            .map_err(held_back)?;
+            .map_err(may_not_attempt)?;
         let read_wall_ms = self.now();
         let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.app.read_claim(&entry.obligation).await? else {
@@ -8084,8 +8176,8 @@ impl Paykit {
 
     /// [`Paykit::report`] for a resume: a failure of the Dispatch client to write a payment made
     /// is returned ([`judged_at_resume`]), so the resume reports the entry
-    /// [`PayOutcome::PaidOutcomeUnwritten`] and decides whether the failure is a wait or one
-    /// the host must act on ([`entry_waits`]).
+    /// [`PayOutcome::PaidOutcomeUnwritten`] and decides whether the failure is left for the
+    /// next resume or returned to the host ([`left_for_next_resume`]).
     async fn resume_report(&mut self, entry: &mut JournalEntry) -> Result<PayOutcome> {
         on_heap(|| self.report_as(entry, true)).await
     }
@@ -8866,7 +8958,7 @@ impl Paykit {
     /// [`PayOutcome::PaidOutcomeUnwritten`] when the method reported it paid and
     /// [`PayOutcome::Pending`] otherwise, and the next entry goes on. Such a failure that is
     /// a wait, which may pass by itself, such as the network, the Dispatch's answer that a
-    /// retry may pass, this SDK's own [`Refusal::NotNow`], a method that can't tell now, or
+    /// retry may pass, a `NotNow` of this SDK, a method that can't tell now, or
     /// [`Refusal::IdentityUnavailable`] when a repeat is due and the own `identity.json`
     /// isn't confirmed in the last 60 s, says nothing more, and every outcome reached is in
     /// the result.
@@ -8879,20 +8971,20 @@ impl Paykit {
     /// current, that its certificate expired, or that the account awaits a recovery. Once
     /// every entry is visited and the outbox flushed, the first failure of an entry's step
     /// that is no wait, which a later resume would meet again until the user or the host
-    /// acts, as it is, while its entry is still open or still owes its acceptance; nothing
-    /// is pruned then. The result is computed once, when the call ends, from the journal
-    /// as the call found it and as it leaves it: every entry still open is reported in its
-    /// open form, and every entry the call found open and leaves over is reported exactly
-    /// once, whichever step or kept batch ended it. That one is [`PayOutcome::Paid`] with
-    /// the method's proof, [`PayOutcome::Failed`] only where the journal holds that no
-    /// payment was made (the method's word, this app's own failure written before the
-    /// method's call, the method's refusal of a first call, or the user's), and
-    /// [`PayOutcome::Resolved`] otherwise. An entry already over before the call is reported
-    /// only when its payment was found made after all (Paykit spec 7.2 steps 3 and 4). Each
-    /// recheck lookup is judged as an entry's step is: one that isn't a wait is returned
-    /// while the recheck still asks about its attempt. The client's and the rail's errors
-    /// from the work before and after the entries (the first read, the first flush, the
-    /// ledger and pruning), as they are. A call that returns an error carries no outcome:
+    /// acts, or that is the Dispatch client's `NotNow`, whose reason may last, as it is, while
+    /// its entry is still open or still owes its acceptance; nothing is pruned then. The result
+    /// is computed once, when the call ends, from the journal as the call found it and as it
+    /// leaves it: every entry still open is reported in its open form, and every entry the call
+    /// found open and leaves over is reported exactly once, whichever step or kept batch ended
+    /// it. That one is [`PayOutcome::Paid`] with the method's proof, [`PayOutcome::Failed`] only
+    /// where the journal holds that no payment was made (the method's word, this app's own
+    /// failure written before the method's call, the method's refusal of a first call, or the
+    /// user's), and [`PayOutcome::Resolved`] otherwise. An entry already over before the call is
+    /// reported only when its payment was found made after all (Paykit spec 7.2 steps 3 and 4).
+    /// Each recheck lookup is judged as an entry's step is: one that isn't a wait is returned
+    /// while the recheck still asks about its attempt. The client's and the rail's errors from
+    /// the work before and after the entries (the first read, the first flush, the ledger and
+    /// pruning), as they are. A call that returns an error carries no outcome:
     /// [`Paykit::payments`] lists every payment with [`crate::PaymentView::paid_by_method`].
     pub async fn resume_payments(&mut self) -> Result<Vec<PayOutcome>> {
         let _delivery = self.delivery_operation();
@@ -8944,8 +9036,8 @@ impl Paykit {
         // Each entry's work stands alone. A wallet-wide stop ([`stops_resume`]) ends the
         // resume and is returned. Any other failure of one entry's step leaves that entry for
         // the next resume, told for it, and the next entry goes on, so a payment the method
-        // reports made behind it is still resolved. Each failure that isn't a wait
-        // ([`entry_waits`]) is kept with its claim, and judged once the outbox is flushed.
+        // reports made behind it is still resolved. Each failure that isn't left for it
+        // ([`left_for_next_resume`]) is kept with its claim, and judged once the outbox is flushed.
         //
         // An entry is read from the journal again at its turn ([`Paykit::at_its_turn`]): an
         // earlier entry's write may have sent a batch kept for this one, whose journal write
@@ -8966,7 +9058,7 @@ impl Paykit {
                         if stops_resume(&error) {
                             return Err(error);
                         }
-                        if judged_at_resume(&error) && !entry_waits(&error) {
+                        if judged_at_resume(&error) && !left_for_next_resume(&error) {
                             failures.push(Pending {
                                 error,
                                 attempt,
@@ -8984,7 +9076,7 @@ impl Paykit {
                     if stops_resume(&error) {
                         return Err(error);
                     }
-                    if !entry_waits(&error) {
+                    if !left_for_next_resume(&error) {
                         failures.push(Pending {
                             error,
                             attempt,
@@ -10003,7 +10095,7 @@ impl Paykit {
                     if stops_resume(&error) {
                         return Err(error);
                     }
-                    if !entry_waits(&error) {
+                    if !left_for_next_resume(&error) {
                         failures.push(Pending {
                             error,
                             attempt: Some((attempt_id, entry.obligation)),
@@ -12597,10 +12689,11 @@ mod tests {
     #[test]
     fn test_pay_no_wallet_wide_stop_is_told_once_the_method_was_called() {
         use pubky_dispatch_client::app::StoreFailure;
-        // Every kind of wallet-wide stop a host is told of: a recovery, the store, an open
-        // restore question, and a protocol's store failing behind a kept batch.
+        // Every kind of wallet-wide stop a host is told of: a removed app, a recovery, the
+        // store, an open restore question, and a protocol's store failing behind a kept batch.
         let stops = || {
             vec![
+                Refusal::AppRemoved.into(),
                 PaykitError::Client(AppError::Refused(ClientRefusal::Stopped)),
                 PaykitError::Client(AppError::Alarm(
                     pubky_dispatch_client::app::Alarm::Rollback {
@@ -12686,6 +12779,7 @@ mod tests {
         assert!(stops_resume(&PaykitError::Client(AppError::Store(
             StoreError::Unavailable
         ))));
+        assert!(stops_resume(&Refusal::AppRemoved.into()));
         let answer = |code: pubky_dispatch_core::http::ErrorCode| {
             PaykitError::Client(AppError::Dispatch(ClientError::Dispatch {
                 status: code.status(),
@@ -12757,9 +12851,15 @@ mod tests {
             answer(E::Staged),
             transport(TransportError::Timeout),
             transport(TransportError::UnreadableSignedHeader { status: 504 }),
+            held_back(ClientRefusal::NotNow("not opened yet".into())),
+            kept(ClientRefusal::NotNow("not opened yet".into())),
         ] {
             assert!(!stops_resume(&waits), "{waits:?}");
             assert!(entry_waits(&waits), "{waits:?}");
+            // A resume says nothing of a wait, but for the client's refusal for now, whose
+            // cause it can't tell.
+            let not_now = format!("{waits:?}").contains("NotNow");
+            assert_eq!(left_for_next_resume(&waits), !not_now, "{waits:?}");
             // The same failure inside a kept batch is judged the same.
             if let Some(kept) = kept_of(&waits) {
                 assert!(!stops_resume(&kept), "{kept:?}");
@@ -12780,8 +12880,7 @@ mod tests {
                 "member".into(),
             ))),
             transport(TransportError::InvalidRequest("header".into())),
-            held_back(ClientRefusal::NotNow("reconcile mode".into())),
-            kept(ClientRefusal::NotNow("reconcile mode".into())),
+            may_not_attempt(ClientRefusal::NotNow("reconcile mode".into())),
             PaykitError::Client(AppError::Kept {
                 batch_id: [1; 16],
                 error: Box::new(AppError::Dispatch(ClientError::Dispatch {
@@ -12822,6 +12921,7 @@ mod tests {
         ] {
             assert!(!stops_resume(&returned), "{returned:?}");
             assert!(!entry_waits(&returned), "{returned:?}");
+            assert!(!left_for_next_resume(&returned), "{returned:?}");
             if let Some(kept) = kept_of(&returned) {
                 assert!(!stops_resume(&kept), "{kept:?}");
                 assert!(!entry_waits(&kept), "{kept:?}");
@@ -12833,6 +12933,41 @@ mod tests {
         // This SDK's own wait is one: a later read clears it with no one acting.
         let wait = PaykitError::Refused(Refusal::NotNow(crate::NotNowReason::ReadAgain("read")));
         assert!(entry_waits(&wait) && !stops_resume(&wait));
+        assert!(left_for_next_resume(&wait));
+    }
+
+    #[test]
+    fn test_pay_attempt_refused_at_its_batch_waits_for_the_user_only_while_the_client_holds_it() {
+        let not_now = |why: &str| ClientRefusal::NotNow(why.into());
+        // A reconcile that began between the gate and the batch holds the attempt for the user.
+        let held = attempt_refused(not_now("batch"), Err(not_now("reconcile mode")));
+        assert!(
+            matches!(
+                held,
+                PaykitError::Refused(Refusal::HeldForUser(
+                    crate::HeldForUserReason::DispatchClient(_)
+                ))
+            ),
+            "{held:?}"
+        );
+        assert!(!held.is_wait());
+        // A stop met meanwhile comes as itself.
+        let stopped = attempt_refused(not_now("batch"), Err(ClientRefusal::Stopped));
+        assert!(stops_resume(&stopped), "{stopped:?}");
+        // With no hold on attempts, or for another refusal, the client's own answer stands.
+        let other = attempt_refused(not_now("no key yet"), Ok(()));
+        assert!(other.is_wait(), "{other:?}");
+        let bound = attempt_refused(
+            ClientRefusal::Usage("bound".into()),
+            Err(not_now("reconcile mode")),
+        );
+        assert!(
+            matches!(
+                bound,
+                PaykitError::Client(AppError::Refused(ClientRefusal::Usage(_)))
+            ),
+            "{bound:?}"
+        );
     }
 
     #[test]

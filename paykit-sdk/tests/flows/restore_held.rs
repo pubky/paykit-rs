@@ -730,7 +730,7 @@ async fn test_restore_held_proof_of_a_finished_payment_is_released_and_credited_
     Box::pin(released(&mut wallet, &proof)).await;
     receive_message(&mut shop, &proof).await;
     let sales = shop.payee_activity().await.unwrap();
-    let [sale] = sales.as_slice() else {
+    let [sale] = sales.entries.as_slice() else {
         panic!("expected one sale")
     };
     shop.confirm_payment(&sale.record).await.unwrap().unwrap();
@@ -869,7 +869,7 @@ async fn test_restore_held_paid_proof_withdrawn_then_credited_once() {
     assert_ne!(replacement, &id);
     receive_message(&mut shop, replacement).await;
     let sales = shop.payee_activity().await.unwrap();
-    let [sale] = sales.as_slice() else {
+    let [sale] = sales.entries.as_slice() else {
         panic!("expected one sale")
     };
     assert_eq!(sale.attempt_id, Some(attempt_id));
@@ -3654,10 +3654,10 @@ async fn test_restore_held_stopped_read_gives_up_expired_and_shows_notice_in_sam
 }
 
 #[tokio::test]
-async fn test_restore_held_removed_app_stopped_read_keeps_held_and_returns_report() {
+async fn test_restore_held_removed_app_is_told_and_keeps_held() {
     // Contrast with an early stop for an owed call: when a read stops because the app itself
-    // was removed, `receive` returns the report with `stopped: true` rather than failing on
-    // `give_up_expired_held`, and gives up nothing (Paykit spec 7.2, 9).
+    // was removed, `receive` says so rather than failing on `give_up_expired_held`, and gives
+    // up nothing (Paykit spec 7.2, 9; Dispatch spec 12.2).
     let w = World::new();
     let (mut wallet, _storage, stop, past) = Box::pin(rejection_before_dispatch_deadline(&w)).await;
     let wallet_id = wallet.app_id();
@@ -3672,7 +3672,11 @@ async fn test_restore_held_removed_app_stopped_read_keeps_held_and_returns_repor
         })
         .unwrap();
     w.clock.set_ms(past);
-    let read = Box::pin(wallet.receive(None)).await.unwrap();
-    assert!(read.report.stopped, "{:?}", read.report);
+    let told = Box::pin(wallet.receive(None)).await.unwrap_err();
+    assert_eq!(
+        told.refusal(),
+        Some(&paykit_sdk::Refusal::AppRemoved),
+        "{told:?}"
+    );
     assert!(held(&wallet, &stop).await);
 }

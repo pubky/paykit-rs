@@ -138,7 +138,7 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
         | SignerError::InvalidData(_)
         | SignerError::Protocol(_) => WalletError::ApprovalRefused,
         SignerError::Refused(SignerRefusal::ClockOff { .. }) => {
-            AppError::Refused(AppRefusal::NotNow("device clock off dispatch time".into())).into()
+            crate::error::own_failure(crate::error::DEVICE_CLOCK_OFF)
         }
         SignerError::Refused(
             SignerRefusal::FirstAccountPresent
@@ -308,22 +308,13 @@ impl WalletHost {
         // identity.json / signer-backup.json (Dispatch wire 3.9 steps 1-3).
         let body = verified_request.body();
         protocols.terms(&body.scopes).map_err(map_signer_error)?;
-        let grant_paths = protocols
-            .grant_paths(&body.app_id, &body.scopes)
-            .map_err(map_signer_error)?;
         let further =
             check_caps(&body.caps, &body.app_id).map_err(|_| WalletError::ApprovalRefused)?;
-        // No one reviews this request's paths, so it names none but the protocols' own.
-        let added = |path: &str, access| {
-            access == PathAccess::ReadWrite && grant_paths.iter().any(|p| p.path == path)
-        };
-        if !further.iter().all(|(path, access)| added(path, *access)) {
-            return Err(WalletError::ApprovalRefused);
-        }
-        let asked: Vec<&str> = body
-            .caps
-            .split(',')
-            .filter_map(|cap| cap.strip_suffix(":rw"))
+        // A protocol adds its paths for reading and writing, and its rule judges only those: a
+        // path asked for read only is the app's own choice.
+        let asked: Vec<&str> = further
+            .into_iter()
+            .filter_map(|(path, access)| (access == PathAccess::ReadWrite).then_some(path))
             .collect();
         protocols
             .check_grant_paths(&body.app_id, &body.scopes, &asked)

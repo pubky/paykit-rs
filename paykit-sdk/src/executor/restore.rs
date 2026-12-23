@@ -764,8 +764,10 @@ impl Paykit {
     /// ([`Paykit::allowance_resume`]), or restored behind its own ledger. The stored or
     /// signed evidence cannot be read, the client raises a rollback alarm, or the service or
     /// storage operation fails. A successful reconciliation durably accepts the complete
-    /// current ledger before reporting its usage.
+    /// current ledger before reporting its usage. [`crate::Refusal::AppRemoved`] in a removed
+    /// app.
     pub async fn reconcile_allowance(&mut self, record: &[u8; 32]) -> Result<Option<Usage>> {
+        self.refuse_removed()?;
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         Ok(Box::pin(self.paying_base(record, LedgerRead::Inventory))

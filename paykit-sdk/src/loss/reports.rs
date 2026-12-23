@@ -209,9 +209,10 @@ impl Paykit {
     /// isn't available ([`crate::HeldForUserReason::Unresolved`]); [`Refusal::NotCurrent`]
     /// while the app's certificate isn't current or has expired; [`Refusal::ScopeMissing`]
     /// while the certificate lacks `paykit_recovery`.
-    /// [`Refusal::LossChanged`] if a different loss now decides. Identity and store
-    /// errors propagate.
+    /// [`Refusal::LossChanged`] if a different loss now decides. [`Refusal::AppRemoved`] in a
+    /// removed app. Identity and store errors propagate.
     pub async fn recovery_members(&mut self) -> Result<Option<RecoveryMembers>> {
+        self.refuse_removed()?;
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.refresh_recovery_reader().await?;

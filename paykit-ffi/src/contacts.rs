@@ -162,7 +162,7 @@ impl NativeWallet {
     /// A `receive` reads the list again once it is due; for a fresh answer use `allow_list`. An
     /// app without `paykit_contacts` knows of no block (Paykit spec 8.1).
     pub async fn blocked_counterparties(&self) -> Result<Vec<Vec<u8>>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let blocked = app.blocked_counterparties().await?;
                 Ok(blocked.into_iter().map(Into::into).collect())
@@ -176,7 +176,7 @@ impl NativeWallet {
     /// provider-loss deny entries (Dispatch spec 7; Paykit spec 8.1).
     pub async fn admits(&self, peer: Vec<u8>) -> Result<bool, WalletError> {
         let identity = fixed(peer, "peer identity")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.admits(&identity).await?) }))
+        self.read_wallet(move |app| Box::pin(async move { Ok(app.admits(&identity).await?) }))
             .await
     }
 

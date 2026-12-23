@@ -178,7 +178,7 @@ private suspend fun restoreCheckout(
             host.load(app).use { wallet ->
                 check(!wallet.restoreState().reconciling)
                 wallet.finishReceive()
-                val request = wallet.requests().single { it.id.requestHash.contentEquals(original.requestHash) }
+                val request = wallet.requests().entries.single { it.id.requestHash.contentEquals(original.requestHash) }
                 val refused = wallet.payRequest(original, options).decision as PaymentDecision.Error
                 val confirmation = checkNotNull((refused.error as WalletException.NeedsUser).failure.refusal())
                 val hold = confirmation.kind() as RefusalKind.HeldAfterRestore
@@ -326,7 +326,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         }
                         val sent = fixture.sendCheckout()
                         wallet.finishReceive()
-                        val view = wallet.requests().single()
+                        val view = wallet.requests().entries.single()
                         check(view.id.requestHash.contentEquals(sent.requestHash) && view.id.payee.contentEquals(sent.payee))
                         check(view.paymentReference == "checkout-7" && view.amount.value == "7")
                         val options = PaymentOptions(null, null, false, false, emptyList())
@@ -437,7 +437,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
 private class ThrowingMethod(private val declared: Boolean) : ReceiptReader() {
     private fun fail(): Nothing =
         if (declared) throw MethodException.Unknown("callback failed") else error("callback crashed")
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints = fail()
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints = fail()
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer = fail()
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? = fail()
 }
@@ -473,7 +473,7 @@ private class DyingCallbacks : ReceiptReader(), WalletStore, GrantApprover {
     override suspend fun get(identity: ByteArray, path: String): ByteArray? = die("home.get")
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = die("home.put")
     override suspend fun delete(identity: ByteArray, path: String) = die("home.delete")
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints =
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints =
         die("method.select_endpoints")
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer = die("method.transfer")
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? = die("method.settlement_id")

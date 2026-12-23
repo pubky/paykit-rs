@@ -361,6 +361,7 @@ async fn activity(
     wallet
         .payee_activity()
         .await?
+        .entries
         .into_iter()
         .find(|row| row.request_hash.as_deref() == Some(request.request_hash.as_slice()))
         .ok_or_else(|| "missing payee activity".into())
@@ -621,6 +622,7 @@ async fn cancellations(world: &World) -> TestResult {
     assert!(payer
         .requests()
         .await?
+        .entries
         .iter()
         .any(|r| r.request == request && r.status == sdk::RequestStatus::Cancelled));
 
@@ -634,7 +636,7 @@ async fn cancellations(world: &World) -> TestResult {
         "not_sent",
         "message_too_large",
     )?;
-    assert_eq!(wallet.payee_activity().await?.len(), 1);
+    assert_eq!(wallet.payee_activity().await?.entries.len(), 1);
 
     let start = world.now_ms();
     let rule = AnchoredRule::new(start, 1, Unit::Day)?;
@@ -696,7 +698,7 @@ async fn cancellations(world: &World) -> TestResult {
         shown.period.as_ref().map(|p| (p.starts_at, p.ends_at)),
         Some((period.starts_at, period.ends_at))
     );
-    assert_eq!(wallet.payee_activity().await?.len(), 2);
+    assert_eq!(wallet.payee_activity().await?.entries.len(), 2);
     wallet.shutdown().await?;
     Ok(())
 }
@@ -779,7 +781,7 @@ async fn stated_payers(world: &World) -> TestResult {
     // The answer throws: not now.
     Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
     while wallet.receive().await?.more {}
-    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(asked() > 0);
     // The answer never comes: the wallet stops waiting at the lookup limit, and asks later.
     // The guard only turns a missing limit into a failure.
@@ -789,13 +791,13 @@ async fn stated_payers(world: &World) -> TestResult {
         .await
         .map_err(|_| "a stalled answer about the payer was not cut off")??;
     assert!(asked() > before);
-    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(wallet.payee_activity().await?.entries.is_empty());
     account.stall_payer_answer.store(false, Ordering::SeqCst);
 
     // The sender paid: the payment is listed under it, and credited.
     *account.payer_answer.lock().unwrap() = Some(true);
     while wallet.receive().await?.more {}
-    let sales = wallet.payee_activity().await?;
+    let sales = wallet.payee_activity().await?.entries;
     let [sale] = sales.as_slice() else {
         return Err("missing the payment without a request".into());
     };
@@ -818,7 +820,7 @@ async fn stated_payers(world: &World) -> TestResult {
     assert_eq!(credit.msg_id, receipt);
     assert_eq!(credit.payment_reference.as_deref(), Some("counter-4"));
     assert_eq!(
-        wallet.payee_activity().await?[0].status,
+        wallet.payee_activity().await?.entries[0].status,
         PayeeStatus::Receipted
     );
 
@@ -832,7 +834,7 @@ async fn stated_payers(world: &World) -> TestResult {
     *account.payer_answer.lock().unwrap() = Some(true);
     while wallet.receive().await?.more {}
     assert_eq!(asked(), after);
-    assert_eq!(wallet.payee_activity().await?.len(), 1);
+    assert_eq!(wallet.payee_activity().await?.entries.len(), 1);
 
     // Each question names the sender, the two parties and what the payment is for.
     let payee: Vec<u8> = world.identity("buyer")?.public().into();
@@ -885,7 +887,7 @@ async fn blocked_sender_who_did_not_pay(world: &World) -> TestResult {
     wallet.unblock(peer).await?;
     while wallet.receive().await?.more {}
     assert_eq!(asked(), before);
-    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(wallet.notices().await?.is_empty());
     wallet.shutdown().await?;
     Ok(())
@@ -906,7 +908,7 @@ async fn unstated_payers(world: &World) -> TestResult {
     let (wallet, mut payer) = Box::pin(unrequested_sale(world, root.path(), &account)).await?;
     Box::pin(pay_unrequested(world, &mut payer, "0.001")).await?;
     while wallet.receive().await?.more {}
-    assert!(wallet.payee_activity().await?.is_empty());
+    assert!(wallet.payee_activity().await?.entries.is_empty());
     assert!(account.payers_asked.lock().unwrap().is_empty());
     assert_eq!(*account.checked_for.lock().unwrap(), None);
     wallet.shutdown().await?;
@@ -1001,7 +1003,7 @@ async fn left_out(world: &World) -> TestResult {
     ))
     .await?;
     refused(
-        wallet.payee_activity_left_out().await,
+        wallet.payee_activity().await,
         "retry_later",
         "records_not_listed",
     )?;
@@ -1019,8 +1021,8 @@ async fn left_out(world: &World) -> TestResult {
         .request
         .ok_or("missing second request")?
         .try_into()?;
-    assert_eq!(wallet.payee_activity().await?.len(), 2);
-    assert_eq!(wallet.payee_activity_left_out().await?, 0);
+    let listed = wallet.payee_activity().await?;
+    assert_eq!((listed.entries.len(), listed.left_out), (2, 0));
 
     // A value the wallet can't bind, written over the second request's record.
     let collection = Collection::PayeeActivity;
@@ -1041,12 +1043,12 @@ async fn left_out(world: &World) -> TestResult {
         })
         .await??;
 
-    let rows = wallet.payee_activity().await?;
+    let listed = wallet.payee_activity().await?;
     assert!(matches!(
-        rows.as_slice(),
+        listed.entries.as_slice(),
         [only] if only.request_hash.as_deref() == Some(kept.request_hash.as_slice())
     ));
-    assert_eq!(wallet.payee_activity_left_out().await?, 1);
+    assert_eq!(listed.left_out, 1);
     wallet.shutdown().await?;
     Ok(())
 }

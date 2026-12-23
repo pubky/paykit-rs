@@ -414,7 +414,7 @@ async fn payment(
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(world.held_reads(), 0);
-    let views = payer.requests().await?;
+    let views = payer.requests().await?.entries;
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].id.request_hash, request.request_hash);
     assert_eq!(views[0].id.payee, request.payee);
@@ -519,6 +519,7 @@ async fn payment(
     let activity = seller
         .payee_activity()
         .await?
+        .entries
         .into_iter()
         .find(|a| a.request_hash == Some(request.request_hash))
         .ok_or("missing signed payer proof")?;
@@ -541,7 +542,7 @@ async fn payment(
     assert!(ordinary.invite_code_hash.is_none());
     assert_ne!(ordinary.entry_id, delivery.entry_id);
     assert_eq!(ordinary.service_key, delivery.service_key);
-    let final_views = restored.requests().await?;
+    let final_views = restored.requests().await?.entries;
     assert!(matches!(final_views[0].status, OneTimeRequestStatus::Paid));
     assert!(final_views[0]
         .receipt

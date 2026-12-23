@@ -13,6 +13,18 @@ use paykit_sdk::{PeriodPrice, Refusal, RequestStatus};
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use std::sync::Arc;
 
+/// The recurring requests the payer holds, and how many payer records the wallet leaves out,
+/// from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct RecurringRequestList {
+    /// The recurring requests the wallet can show.
+    pub entries: Vec<RecurringRequest>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+    /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+    /// give the same one.
+    pub left_out: u64,
+}
+
 /// A recurring request as of the payer's last read (Paykit spec 8.2, 8.5).
 #[derive(uniffi::Record)]
 pub struct RecurringRequest {
@@ -56,6 +68,10 @@ pub struct RecurringRequest {
     /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
     /// take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request or subscription, when it is `Rejected`, always by the payer,
+    /// or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
+    /// otherwise.
+    pub stopped_by: Option<crate::StoppedBy>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,
     /// Whether the request can only be accepted by hand: it may be an old one sent again after
@@ -280,6 +296,7 @@ impl RecurringRequest {
             metadata_json: request.metadata.map(crate::opaque::text),
             status: request.status.into(),
             stop_reason: request.stop_reason,
+            stopped_by: request.stopped_by.map(Into::into),
             held: request.held.map(|held| {
                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                     held: Box::new(held),
@@ -393,19 +410,23 @@ impl From<paykit_sdk::SentMessage> for SentMessage {
 #[uniffi::export]
 impl NativeWallet {
     /// List recurring requests and their period records as of the last read. Receive brings
-    /// the local view up to date (Paykit spec 8.1, 8.2, 8.5).
-    pub async fn recurring_requests(&self) -> Result<Vec<RecurringRequest>, WalletError> {
-        self.with_wallet(|app| {
+    /// the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
+    /// or bind isn't in the entries; `left_out` counts those, from the same read.
+    pub async fn recurring_requests(&self) -> Result<RecurringRequestList, WalletError> {
+        self.read_wallet(|app| {
             Box::pin(async move {
-                app.requests()
-                    .await?
-                    .into_iter()
-                    .filter_map(|request| {
-                        request
-                            .recurrence
-                            .map(|rule| RecurringRequest::from_view(request, rule))
-                    })
-                    .collect()
+                let requests = app.requests().await?;
+                Ok(RecurringRequestList {
+                    left_out: crate::payee::count(requests.left_out),
+                    entries: requests
+                        .into_iter()
+                        .filter_map(|request| {
+                            request
+                                .recurrence
+                                .map(|rule| RecurringRequest::from_view(request, rule))
+                        })
+                        .collect::<Result<_, WalletError>>()?,
+                })
             })
         })
         .await
@@ -529,7 +550,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -553,7 +574,7 @@ impl NativeWallet {
         // The host's choice is checked before anything else (Paykit spec 7.2).
         price.price()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);
@@ -580,7 +601,7 @@ impl NativeWallet {
         let period = period.try_into()?;
         let route = crate::executor::allowance_route(endpoint.as_deref())?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 if !rail.has_lookup() {
                     return Err(WalletError::PaymentMethodWithoutLookup);

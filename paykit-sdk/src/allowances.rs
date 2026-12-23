@@ -65,7 +65,7 @@ use crate::hold::RecordSide;
 use crate::paykit::Paykit;
 use crate::receive::{self, Fail};
 use crate::records::{conflict, KeptMessage};
-use crate::requests::MessageDelivery;
+use crate::requests::{ActivityList, MessageDelivery};
 use crate::state::{self, key, Tx};
 use crate::stored::{BoundNote, Placed};
 
@@ -2340,7 +2340,7 @@ impl Paykit {
                     };
                     Box::pin(self.keep_original_create(&record_key, proof)).await?;
                 }
-                Box::pin(self.delivered(&msg_id)).await?
+                Box::pin(self.delivered(&msg_id)).await
             }
             Err(error) => match error.kept_batch() {
                 Some(batch_id) => MessageDelivery::Kept { batch_id },
@@ -2417,7 +2417,7 @@ impl Paykit {
                 if origin.is_some_and(|o| {
                     o.cause == EndCause::ProviderLoss && o.message_hash == queued.hash
                 }) {
-                    Box::pin(self.delivered(&queued.msg_id)).await?;
+                    Box::pin(self.delivered(&queued.msg_id)).await;
                 }
             }
         }
@@ -2500,6 +2500,8 @@ impl Paykit {
     ///
     /// A stale, stopped or conflicted proposal or an uncertain current record cannot be
     /// accepted. A seller accepts using this method. The payer uses [`Self::accept_executable_allowance`].
+    /// [`Refusal::AlreadyAccepted`] or [`Refusal::Rejected`] for one answered already, by this
+    /// app or another own app.
     /// Both approval and contacts scopes are required to send the signed reply.
     pub async fn accept_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
@@ -2545,7 +2547,9 @@ impl Paykit {
     /// [`Refusal::AllowanceConflicted`] for a conflicted one, for good; [`Refusal::NotNow`]
     /// while the shared records aren't listed, the record waits for its scope key, or sends
     /// to the counterparty are held, as [`Paykit::propose_allowance`] says, with nothing
-    /// changed; [`Refusal::Usage`] for a proposal this identity sent or one answered already;
+    /// changed; [`Refusal::AlreadyAccepted`] for one accepted already, by this app or another
+    /// own app, which is ended instead, [`Refusal::Rejected`] for one rejected already, and
+    /// [`Refusal::Usage`] for a proposal this identity sent;
     /// as [`Paykit::propose_allowance`]. Never [`Refusal::Divergent`].
     pub async fn reject_allowance(&mut self, record: &[u8; 32]) -> Result<String> {
         // A delivery operation for the whole call (Paykit spec 8.1).
@@ -2635,7 +2639,16 @@ impl Paykit {
                     ))
                     .into());
                 }
-                return Err(Refusal::Usage("there is no pending proposal to answer".into()).into());
+                // Answered already, by this app or another own app: the record says how
+                // (Paykit spec 8.3, one response).
+                return Err(if acceptance(&held).is_some() {
+                    Refusal::AlreadyAccepted
+                } else if rejected(&held) {
+                    Refusal::Rejected
+                } else {
+                    Refusal::Usage("there is no pending proposal to answer".into())
+                }
+                .into());
             }
             let accepted = acceptance(&held).ok_or_else(|| {
                 if rejected(&held) {
@@ -2681,7 +2694,7 @@ impl Paykit {
                 .collect();
             match on_heap(|| self.submit_with_record(&target, &next, queue, locals, None)).await {
                 Ok(()) => {
-                    on_heap(|| self.delivered(&msg_id)).await?;
+                    on_heap(|| self.delivered(&msg_id)).await;
                     // A notice not delivered now goes with the next flush.
                     for notice in notices {
                         let _ = on_heap(|| self.send_message(&notice)).await;
@@ -2859,28 +2872,31 @@ impl Paykit {
 
     /// Every Allowance this identity holds a record of, from the `allowances` records this
     /// app holds (Paykit spec 6, 8.3). A record that doesn't bind is left out, as a reader
-    /// doesn't act on it (Paykit wire 5.4). A record held as deleted over which this app
-    /// keeps a conflicting proposal shows as conflicted, from that proposal, with no record
-    /// behind the view, so the host can show it (Paykit spec 8.3, "Ending").
+    /// doesn't act on it (Paykit wire 5.4), and so is a pending proposal that can't be read or
+    /// verified as current; [`ActivityList::left_out`] counts both. A record held as deleted
+    /// over which this app keeps a conflicting proposal shows as conflicted, from that
+    /// proposal, with no record behind the view, so the host can show it (Paykit spec 8.3,
+    /// "Ending").
     ///
     /// # Errors
     ///
     /// [`Refusal::NotNow`] while the records aren't listed since a restore, a `missed` item
     /// or another certificate, or while one of them waits for its scope key; a store
-    /// failure, also one reading a single record: the list is never partial.
-    pub async fn allowances(&self) -> Result<Vec<AllowanceView>> {
+    /// failure, also one reading a single record.
+    pub async fn allowances(&self) -> Result<ActivityList<AllowanceView>> {
         let mut views = Box::pin(self.allowances_inner()).await?;
         let mut writes = None;
-        for view in &mut views {
+        for view in &mut views.entries {
             view.resume_needed = Box::pin(self.resume_needed(view)).await?;
             view.totals = Box::pin(self.allowance_totals(view, &mut writes)).await?;
         }
         Ok(views)
     }
 
-    async fn allowances_inner(&self) -> Result<Vec<AllowanceView>> {
+    async fn allowances_inner(&self) -> Result<ActivityList<AllowanceView>> {
         Box::pin(self.refuse_while_unlisted()).await?;
         let mut out = Vec::new();
+        let mut left_out = 0;
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
             // A record waiting for its scope key would be left out: the list would be
             // partial, so it is refused for now instead.
@@ -2893,17 +2909,32 @@ impl Paykit {
                 Box::pin(self.deleted_conflict_view(&held.key, &held.content)).await?
             {
                 out.push(view);
+            } else if held.content != RecordContent::Deleted
+                && held.policy == Collection::Allowances.fixed_policy()
+            {
+                left_out += 1;
             }
         }
-        out.extend(Box::pin(self.pending_views(None, false)).await?);
-        Ok(out)
+        let pending = Box::pin(self.pending_views(None)).await?;
+        if pending.awaits_key {
+            return Err(crate::hold::value_awaits_key());
+        }
+        out.extend(pending.views);
+        Ok(ActivityList {
+            entries: out,
+            left_out: left_out + pending.left_out,
+        })
     }
 
     /// The Allowance at `record`, as [`Paykit::allowances`] shows it.
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotFound`]; as [`Paykit::allowances`].
+    /// [`Refusal::NotFound`]; [`Refusal::HeldForUser`] with
+    /// [`crate::HeldForUserReason::Unresolved`] while a pending proposal that can't be read or
+    /// verified as current may be the one asked for; [`Refusal::NotNow`] while the records
+    /// aren't listed, as for [`Paykit::allowances`], or while a record that may be this
+    /// Allowance's waits for its scope key; a store failure.
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
@@ -2969,10 +3000,14 @@ impl Paykit {
                 .await?
                 .ok_or_else(|| Refusal::NotFound.into());
         }
-        Box::pin(self.pending_views(Some(record), false))
-            .await?
-            .pop()
-            .ok_or_else(|| Refusal::NotFound.into())
+        let mut pending = Box::pin(self.pending_views(Some(record))).await?;
+        match pending.views.pop() {
+            Some(view) => Ok(view),
+            // A record no view shows may be this Allowance's.
+            None if pending.awaits_key => Err(crate::hold::value_awaits_key()),
+            None if pending.left_out > 0 => Err(pending::not_current()),
+            None => Err(Refusal::NotFound.into()),
+        }
     }
 
     /// The Allowance whose record this app holds as deleted and over which it keeps a
@@ -3173,8 +3208,9 @@ impl Paykit {
     /// holds a record of, one waiting for its conflict check included, for the re-sends after
     /// a restore or a `missed` item (Paykit spec 7.2).
     pub(crate) async fn open_allowance_counterparties(&self) -> Result<Vec<[u8; 32]>> {
-        let mut out: Vec<_> = Box::pin(self.pending_views(None, true))
+        let mut out: Vec<_> = Box::pin(self.pending_views(None))
             .await?
+            .views
             .into_iter()
             .filter(|view| {
                 matches!(

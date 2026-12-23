@@ -22,7 +22,7 @@ use pubky_dispatch_client::app::{
     IdentityRefresh, JoinRequest, ProtocolSet, ReceiveReport,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval};
+use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
 use crate::destination::KeptLookup;
@@ -564,7 +564,8 @@ pub struct HeldMessages {
     pub released: u32,
     /// Held messages and carried lists withdrawn in this receive, each told to the host as
     /// `DeliveryUnknown`, or as `MessageUndelivered` for one never tried or for a re-send of
-    /// a message the counterparty already accepted.
+    /// a message the counterparty already accepted, except one a cancellation of its
+    /// request gave up, which is told of nowhere (Paykit spec 8.1).
     pub withdrawn: u32,
     /// Messages still held after this receive, to decide at a later one; `None` when the
     /// client couldn't list them now. Then the host does nothing: the next receive reports.
@@ -758,6 +759,21 @@ fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
     )
 }
 
+/// Whether `error` says that the Dispatch or the client no longer takes this app, as after a
+/// removal, but also for other reasons (Dispatch wire 7.2).
+fn refuses_app(error: &crate::PaykitError) -> bool {
+    use pubky_dispatch_client::app::Refusal as ClientRefusal;
+    use pubky_dispatch_core::http::ErrorCode as E;
+    match error {
+        crate::PaykitError::Refused(Refusal::NotCurrent(_) | Refusal::AppRemoved) => true,
+        crate::PaykitError::Client(client) => {
+            matches!(client.code(), Some(E::NotCurrent | E::CertExpired))
+                || matches!(client.unkept(), AppError::Refused(ClientRefusal::Gone))
+        }
+        _ => false,
+    }
+}
+
 /// One Paykit App of an identity.
 ///
 /// The convenience constructors register Paykit alone; the `*_with_protocols` constructors
@@ -859,6 +875,12 @@ pub struct Paykit {
     /// Whether this handle's last receive read the feed and stopped early: what waits on a
     /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
     pub(crate) read_stopped: bool,
+    /// Whether an `identity.json` the client didn't read shows that the signer removed this app
+    /// ([`Paykit::app_removed`]): kept in the store (`rm`).
+    pub(crate) removal_seen: bool,
+    /// Whether that is known to be in the store: until it is, each refused call writes it again
+    /// ([`Paykit::confirm_removed`]).
+    pub(crate) removal_kept: bool,
     /// The method's answers about the waiting proofs, kept while a receive is under way
     /// ([`crate::waiting::MethodAnswers`]).
     pub(crate) method_answers: crate::waiting::AnswersCell,
@@ -963,6 +985,8 @@ impl Paykit {
             floor_seen_unsettled: false,
             lists_read_this_pass: false,
             read_stopped: false,
+            removal_seen: false,
+            removal_kept: false,
             method_answers,
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
@@ -1282,6 +1306,8 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        self.removal_seen = self.local_get::<bool>(key::APP_REMOVED).await?.is_some();
+        self.removal_kept = self.removal_seen;
         // The continuity copy starts from what the app keeps, so a read of the floor before
         // the first observation of it judges with what the app has seen (Paykit wire 5.6,
         // Seen floor and permanence).
@@ -1442,8 +1468,8 @@ impl Paykit {
     /// Paykit action under a certificate Paykit refuses ([`Paykit::certificate_refused`]):
     /// a host that flushes the client's outbox itself sends what is queued in it. After a
     /// restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
-    /// before such calls; Paykit's outgoing methods make that first read themselves (Dispatch
-    /// spec 12.4). Calls through it bypass
+    /// before such calls, and [`Paykit::refuse_removed`] before each one; Paykit's outgoing
+    /// methods do both themselves (Dispatch spec 12.2, 12.4). Calls through it bypass
     /// Paykit's gates, the telling of a held endpoint change and the decisions on messages
     /// held at a restore included: sign or clear Paykit's member, and release or withdraw
     /// Paykit's held messages, only through Paykit. A host holds a counterparty
@@ -1543,12 +1569,102 @@ impl Paykit {
     /// keeps the one before. Every call that writes or sends runs this first, so no Paykit
     /// action is taken under a certificate that fails; the refusal holds as long as the
     /// stored certificate fails, so it needs no mark of its own.
+    ///
+    /// A removed app takes no action either ([`Paykit::refuse_removed`]).
     pub(crate) fn refresh_own(&self) -> Result<()> {
+        self.refuse_removed()?;
         check_own_certificate(self.app.cert())?;
         self.protocol
             .set_own(self.app.identity(), self.app.cert().clone());
         self.sync_continuity();
         Ok(())
+    }
+
+    /// Whether the identity's signer removed this app (Dispatch spec 12.2): the newest own
+    /// `identity.json` this app has verified no longer lists it. It holds across reloads and
+    /// never ends: the App ID is never approved again, and the user goes on with a new
+    /// approval. A Dispatch's refusal alone, `AppEvent::Removed` included, doesn't make it
+    /// true: one that lost its data refuses a listed app too.
+    pub fn app_removed(&self) -> bool {
+        self.removal_seen
+            || self
+                .app
+                .own_identity()
+                .listed_cert(&self.app_id())
+                .is_none()
+    }
+
+    /// Refuse a removed app ([`Paykit::app_removed`]): the one check of every call that signs,
+    /// sends, pays or writes shared state. The steps those calls share run it, such as
+    /// [`Paykit::read_first_after_restore`]; reads of what the wallet holds don't. A host that
+    /// makes such a call through [`Paykit::app`] or [`Paykit::app_mut`] runs it first.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::AppRemoved`].
+    pub fn refuse_removed(&self) -> Result<()> {
+        if self.app_removed() {
+            return Err(Refusal::AppRemoved.into());
+        }
+        Ok(())
+    }
+
+    /// [`Paykit::app_removed`], after a read of the Homeserver where the copy held still lists
+    /// this app: once the Dispatch refused the app, the client may read the document no more,
+    /// and the signer publishes it only after the Dispatch took the removal (Dispatch spec
+    /// 12.2). A Homeserver that can't be read, and a document that doesn't verify, lists the app
+    /// or isn't newer than the copy held, show no removal.
+    ///
+    /// A host of this crate calls it when a call other than [`Paykit::receive`],
+    /// [`Paykit::send_request`] or a payment fails with the Dispatch's `not_current` or the
+    /// client's `Gone`: those calls ask it themselves.
+    ///
+    /// # Errors
+    ///
+    /// A store failure while keeping what was found. The removal is known all the same
+    /// ([`Paykit::app_removed`]), and the next call of this writes it again, as does the next
+    /// [`Paykit::receive`], [`Paykit::send_request`] or payment, which is refused.
+    pub async fn confirm_removed(&mut self) -> Result<bool> {
+        if !self.app_removed() {
+            // Known from here on, whatever the store answers below.
+            self.removal_seen = self.removal_published().await;
+        }
+        if self.removal_seen && !self.removal_kept {
+            self.local_put(key::APP_REMOVED, &true).await?;
+            self.removal_kept = true;
+        }
+        Ok(self.app_removed())
+    }
+
+    /// Whether the Homeserver's own `identity.json` proves that the signer removed this app: it
+    /// verifies as the identity's, follows the copy held and doesn't list the app.
+    async fn removal_published(&self) -> bool {
+        let identity = self.app.identity();
+        let read = self.homeserver.get(identity, IDENTITY_PATH.into()).await;
+        let published = read
+            .ok()
+            .flatten()
+            .and_then(|bytes| pubky_dispatch_core::json::parse_json(&bytes).ok())
+            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok());
+        published.is_some_and(|doc| {
+            self.app.own_identity().check_successor(&doc).is_ok()
+                && doc.listed_cert(&self.app_id()).is_none()
+        })
+    }
+
+    /// `error` as a call returns it: [`Refusal::AppRemoved`] where the Dispatch or the client no
+    /// longer takes this app and the signer removed it ([`Paykit::confirm_removed`]), else as
+    /// it is.
+    pub(crate) async fn told_if_removed(
+        &mut self,
+        error: crate::PaykitError,
+    ) -> crate::PaykitError {
+        if !refuses_app(&error) {
+            return error;
+        }
+        // A mark that couldn't be kept stays owed, and the removal is told all the same.
+        let _ = on_heap(|| self.confirm_removed()).await;
+        self.refuse_removed().err().unwrap_or(error)
     }
 
     /// Tell the continuity copy what the client holds now: the loss the newest own
@@ -1632,11 +1748,20 @@ impl Paykit {
     /// before it reads, on an alarm, a store failure or [`Refusal::HeldForUser`] as itself,
     /// or with [`crate::NotNowReason::EndpointChangeUntold`]. An app the client stopped, left
     /// or gone reads on, and its read reports that itself.
+    ///
+    /// [`Refusal::AppRemoved`] once the identity's newest `identity.json` no longer lists this
+    /// app (Dispatch spec 12.2): from the first receive that finds it, and from every later one,
+    /// also after a reload. While the Dispatch refuses the app and that document still lists it
+    /// or can't be read, the receive ends as without it: with the Dispatch's `not_current`, or
+    /// with a stopped report and `AppEvent::Removed`.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         let _delivery = self.delivery_operation();
         // The read's future goes on the heap: the client's read nests deep, and a host
         // polling it on a small stack, such as a test thread's 2 MiB, keeps room for it.
-        let summary = on_heap(|| self.receive_inner(wait)).await?;
+        let summary = match on_heap(|| self.receive_inner(wait)).await {
+            Ok(summary) => summary,
+            Err(error) => return Err(self.told_if_removed(error).await),
+        };
         Ok(match self.first_read_summary.take() {
             Some(earlier) => summary.after(*earlier),
             None => summary,
@@ -1657,6 +1782,7 @@ impl Paykit {
     }
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
+        self.refuse_removed()?;
         self.lists_read_this_pass = false;
         self.read_stopped = false;
         // The method is asked once per proof in this receive, by every pass and judgement in
@@ -1664,6 +1790,11 @@ impl Paykit {
         // midway.
         let _answers = self.begin_method_answers(true);
         let read = on_heap(|| self.read_before_effects(wait)).await?;
+        let refused = |event: &AppEvent| matches!(event, AppEvent::Removed);
+        if read.report.events.iter().any(refused) {
+            let _ = on_heap(|| self.confirm_removed()).await;
+            self.refuse_removed()?;
+        }
         on_heap(|| self.after_read(read)).await
     }
 
@@ -1700,6 +1831,10 @@ impl Paykit {
         if first_read && self.certificate_refused().is_none() {
             // The refresh can take a renewal into the own record.
             let refreshed = self.refresh_own_identity().await;
+            // The version just taken may be the one that removes this app: nothing below signs
+            // or writes for it (Dispatch spec 12.2). Asked before the result, since the client
+            // takes the version first and then fails to fetch a removed app's keys.
+            self.refuse_removed()?;
             match refreshed {
                 Ok(IdentityRefresh::Current { .. } | IdentityRefresh::Newer { .. }) => {}
                 Ok(_) | Err(AppError::Transport(_)) => {

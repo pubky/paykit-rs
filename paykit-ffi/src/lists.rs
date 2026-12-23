@@ -19,6 +19,9 @@ pub struct ListEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
 }
 
@@ -36,6 +39,9 @@ pub struct PrivateListEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The Payment Endpoint Payload supplied by the payee (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
     /// Whether the payload can be paid only once, such as an address or an invoice reserved
     /// for this counterparty. Paying it consumes the whole list, and a changed list needs a
@@ -147,7 +153,8 @@ pub enum ListWaitReason {
     Expiring,
     /// The counterparty asked for a list that this one doesn't answer.
     Requested,
-    /// The list never reached the counterparty, or may not have.
+    /// The list never reached the counterparty, or may not have. Not given while the list
+    /// before it didn't arrive either.
     NotDelivered,
     /// A reason this version of the bindings doesn't name: publish a new set as for any other.
     Other,
@@ -319,7 +326,7 @@ impl NativeWallet {
     pub async fn lists_waiting_for_endpoints(
         &self,
     ) -> Result<Vec<ListWaitingForEndpoints>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let waiting = app.lists_waiting_for_endpoints().await?;
                 Ok(waiting
@@ -336,7 +343,7 @@ impl NativeWallet {
 
     /// Read Private Payment Lists held over unreadable or deleted records (Paykit wire 5.4).
     pub async fn held_lists(&self) -> Result<Vec<HeldList>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .held_lists()
@@ -366,7 +373,7 @@ impl NativeWallet {
 
     /// Read the publisher's outstanding reports of conflicting reservations (Paykit wire 5.8).
     pub async fn publication_conflicts(&self) -> Result<Vec<ListPublicationConflict>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .publication_conflicts()
@@ -385,7 +392,7 @@ impl NativeWallet {
         conflict: ListPublicationConflict,
     ) -> Result<(), WalletError> {
         let report = conflict.try_into()?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_publication_conflict(&report).await?) })
         })
         .await

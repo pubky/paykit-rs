@@ -11,7 +11,8 @@ use crate::{
     billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
     NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
     PeriodPriceChoice, RecurrenceUnit, RecurringRequest, RecurringRequestStatus, RefusalKind,
-    RequestConversion, RequestId, RuntimeTimer, WalletError, WalletFailure, WalletScopes,
+    RequestConversion, RequestId, RuntimeTimer, StoppedBy, WalletError, WalletFailure,
+    WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms,
@@ -23,9 +24,10 @@ use paykit_lib::{
 use paykit_sdk::{
     AllowanceRole, AppScopes, Paykit, RequestDestination, RequestDraft, UserConfirmed,
 };
-use pubky_dispatch_client::store::MemoryStore;
+use pubky_dispatch_client::{app, store::MemoryStore};
 use pubky_dispatch_core::{json::check_uuid_v4, time::MAX_TIME_MS};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
+use pubky_dispatch_signer::Signer;
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -86,7 +88,8 @@ pub(super) struct Wallets {
     pub(super) app_id: Vec<u8>,
     pub(super) payer: Arc<NativeWallet>,
     pub(super) seller: Arc<NativeWallet>,
-    account: Arc<Account>,
+    pub(super) account: Arc<Account>,
+    pub(super) signer: Signer,
     buyer: [u8; 32],
     schedule: Recurrence,
 }
@@ -106,7 +109,7 @@ impl Wallets {
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(open_account(directory.path(), world.clock().clone()));
-        let (host, payer, app_id, _) = Box::pin(enrolled_wallet(
+        let (host, payer, app_id, signer) = Box::pin(enrolled_wallet(
             world,
             directory.path(),
             account.clone(),
@@ -159,12 +162,13 @@ impl Wallets {
             payer,
             seller,
             account,
+            signer,
             buyer,
             schedule,
         })
     }
 
-    fn first(&self) -> TestResult<BillingPeriod> {
+    pub(super) fn first(&self) -> TestResult<BillingPeriod> {
         Ok(PeriodRef::from(self.schedule.first()?).into())
     }
 
@@ -204,6 +208,50 @@ impl Wallets {
         Ok(sent.request.ok_or("missing signed request")?.into())
     }
 
+    /// An Allowance the payer accepted for the seller, for 7 btc in all, which this wallet
+    /// executes. Returns its record.
+    pub(super) async fn allowance(&self) -> TestResult<[u8; 32]> {
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "7", "period_limits": [],
+            "per_payment_amount": null, "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))?;
+        // Admit the shop for its Allowance proposal (Dispatch spec 7).
+        self.payer
+            .allow_connect(self.seller.identity().await?)
+            .await?;
+        let buyer = self.buyer;
+        let proposal = self
+            .seller
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    Ok(app
+                        .propose_allowance(buyer, AllowanceRole::Allowee, terms)
+                        .await?)
+                })
+            })
+            .await?;
+        receive(&self.payer).await?;
+        let key = self
+            .payer
+            .lend(async |app| app.allowances().await)
+            .await??
+            .into_iter()
+            .find(|offer| offer.allowance_id == proposal.allowance_id)
+            .ok_or("missing Allowance proposal")?
+            .record;
+        self.payer
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    app.accept_executable_allowance(&key, UserConfirmed::new())
+                        .await?;
+                    Ok(app.resume_allowance_executor(&key).await?)
+                })
+            })
+            .await?;
+        Ok(key)
+    }
+
     async fn sale(&self, id: &RequestId) -> TestResult<paykit_sdk::PayeeActivity> {
         receive(&self.seller).await?;
         self.seller
@@ -219,7 +267,7 @@ impl Wallets {
     }
 
     async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
-        let mut requests = self.payer.recurring_requests().await?;
+        let mut requests = self.payer.recurring_requests().await?.entries;
         assert_eq!(requests.len(), 1);
         let view = requests.pop().ok_or("missing payer request")?;
         assert_eq!(view.id.payee, id.payee);
@@ -227,7 +275,7 @@ impl Wallets {
         Ok(view)
     }
 
-    async fn close(self) -> TestResult {
+    pub(super) async fn close(self) -> TestResult {
         self.seller.shutdown().await?;
         self.payer.shutdown().await?;
         Ok(())
@@ -251,7 +299,7 @@ async fn manual_period(world: &World) -> TestResult {
     let payer = &w.payer;
     let one_time = w.send_request("btc", false).await?;
     let id = w.send_request("btc", true).await?;
-    let one_time_views = payer.requests().await?;
+    let one_time_views = payer.requests().await?.entries;
     assert_eq!(one_time_views.len(), 1);
     assert!(one_time_views
         .iter()
@@ -543,42 +591,7 @@ async fn funded_period(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, true)).await?;
     let id = w.send_request("btc", true).await?;
     let period = w.first()?;
-    let terms = AllowanceTerms::from_json(&serde_json::json!({
-        "asset": "btc", "lifetime_amount_limit": "7", "period_limits": [],
-        "per_payment_amount": null, "active_from": null, "expires_at": null,
-        "allowed_payment_endpoint_identifiers": null
-    }))?;
-    // Admit the shop for its Allowance proposal (Dispatch spec 7).
-    w.payer.allow_connect(w.seller.identity().await?).await?;
-    let buyer = w.buyer;
-    let proposal = w
-        .seller
-        .with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .propose_allowance(buyer, AllowanceRole::Allowee, terms)
-                    .await?)
-            })
-        })
-        .await?;
-    receive(&w.payer).await?;
-    let key = w
-        .payer
-        .lend(async |app| app.allowances().await)
-        .await??
-        .into_iter()
-        .find(|offer| offer.allowance_id == proposal.allowance_id)
-        .ok_or("missing Allowance proposal")?
-        .record;
-    w.payer
-        .with_wallet(move |app| {
-            Box::pin(async move {
-                app.accept_executable_allowance(&key, UserConfirmed::new())
-                    .await?;
-                Ok(app.resume_allowance_executor(&key).await?)
-            })
-        })
-        .await?;
+    let key = w.allowance().await?;
     refusal(
         w.payer
             .accept_subscription_under_allowance(id.clone(), vec![0; 32])
@@ -1062,7 +1075,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
         };
 
         if recurring {
-            let mut views = w.payer.recurring_requests().await?;
+            let mut views = w.payer.recurring_requests().await?.entries;
             views.retain(|view| view.id.request_hash == hash);
             let view = views.pop().ok_or("missing recurring request")?;
             assert_eq!(view.created_at_ms, created_at_ms);
@@ -1074,7 +1087,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
             assert_eq!(view.metadata_json, metadata);
             assert!(priced(view.conversion));
         } else {
-            let mut views = w.payer.requests().await?;
+            let mut views = w.payer.requests().await?.entries;
             views.retain(|view| view.id.request_hash == hash);
             let view = views.pop().ok_or("missing one-time request")?;
             assert_eq!(view.created_at_ms, created_at_ms);
@@ -1084,7 +1097,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
             assert!(priced(view.conversion));
         }
 
-        let mut sales = w.seller.payee_activity().await?;
+        let mut sales = w.seller.payee_activity().await?.entries;
         sales.retain(|sale| sale.request_hash.as_ref() == Some(&hash));
         let sale = sales.pop().ok_or("missing payee activity")?;
         assert_eq!(sale.created_at_ms, Some(created_at_ms));
@@ -1113,7 +1126,7 @@ async fn listed_acceptance_time(world: &World) -> TestResult {
     let signed = w.sale(&id).await?.acceptance_created_at_ms;
     assert!(signed.is_some());
     assert_eq!(w.request(&id).await?.acceptance_created_at_ms, signed);
-    let mut sales = w.seller.payee_activity().await?;
+    let mut sales = w.seller.payee_activity().await?.entries;
     sales.retain(|sale| sale.request_hash.as_ref() == Some(&id.request_hash));
     let sale = sales.pop().ok_or("missing payee activity")?;
     assert_eq!(sale.acceptance_created_at_ms, signed);
@@ -1137,24 +1150,24 @@ async fn listed_stop_reason(world: &World) -> TestResult {
                     receive(&w.seller).await?;
                 }
                 let shown = if recurring {
-                    let mut views = w.payer.recurring_requests().await?;
+                    let mut views = w.payer.recurring_requests().await?.entries;
                     views.retain(|view| view.id.request_hash == id.request_hash);
-                    views.pop().map(|view| view.stop_reason)
+                    views.pop().map(|view| (view.stop_reason, view.stopped_by))
                 } else {
-                    let mut views = w.payer.requests().await?;
+                    let mut views = w.payer.requests().await?.entries;
                     views.retain(|view| view.id.request_hash == id.request_hash);
-                    views.pop().map(|view| view.stop_reason)
+                    views.pop().map(|view| (view.stop_reason, view.stopped_by))
                 };
-                let mut sales = w.seller.payee_activity().await?;
+                let mut sales = w.seller.payee_activity().await?.entries;
                 sales.retain(|sale| sale.request_hash.as_ref() == Some(&id.request_hash));
-                let sold = sales.pop().ok_or("missing payee activity")?.stop_reason;
-                let (to_payer, to_payee) = if payee_stops {
-                    (reason, None)
+                let sold = sales.pop().ok_or("missing payee activity")?;
+                let (to_payer, to_payee, by) = if payee_stops {
+                    (reason, None, StoppedBy::Payee)
                 } else {
-                    (None, reason)
+                    (None, reason, StoppedBy::Payer)
                 };
-                assert_eq!(shown, Some(to_payer));
-                assert_eq!(sold, to_payee);
+                assert_eq!(shown, Some((to_payer, Some(by))));
+                assert_eq!((sold.stop_reason, sold.stopped_by), (to_payee, Some(by)));
             }
         }
     }
@@ -1162,7 +1175,7 @@ async fn listed_stop_reason(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_requests_list_the_other_sides_stop_reason() {
+fn test_requests_list_who_stopped_and_the_other_sides_reason() {
     run(Backend::Scripted, listed_stop_reason);
     run(Backend::Service, listed_stop_reason);
 }
@@ -1199,22 +1212,72 @@ async fn listed_crossing_cancellation(world: &World) -> TestResult {
             let view = w.request(&id).await?;
             assert!(matches!(view.status, RecurringRequestStatus::Rejected));
             assert_eq!(view.stop_reason, None);
+            assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
         } else {
-            let view = w.payer.requests().await?.pop().ok_or("missing request")?;
+            let view = w
+                .payer
+                .requests()
+                .await?
+                .entries
+                .pop()
+                .ok_or("missing request")?;
             assert!(matches!(view.status, crate::OneTimeRequestStatus::Paid));
-            assert_eq!(view.stop_reason, None);
+            assert_eq!((view.stop_reason, view.stopped_by), (None, None));
         }
         let sale = w
             .seller
             .payee_activity()
             .await?
+            .entries
             .into_iter()
             .find(|sale| sale.request_hash.as_ref() == Some(&id.request_hash))
             .ok_or("missing payee activity")?;
         assert_eq!(sale.status, status);
         assert_eq!(sale.stop_reason, None);
+        assert_eq!(sale.stopped_by, recurring.then_some(StoppedBy::Payee));
     }
     w.close().await
+}
+
+async fn payer_left_out(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    w.send_request("btc", false).await?;
+    let damaged: paykit_sdk::RequestRef = w.send_request("btc", true).await?.try_into()?;
+    let one_time = w.payer.requests().await?;
+    let recurring = w.payer.recurring_requests().await?;
+    assert_eq!((one_time.entries.len(), one_time.left_out), (1, 0));
+    assert_eq!((recurring.entries.len(), recurring.left_out), (1, 0));
+
+    // A value the wallet can't bind, written over the subscription's record.
+    let collection = paykit_lib::collections::Collection::PayerActivity;
+    let target = app::RecordTarget::new(
+        app::Collection::new(collection.name(), collection.policy(None)),
+        &paykit_lib::derive::natural_key::request_record(&damaged.payee, &damaged.request_hash),
+    );
+    w.payer
+        .lend(async |wallet| -> Result<(), app::AppError> {
+            let write = wallet
+                .app_mut()
+                .record_op(&target, Some(br#"{"v":99}"#), Vec::new())
+                .await?;
+            wallet
+                .app_mut()
+                .submit_batch(app::OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            Ok(())
+        })
+        .await??;
+    let one_time = w.payer.requests().await?;
+    let recurring = w.payer.recurring_requests().await?;
+    assert_eq!((one_time.entries.len(), one_time.left_out), (1, 1));
+    assert_eq!((recurring.entries.len(), recurring.left_out), (0, 1));
+    w.close().await
+}
+
+#[test]
+fn test_requests_left_out_counts_through_the_bindings() {
+    run(Backend::Scripted, payer_left_out);
+    run(Backend::Service, payer_left_out);
 }
 
 #[test]

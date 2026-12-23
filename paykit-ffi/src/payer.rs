@@ -87,11 +87,11 @@ impl NativeWallet {
     /// `confirmed_refusals`, and set `public_endpoints_confirmed` as the preview had it: a
     /// `ShownDestination` doesn't say which it is, and the payment pays in the mode it is
     /// given, never the other. When that destination can't be paid any more and another can, or
-    /// the method would transfer another amount, it is refused as `NeedsUser` with
-    /// `destination_changed` before any write, and for a public one replaced or withdrawn as
-    /// above. When nothing can be paid any more, it is refused as a payment naming nothing is,
-    /// such as with `waiting_for_list` once the payee was asked for a list, `no_destination`,
-    /// `unsupported_endpoint` or `divergent`. A change found after the attempt is recorded
+    /// the method would transfer another amount or pays nothing the payee offers any more, it is
+    /// refused as `NeedsUser` with `destination_changed` before any write, and for a public one
+    /// replaced or withdrawn as above. When the payee offers nothing to pay any more, it is
+    /// refused as a payment naming nothing is, such as with `waiting_for_list` once the payee
+    /// was asked for a list, `no_destination` or `divergent`. A change found after the attempt is recorded
     /// comes as `NotSent` with `attempt_failed`, nothing paid. A payment naming none is made to
     /// the first destination that needs no confirmation. The result carries the outcome or
     /// refusal as `pay_request`'s does.
@@ -113,7 +113,7 @@ impl NativeWallet {
         let options = options.try_into()?;
         let payment = UnrequestedPayment::new(payee, amount).with_options(options);
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

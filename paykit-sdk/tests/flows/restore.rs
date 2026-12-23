@@ -55,7 +55,8 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
         &PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap(),
     )
     .await;
-    // Reconcile mode: no attempt before reconciliation, as the client reports it.
+    // Reconcile mode: no attempt before the reconciliation, which the user may have to end,
+    // so it is held for the user as at a first handoff.
     let refused = app
         .pay_request(&request, PayOptions::default())
         .await
@@ -63,9 +64,9 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
         .unwrap_err();
     assert!(
         matches!(
-            refused,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
-                pubky_dispatch_client::app::Refusal::NotNow(_)
+            refused.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::DispatchClient(_)
             ))
         ),
         "{refused:?}"
@@ -3078,9 +3079,9 @@ async fn test_restore_cursor_time_left_unclamped_by_a_crash_is_clamped_at_load()
 
 #[tokio::test]
 async fn test_restore_records_mark_kept_by_a_stopped_read() {
-    // The wallet is removed after its backup. Restored, its reads stop (the client returns
-    // before, or without finishing, its listing): the mark stays, and a call that decides
-    // from a record lists first and fails rather than read the empty copy as "gone".
+    // The wallet is removed after its backup. Restored, its reads tell the removal (the client
+    // returns before, or without finishing, its listing): the mark stays, and a call that
+    // decides from a record lists first and fails rather than read the empty copy as "gone".
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -3102,8 +3103,8 @@ async fn test_restore_records_mark_kept_by_a_stopped_read() {
     w.clock.advance_ms(1000);
     let mut app = restored_bare(&w, &backup).await;
     for _ in 0..2 {
-        let read = app.receive(None).await.unwrap();
-        assert!(read.report.stopped, "{:?}", read.report);
+        let told = app.receive(None).await.unwrap_err();
+        assert_eq!(told.refusal(), Some(&Refusal::AppRemoved), "{told:?}");
     }
     assert!(app
         .app()

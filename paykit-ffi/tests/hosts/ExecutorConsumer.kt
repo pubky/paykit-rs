@@ -14,7 +14,7 @@ private suspend fun checkExecutorCheckout(
     check(wallet.ledgerAlarm() == null)
     val id = fixture.proposeAllowance(AllowanceRole.ALLOWER)
     wallet.finishReceive()
-    val views = wallet.allowances()
+    val views = wallet.allowances().entries
     val record = try {
         val offer = views.single { it.allowanceId == id }
         check(offer.role == AllowanceRole.ALLOWER && !offer.proposedHere && offer.status == AllowanceStatus.PROPOSED)

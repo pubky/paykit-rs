@@ -12,7 +12,9 @@ private actor Grants: GrantApprover {
 }
 
 /// Approve another app of the identity, as the wallet that holds its key, and finish the
-/// approval at the next start (Dispatch spec 12.1; Dispatch wire 3.10.1).
+/// approval at the next start (Dispatch spec 12.1; Dispatch wire 3.10.1). Both apps ask for
+/// further paths on the Homeserver (Dispatch wire 3.9 step 3). The wallet's own app then leaves
+/// (Dispatch spec 12.3).
 func checkAppApproval(fixture: CheckoutFixture) async throws {
     let store = EnrollmentStore()
     let owned = try await fixture.appApproval(store: store)
@@ -22,13 +24,15 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     let clientKey = Data(repeating: 8, count: 32)
     let signIn = Data(repeating: 9, count: 32)
     let owner = WalletEnrollment(store: store)
-    let paths = try await owner.beginEnrollment(reference: reference).appRecordPath + ":rw"
+    let record = try await owner.beginEnrollment(reference: reference).appRecordPath
+    let paths = record + ":rw,/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
     let request = try await owner.prepareEnrollment(
         reference: reference, clientId: "wallet.example", clientKey: clientKey, capabilities: paths,
         authSecret: signIn, scopes: WalletScopes(pay: true))
     let own = try await host.approveOwnEnrollment(
         identitySecret: identity, dispatchOrigin: owned.dispatchOrigin(), signedRequest: request.signedRequest,
         clientId: "wallet.example", clientKey: clientKey, capabilities: paths, authSecret: signIn)
+    precondition(own.caps == paths)
     try await owner.acceptApproval(reference: reference, identity: own.identity, claim: own.claim)
     let wallet = try await host.completeEnrollment(reference: reference)
 
@@ -37,6 +41,8 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     let app = try await host.reviewApp(identitySecret: identity, link: link)
     let shown = app.summary()
     precondition(shown.scopes == [.contacts] && !shown.renews)
+    precondition(shown.grantPaths ==
+        [GrantPathView(path: "/pub/pubky.app/profile.json", access: .readWrite, purpose: nil)])
     let approved = try await app.approve(identitySecret: identity, grants: grants)
     precondition(approved == .pending)
     let resumed = try await host.resumeAppApprovals(identitySecret: identity, grants: grants)
@@ -47,5 +53,7 @@ func checkAppApproval(fixture: CheckoutFixture) async throws {
     try await owned.appJoins()
     let apps = try await host.apps(identitySecret: identity)
     precondition(apps.contains { $0.appId == shown.appId && $0.standing == .listed })
+    let left = try await wallet.leaveDispatch(limitMs: 5_000)
+    precondition(left == .left)
     try await wallet.shutdown()
 }

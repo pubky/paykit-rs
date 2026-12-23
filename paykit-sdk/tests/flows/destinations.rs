@@ -1099,7 +1099,7 @@ fn offline() -> paykit_sdk::RailError {
 #[tokio::test]
 async fn test_destinations_method_answering_about_a_candidate_it_wasnt_handed_refused() {
     // The method answers with an ID it wasn't handed, one ID twice, or one both payable and
-    // in error, as payable or as in error: the call fails as an invalid choice, nothing
+    // undecided, as payable or as undecided: the call fails as an invalid choice, nothing
     // written or paid, and the request stays payable.
     use paykit_sdk::rail::CandidateId;
     use paykit_sdk::EndpointSelection;
@@ -1114,15 +1114,15 @@ async fn test_destinations_method_answering_about_a_candidate_it_wasnt_handed_re
         }),
         ("an error for an unknown ID", |c| {
             Ok(EndpointSelection::new(vec![c[1].id])
-                .with_error(CandidateId::new(u32::try_from(c.len()).unwrap()), offline()))
+                .with_undecided(CandidateId::new(u32::try_from(c.len()).unwrap()), offline()))
         }),
         ("an error for one ID twice", |c| {
             Ok(EndpointSelection::new(Vec::new())
-                .with_error(c[0].id, offline())
-                .with_error(c[0].id, offline()))
+                .with_undecided(c[0].id, offline())
+                .with_undecided(c[0].id, offline()))
         }),
-        ("one ID payable and in error", |c| {
-            Ok(EndpointSelection::new(vec![c[1].id]).with_error(c[1].id, offline()))
+        ("one ID payable and undecided", |c| {
+            Ok(EndpointSelection::new(vec![c[1].id]).with_undecided(c[1].id, offline()))
         }),
     ];
     let w = World::new();
@@ -1176,7 +1176,7 @@ async fn test_destinations_candidate_in_error_then_a_payable_one_paid() {
     let w = World::new();
     w.rail.set_selection(|candidates, _| {
         Ok(paykit_sdk::EndpointSelection::new(vec![candidates[1].id])
-            .with_error(candidates[0].id, offline()))
+            .with_undecided(candidates[0].id, offline()))
     });
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1208,7 +1208,7 @@ async fn test_destinations_method_failing_fails_the_payment_not_as_unsupported()
     let answers: [(&str, Answer); 3] = [
         // Each with its own error, listed last first: the first handed in is the one
         // returned.
-        ("every candidate in error", |c| {
+        ("every candidate undecided", |c| {
             Ok(c.iter()
                 .rev()
                 .fold(EndpointSelection::new(Vec::new()), |s, c| {
@@ -1217,7 +1217,7 @@ async fn test_destinations_method_failing_fails_the_payment_not_as_unsupported()
                     } else {
                         paykit_sdk::RailError::Unavailable(format!("candidate {}", c.id.get()))
                     };
-                    s.with_error(c.id, error)
+                    s.with_undecided(c.id, error)
                 }))
         }),
         ("the call in error", |_| Err(offline())),
@@ -1228,7 +1228,7 @@ async fn test_destinations_method_failing_fails_the_payment_not_as_unsupported()
                 .map(|c| c.id)
                 .collect();
             let failed = c.iter().find(|c| !payable.contains(&c.id)).unwrap().id;
-            Ok(EndpointSelection::new(payable).with_error(failed, offline()))
+            Ok(EndpointSelection::new(payable).with_undecided(failed, offline()))
         }),
     ];
     for (what, answer) in answers {

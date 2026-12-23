@@ -151,8 +151,8 @@ pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
 pub use publish::UnknownListDelivery;
 pub use rail::{
-    CandidateError, CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail,
-    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
+    CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
+    RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
@@ -164,8 +164,8 @@ pub use reconcile::{
 };
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
-    AcceptOptions, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft, RequestRef,
-    RequestStatus, RequestView, SentMessage, SentRequest,
+    AcceptOptions, ActivityList, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft,
+    RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
 pub use timer::Timer;
@@ -270,7 +270,7 @@ mod tests {
             format!(
                 "{:?}",
                 EndpointSelection::new(vec![CandidateId::new(0)])
-                    .with_error(CandidateId::new(1), RailError::Unavailable("down".into()))
+                    .with_undecided(CandidateId::new(1), RailError::Unavailable("down".into()))
             ),
             format!("{draft:?}"),
             format!(
@@ -298,6 +298,7 @@ mod tests {
                     per_period_endpoints: false,
                     acceptance_created_at_ms: None,
                     stop_reason: Some(SECRET.into()),
+                    stopped_by: None,
                     payment_deadline: None,
                     accepted_endpoint_identifiers: None,
                     conversion: None,
@@ -341,6 +342,7 @@ mod tests {
                     proposal_expires_at_ms: None,
                     acceptance_created_at_ms: None,
                     stop_reason: Some(SECRET.into()),
+                    stopped_by: None,
                     payment_deadline: None,
                     accepted_endpoint_identifiers: None,
                     conversion: None,

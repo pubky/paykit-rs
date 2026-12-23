@@ -39,7 +39,7 @@ private suspend fun pendingProposalsFull(call: suspend () -> Unit) {
     }
 }
 
-private suspend fun NativeWallet.allowanceIds() = allowances().map { view -> view.use { it.allowanceId } }
+private suspend fun NativeWallet.allowanceIds() = allowances().entries.map { view -> view.use { it.allowanceId } }
 
 // Propose, inspect and withdraw the wallet's own pending Allowances (Paykit spec 8.3.1).
 internal suspend fun checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) {
@@ -123,7 +123,7 @@ internal suspend fun checkAllowances(fixture: CheckoutFixture, wallet: NativeWal
     suspend fun incoming(role: AllowanceRole): ByteArray {
         val id = fixture.proposeAllowance(role)
         wallet.finishReceive()
-        val views = wallet.allowances()
+        val views = wallet.allowances().entries
         try {
             val view = views.single { it.allowanceId == id }
             check(!view.proposedHere && view.role == role && view.status == AllowanceStatus.PROPOSED)

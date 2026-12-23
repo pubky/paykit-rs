@@ -1164,10 +1164,11 @@ project_event_families! {
         /// After a restore, a read couldn't take the record the Dispatch holds for the app as
         /// the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
         /// every change of the app's record and its publication are refused with
-        /// `client_not_now`; each receive looks again. While the base is still unread, it can
+        /// `own_record_held`; each receive looks again. While the base is still unread, it can
         /// be reported again with a new ID, for example when the cause changes or when a read
         /// shows another entry that doesn't verify. An older report stays among the
-        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID.
+        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID
+        /// (`record_report_outdated`).
         /// Show the user the newest report, the last in the order the events are reported; for
         /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
         /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
@@ -1184,7 +1185,9 @@ project_event_families! {
             /// milliseconds.
             updated_at_ms: u64 => updated_at,
         } as (Source::OwnRecordConflict { updated_at, .. }),
-        /// This app was removed from the identity.
+        /// The Dispatch no longer takes this app. This alone is no proof that the signer
+        /// removed it: a Dispatch that lost its data gives it too. Only the code `app_removed`
+        /// says so.
         Removed,
         /// The app left its account.
         Left,

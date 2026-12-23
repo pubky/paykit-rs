@@ -1684,7 +1684,7 @@ async fn test_provider_loss_missing_record_epoch_holds_the_original_request_proo
         .unwrap()
         .is_some());
     // The same verified inbox entries return when their record epoch comes.
-    store_bundle_at(&w, &next, observer.app_id(), &cert, 1);
+    store_bundle_at(&w.alice, &next, observer.app_id(), &cert, 1);
     let mut applied = Vec::new();
     for _ in 0..4 {
         applied.extend(observer.receive(None).await.unwrap().applied);

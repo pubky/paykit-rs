@@ -12,6 +12,9 @@ pub struct PublicEndpoint {
     /// The Payment Endpoint Identifier (Paykit wire 1.4).
     pub identifier: String,
     /// The opaque Payment Endpoint Payload (Paykit wire 1.4).
+    /// For Bitcoin: the bare address, BOLT11 invoice or LNURL, never a payment URI or a JSON
+    /// object (`specs/bitcoin-payment-proofs.md`, "Payment Endpoint Payload"). Paykit carries
+    /// it without reading it, so a wrong form shows only at the payer.
     pub payload: String,
 }
 
@@ -213,11 +216,25 @@ fn delivery_code(error: &str) -> &'static str {
     }
 }
 
+/// How a change of the app's own record went. The Dispatch client's refusal for now of one
+/// comes as `own_record_held`: it may last until the user or the signer acts.
+fn signed(
+    published: Result<Publication, paykit_sdk::PaykitError>,
+) -> Result<PublicationState, WalletError> {
+    match published {
+        Ok(publication) => Ok(publication.into()),
+        Err(error) => Err(crate::error::not_now_as(
+            error,
+            crate::error::OWN_RECORD_HELD,
+        )),
+    }
+}
+
 #[uniffi::export]
 impl NativeWallet {
     /// List the latest signed public Payment Endpoints in identifier order (Paykit spec 4).
     pub async fn own_public_endpoints(&self) -> Result<Vec<PublicEndpoint>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .own_public_endpoints()?
@@ -241,7 +258,7 @@ impl NativeWallet {
         let identifier = endpoint_identifier(&identifier)?;
         let payload = endpoint_payload(&payload)?;
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.set_public_endpoint(identifier, payload).await?.into()) })
+            Box::pin(async move { signed(app.set_public_endpoint(identifier, payload).await) })
         })
         .await
     }
@@ -253,7 +270,7 @@ impl NativeWallet {
     ) -> Result<PublicationState, WalletError> {
         let identifier = endpoint_identifier(&identifier)?;
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.remove_public_endpoint(&identifier).await?.into()) })
+            Box::pin(async move { signed(app.remove_public_endpoint(&identifier).await) })
         })
         .await
     }
@@ -273,16 +290,14 @@ impl NativeWallet {
             }
         }
         self.with_wallet(move |app| {
-            Box::pin(
-                async move { Ok(app.set_public_endpoints(offer, expires_at_ms).await?.into()) },
-            )
+            Box::pin(async move { signed(app.set_public_endpoints(offer, expires_at_ms).await) })
         })
         .await
     }
 
     /// Refresh the app's own record and retry any publication owed (Dispatch spec 4.2).
     pub async fn update_own_record(&self) -> Result<PublicationState, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.update_own_record().await?.into()) }))
+        self.with_wallet(|app| Box::pin(async move { signed(app.update_own_record().await) }))
             .await
     }
 
@@ -313,7 +328,7 @@ impl NativeWallet {
         &self,
         msg_id: String,
     ) -> Result<Option<MessageDelivery>, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.message_delivery(&msg_id).await?.map(Into::into)) })
         })
         .await

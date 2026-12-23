@@ -1040,12 +1040,14 @@ pub(crate) fn restore_paykit_layer(
         previous_stops.insert(k, stop);
     }
     // With the marks of its cancelled requests, by which those reports aren't shown.
+    let mut cancelled = std::collections::BTreeSet::new();
     for (key, value) in restoring
         .previous_local_scan(key::CANCELLED_REQUESTS.as_bytes())
         .map_err(|_| "the installation's cancelled request marks cannot be read")?
     {
         state::restored::<bool>(&key, &value, &binder)
             .map_err(|_| "the installation holds an invalid cancelled request mark")?;
+        cancelled.insert(key.clone());
         writes.push(LocalWrite::Put { key, value });
     }
     // Each sender's latest notice time of requests not recorded: an in-place restore keeps
@@ -1408,6 +1410,7 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
             | StateKey::PayerPassOwed
+            | StateKey::AppRemoved
             | StateKey::OwnResendOwed
             | StateKey::ListedCert
             | StateKey::Flagged
@@ -1662,7 +1665,9 @@ pub(crate) fn restore_paykit_layer(
             // of it, and says what a carried report of their end tells (Paykit spec 8.1).
             StateKey::CancelledRequest(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                if !cancelled.contains(&key) {
+                    writes.push(LocalWrite::Put { key, value });
+                }
                 continue;
             }
             StateKey::SendExemption(_) => {

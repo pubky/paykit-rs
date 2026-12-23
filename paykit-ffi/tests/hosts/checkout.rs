@@ -452,11 +452,16 @@ impl CheckoutFixture {
             let request: RequestRef = request.try_into()?;
             let mut seller = self.seller.lock().await;
             Box::pin(shop_listed(&mut seller)).await?;
-            let found = seller.payee_activity().await?.into_iter().find(|entry| {
-                entry.payer == self.buyer
-                    && entry.request_hash == Some(request.request_hash)
-                    && request.payee == self.payee
-            });
+            let found = seller
+                .payee_activity()
+                .await?
+                .entries
+                .into_iter()
+                .find(|entry| {
+                    entry.payer == self.buyer
+                        && entry.request_hash == Some(request.request_hash)
+                        && request.payee == self.payee
+                });
             let entry = found.ok_or(WalletError::invalid("original payer proof"))?;
             Box::pin(seller.confirm_payment(&entry.record))
                 .await?
@@ -680,7 +685,9 @@ impl AppApprovalFixture {
             let identity = world.identity("keeper")?;
             world.add_dispatch(Self::ORIGIN, &[&identity]).await?;
             let keys = world.app_keys(&identity, "books")?;
-            (identity, Asking::for_scopes(keys, &["paykit_contacts"])?)
+            let paths = ["/pub/pubky.app/profile.json"];
+            let app = Asking::for_scopes_with_paths(keys, &["paykit_contacts"], &paths, [9; 32])?;
+            (identity, app)
         };
         Ok(Arc::new(Self {
             host: checkout.host_for_store(store),
@@ -751,6 +758,7 @@ async fn shop_holds(seller: &mut Paykit, request: &RequestRef) -> Result<(), Wal
         if seller
             .requests()
             .await?
+            .entries
             .iter()
             .any(|r| &r.request == request)
         {

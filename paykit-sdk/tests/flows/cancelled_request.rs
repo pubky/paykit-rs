@@ -505,8 +505,8 @@ async fn test_cancelled_request_never_goes_from_an_earlier_backup() {
 async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_message() {
     // Neither the request nor its cancellation went. A backup taken then, or before the
     // report of their ends is acknowledged, says so: the restored shop tells its host of no
-    // possible delivery of either.
-    for received in [false, true] {
+    // possible delivery of either, also when the backup is restored past their 30 days.
+    for (received, late) in [(false, false), (true, false), (false, true), (true, true)] {
         let w = World::new();
         let _wallet = uninviting_wallet(&w).await;
         let mut shop = seller(&w, "shop", store()).await;
@@ -518,6 +518,9 @@ async fn test_cancelled_request_restored_after_it_tells_nothing_of_either_messag
         }
         let backup = shop.backup().await.unwrap();
         drop(shop);
+        if late {
+            w.clock.advance_ms(31 * 24 * HOUR_MS);
+        }
         let mut shop = restored(&w, store(), &backup).await;
         let summary = shop.receive(None).await.unwrap();
         assert!(untold(&summary.report.events), "{:?}", summary.report);
@@ -571,4 +574,58 @@ async fn test_cancelled_request_restored_with_its_end_not_acknowledged_tells_not
             "{notices:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_cancelled_request_told_given_up_before_it_stays_told_after_a_restore() {
+    // The request waits past its 30 days and the host is told it was given up; then the user
+    // cancels it. A restore takes the report of its end again, and still shows it.
+    let w = World::new();
+    let _wallet = uninviting_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    let sent = waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert!(ends(&shop.unacknowledged_events().await.unwrap(), &sent));
+    let (record, _) = only(&shop).await;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    assert!(ends(&shop.unacknowledged_events().await.unwrap(), &sent));
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    let summary = shop.receive(None).await.unwrap();
+    assert!(ends(&summary.report.events, &sent), "{:?}", summary.report);
+}
+
+#[tokio::test]
+async fn test_cancelled_request_of_a_labelled_app_never_goes() {
+    let w = World::new();
+    let mut wallet = uninviting_wallet(&w).await;
+    let mut shop = w.labelled_shop("shop", "shop1").await;
+    waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+    let (record, _) = only(&shop).await;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
+    admitted_late(&w, &mut wallet, &mut shop).await;
+    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
+}
+
+#[tokio::test]
+async fn test_cancelled_request_never_goes_once_the_answer_to_its_cancellation_is_lost() {
+    // The batch that records and queues the cancellation applied, its answer lost, so the
+    // shop keeps it. The flush that settles it tries the waiting request next: it doesn't go.
+    let w = World::new();
+    let mut wallet = uninviting_wallet(&w).await;
+    let mut shop = seller(&w, "shop", store()).await;
+    waiting(&w, &mut shop, draft("1", w.clock.now_ms())).await;
+    let (record, _) = only(&shop).await;
+    w.bob.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let cancelled = shop.cancel_sent_request(&record, None).await;
+    let error = cancelled.unwrap_err();
+    assert!(error.kept_batch().is_some(), "{error:?}");
+    admitted_late(&w, &mut wallet, &mut shop).await;
+    assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
+    assert!(wallet.requests().await.unwrap().is_empty());
 }

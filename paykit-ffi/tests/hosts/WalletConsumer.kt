@@ -130,10 +130,10 @@ internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     override suspend fun get(identity: ByteArray, path: String): ByteArray? = null
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = error("unexpected public write")
     override suspend fun delete(identity: ByteArray, path: String) = error("unexpected public delete")
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints {
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints {
         val (unavailable, usable) = candidates.partition { it.identifier == "btc-lightning-bolt12" }
         return SelectedEndpoints(usable.asReversed().map { it.id }, unavailable.map {
-            EndpointFailure(it.id, MethodException.Unknown("route unavailable"))
+            UndecidedEndpoint(it.id, MethodException.Unknown("route unavailable"))
         })
     }
     override fun transfer(endpoint: String, payload: String, amount: Amount) = MethodTransfer(amount)
@@ -210,7 +210,7 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 EndpointCandidate(2u, "btc-lightning-bolt12", "offer"),
                 EndpointCandidate(9u, entry.endpoint, "invoice"),
             ), entry.amount)
-            val failure = selection.failures.single()
+            val failure = selection.undecided.single()
             val unavailable = failure.error as MethodException.Unknown
             check(selection.payable == listOf(9u, 6u) && failure.id == 2u && unavailable.reason == "route unavailable")
             check(unavailable.message == "MethodException(<redacted>)")
@@ -223,12 +223,13 @@ private suspend fun recoverReceipt(issuer: String): RequestId {
                 MethodHandoff(entry.attemptId, entry.amount, MethodOutcome.Pending) to "MethodHandoff",
                 periodUsage to "AllowancePeriodUsage",
                 AllowanceUsage(entry.amount.value, listOf(periodUsage), 0uL, 1uL, 0uL) to "AllowanceUsage",
-                selection to "SelectedEndpoints", failure to "EndpointFailure", unavailable to "MethodException",
+                selection to "SelectedEndpoints", failure to "UndecidedEndpoint", unavailable to "MethodException",
                 testDeclaration to "MethodDeclaration", testEndpoints.single() to "EndpointSupport",
                 walletError to "WalletException",
                 AppRequestView(app, "wallet.example", listOf(AppScope.Pay), identity, ByteArray(32) { 7 }) to "AppRequestView",
                 AppReviewView(app, "wallet.example", listOf(AppScope.Pay), listOf(AppPermission.CLAIMS_READ, AppPermission.CLAIMS_WRITE),
-                    "path:rw", "https://dispatch.example", false) to "AppReviewView",
+                    "path:rw", listOf(), "https://dispatch.example", false) to "AppReviewView",
+                GrantPathView("/pub/path", PathAccessKind.READ, null) to "GrantPathView",
                 AppSummaryView(app, AppStandingView.Revoking(true), listOf(AppScope.Pay), null, "path") to "AppSummaryView",
                 RevokedApp(AppStandingView.Removed, "path") to "RevokedApp",
                 ResumedAppApproval(app, AppApprovalOutcome.PENDING) to "ResumedAppApproval",

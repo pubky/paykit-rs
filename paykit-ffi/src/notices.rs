@@ -313,7 +313,7 @@ pub struct WalletNotice {
 impl NativeWallet {
     /// List the Paykit notices awaiting individual acknowledgment.
     pub async fn notices(&self) -> Result<Vec<WalletNotice>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .notices()
@@ -366,7 +366,7 @@ impl NativeWallet {
     }
     /// Acknowledge the notice after handling its effects durably.
     pub async fn acknowledge_notice(&self, id: String) -> Result<(), WalletError> {
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.acknowledge_notice(&id).await?) }))
+        self.read_wallet(move |app| Box::pin(async move { Ok(app.acknowledge_notice(&id).await?) }))
             .await
     }
 }

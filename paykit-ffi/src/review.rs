@@ -223,6 +223,10 @@ pub enum RefusalKind {
     /// The recurring request is accepted already, by this app or another own app (Paykit spec
     /// 8.2): it is neither accepted nor rejected again, only cancelled.
     Subscribed,
+    /// The one-time request or the Allowance proposal is accepted already, by this app or
+    /// another own app (Paykit spec 8.1, 8.3): it is neither accepted nor rejected again. The
+    /// request is cancelled instead, the Allowance ended.
+    AlreadyAccepted,
     /// The payer must accept the recurring request before paying a Billing Period (Paykit spec 8.2).
     NotSubscribed,
     /// Automatic payment must wait for the period. Paying early requires explicit confirmation.
@@ -273,6 +277,13 @@ pub enum RefusalKind {
     PaymentInProgress,
     /// The current identity does not authorize this installation or attempt.
     NotCurrent,
+    /// The identity's signer removed this app: the newest `identity.json` no longer lists it
+    /// (Dispatch spec 12.2). It is final, also after a restart: the App ID never comes back, and
+    /// the user connects again, with a new enrollment, which makes a new app. The call went no
+    /// further, and no later one signs, pays or sends. What it finished before it met the removal
+    /// stands, such as a payment that `resume_payments` settled first. A Dispatch that only
+    /// refuses the app, or can't be reached, never gives this.
+    AppRemoved,
     /// The call waits: a later call, a read or a wait clears it, as `reason` names.
     NotNow {
         /// What clears it.
@@ -401,6 +412,7 @@ impl PaymentRefusal {
                 paid_at_ms: *paid_at_ms,
             },
             Refusal::Subscribed => D::Subscribed,
+            Refusal::AlreadyAccepted => D::AlreadyAccepted,
             Refusal::NotSubscribed => D::NotSubscribed,
             Refusal::PeriodNotStarted => D::PeriodNotStarted,
             Refusal::ManualOnly => D::ManualOnly,
@@ -422,6 +434,7 @@ impl PaymentRefusal {
             Refusal::IdentityUnconfirmed => D::IdentityUnconfirmed,
             Refusal::PaymentInProgress => D::PaymentInProgress,
             Refusal::NotCurrent(_) => D::NotCurrent,
+            Refusal::AppRemoved => D::AppRemoved,
             Refusal::NotNow(reason) => D::NotNow {
                 reason: reason.into(),
             },
@@ -626,9 +639,10 @@ pub enum HeldForUserKind {
     /// A payment, of a request or without one, named the destination its user was shown
     /// (`request_destination_preview`, `period_destination_preview`,
     /// `contact_destination_preview`), and that isn't offered
-    /// any more, or the method would transfer another amount to it than the one shown: no
-    /// attempt, activity record or journal entry was made and nothing was paid. Preview again,
-    /// show the destinations listed now and pay one only once the user approves it.
+    /// any more, or the method would transfer another amount to it than the one shown, or pays
+    /// nothing the payee offers any more: no attempt, activity record or journal entry was made
+    /// and nothing was paid. Preview again, show the destinations listed now and pay one only
+    /// once the user approves it.
     DestinationChanged,
     /// A reason these bindings don't know.
     Unknown,

@@ -8,6 +8,18 @@ use crate::{
 use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
 
+/// The one-time requests the payer holds, and how many payer records the wallet leaves out,
+/// from one read (Paykit spec 6).
+#[derive(uniffi::Record)]
+pub struct OneTimeRequestList {
+    /// The one-time requests the wallet can show.
+    pub entries: Vec<OneTimeRequest>,
+    /// How many payer records the wallet holds and can't open or bind (Paykit wire 5.3). The
+    /// count doesn't tell what such a record holds, so `requests` and `recurring_requests`
+    /// give the same one.
+    pub left_out: u64,
+}
+
 /// A request the payer holds.
 #[derive(uniffi::Record)]
 pub struct OneTimeRequest {
@@ -49,6 +61,9 @@ pub struct OneTimeRequest {
     /// didn't stop it (Paykit wire 4.8). Free text from the payee: show it as such, and never
     /// take it as proof of a payment.
     pub stop_reason: Option<String>,
+    /// Who stopped the request, when it is `Rejected`, always by the payer, or `Cancelled`
+    /// (Paykit spec 8.1), never which of that side's apps. Absent otherwise.
+    pub stopped_by: Option<crate::StoppedBy>,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
     pub held: Option<Arc<PaymentRefusal>>,
     /// A formerly blocked request can be paid only after an explicit user action. So can one
@@ -147,7 +162,11 @@ pub struct PaymentOptions {
     /// The user has seen that the payee's Dispatch couldn't confirm the payee's apps, and pays
     /// anyway (`Refusal::IdentityUnconfirmed`; Dispatch spec 4.3, Paykit spec 7.2).
     pub unconfirmed_identity_confirmed: bool,
-    /// Exact refusals the user has reviewed and explicitly confirmed for this payment.
+    /// Exact refusals the user has reviewed and explicitly confirmed for this payment, of kind
+    /// `HeldAfterRestore`, `MayBePaid` with a `doubt`, `PricedByRate`, `Transfer` or `Blocked`;
+    /// any other is refused as invalid input. A preview takes only the first two, which hold
+    /// the payment wherever it goes: the other three belong to one destination, and the
+    /// preview lists them in its `confirmations`.
     pub confirmed_refusals: Vec<Arc<PaymentRefusal>>,
     /// With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
     /// user reviewed, with `list_app` and `endpoint` set to its `app_id` and `identifier`:
@@ -169,8 +188,9 @@ pub struct PaymentOptions {
     /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
     /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
     /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
-    /// the one offered, whatever the new one needs, or, when no destination can be paid at
-    /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+    /// the one offered, whatever the new one needs, also when the method now pays nothing the
+    /// payee offers. When the payee offers nothing to pay any more, it is refused with what a
+    /// payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
     /// as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
     /// with `usage` for a request that requires another app than `list_app`.
     #[uniffi(default = None)]
@@ -183,8 +203,8 @@ pub struct PaymentOptions {
     /// the payment is refused as changed. Refused as invalid input when it is missing beside a
     /// hash without `public_endpoints_confirmed`, and without a hash. With
     /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-    /// without a preview. When it is set there and the method no longer pays that endpoint but
-    /// would pay another public one, the payment is refused with `destination_changed` too.
+    /// without a preview. When it is set there and the method no longer pays that endpoint, the
+    /// payment is refused with `destination_changed` too, whether or not it pays another one.
     #[uniffi(default = None)]
     pub expected_amount: Option<Amount>,
 }
@@ -295,7 +315,10 @@ pub struct ShownDestination {
     /// What the user must have confirmed before this destination is paid, empty for none: the
     /// refusals the payment gives without them, whose `kind()` is `PricedByRate`, `Transfer` or
     /// `Blocked`. Show each before the user pays, a blocked payee as such, then pass them all
-    /// back in `PaymentOptions.confirmed_refusals`: the payment asks nothing more.
+    /// back in the `PaymentOptions.confirmed_refusals` of the payment, never of a preview: the
+    /// payment asks nothing more. A blocked payee's destinations are listed because the user
+    /// may pay one without unblocking it (Paykit spec 8.1); each then carries `Blocked`, so a
+    /// host that never pays a blocked payee tells it from any of them.
     pub confirmations: Vec<Arc<PaymentRefusal>>,
 }
 impl std::fmt::Debug for ShownDestination {
@@ -423,12 +446,14 @@ impl NativeWallet {
         .await
     }
 
-    /// List one-time payment requests and their verified current status.
-    pub async fn requests(&self) -> Result<Vec<OneTimeRequest>, WalletError> {
-        self.with_wallet(|app| {
+    /// List one-time payment requests and their verified current status. A record the wallet
+    /// can't open or bind isn't in the entries; `left_out` counts those, from the same read.
+    pub async fn requests(&self) -> Result<OneTimeRequestList, WalletError> {
+        self.read_wallet(|app| {
             Box::pin(async move {
-                app.requests()
-                    .await?
+                let requests = app.requests().await?;
+                let left_out = crate::payee::count(requests.left_out);
+                let entries = requests
                     .into_iter()
                     .filter(|r| !r.recurring)
                     .map(|r| {
@@ -455,12 +480,14 @@ impl NativeWallet {
                             manual_only: r.manual_only,
                             status: r.status.into(),
                             stop_reason: r.stop_reason,
+                            stopped_by: r.stopped_by.map(Into::into),
                             divergent: r.divergent,
                             receipt: r.receipt.map(TryInto::try_into).transpose()?,
                             allowance: r.allowance.map(Vec::from),
                         })
                     })
-                    .collect()
+                    .collect::<Result<_, WalletError>>()?;
+                Ok(OneTimeRequestList { entries, left_out })
             })
         })
         .await
@@ -473,7 +500,7 @@ impl NativeWallet {
     ///
     /// A subscription is rejected only before it is accepted and up to its proposal expiry:
     /// later the call fails with `subscribed` or `deadline_passed`. A one-time request that
-    /// is already accepted fails with `usage`: `cancel_request` ends it. It also fails with
+    /// is already accepted fails with `already_accepted`: `cancel_request` ends it. It also fails with
     /// `rejected`, `cancelled` or `already_paid` once the request is so, with
     /// `payment_in_progress` while a payment of it is being made, and with
     /// `may_be_paid_reconcile` while one's outcome is unknown.
@@ -558,7 +585,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.pay_with_wallet(move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
