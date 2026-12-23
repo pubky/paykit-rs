@@ -313,13 +313,14 @@ impl NativeWallet {
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
     /// handoff, its swap's record holds conflicting copies, which a newer write to it settles
-    /// (`swap_copies_conflict` where the copy read shows the swap's end),
-    /// or the attempt ended and that record awaits its recovery; `swap_not_fundable` for a
-    /// record that can't be funded on any more, such as one from before a provider loss: this
-    /// call funded nothing, but the swap may have been funded before, and `swap_fail_payment`
-    /// ends its attempt past the funding deadline; `swap_record_unreadable` for a record this
-    /// version can't read, which needs an update of the app; `dispatch_client_hold` while the
-    /// wallet reconciles.
+    /// (`NeedsUser`, `swap_copies_conflict`, where the copy read shows the swap's end), or the
+    /// attempt ended and that record awaits its recovery.
+    ///
+    /// `NeedsUser` with `swap_not_fundable` for a record that can't be funded on any more, such
+    /// as one from before a provider loss: this call funded nothing, but the swap may have been
+    /// funded before, and `swap_fail_payment` ends its attempt past the funding deadline; with
+    /// `swap_record_unreadable` for a record this version can't read, which needs an update of
+    /// the app; and with `dispatch_client_hold` while the wallet reconciles.
     pub async fn swap_fund_payment(
         &self,
         attempt_id: String,
@@ -471,11 +472,13 @@ impl NativeWallet {
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
-    /// copies, which a newer write to it settles, also once the attempt ended. `swap_resolved`
-    /// for a swap with no contract that the user resolved; `swap_copies_conflict` for conflicting
-    /// copies of which the one read shows the swap's end; `swap_record_unreadable` for a
-    /// record this version can't read, which needs an update of the app. An attempt handed
-    /// off, or one a restore brought back, is refused.
+    /// copies, which a newer write to it settles, also once the attempt ended.
+    ///
+    /// `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved;
+    /// with `swap_copies_conflict` for conflicting copies of which the one read shows the
+    /// swap's end; and with `swap_record_unreadable` for a record this version can't read,
+    /// which needs an update of the app. An attempt handed off, or one a restore brought back,
+    /// is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
         let attempt =
             AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
