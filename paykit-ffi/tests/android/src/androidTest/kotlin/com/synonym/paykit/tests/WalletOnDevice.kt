@@ -50,8 +50,8 @@ private val callbackThreads = java.util.Collections.synchronizedList(mutableList
 private fun recorded() { callbackThreads += Thread.currentThread() }
 
 private class DeviceMethod(ledger: File) : CheckoutMethod(ledger) {
-    override fun selectEndpoints(candidates: List<EndpointCandidate>, amount: Amount?): SelectedEndpoints =
-        super.selectEndpoints(candidates, amount).also { recorded() }
+    override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints =
+        super.selectEndpoints(candidates, requestedAmount).also { recorded() }
     override fun transfer(endpoint: String, payload: String, amount: Amount): MethodTransfer =
         super.transfer(endpoint, payload, amount).also { recorded() }
     override fun settlementId(endpoint: String, proofJson: ByteArray): ByteArray? =

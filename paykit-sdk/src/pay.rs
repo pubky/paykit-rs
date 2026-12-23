@@ -124,9 +124,10 @@ pub struct PayOptions {
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
     /// record or a journal entry is made; the newer signed record is still kept (Paykit
     /// spec 4). One withdrawn before the attempt is recorded is refused with
-    /// [`Refusal::NoDestination`]. With `expected_amount` set, one the payment method no longer
-    /// pays is refused with [`crate::HeldForUserReason::DestinationChanged`] when it would pay
-    /// another public endpoint of the payee. A replacement or a withdrawal found by a check
+    /// [`Refusal::NoDestination`]. One the payment method no longer pays is refused with
+    /// [`crate::HeldForUserReason::DestinationChanged`] when `expected_amount` is set, whether
+    /// or not it pays another public endpoint of the payee, and with
+    /// [`Refusal::UnsupportedEndpoint`] without it. A replacement or a withdrawal found by a check
     /// after the attempt is recorded refuses its first handoff with [`Refusal::AttemptFailed`]
     /// for [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff
     /// that may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
@@ -140,8 +141,9 @@ pub struct PayOptions {
     /// made only when the destination selected offers that payload under that app and
     /// identifier; otherwise it is refused before an attempt, an activity record or a journal
     /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], whatever the
-    /// destination offered instead needs, or, when a payment naming nothing would find no
-    /// destination to pay either, with that answer (Paykit spec 8.1, 8.4). `rate_authorized`
+    /// destination offered instead needs, also when the method now pays nothing the payee
+    /// offers. When the payee offers nothing to pay any more, it is refused as a payment naming
+    /// nothing is (Paykit spec 8.1, 8.4). `rate_authorized`
     /// and `transfer_confirmed` count only for the destination named. Naming never widens
     /// what may be paid: every check runs as without it, and a resumed attempt pays the
     /// destination its journal entry holds. A payment to public endpoints binds the read as above.
@@ -3819,8 +3821,8 @@ impl Paykit {
     /// to it and for that amount. When that can't be paid as shown any more, it is refused
     /// before any write with [`crate::HeldForUserReason::DestinationChanged`], or
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] for a public payload replaced. When
-    /// nothing can be paid any more, it is refused as a payment naming nothing is, such as with
-    /// [`Refusal::WaitingForList`] once the payee was asked for a list, or
+    /// the payee offers nothing to pay any more, it is refused as a payment naming nothing is,
+    /// such as with [`Refusal::WaitingForList`] once the payee was asked for a list, or
     /// [`Refusal::NoDestination`]. A change found after the attempt is recorded refuses the
     /// handoff with [`Refusal::AttemptFailed`], nothing paid (Paykit spec 7.2, 8.4). The payment
     /// never changes between private and public on its own: the caller passes the mode it
@@ -6076,7 +6078,7 @@ impl Paykit {
     /// # Errors
     ///
     /// The method's error for the whole call; [`RailError::InvalidSelection`] for an ID that
-    /// isn't one of the candidates', or one returned twice, or both as payable and in error:
+    /// isn't one of the candidates', or one returned twice, or both as payable and undecided:
     /// the method answered about something it wasn't asked.
     fn rail_order(&self, gathered: &[Choice], amount: Option<&PaymentAmount>) -> Result<Ordered> {
         let mut candidates = Vec::with_capacity(gathered.len());
@@ -6107,15 +6109,15 @@ impl Paykit {
             }
             payable.push(at);
         }
-        let mut errors: Vec<(usize, RailError)> = Vec::new();
-        for failed in selection.errors {
+        let mut undecided: Vec<(usize, RailError)> = Vec::new();
+        for failed in selection.undecided {
             let at = place(failed.id)?;
-            if payable.contains(&at) || errors.iter().any(|(e, _)| *e == at) {
+            if payable.contains(&at) || undecided.iter().any(|(e, _)| *e == at) {
                 return Err(RailError::InvalidSelection("a candidate ID twice".into()).into());
             }
-            errors.push((at, failed.error));
+            undecided.push((at, failed.error));
         }
-        let error = errors
+        let error = undecided
             .into_iter()
             .min_by_key(|(at, _)| *at)
             .map(|(_, error)| error);

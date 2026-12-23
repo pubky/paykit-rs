@@ -1393,7 +1393,7 @@ mod tests {
         ];
         let ids = |answer: Result<EndpointSelection, RailError>| {
             let answer = answer.unwrap();
-            assert!(answer.errors.is_empty());
+            assert!(answer.undecided.is_empty());
             answer
                 .payable
                 .into_iter()

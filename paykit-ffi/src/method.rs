@@ -128,7 +128,7 @@ pub enum MethodError {
         reason: String,
     },
     /// The method's answer to `Rail::select_endpoints` breaks that call's rules: an ID it wasn't
-    /// handed, or one ID returned twice, or both as payable and in error.
+    /// handed, or one ID returned twice, or both as payable and undecided.
     #[error("invalid endpoint selection: {reason}")]
     InvalidSelection {
         /// The content-free explanation supplied by the payment method.
@@ -146,22 +146,34 @@ impl From<MethodError> for RailError {
     }
 }
 
-/// The reason a particular offered endpoint could not be evaluated.
+/// A candidate the method can't judge now but may pay in a moment, such as while its node
+/// starts or has no connection (Paykit spec 7.2).
 #[derive(uniffi::Record)]
-pub struct EndpointFailure {
-    /// The candidate ID supplied to the callback for this selection.
+pub struct UndecidedEndpoint {
+    /// The candidate's ID, as handed to this call.
     pub id: u32,
-    /// The failure reported for this candidate.
+    /// Why the method can't judge it now.
     pub error: MethodError,
 }
-/// The method's answer to `Rail::select_endpoints`: the candidates it pays, in the order to
-/// try them, and the ones it couldn't judge now, each by the `CandidateId` it was handed.
+/// The method's answer to `PaymentMethod.select_endpoints` (Paykit spec 7.2). Each candidate
+/// belongs in one of three places, by its ID:
+///
+/// - in `payable`: the method pays it;
+/// - in `undecided`: the method can't tell now, and the answer may differ in a moment;
+/// - in neither: the method doesn't pay it, such as an unsupported endpoint, an invalid
+///   address, a payment method switched off or an amount it can't send there.
+///
+/// Where nothing is payable, the last two differ. One undecided candidate ends the payment as
+/// one to try again, and the payee is asked for nothing. With none undecided, the payment is
+/// refused, and the payee may be asked for a newer Private Payment List. So an endpoint the
+/// method never pays, put in `undecided`, keeps the payer from asking for one it can pay.
 #[derive(uniffi::Record)]
 pub struct SelectedEndpoints {
     /// The candidates the method pays, best first, each once.
     pub payable: Vec<u32>,
-    /// Failures for individual candidates, including when another candidate is payable.
-    pub failures: Vec<EndpointFailure>,
+    /// The candidates the method can't judge now, each once and none of them in `payable`.
+    /// One it doesn't pay is left out of both.
+    pub undecided: Vec<UndecidedEndpoint>,
 }
 
 /// Validated before the method returns a quote to the SDK.
@@ -320,12 +332,19 @@ pub struct MethodProof {
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait PaymentMethod: Send + Sync {
-    /// Return payable candidate IDs and any per-candidate failures. A failure pays none of
-    /// the candidates.
+    /// Return the candidates the method pays, best first, and the ones it can't judge now. One
+    /// it doesn't pay is left out of both (`SelectedEndpoints`). An error for the whole call
+    /// pays none of the candidates.
+    ///
+    /// `requested_amount` is what the payee asked for, or the user entered for a payment
+    /// without a request, in its own asset: dollars for a dollar request. It isn't what an
+    /// endpoint gets: a request's rate may price a Bitcoin endpoint in bitcoin. Don't leave a
+    /// candidate out because this asset isn't the endpoint's: `transfer` is handed the amount
+    /// computed for each endpoint, and says there what the method would send.
     fn select_endpoints(
         &self,
         candidates: Vec<EndpointCandidate>,
-        amount: Option<Amount>,
+        requested_amount: Option<Amount>,
     ) -> Result<SelectedEndpoints, MethodError>;
     /// Describe the amount the method would transfer before authorizing payment. Its fee is
     /// the method's own to bound. A failure reads as a transfer the method can't quantify,
@@ -510,7 +529,7 @@ impl Rail for HostRail {
     fn select_endpoints(
         &self,
         candidates: &[PaymentEndpointCandidate],
-        amount: Option<&PaymentAmount>,
+        requested_amount: Option<&PaymentAmount>,
     ) -> Result<EndpointSelection, RailError> {
         let offered = candidates
             .iter()
@@ -522,12 +541,12 @@ impl Rail for HostRail {
             .collect();
         let choices = in_callback(|| {
             self.method
-                .select_endpoints(offered, amount.map(Amount::from))
+                .select_endpoints(offered, requested_amount.map(Amount::from))
         })?;
         let mut selected =
             EndpointSelection::new(choices.payable.into_iter().map(CandidateId::new).collect());
-        for f in choices.failures {
-            selected = selected.with_error(CandidateId::new(f.id), f.error.into());
+        for u in choices.undecided {
+            selected = selected.with_undecided(CandidateId::new(u.id), u.error.into());
         }
         Ok(selected)
     }

@@ -283,7 +283,7 @@ impl PaymentMethod for Account {
         }
         Ok(SelectedEndpoints {
             payable,
-            failures: Vec::new(),
+            undecided: Vec::new(),
         })
     }
     fn transfer(

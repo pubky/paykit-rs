@@ -44,6 +44,14 @@ the amount asked for, so a method can accept a payment of more. Without a reques
 what the payer stated and the payee records as paid, so check that the payment is exactly
 that amount (Paykit wire 4.10).
 
+A Payment Endpoint Payload has the form its payment method defines. For Bitcoin it is the
+bare address, the bare BOLT11 invoice or the bare LNURL, as text and nothing else: no
+payment URI (`bitcoin:`, `lightning:`) and no JSON object
+([Bitcoin Payment Proof profile](../specs/bitcoin-payment-proofs.md#payment-endpoint-payload)).
+Paykit carries the payload without reading it, so no payee call refuses a wrong form: it
+shows only at the payer, whose payment method can't use the endpoint. Test a
+payee's endpoints with a payer's payment method, not only with the payee's own code.
+
 `ProofCheck::payload` (`payload` of `MethodProof`) is what the payment must have been made
 to: the payload the request or the period details gave, or, for a proof that names a
 version of a Private Payment List this app shared, the payload that version offered this
@@ -166,25 +174,47 @@ the payment can be made to, in the payment method's order, each with its amount
 and `confirmations`: what the user must have confirmed before it is paid, empty
 for none. Build the payment's options once, preview with them, then add the
 destination chosen, with its confirmations, and pay. The review shows each
-confirmation, so the user's one Pay covers it: a rate
-(`Refusal::PricedByRate`), a transfer of another amount than the one asked
-(`Refusal::Transfer`), and a blocked payee (`Refusal::Blocked`), which the host
-must show as such before Pay. A payment that names no destination is made to
-the first that needs no confirmation, which needn't be the first listed.
+confirmation, so the user's one Pay covers it. A payment that names no
+destination is made to the first that needs no confirmation, which needn't be
+the first listed.
+
+Each confirmation, where it comes from and where it goes back (bindings: the
+same refusal in `confirmedRefusals`):
+
+| Confirmation | Comes from | What the user sees | Passed back to |
+|---|---|---|---|
+| A hold after a restore, `Refusal::HeldAfterRestore` | The preview or the payment, refused with it | The payee may have cancelled this request since the backup the wallet was restored from, or in messages it missed | The preview and the payment |
+| A possible earlier payment, `Refusal::MayBePaid` with a `doubt` | The preview or the payment, refused with it | An earlier payment of this may have gone through; paying again can pay twice | The preview and the payment |
+| A rate, `Refusal::PricedByRate` | A destination's `confirmations` | The rate and the amount it gives | The payment to that destination only |
+| Another amount, `Refusal::Transfer` | A destination's `confirmations` | The amount that is transferred, beside the one asked | The payment to that destination only |
+| A blocked payee, `Refusal::Blocked` | Every destination's `confirmations` | The payee is blocked | The payment to that destination only |
+
+The first two hold the payment wherever it goes, so the preview needs them
+before it can list anything. The other three are of one destination and its
+amount: a preview refuses them as input (`Refusal::Usage`; bindings: invalid
+input). `MayBePaid` without a `doubt` can't be confirmed.
+
+A blocked payee's destinations are listed because the user may pay it without
+unblocking it, once shown that it is blocked (Paykit spec 8.1). A host that
+doesn't offer that looks for `Refusal::Blocked` in the first destination: all
+carry it or none does. It then shows that the payee is blocked and no Pay. The
+preview of a subscription not accepted yet is refused with `Refusal::Blocked`
+itself, as accepting it is.
 
 The payment is made only to that destination, and only for the amount shown:
 `amount` is what the payment method transfers, excluding its fee, and goes back
 unchanged as `expected_amount`. When the destination is no longer offered and
-another is, or the method would now transfer another amount, the payment is refused
+another is, the method pays nothing the payee offers any more, or it would now
+transfer another amount, the payment is refused
 with `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
 before any write, whatever the new one needs, also when the rate authorized for
-it now gives another amount. Preview again and show the new list. A preview
-takes no destination and no rate, transfer or block confirmed
-(`Refusal::Usage`; bindings: invalid input): each destination lists what it
-needs. When nothing can be paid at all, the payment is
-refused for that instead, such as with `WaitingForList`. A request paid to
-public endpoints keeps the public endpoints' rule for a payload replaced,
-`PublicEndpointChanged`.
+it now gives another amount. Preview again and show the new list, or the
+preview's refusal. A preview takes no destination either (`Refusal::Usage`;
+bindings: invalid input). When the payee offers nothing to pay any more, or
+nothing the method pays while another of its lists has expired or is used up,
+the payment is refused for that instead, such as with `WaitingForList`. A
+request paid to public endpoints keeps the public endpoints' rule for a payload
+replaced, `PublicEndpointChanged`.
 
 The preview never calls the payment method to pay or look a payment up, and
 writes no payment state: no journal entry, attempt, claim, activity record,
@@ -287,7 +317,7 @@ The payment is made only to that destination and for that amount. When it is
 refused with
 `DestinationChanged`, `PublicEndpointChanged` or `NoDestination`, nothing was
 paid: preview again and show a new review. Never retry a private payment in
-public mode without one. When nothing can be paid any more, the refusal is the
+public mode without one. When the contact offers nothing to pay any more, the refusal is the
 one of a payment naming nothing, such as `WaitingForList` once the contact was
 asked for a list. A change found after the attempt was recorded refuses it with
 `AttemptFailed`: nothing was paid either.
@@ -376,8 +406,12 @@ events arrive with the next `receive`. Treat the read's error as a receive error
 take the duties from `wallet.unacknowledged_events()` and acknowledge
 them as "Notices and errors" says after a receive error. Until a read reaches
 the end of the feed, the call is refused with `NotNowReason::RecordReadOwed`.
-The call makes these reads itself, so call `receive` and make the edit again
-later. The refusal lasts while the feed has entries not read yet, a read stops,
+The call makes these reads itself, up to four of them, so it needs no `receive`
+before it and no loop around it. After this refusal, keep the edit and make it
+again after a later `receive`. Only the calls that edit the app record answer
+it: `set_public_endpoint`, `remove_public_endpoint`, `set_public_endpoints` and
+`update_own_record`. A request, a payment, a contact or a block never waits for
+this read. The refusal lasts while the feed has entries not read yet, a read stops,
 or a listing of the app's shared records is still owed or waits for a scope key.
 A read that stops under a certificate Paykit refuses returns
 `Refusal::CertificateRefused` instead, and one stopped for good, such as by the
@@ -1205,7 +1239,7 @@ An attempt none of your swaps pays is your other payment methods' to answer.
 
 `Paykit::send_request` (`sendRequest` in the bindings) signs a request under the app's selling label, writes its `payee_activity` record in the batch that queues it, and sends it (Paykit spec 8.1 step 1). An app that holds only labelled selling scopes, and more than one label, sets the label it sends under in its configuration (`sellingLabel` in the bindings' `WalletConfig`); otherwise the call is refused with `Refusal::Label`. The whole request message, metadata included, is at most 16 KiB of JSON (Paykit wire 4.1); a longer one is refused with `Refusal::MessageTooLarge` (code `message_too_large`) before anything is written or sent.
 
-Give each request payment endpoints of its own, used for no other request and published nowhere else. A payment method's proof can show that money arrived at an endpoint without showing who sent it, so where several payers share an endpoint, one of them can claim another's payment of the same amount for its own request (Paykit spec 13).
+Give each request payment endpoints of its own, used for no other request and published nowhere else. A payment method's proof can show that money arrived at an endpoint without showing who sent it, so where several payers share an endpoint, one of them can claim another's payment of the same amount for its own request (Paykit spec 13). For Bitcoin, each payload is the bare address, invoice or LNURL, never a payment URI or a JSON object; `send_request` doesn't check it, so a wrong form shows only at the payer ([Payment Endpoint Payload](../specs/bitcoin-payment-proofs.md#payment-endpoint-payload)).
 
 Write the order to the host's own store before calling `send_request`. When the call returns, store the request hash from `SentRequest::request` on the order (`request?.requestHash` in the bindings, where `request` is optional though `sendRequest` always sets it). `Paykit::payee_activity` (`payeeActivity`) answers an `ActivityList` (`PayeeActivityList` in the bindings): its `entries` are the records, each a `PayeeActivity` (`PayeeRequest` in the bindings) with its `record` key, payer, `request_hash`, `payment_reference`, `destination`, amount, label and `PayeeStatus`, and with the request's other signed terms: creation time, proposal expiry, payment deadline, accepted endpoint identifiers, conversion terms, recurrence and metadata. `acceptance_created_at_ms` is when the payer accepted it, by the payer app's clock. `stop_reason` is the reason the payer gave when it rejected or cancelled the request, if any: free text from the payer, never proof of a payment. `stopped_by` (`stoppedBy`) says who stopped a rejected or cancelled request, the payer or the payee; it doesn't say which of the identity's apps did. An app that has just joined calls `receive` first, which lists the records: until then `payee_activity` refuses with `records_not_listed`. A recurring request lists its Billing Periods in `periods`, each with its own `record` key.
 
@@ -1320,7 +1354,7 @@ A selling app that publishes a Private Payment List keeps a counter for each rec
 
 `Paykit::receive` returns the events of its read in `ReceiveSummary::report.events`; `NativeWallet::receive` returns them in the report's `events`. Handle them in order. Among them, three need the host:
 
-- `AppEvent::ProtocolDeferred`: a prerequisite was missing for this input, such as an Allowance record that doesn't read yet. The input stays unprocessed. Make the prerequisite available, then call `receive` again.
+- `AppEvent::ProtocolDeferred`: a prerequisite was missing for this input, such as an Allowance record that doesn't read yet. The input stays unprocessed. Make the prerequisite available, then call `receive` again. Until a `receive` no longer reports it, what the wallet shows isn't complete: don't take a missing request, answer or proof as absent.
 - `AppEvent::StoreFailing`: the host's store keeps failing for an input. The client keeps the input; repair or free storage, then call `receive` again.
 - `AppEvent::SeenMarksIncomplete`: after a restore, the marks of records this app had seen were missing, unreadable or too large to keep, so a record it saw before is now checked as new. Show or log it.
 
@@ -1628,6 +1662,18 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | Empty or nonempty Private Payment List | Withdrawn and told, as every withdrawal is. A fresh empty withdrawal is owed and goes once the app holds plain `paykit_request`. Until that withdrawal is reserved, the list's `ListDeliveryUnknown` notice also stands, and the list calls report `Refusal::ListDeliveryUnknown`; the receive that reserves it removes the notice as superseded, so a host may not see it. Show the previous list, reapply the user's withdrawals, then call `publish_list_to` again for each counterparty with its set. |
 | Extension message | Withdrawn. The extension's owner may send again through its own call. |
 
+## The payment method's choice of endpoints
+
+`select_endpoints` gets every Payment Endpoint a payment may take and answers which of them the method pays (Paykit spec 7.2). Put each candidate in one of three places:
+
+| Place | When | With nothing payable |
+|---|---|---|
+| In `payable`, best first | The method pays it | |
+| In `undecided` | The method can't tell now and may in a moment: its node starts, or has no connection | The payment ends as one to try again, and the payee is asked for nothing |
+| In neither | The method doesn't pay it: an unsupported endpoint, an invalid address, a payment method switched off, an amount it can't send | The payment is refused, and the payee may be asked for a newer Private Payment List |
+
+`requested_amount` is what the payee asked for, or the user entered, in its own asset: dollars for a dollar request. It isn't what an endpoint gets. Don't refuse a Bitcoin endpoint because it is in dollars: `transfer` gets the amount computed for that endpoint.
+
 ## The payment method's proof
 
 A method reports a payment made with its proof, a JSON object the payer's app signs into the `paykit.payment_proof` message the payee receives (Paykit wire 4.10). The wallet accepts any proof that reads as an object, because the money has already moved: refusing it would leave a paid payment open for good. Keep a proof inside the limits that message has:
@@ -1748,7 +1794,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `identity_unavailable` | `Refusal::IdentityUnavailable` | `RetryLater` | `receive` refreshes the identity; call again after it. |
 | `attempted_periods_full` | `Refusal::AttemptedPeriodsFull` | `RetryLater` | Wait for an open period attempt to finish. |
 | `no_destination` | `Refusal::NoDestination` | `NotSent` | No endpoint could be used; the payment result's public failures name the payee apps that couldn't be read. Pay again when the payee has one, or choose another destination. |
-| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | Choose an endpoint or method that pays it. |
+| `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | The payee offers endpoints, and the payment method pays none of them. Choose an endpoint or method that pays it. A payment naming a destination the user was shown answers `destination_changed` instead. |
 | `endpoint_reused` | `Refusal::EndpointReused` | `NotSent` | The changed set offers the single-use payload under `identifier` again, or twice: take a new payload for each single-use endpoint, then publish the set. |
 | `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before any attempt was made. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed`, the check failed after the attempt was recorded and nothing was handed off; for a public endpoint, the payee replaced or withdrew it, or its record expired: read the payee's public endpoints again and ask the user again. |
 | `label` | `Refusal::Label` | `NotSent` | Send under a selling label the app holds. |
@@ -1775,7 +1821,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. A call tries the telling before it reads and can end on it when it is a `receive`, when it makes a restore's first read (every write that waits for that read does, a `block` included), when it lists the app's shared records, such as `reconcile`, and when it proposes an Allowance. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
-| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). The edit makes the reads itself: call `receive` and edit again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it, after up to four reads of their own: wrap no call in a `receive` and a repeat for it. Keep the edit and make it again after a later `receive`. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
 | `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed: `receive`, then call again. |
@@ -1786,7 +1832,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
 | `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement or a withdrawal found after the attempt is recorded comes as `attempt_failed` for `destination` on its first handoff, and an endpoint withdrawn before the attempt is recorded as `no_destination`; ask again on those too. A repeat after a handoff that may have paid stays open instead. |
-| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
+| `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, the method pays nothing the payee offers any more, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

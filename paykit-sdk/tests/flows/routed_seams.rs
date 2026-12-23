@@ -1100,7 +1100,7 @@ async fn test_executor_hook_skips_authorization_when_only_errored_endpoint_fits_
         }
         let mut selection = paykit_sdk::EndpointSelection::new(payable);
         if let Some(id) = sel_err {
-            selection = selection.with_error(
+            selection = selection.with_undecided(
                 id,
                 paykit_sdk::RailError::Unavailable("channel offline".into()),
             );

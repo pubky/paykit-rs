@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use paykit_lib::bodies::{Conversion, PeriodDetails, RequestDestination};
 use paykit_lib::periods::PeriodRef;
-use paykit_lib::PaymentEndpointPayload;
-use paykit_sdk::rail::{Behaviour, EndpointSelection};
+use paykit_lib::{PaymentAmount, PaymentEndpointPayload};
+use paykit_sdk::rail::{Behaviour, EndpointSelection, PaymentEndpointCandidate};
 use paykit_sdk::{
     AcceptOptions, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, RateSource, Refusal,
     RequestDraft, RequestRef, RequestStatus, ShownDestination,
@@ -265,7 +265,8 @@ async fn test_period_destination_shown_paid_while_its_details_are_valid() {
 #[tokio::test]
 async fn test_period_destination_of_earlier_details_shown_and_paid() {
     // The method pays nothing the latest details offer: the preview shows the earlier ones'
-    // endpoint under the same identifier, and the payment naming it is made to it.
+    // endpoint under the same identifier, and the payment naming it is made to it. While the
+    // method pays neither, that payment is refused as changed (Paykit spec 8.4).
     let w = World::new();
     let mut shop = w.shop().await;
     let (mut wallet, request, sale) = february_due(&w, &mut shop).await;
@@ -273,7 +274,7 @@ async fn test_period_destination_of_earlier_details_shown_and_paid() {
         let offered = february_details(&[(INVOICE, invoice)]);
         send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
     }
-    w.rail.set_selection(|candidates, _| {
+    let pays_the_first = |candidates: &[PaymentEndpointCandidate], _: Option<&PaymentAmount>| {
         Ok(EndpointSelection::new(
             candidates
                 .iter()
@@ -281,12 +282,19 @@ async fn test_period_destination_of_earlier_details_shown_and_paid() {
                 .map(|candidate| candidate.id)
                 .collect(),
         ))
-    });
+    };
+    w.rail.set_selection(pays_the_first);
     let shown = preview(&mut wallet, &request, february(), PayOptions::default())
         .await
         .unwrap();
     assert_eq!(payloads(&shown), ["lnbc1first"]);
     let options = naming(&shown[0]);
+    w.rail
+        .set_selection(|_, _| Ok(EndpointSelection::new(Vec::new())));
+    let refused = by_user(&mut wallet, &request, february(), options.clone()).await;
+    let refused = refused.unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    w.rail.set_selection(pays_the_first);
     pays(&w, &mut wallet, &request, february(), options, "lnbc1first").await;
 }
 

@@ -162,7 +162,11 @@ pub struct PaymentOptions {
     /// The user has seen that the payee's Dispatch couldn't confirm the payee's apps, and pays
     /// anyway (`Refusal::IdentityUnconfirmed`; Dispatch spec 4.3, Paykit spec 7.2).
     pub unconfirmed_identity_confirmed: bool,
-    /// Exact refusals the user has reviewed and explicitly confirmed for this payment.
+    /// Exact refusals the user has reviewed and explicitly confirmed for this payment, of kind
+    /// `HeldAfterRestore`, `MayBePaid` with a `doubt`, `PricedByRate`, `Transfer` or `Blocked`;
+    /// any other is refused as invalid input. A preview takes only the first two, which hold
+    /// the payment wherever it goes: the other three belong to one destination, and the
+    /// preview lists them in its `confirmations`.
     pub confirmed_refusals: Vec<Arc<PaymentRefusal>>,
     /// With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
     /// user reviewed, with `list_app` and `endpoint` set to its `app_id` and `identifier`:
@@ -184,8 +188,9 @@ pub struct PaymentOptions {
     /// `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
     /// `app_id` and `identifier`, which select as they always do: the payment is made only to that payload, and refused before
     /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
-    /// the one offered, whatever the new one needs, or, when no destination can be paid at
-    /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
+    /// the one offered, whatever the new one needs, also when the method now pays nothing the
+    /// payee offers. When the payee offers nothing to pay any more, it is refused with what a
+    /// payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused
     /// as invalid input without `list_app`, `endpoint` or `expected_amount`, and as `NotSent`
     /// with `usage` for a request that requires another app than `list_app`.
     #[uniffi(default = None)]
@@ -198,8 +203,8 @@ pub struct PaymentOptions {
     /// the payment is refused as changed. Refused as invalid input when it is missing beside a
     /// hash without `public_endpoints_confirmed`, and without a hash. With
     /// `public_endpoints_confirmed` it may be `None`: the user may choose a public endpoint
-    /// without a preview. When it is set there and the method no longer pays that endpoint but
-    /// would pay another public one, the payment is refused with `destination_changed` too.
+    /// without a preview. When it is set there and the method no longer pays that endpoint, the
+    /// payment is refused with `destination_changed` too, whether or not it pays another one.
     #[uniffi(default = None)]
     pub expected_amount: Option<Amount>,
 }
@@ -310,7 +315,10 @@ pub struct ShownDestination {
     /// What the user must have confirmed before this destination is paid, empty for none: the
     /// refusals the payment gives without them, whose `kind()` is `PricedByRate`, `Transfer` or
     /// `Blocked`. Show each before the user pays, a blocked payee as such, then pass them all
-    /// back in `PaymentOptions.confirmed_refusals`: the payment asks nothing more.
+    /// back in the `PaymentOptions.confirmed_refusals` of the payment, never of a preview: the
+    /// payment asks nothing more. A blocked payee's destinations are listed because the user
+    /// may pay one without unblocking it (Paykit spec 8.1); each then carries `Blocked`, so a
+    /// host that never pays a blocked payee tells it from any of them.
     pub confirmations: Vec<Arc<PaymentRefusal>>,
 }
 impl std::fmt::Debug for ShownDestination {
