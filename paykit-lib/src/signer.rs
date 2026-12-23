@@ -3,9 +3,9 @@
 //! A signer issues an app's certificate only for scopes a protocol it registered owns, with
 //! the Dispatch permissions that protocol's table gives them, and keys for the scopes the
 //! protocol says have them. [`PaykitProtocol`] is Paykit's answer to each of those, from the
-//! same table an app checks its own certificate by ([`crate::scopes`]), so the app takes what the
-//! signer issues for Paykit's scopes. A host registers it once, in the
-//! signer's `Protocols` set:
+//! same table an app checks its own certificate by ([`crate::scopes`]), so the app takes what
+//! the signer issues for Paykit's scopes. A host registers it once, in the signer's
+//! `Protocols` set:
 //!
 //! ```
 //! use std::sync::Arc;
@@ -140,8 +140,7 @@ mod tests {
         }
     }
 
-    /// A certificate carrying what the signer's terms give `scopes`, as its app reads
-    /// it.
+    /// A certificate carrying what the signer's terms give `scopes`, as its app reads it.
     fn certificate(scopes: &[&str], terms: &ScopeTerms) -> AppCert {
         let identity = IdentityKey::from_secret([6; 32]);
         let app = AppKeys::from_secrets([4; 32], [5; 32]);

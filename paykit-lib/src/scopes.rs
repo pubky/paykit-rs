@@ -334,9 +334,9 @@ pub fn holds_other_protocol(scopes: &[String]) -> bool {
         .any(|s| PaykitScope::classify(s) == ScopeName::OtherProtocol)
 }
 
-/// Check the scopes of a certificate to be made against Paykit's rules (Paykit spec 3.1, Paykit
-/// wire 3.1), after the Dispatch's scope rule (Dispatch wire 3.1), which already refuses a name twice, `paykit_request` beside a label, and more than 32
-/// scopes in all.
+/// Check the scopes of a certificate to be made against Paykit's rules (Paykit spec 3.1,
+/// Paykit wire 3.1), after the Dispatch's scope rule (Dispatch wire 3.1), which already
+/// refuses a name twice, `paykit_request` beside a label, and more than 32 scopes in all.
 ///
 /// Paykit refuses a malformed `paykit_ext:` or `paykit_request:` name (such as
 /// `paykit_ext:paykit`), more than 8 extension scopes, more than 8 labelled selling scopes,
@@ -504,9 +504,10 @@ pub fn verify_certificate(signed: &SignedDoc, identity: &[u8; 32]) -> Result<App
 ///
 /// **Why a hit is the call's own result.** [`verify_certificate`] is pure over its two
 /// inputs: the signed certificate's exact bytes, its `body` and `sig`, and the identity it
-/// is verified for. It reads no clock, no store and no state outside them. So the same inputs always give the same result. The memo keeps only certificates that
-/// passed, keyed by a hash of both inputs, and a hit is taken only when the entry's own
-/// bytes and identity equal the inputs, so a hash collision can't stand in for a check.
+/// is verified for. It reads no clock, no store and no state outside them, so the same
+/// inputs always give the same result. The memo keeps only certificates that passed, keyed
+/// by a hash of both inputs, and a hit is taken only when the entry's own bytes and
+/// identity equal the inputs, so a hash collision can't stand in for a check.
 /// A certificate's expiry isn't part of it: the caller judges it against the message's
 /// `accepted_at`, on every read.
 ///
@@ -1496,8 +1497,8 @@ mod tests {
 
     #[test]
     fn test_scopes_reject_paykit_prune_in_v02() {
-        // Paykit spec 3.1, 6: no v0.2 signer issues `paykit_prune` or takes a request for it, and it
-        // adds no permissions or scope keys.
+        // Paykit spec 3.1, 6: no v0.2 signer issues `paykit_prune` or takes a request for it,
+        // and it adds no permissions or scope keys.
         let prune = owned(&[PRUNE]);
         assert!(check_scopes(&prune).is_err());
         assert!(check_requested_scopes(&prune).is_err());

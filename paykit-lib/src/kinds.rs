@@ -1042,7 +1042,8 @@ mod tests {
     #[test]
     fn test_kinds_rules_drop_paykit_kinds_from_another_protocol_only() {
         let identity = IdentityKey::from_secret([6; 32]);
-        // A chat-only certificate is valid, but authorizes no Paykit kind: its payment_request and its resend_request are dropped at check 8.
+        // A chat-only certificate is valid, but authorizes no Paykit kind: its
+        // payment_request and its resend_request are dropped at check 8.
         let chat = issued(&identity, &["chat"], &[Permission::ListsRead]);
         crate::scopes::check_own_certificate(&chat).unwrap();
         let wallet = PaykitKindRules::new(owned(&["paykit_pay", "paykit_contacts"]));
