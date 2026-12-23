@@ -3,7 +3,7 @@
 
 use super::{
     method::Account,
-    wallet::{configured_host, configured_shop_seller, enrolled_wallet, receive, run},
+    wallet::{configured_host, configured_shop_seller, enrolled_wallet, joined, receive, run},
     TestResult,
 };
 use crate::{
@@ -14,9 +14,9 @@ use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
 };
-use paykit_sdk::{RequestDestination, RequestDraft};
+use paykit_sdk::{AppScopes, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::HomeserverReader,
+    app::{AppEvent, HomeserverReader},
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_harness::{Backend, World};
@@ -216,6 +216,53 @@ async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
 fn test_lookups_hold_up_no_other_call() {
     run(Backend::Scripted, contact_lookups_hold_up_no_call);
     run(Backend::Service, contact_lookups_hold_up_no_call);
+}
+
+/// A contact whose Homeserver was silent before holds up no other flush: while one looks it up
+/// again, another sends a new contact's first list at once, and says that a list is left. The
+/// first flush then ends the pass.
+async fn contact_lookups_hold_up_no_flush(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, homes, host) = Box::pin(opened(world, root.path())).await?;
+    let payer = joined(
+        world,
+        &host,
+        "payer",
+        AppScopes::new().pay(),
+        Default::default(),
+    );
+    let (peer, mut payer) = Box::pin(payer).await?;
+    let publisher = crate::fixed(wallet.identity().await?, "identity")?;
+    Box::pin(payer.allow_connect(&publisher)).await?;
+    Box::pin(receive(&mut payer)).await?;
+    soon(wallet.publish_list_to(homes.silent[0].into(), list("lno1away"))).await?;
+    homes.gate.add_permits(1);
+    while soon(wallet.flush()).await? {}
+    homes.asked(1).await;
+
+    let flushing = flush(&wallet);
+    homes.asked(2).await;
+    soon(wallet.publish_list_to(peer.public().into(), list("lno1new"))).await?;
+    assert!(soon(wallet.flush()).await?);
+    homes.asked(2).await;
+    assert!(!flushing.is_finished());
+    let read = Box::pin(payer.receive(None)).await?.report;
+    let lists = read.events.iter().filter(|event| {
+        matches!(event, AppEvent::MessageReceived { kind, .. } if kind == "paykit.private_payment_list")
+    });
+    assert_eq!(lists.count(), 1);
+
+    homes.gate.close();
+    assert!(!soon(flushing).await??);
+    homes.asked(2).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_hold_up_no_other_flush() {
+    run(Backend::Scripted, contact_lookups_hold_up_no_flush);
+    run(Backend::Service, contact_lookups_hold_up_no_flush);
 }
 
 /// The provider of a swap request that waits for its reply grant is looked up in the same way.

@@ -312,23 +312,41 @@ pub(super) async fn configured_shop_seller(
     host: &WalletHost,
     config: paykit_sdk::PaykitConfig,
 ) -> TestResult<(TestIdentity, Paykit)> {
-    let shop = world.identity("shop")?;
-    let mut signer = Box::pin(signer::serving(world, "shop")).await?;
-    let scopes = AppScopes::new().request().build()?;
+    Box::pin(joined(
+        world,
+        host,
+        "shop",
+        AppScopes::new().request(),
+        config,
+    ))
+    .await
+}
+
+/// The identity `name` with a wallet of the SDK that has `scopes`.
+pub(super) async fn joined(
+    world: &World,
+    host: &WalletHost,
+    name: &str,
+    scopes: AppScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> TestResult<(TestIdentity, Paykit)> {
+    let owner = world.identity(name)?;
+    let mut signer = Box::pin(signer::serving(world, name)).await?;
+    let scopes = scopes.build()?;
     let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
+    let asking = Asking::for_scopes(world.app_keys(&owner, "wallet")?, &names)?;
     let review = signer.review(asking.request.signed(), &asking.auth)?;
     let approved = Box::pin(signer.approve(review)).await?;
-    let seller = Box::pin(Paykit::join(
+    let wallet = Box::pin(Paykit::join(
         world.app_env(Arc::new(MemoryStore::new())),
         config,
-        asking.join_request(shop.public(), &approved)?,
+        asking.join_request(owner.public(), &approved)?,
         host.rail.clone(),
         Arc::new(RuntimeTimer),
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
-    Ok((shop, seller))
+    Ok((owner, wallet))
 }
 
 async fn payment(
