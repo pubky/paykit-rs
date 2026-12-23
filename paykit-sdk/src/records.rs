@@ -598,16 +598,17 @@ impl Paykit {
             .lists_read_of(payee)
             .await?
             .into_iter()
-            .map(|(list, _)| list)
+            .map(|(list, _, _)| list)
             .collect())
     }
 
-    /// As [`Paykit::lists_of`], each with the version of the write whose content it is: the
-    /// write the app took, never one it refused (Dispatch spec 8.2).
+    /// As [`Paykit::lists_of`], each with the version of the write whose content it is, the
+    /// write the app took, never one it refused (Dispatch spec 8.2), and whether that write
+    /// is doubtful: no automatic payment relies on it (Dispatch spec 10.3 check 2, 12.2).
     pub(crate) async fn lists_read_of(
         &self,
         payee: &[u8; 32],
-    ) -> Result<Vec<(PaymentListRecord, RecordVersion)>> {
+    ) -> Result<Vec<(PaymentListRecord, RecordVersion, bool)>> {
         let own = self.identity();
         let mut out = Vec::new();
         for record in self.app.records_of(Collection::PaymentLists.name()).await? {
@@ -619,7 +620,7 @@ impl Paykit {
                 continue;
             };
             if &list.payee == payee {
-                out.push((list, record.version));
+                out.push((list, record.version, record.doubtful));
             }
         }
         Ok(out)
