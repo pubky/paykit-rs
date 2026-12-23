@@ -1806,13 +1806,14 @@ async fn self_enrollment_newer_signer(world: &World) -> TestResult {
     let files = published(world, &id).await?;
     let backup = files[1].as_deref().ok_or("no signer backup")?;
     publish(world, &id, SIGNER_BACKUP_PATH, &later_backup(&id, backup)?).await?;
+    let later = published(world, &id).await?;
     let fresh = Installation::new(world, &id)?;
     let answers = vec![
         fresh.restore(&saved).await.map(drop),
         fresh.take_over().await.map(drop),
         first.approve(&asked).await.map(drop),
     ];
-    unchanged(&published(world, &id).await?, answers).await?;
+    unchanged(&later, answers).await?;
 
     publish(world, &id, SIGNER_BACKUP_PATH, backup).await?;
     first.set_state("$.v", "2")?;
