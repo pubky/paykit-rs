@@ -702,8 +702,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        still confirm.
      - `Err(RailError::Unavailable)` whenever it can't read the record or the funding history
        now, and for every attempt it can't place while the owner's records are being uploaded
-       again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt from a
-       provider's listing (swap spec Section 9.3) names no Paykit attempt, final or not, since a
+       again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt after
+       that loss (swap spec Sections 9.2, 9.3) names no Paykit attempt, final or not, since a
        final one may be the swap that paid or refunded this attempt. The user ends that by
        marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). The
        same answer holds for an uploaded record with no contract past `valid_until` (swap spec
