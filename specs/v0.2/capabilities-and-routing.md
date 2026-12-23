@@ -707,10 +707,13 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        Section 6, Several devices). The user resolves that from a payee receipt, or by confirming
        the swap never ran, which writes `user_resolved: true` into the record. A confirmation alone
        is no evidence: the adapter answers `Failed` on it only while the record holds no contract
-       or is disputed, and only after the wallet has accounted for earlier funding (Paykit spec 7.3), that is, the
+       or is disputed, and only after the wallet has accounted for earlier funding
+       (Paykit spec 7.3), that is, the
        tip is past the latest timeout the quote allows, and: for a submarine swap, the commit's
        invoice has expired and the owner's on-chain history since the quote shows no spend,
-       confirmed or unconfirmed, that it can't place; for a reverse swap, the owner's Lightning
+       confirmed or unconfirmed, that it can't place, and, where the record holds a contract,
+       neither the chain, the mempool nor that history ever showed a payment to its lockup,
+       refunded or not, and no `observed.funding_txid` is recorded; for a reverse swap, the owner's Lightning
        history shows no payment of the commit's `payment_hash` at all, failed back or not, and
        neither the chain nor the mempool shows an output paying `paykit.pay_to`'s exact address and
        amount since the quote. A wallet missing either history can't account for it. After that
