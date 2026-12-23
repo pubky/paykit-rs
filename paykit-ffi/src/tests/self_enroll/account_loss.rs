@@ -1262,7 +1262,7 @@ async fn names_an_app_it_could_not_remove_yet(world: &World) -> TestResult {
     let first = phone.start(None, ORIGIN, Some(loss(FIRST))).await?;
     assert_eq!(world.faults_left(), 0);
     assert!(listed().await?);
-    assert_eq!(first.cut_off, [app.clone()]);
+    assert_eq!(first.cut_off, std::slice::from_ref(&app));
     phone.at_start().await?;
     assert!(!listed().await?);
     let read = wallet.receive().await;
