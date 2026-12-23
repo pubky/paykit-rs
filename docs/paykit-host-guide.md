@@ -995,10 +995,11 @@ calling `receive` at the usual pause meanwhile. The receive that follows the
 later generation reports `AppEvent::AlarmEnded`: stop showing the alarm, then
 acknowledge the event, which stays in `unacknowledged_events` until then. After
 a provider loss, finish the reconciliation before payments go again. A payment
-whose claim this app saw settled at the lost service still counts as made, and
-the new service showing that claim free raises no alarm. Where the new service
-shows no claim for it at all, the Dispatch client can still raise one, which
-the signer ends the same way.
+whose claim this app saw settled at the lost service still counts as made. The
+new service never held that claim, so it may show it free or not at all, and
+the app can take that for another fault: it raises an alarm again, which the
+signer ends the same way. A free claim raises none where the app keeps the
+proof the lost service signed when the claim settled.
 
 Under an Allowance, a failed attempt gives its reservation back, amount and
 count, whichever of the user's apps recorded the failure (Paykit spec 8.3,

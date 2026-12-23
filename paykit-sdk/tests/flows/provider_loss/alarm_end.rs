@@ -1,22 +1,26 @@
 //! An alarm ends once the app follows a later generation of its identity (Pubky Dispatch spec
-//! 10.1, "What ends an alarm"): after a declared loss the app reconciles before it pays, after
-//! a new service key it goes on, and nothing the lost service showed stops it again.
+//! 10.1, "What ends an alarm"): after a declared loss the app reconciles before it pays, and
+//! after a new service key it goes on. A claim the lost service is proved to have settled
+//! doesn't stop it again.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use paykit_sdk::{
-    HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef,
+    AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef,
 };
 use pubky_dispatch_client::app::{
     Alarm, AppError, AppEvent, ClaimOp, OpBatch, Refusal as ClientRefusal,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
+use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus};
-use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
+use pubky_dispatch_core::records::{Inbox, RemovedApp, CLOCK_TOLERANCE_MS};
 
 use super::{declare_loss, executions, follow_loss};
-use crate::common::{draft, list_version, request_from, World, ALICE_ORIGIN};
+use crate::common::{draft, list_version, request_from, store, World, ALICE_ORIGIN};
+use crate::credit_once::EarlierAnswer;
 use crate::local_state::lists_of;
 
 /// Paykit finds alice's service at fault, and the wallet stops: it neither reads nor pays.
@@ -185,11 +189,24 @@ async fn test_alarm_end_event_stays_until_the_host_acknowledges_it() {
     assert_eq!(ends(&wallet.unacknowledged_events().await.unwrap()), []);
 }
 
-/// Bob's request, whose claim the phone saw settled at alice's service by another of her
-/// apps, with no proof of it; that app never comes back to upload its own.
-async fn seen_settled_without_a_proof(w: &World) -> (Paykit, RequestRef, [u8; 32], u64) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
+/// A request of bob's that alice's apps hold, with its claim's key and deadline.
+struct Requested {
+    request: RequestRef,
+    obligation: [u8; 32],
+    deadline: u64,
+}
+
+impl Requested {
+    fn attempt(&self, step: u64, attempt: [u8; 16]) -> ClaimOp {
+        ClaimOp::attempt(self.obligation, step, attempt, 300, Some(self.deadline))
+    }
+
+    fn done(&self, step: u64, attempt: [u8; 16]) -> ClaimOp {
+        ClaimOp::done(self.obligation, step, attempt, Basis::Owner, Some([7; 32])).unwrap()
+    }
+}
+
+async fn requested(w: &World, apps: [&mut Paykit; 2]) -> Requested {
     let mut shop = w.shop().await;
     let deadline = w.clock.now_ms() + 90 * 24 * crate::common::HOUR_MS;
     let request = request_from(
@@ -198,29 +215,54 @@ async fn seen_settled_without_a_proof(w: &World) -> (Paykit, RequestRef, [u8; 32
         draft("1", w.clock.now_ms()).with_proposal_expires_at_ms(deadline),
     )
     .await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    let obligation = paykit_lib::derive::request_obligation_blinded(
-        &phone.app().blind(&request.payee),
-        &phone.app().blind(&request.request_hash),
-        0,
-    );
-    let settled = [31; 16];
-    let attempt = ClaimOp::attempt(obligation, 0, settled, 300, Some(deadline)).kind();
-    let done = ClaimOp::done(obligation, 1, settled, Basis::Owner, Some([7; 32]))
-        .unwrap()
-        .kind();
-    for op in [attempt, done] {
-        wallet
-            .app_mut()
-            .submit_batch(OpBatch::new().op(op))
-            .await
-            .unwrap();
+    let mut obligation = [0; 32];
+    for app in apps {
+        app.receive(None).await.unwrap();
+        obligation = paykit_lib::derive::request_obligation_blinded(
+            &app.app().blind(&request.payee),
+            &app.app().blind(&request.request_hash),
+            0,
+        );
     }
-    refused_as_paid(w, &mut phone, &request).await;
-    let kept = phone.app().claim_evidence(&obligation).await.unwrap();
-    assert!(kept.is_some_and(|kept| kept.settled_proof.is_none()));
-    (phone, request, obligation, deadline)
+    Requested {
+        request,
+        obligation,
+        deadline,
+    }
+}
+
+/// `app` writes the claim entry `op`.
+async fn claim(app: &mut Paykit, op: ClaimOp) {
+    app.app_mut()
+        .submit_batch(OpBatch::new().op(op.kind()))
+        .await
+        .unwrap();
+}
+
+/// The status and step of the claim of `asked` as the service shows them.
+async fn claim_shown(app: &mut Paykit, asked: &Requested) -> (ClaimStatus, u64) {
+    let read = app.app_mut().read_claim(&asked.obligation).await.unwrap();
+    let view = read.expect("the claim").view;
+    (view.status, view.step)
+}
+
+/// Whether the app keeps a proof of the settled claim of `asked`.
+async fn keeps_a_proof(app: &Paykit, asked: &Requested) -> bool {
+    let kept = app.app().claim_evidence(&asked.obligation).await.unwrap();
+    kept.expect("the kept claim").settled_proof.is_some()
+}
+
+/// The claim the phone saw settled at alice's service by another of her apps, with no proof
+/// of it; that app never comes back to upload its own.
+async fn seen_settled_without_a_proof(w: &World) -> (Paykit, Requested) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let asked = requested(w, [&mut wallet, &mut phone]).await;
+    claim(&mut wallet, asked.attempt(0, [31; 16])).await;
+    claim(&mut wallet, asked.done(1, [31; 16])).await;
+    refused_as_paid(w, &mut phone, &asked.request).await;
+    assert!(!keeps_a_proof(&phone, &asked).await);
+    (phone, asked)
 }
 
 /// The app refuses `request` as already paid, with no alarm and nothing handed to the method.
@@ -240,49 +282,143 @@ async fn refused_as_paid(w: &World, app: &mut Paykit, request: &RequestRef) {
 }
 
 #[tokio::test]
-async fn test_alarm_end_a_claim_settled_at_the_lost_service_raises_no_alarm_at_the_next() {
-    // At the new service another app makes the claim anew, and it is free: that service never
-    // held the settled one, so the phone refuses the request as already paid and raises no
-    // alarm (Paykit spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
+async fn test_alarm_end_a_claim_proved_settled_at_the_lost_service_raises_no_alarm_at_the_next() {
+    // The wallet settled the claim while the tablet's attempt was open, so the phone read it
+    // with its proofs. The wallet is removed with the loss and distrusted from before its
+    // attempt, so the new service takes nothing of it, and the claim is free there once the
+    // tablet's attempt failed. That service never held the settled claim, as the proof of the
+    // lost one shows: the phone refuses the request as already paid and raises no alarm
+    // (Paykit spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
     let w = World::new();
     let mut tablet = w.wallet("tablet").await;
-    let (mut phone, request, obligation, deadline) = seen_settled_without_a_proof(&w).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let asked = requested(&w, [&mut wallet, &mut phone]).await;
+    let removed = RemovedApp {
+        app_id: wallet.app_id(),
+        distrust_from: w.clock.now_ms(),
+    };
+    w.clock.advance_ms(60_000);
+    let (paid, open) = ([31; 16], [32; 16]);
+    claim(&mut wallet, asked.attempt(0, paid)).await;
+    // The wallet's attempt is orphaned, and the user lets the tablet try.
+    w.clock.advance_ms(400_000);
+    claim(&mut tablet, ClaimOp::unknown(asked.obligation, 1, paid)).await;
+    claim(&mut tablet, asked.attempt(2, open)).await;
+    claim(&mut wallet, asked.done(3, paid)).await;
+    refused_as_paid(&w, &mut phone, &asked.request).await;
+    assert!(keeps_a_proof(&phone, &asked).await);
+
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.apps.retain(|app| app.app_id != removed.app_id);
+            body.removed.push(removed);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    follow_loss(&mut tablet).await;
+    let (_, step) = claim_shown(&mut tablet, &asked).await;
+    claim(&mut tablet, ClaimOp::failed(asked.obligation, step, open)).await;
+    follow_loss(&mut phone).await;
+    for _ in 0..2 {
+        refused_as_paid(&w, &mut phone, &asked.request).await;
+    }
+    assert_eq!(claim_shown(&mut phone, &asked).await.0, ClaimStatus::Free);
+}
+
+#[tokio::test]
+async fn test_alarm_end_a_claim_seen_settled_without_a_proof_raises_the_alarm_at_the_next() {
+    // What the phone keeps doesn't say which service showed the claim settled, so a free claim
+    // at the new one may be that one's own rollback: the phone stops, and pays nothing (Paykit
+    // spec 7.2, Kept proofs; Dispatch spec 10.1).
+    let w = World::new();
+    let mut tablet = w.wallet("tablet").await;
+    let (mut phone, asked) = seen_settled_without_a_proof(&w).await;
 
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut tablet).await;
-    let failed = [32; 16];
-    for op in [
-        ClaimOp::attempt(obligation, 0, failed, 300, Some(deadline)).kind(),
-        ClaimOp::failed(obligation, 1, failed).kind(),
-    ] {
-        tablet
-            .app_mut()
-            .submit_batch(OpBatch::new().op(op))
-            .await
-            .unwrap();
-    }
+    claim(&mut tablet, asked.attempt(0, [32; 16])).await;
+    claim(&mut tablet, ClaimOp::failed(asked.obligation, 1, [32; 16])).await;
     follow_loss(&mut phone).await;
-    for _ in 0..2 {
-        refused_as_paid(&w, &mut phone, &request).await;
-    }
-    let claim = phone.app_mut().read_claim(&obligation).await.unwrap();
-    assert_eq!(claim.expect("the new claim").view.status, ClaimStatus::Free);
+    rolled_back(&w, &mut phone, &asked).await;
 }
 
 #[tokio::test]
-#[ignore = "the pinned client takes a claim missing after a loss for a rollback of the new service"]
+async fn test_alarm_end_a_claim_settled_at_the_next_service_too_raises_the_alarm_there() {
+    // Another app makes the claim anew at the new service, then the wallet's upload settles it
+    // there and the wallet reads it. That service held it settled, so its earlier answer that
+    // shows the claim free is a rollback, whatever the proof of the lost service says (Paykit
+    // spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
+    let w = World::new();
+    let transport = EarlierAnswer::new(&w, super::NEXT_SECRET);
+    let through = |name| {
+        w.join_through(
+            &w.alice,
+            name,
+            AppScopes::new().pay().build().unwrap(),
+            Default::default(),
+            store(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        )
+    };
+    let mut tablet = through("tablet").await;
+    let mut wallet = through("wallet").await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let asked = requested(&w, [&mut tablet, &mut wallet]).await;
+    claim(&mut wallet, asked.attempt(0, [31; 16])).await;
+    claim(&mut wallet, asked.done(1, [31; 16])).await;
+    assert!(keeps_a_proof(&wallet, &asked).await);
+
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    claim(&mut tablet, asked.attempt(0, [32; 16])).await;
+    claim(&mut tablet, ClaimOp::failed(asked.obligation, 1, [32; 16])).await;
+    *transport.path.lock().unwrap() = Some("/claims/".into());
+    let shown = claim_shown(&mut tablet, &asked).await;
+    assert_eq!(shown.0, ClaimStatus::Free);
+    follow_loss(&mut wallet).await;
+    let shown = claim_shown(&mut wallet, &asked).await;
+    assert_eq!(shown.0, ClaimStatus::Settled);
+    transport.overtaken.store(true, Ordering::SeqCst);
+    rolled_back(&w, &mut wallet, &asked).await;
+}
+
+/// The app takes the free claim of `asked` for a rollback: it stops, and pays nothing.
+async fn rolled_back(w: &World, app: &mut Paykit, asked: &Requested) {
+    let stopped = app
+        .pay_request(&asked.request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            stopped,
+            PaykitError::Client(AppError::Alarm(Alarm::ProtocolRollback { .. }))
+        ),
+        "{stopped:?}"
+    );
+    assert!(app.app().alarm().is_some());
+    assert_eq!(executions(w), 0);
+}
+
+#[tokio::test]
+#[ignore = "waits for https://github.com/pubky/pubky-dispatch/issues/698"]
 async fn test_alarm_end_a_claim_missing_at_the_next_service_raises_no_alarm() {
     // No app makes the claim at the new service, which so shows none: it never held the
     // settled one, and the phone still refuses the request as already paid, with no alarm
     // (Paykit spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
     let w = World::new();
-    let (mut phone, request, _, _) = seen_settled_without_a_proof(&w).await;
+    let (mut phone, asked) = seen_settled_without_a_proof(&w).await;
 
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut phone).await;
     for _ in 0..2 {
-        refused_as_paid(&w, &mut phone, &request).await;
+        refused_as_paid(&w, &mut phone, &asked.request).await;
     }
 }
