@@ -288,13 +288,23 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
             })
             .await;
             shop.receive(None).await.unwrap();
-            // The second in a row that may not have arrived waits for the day to end.
+            // The second in a row that may not have arrived isn't named as such.
             assert_eq!(waiting(&w, &shop).await, []);
-            w.clock.advance_ms(24 * HOUR_MS);
-            shop.receive(None).await.unwrap();
-            assert_eq!(waiting(&w, &shop).await.len(), 1);
             proof_naming(&w, shop.app_id(), Some(version(2)), "t1");
             shop.receive(None).await.unwrap();
+            // It arrived, so the next that may not have is named again.
+            unknown_list(&w, &mut shop, payer, async |shop| {
+                shop.publish_list_to(payer, reserved("lno1third"))
+                    .await
+                    .unwrap();
+            })
+            .await;
+            shop.receive(None).await.unwrap();
+            assert_eq!(waiting(&w, &shop).await.len(), 1);
+            proof_naming(&w, shop.app_id(), Some(version(3)), "t2");
+            shop.receive(None).await.unwrap();
+            assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+            continue;
         } else {
             shop.publish_list_to(payer, reserved("lno1second"))
                 .await
@@ -305,52 +315,54 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
 }
 
 #[tokio::test]
-async fn test_lists_waiting_names_a_counterparty_that_refuses_every_list_once_a_day() {
-    let w = World::new();
-    let mut buyer = w.wallet("wallet").await;
-    let payer = buyer.identity();
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&payer).await.unwrap();
-    let refuse = || {
-        w.alice.dispatch().fail_next(Fault::Error {
-            path: "/inbox".into(),
-            code: ErrorCode::BadRequest,
-            current: serde_json::Value::Null,
-        })
-    };
-    let named = [(payer, ListWaitReason::NotDelivered)];
-    refuse();
-    shop.publish_list_to(payer, reserved("lno1set1"))
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    // The first refusal is answered at once, each one after it a day later.
-    for n in 2..=4 {
-        assert_eq!(waiting(&w, &shop).await, named, "{n}");
+async fn test_lists_waiting_names_a_counterparty_that_refused_two_lists_once_it_asks_or_they_age() {
+    for asks in [true, false] {
+        let w = World::new();
+        let mut buyer = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&buyer.identity()).await.unwrap();
+        let (payer, publisher) = (buyer.identity(), shop.app_id());
+        let refuse = || {
+            w.alice.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::BadRequest,
+                current: serde_json::Value::Null,
+            })
+        };
+        let not_delivered = [(payer, ListWaitReason::NotDelivered)];
+        for (payload, named) in [("lno1one", &not_delivered[..]), ("lno1two", &[])] {
+            refuse();
+            shop.publish_list_to(payer, reserved(payload))
+                .await
+                .unwrap();
+            shop.receive(None).await.unwrap();
+            assert_eq!(waiting(&w, &shop).await, named, "{payload}");
+        }
+        let reason = if asks {
+            w.clock.advance_ms(24 * HOUR_MS);
+            request_list(&mut buyer, &mut shop, publisher, None).await;
+            ListWaitReason::Requested
+        } else {
+            w.clock.advance_ms(HALF_LIFETIME_MS);
+            shop.receive(None).await.unwrap();
+            assert_eq!(waiting(&w, &shop).await, []);
+            w.clock.advance_ms(1);
+            shop.receive(None).await.unwrap();
+            ListWaitReason::Expiring
+        };
+        assert_eq!(waiting(&w, &shop).await, [(payer, reason)]);
+        // A list that arrives ends it: the next refusal is named at once again.
+        shop.publish_list_to(payer, reserved("lno1arrives"))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&w, &shop).await, []);
         refuse();
-        shop.publish_list_to(payer, reserved(&format!("lno1set{n}")))
+        shop.publish_list_to(payer, reserved("lno1refused"))
             .await
             .unwrap();
         shop.receive(None).await.unwrap();
-        assert_eq!(waiting(&w, &shop).await, [], "{n}");
-        w.clock.advance_ms(24 * HOUR_MS - 1);
-        shop.receive(None).await.unwrap();
-        assert_eq!(waiting(&w, &shop).await, [], "{n}");
-        w.clock.advance_ms(1);
-        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, not_delivered);
     }
-    // A list that arrives ends the wait: a refusal after it is answered at once again.
-    shop.publish_list_to(payer, reserved("lno1arrives"))
-        .await
-        .unwrap();
-    assert_eq!(waiting(&w, &shop).await, []);
-    buyer.receive(None).await.unwrap();
-    refuse();
-    shop.publish_list_to(payer, reserved("lno1refused"))
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, named);
 }
 
 #[tokio::test]
