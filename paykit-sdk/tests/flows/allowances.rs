@@ -15048,46 +15048,89 @@ async fn test_pending_capacity_waits_for_a_fresh_listing_after_a_delayed_page() 
     assert!(held.iter().any(|a| a.allowance_id == added.allowance_id));
 }
 
-#[tokio::test]
-async fn test_pending_capacity_waits_for_the_key_of_an_earlier_proposal() {
-    use pubky_dispatch_client::app::{RecordContent, Unopened};
+/// A proposal of alice's `phone` to bob, whose pending record her `wallet` holds sealed under a
+/// key it doesn't hold yet. Returns the proposal and the wallet's certificate, for the key
+/// bundle that opens the record.
+async fn sealed_proposal(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    phone: &mut Paykit,
+) -> (
+    paykit_sdk::SentAllowance,
+    pubky_dispatch_core::records::AppCert,
+) {
+    wallet.receive(None).await.unwrap();
+    w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    crate::unrequested::store_bundle(w, phone.app_id(), &phone.app().cert().clone());
+    phone.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let sent = phone
+        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
 
+    // The wallet holds the current epoch's key but missed the one used for the proposal.
+    w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
+    let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+    let cert = wallet.app().cert().clone();
+    crate::unrequested::store_bundle_from(w, wallet.app_id(), &cert, newest);
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    let key = pending_key(wallet, &w.bob_id(), &sent.allowance_id);
+    assert_sealed_pending(wallet, &key).await;
+    (sent, cert)
+}
+
+#[tokio::test]
+async fn test_allowances_list_waits_for_the_key_of_a_pending_proposal() {
+    // The wallet can't open one of two pending proposals until its key comes: a list without
+    // it would be partial, and it may be the Allowance asked for (Paykit spec 8.3).
     let w = World::new();
     let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets_with(
         &w,
         AppScopes::new().allowance_execute().build().unwrap(),
     ))
     .await;
-    wallet.receive(None).await.unwrap();
-    w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
-    crate::unrequested::store_bundle(&w, phone.app_id(), &phone.app().cert().clone());
-    phone.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    let first = phone
-        .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    assert_eq!(shop.allowances().await.unwrap().len(), 1);
+    let (_, readable) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let (sealed, cert) = Box::pin(sealed_proposal(&w, &mut shop, &mut wallet, &mut phone)).await;
+    let awaits_key = Refusal::NotNow(paykit_sdk::NotNowReason::ValueAwaitsKey);
+    let listed = wallet.allowances().await.unwrap_err();
+    assert_eq!(refusal(&listed), Some(&awaits_key), "{listed:?}");
+    let one = wallet.allowance(&sealed.record).await.unwrap_err();
+    assert_eq!(refusal(&one), Some(&awaits_key), "{one:?}");
+    // The one the wallet reads is answered.
+    assert_eq!(
+        wallet.allowance(&readable).await.unwrap().status,
+        AllowanceStatus::Proposed
+    );
+    // A `missed` item asks the counterparty the wallet can read to send again all the same
+    // (Paykit spec 9).
+    missed(&w);
+    Box::pin(crate::common::finish_listing(&mut wallet)).await;
+    assert_eq!(crate::common::asked(&wallet, &w.bob_id()).await.len(), 1);
 
-    // This wallet holds the current epoch's key but missed the one used for the first proposal.
-    w.alice.next_doc(|doc| doc.data_epoch += 1).unwrap();
-    let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
-    let cert = wallet.app().cert().clone();
-    crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, newest);
-    for _ in 0..2 {
+    crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+    for _ in 0..3 {
         wallet.receive(None).await.unwrap();
     }
-    let held = wallet
-        .app()
-        .shared_record(&pending_key(&wallet, &w.bob_id(), &first.allowance_id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        held.content,
-        RecordContent::Unreadable(Unopened::KeyNotHeld { .. })
-    ));
+    let listed = wallet.allowances().await.unwrap();
+    assert_eq!((listed.len(), listed.left_out), (2, 0));
+    assert!(listed.iter().any(|view| view.record == sealed.record));
+}
+
+#[tokio::test]
+async fn test_pending_capacity_waits_for_the_key_of_an_earlier_proposal() {
+    let w = World::new();
+    let (mut shop, mut wallet, mut phone) = Box::pin(two_wallets_with(
+        &w,
+        AppScopes::new().allowance_execute().build().unwrap(),
+    ))
+    .await;
+    let (first, cert) = Box::pin(sealed_proposal(&w, &mut shop, &mut wallet, &mut phone)).await;
+    assert_eq!(shop.allowances().await.unwrap().len(), 1);
     let refusal = wallet
         .propose_executable_allowance(w.bob_id(), terms(), UserConfirmed::new())
         .await

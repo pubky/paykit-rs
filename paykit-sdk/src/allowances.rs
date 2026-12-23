@@ -2915,11 +2915,14 @@ impl Paykit {
                 left_out += 1;
             }
         }
-        let (pending, unread) = Box::pin(self.pending_views(None)).await?;
-        out.extend(pending);
+        let pending = Box::pin(self.pending_views(None)).await?;
+        if pending.awaits_key {
+            return Err(crate::hold::value_awaits_key());
+        }
+        out.extend(pending.views);
         Ok(ActivityList {
             entries: out,
-            left_out: left_out + unread,
+            left_out: left_out + pending.left_out,
         })
     }
 
@@ -2927,7 +2930,11 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotFound`]; as [`Paykit::allowances`].
+    /// [`Refusal::NotFound`]; [`Refusal::HeldForUser`] with
+    /// [`crate::HeldForUserReason::Unresolved`] while a pending proposal that can't be read or
+    /// verified as current may be the one asked for; [`Refusal::NotNow`] while the records
+    /// aren't listed, as for [`Paykit::allowances`], or while a record that may be this
+    /// Allowance's waits for its scope key; a store failure.
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         let mut view = Box::pin(self.allowance_inner(record)).await?;
         view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
@@ -2993,11 +3000,12 @@ impl Paykit {
                 .await?
                 .ok_or_else(|| Refusal::NotFound.into());
         }
-        let (mut views, unread) = Box::pin(self.pending_views(Some(record))).await?;
-        match views.pop() {
+        let mut pending = Box::pin(self.pending_views(Some(record))).await?;
+        match pending.views.pop() {
             Some(view) => Ok(view),
-            // One of those may be this Allowance's.
-            None if unread > 0 => Err(pending::not_current()),
+            // A record no view shows may be this Allowance's.
+            None if pending.awaits_key => Err(crate::hold::value_awaits_key()),
+            None if pending.left_out > 0 => Err(pending::not_current()),
             None => Err(Refusal::NotFound.into()),
         }
     }
@@ -3202,7 +3210,7 @@ impl Paykit {
     pub(crate) async fn open_allowance_counterparties(&self) -> Result<Vec<[u8; 32]>> {
         let mut out: Vec<_> = Box::pin(self.pending_views(None))
             .await?
-            .0
+            .views
             .into_iter()
             .filter(|view| {
                 matches!(

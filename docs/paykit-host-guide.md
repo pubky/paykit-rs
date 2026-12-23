@@ -849,7 +849,10 @@ current store.
 `allowances` returns the Allowances the app can show in `entries`. A record or
 pending proposal it can't read or verify doesn't fail the list: `left_out` counts
 those, so only while it is zero does an Allowance's absence show that there is
-none.
+none. While a record or pending proposal waits for its scope key, the whole call
+is refused with `NotNow` (`ValueAwaitsKey`) instead, and `allowance` is refused
+with `HeldForUser` (`Unresolved`) while a proposal the app can't read or verify
+might be the one asked for.
 
 The `record` returned by `propose_allowance`, `allowance` and `allowances`
 is the account’s permanent Allowance key. The pending proposal lives at its

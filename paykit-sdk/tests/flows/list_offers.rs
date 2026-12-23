@@ -192,7 +192,10 @@ async fn test_list_offers_method_is_handed_what_the_named_version_offered() {
             // Asked again once its receipt is written, too.
             assert_credited(&mut shop, attempt).await;
             let record = record_of(&shop, attempt).await.unwrap();
+            let before = handed(&w, attempt).len();
             assert!(shop.verify_payment(&record).await.unwrap().is_some());
+            // Once: what the method confirms for the payload offered isn't asked again.
+            assert_eq!(handed(&w, attempt).len(), before + 1);
             assert_handed(&w, attempt, Some(payload));
         }
     }
@@ -511,7 +514,10 @@ async fn test_list_offers_open_record_credited_by_another_own_app_only() {
     // Bob's till doesn't know what his shop offered: it judges the proof by its method, and
     // opens the record. The shop credits nothing by it, whether the version had no such
     // endpoint or another payload at it, and takes the till's receipt.
-    for (on, paid) in [(ONCHAIN, "bc1qother"), (LIGHTNING, "lno1other")] {
+    for (on, paid, asked) in [
+        (ONCHAIN, "bc1qother", vec![None]),
+        (LIGHTNING, "lno1other", vec![Some("lno1first"), None]),
+    ] {
         let w = World::new();
         let _wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -539,7 +545,12 @@ async fn test_list_offers_open_record_credited_by_another_own_app_only() {
         assert!(receipt.is_some());
         shop.receive(None).await.unwrap();
         assert_eq!(shop.confirm_payment(&record).await.unwrap(), receipt);
+        // The method is asked without the payload offered only where it confirms nothing by it.
+        let before = handed(&w, attempt).len();
         assert!(shop.verify_payment(&record).await.unwrap().is_some());
+        let handed = handed(&w, attempt).split_off(before);
+        let handed: Vec<_> = handed.iter().map(Option::as_deref).collect();
+        assert_eq!(handed, asked);
     }
 }
 

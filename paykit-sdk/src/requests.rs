@@ -1621,12 +1621,14 @@ impl Paykit {
             return Ok(None);
         }
         // With a receipt that stands, what the method doesn't confirm for the payload offered
-        // is asked without it, as the app that wrote the receipt may have asked.
-        if bound.receipt.is_some()
-            && check.payload != payload
-            && self.rail.verify(check.clone()).await?.is_none()
-        {
-            check.payload = payload;
+        // is asked without it, as the app that wrote the receipt may have asked. What it does
+        // confirm is its answer: it isn't asked the same again.
+        let mut confirmed_as_offered = None;
+        if bound.receipt.is_some() && check.payload != payload {
+            confirmed_as_offered = self.rail.verify(check.clone()).await?;
+            if confirmed_as_offered.is_none() {
+                check.payload = payload;
+            }
         }
         // For a payment without a request, the method confirms the payment and states who
         // paid it before anything is told of its settlement: a proof whose sender it doesn't
@@ -1646,7 +1648,7 @@ impl Paykit {
                 | crate::waiting::WhoPaid::NotNow => return Ok(None),
             }
         } else {
-            None
+            confirmed_as_offered
         };
         // The settlement this proof names is credited to another occurrence: the record keeps
         // the proof without a receipt, and the user is told, once per record and proof
