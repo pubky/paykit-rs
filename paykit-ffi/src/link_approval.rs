@@ -80,9 +80,9 @@ pub enum AppApprovalOutcome {
     Unconfirmed,
     /// Ended without a grant: its hour is over, the app was revoked, what the user was shown
     /// changed, another app was given its selling label meanwhile, the relay can't take the
-    /// approval, or the signer raised an alarm once the approval may have been sent. The user signs in from the app again. An
-    /// app that is listed by then and never joined is revoked first: `ReviewedApp::approve`
-    /// refuses it until it joins.
+    /// approval, or the signer raised an alarm once the approval may have been sent. The user
+    /// signs in from the app again. An app that is listed by then and never joined is revoked
+    /// first: `ReviewedApp::approve` refuses it until it joins.
     Dropped,
 }
 
