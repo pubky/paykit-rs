@@ -43,6 +43,8 @@ use std::sync::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+mod account_loss;
+
 async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));

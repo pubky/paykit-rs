@@ -85,14 +85,22 @@ impl SecretVault for EphemeralVault {
     }
 }
 
-/// The keyring of a 32-byte identity secret given for one call, whose bytes are zeroized.
-pub(crate) fn own_keyring(identity_secret: Vec<u8>) -> Result<IdentityKeyring, WalletError> {
-    let identity_secret = Zeroizing::new(identity_secret);
-    let secret = IdentitySecret::from_slice(&identity_secret)
-        .map_err(|_| WalletError::invalid("identity secret"))?;
-    IdentityKeyring::open(Arc::new(EphemeralVault(secret)))
+/// The 32-byte identity secret given for one call, whose bytes are zeroized.
+pub(crate) fn own_secret(identity_secret: Vec<u8>) -> Result<IdentitySecret, WalletError> {
+    IdentitySecret::from_slice(&Zeroizing::new(identity_secret))
+        .map_err(|_| WalletError::invalid("identity secret"))
+}
+
+/// The keyring of `secret`, held for one call.
+pub(crate) fn keyring_of(secret: &IdentitySecret) -> Result<IdentityKeyring, WalletError> {
+    IdentityKeyring::open(Arc::new(EphemeralVault(secret.clone())))
         .map_err(SignerError::from)
         .map_err(map_signer_error)
+}
+
+/// The keyring of a 32-byte identity secret given for one call, whose bytes are zeroized.
+pub(crate) fn own_keyring(identity_secret: Vec<u8>) -> Result<IdentityKeyring, WalletError> {
+    keyring_of(&own_secret(identity_secret)?)
 }
 
 /// Adapts [`WalletHost`]'s Homeserver reader and writer for [`SignerEnv`].
@@ -516,7 +524,7 @@ impl WalletHost {
 /// The answer of a restore says that records were replaced. An alert that stayed would make the
 /// answer of a later restore say it again, so a failure here fails the call, and the same call
 /// made again says it.
-async fn clear_records_replaced(signer: &mut Signer) -> Result<(), SignerError> {
+pub(crate) async fn clear_records_replaced(signer: &mut Signer) -> Result<(), SignerError> {
     for told in signer.alert_occurrences() {
         if told.alert == Alert::RecordsReplaced {
             signer.clear_alert(&told).await?;
