@@ -1,7 +1,8 @@
 use crate::flights::{AppId, Flights, Wake};
-use crate::{fixed, runtime, PaymentDecision, PaymentResult, WalletError, WalletHost};
-use paykit_sdk::Stage;
-use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol};
+use crate::{
+    fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
+};
+use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
 use pubky_dispatch_client::app::{
     AppError, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
@@ -199,11 +200,14 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 /// ([`paykit_sdk::Rail::handoff_answer`]) and asks the host's lookup about the rest.
 /// Any outcome this settle computes stays durably recorded in Paykit's local state until the
 /// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
-/// spec 7.2). A kept answer is let go once the journal no longer shows its attempt paying,
+/// spec 7.2). A kept answer is let go only once the journal holds what it says ([`journaled`]),
 /// and a kept `Failed` also when the attempt is handed off again (a kept `Paid` answers that
-/// handoff and stays); a resume that stops early, on a lookup or a store write, leaves it kept
-/// and is retried, with or without kept answers. Returns whether the settle is done. In a
-/// removed app it is: every later resume is refused, so none records an answer.
+/// handoff and stays). Until then it stays kept and the settle is retried: after a resume that
+/// stopped early, on a lookup or a store write, with or without kept answers; while the wallet
+/// can't record it, as without `paykit_pay`; and while the journal doesn't hold the payment, as
+/// after a restore from an older backup, whose reconciliation takes the answer. Returns whether
+/// the settle is done. In a removed app it is: every later resume is refused, so none records an
+/// answer.
 pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     if app.app_removed() {
         return true;
@@ -222,14 +226,25 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         return false;
     };
     for attempt in kept {
-        let paying = journal
+        let entry = journal
             .iter()
-            .any(|entry| entry.attempt_id.to_text() == attempt && entry.stage == Stage::Paying);
-        if !paying {
+            .find(|entry| entry.attempt_id.to_text() == attempt);
+        let answer = flights.own_late(&attempt, id);
+        if entry.is_some_and(|entry| answer.is_some_and(|answer| journaled(&answer, entry))) {
             flights.recorded(&attempt);
         }
     }
     flights.late_of(id).is_empty()
+}
+
+/// Whether `entry` holds what the kept `answer` says of its attempt: for a paid one, its proof,
+/// which a payment finished by the user's word lacks; for a failed one, that the attempt no
+/// longer pays (Paykit spec 7.2).
+fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
+    match answer {
+        MethodOutcome::Paid { .. } => entry.paid_by_method,
+        _ => entry.stage != Stage::Paying,
+    }
 }
 
 /// Why the wallet's worker stopped.
