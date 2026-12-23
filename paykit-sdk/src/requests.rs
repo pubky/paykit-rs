@@ -434,10 +434,13 @@ pub enum RequestStatus {
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, an own
     /// open attempt a restore left in doubt, also while another own app's attempt is open,
-    /// or a one-time request whose payer record lost its payment history to deletion (Paykit
-    /// spec 6, 7.1, 7.2, 8.3).
+    /// an own attempt that failed though the method had shown its payment running, unless the
+    /// method's history settled that since, or a one-time request whose payer record lost its
+    /// payment history to deletion (Paykit spec 6, 7.1, 7.2, 8.3).
     MayBePaid,
-    /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
+    /// SETTLED, now or as this app saw it before; or the record holds the proof of a payment,
+    /// or this app keeps that it made the payment, as after a restore that didn't bring the
+    /// claim back (Paykit spec 7.1, No new attempt once paid): "Paid" only then.
     Paid,
     /// Rejected by this identity.
     Rejected,
@@ -830,14 +833,29 @@ fn first_kept_stop(
 
 /// The values a list read of the requests shares across its records, each read once when
 /// first needed: the hold's own values, the copy of the deny list, the block floor with the
-/// raise owed, and this app's open payments. Nothing is written between the reads, as the
-/// list reads take `&self`.
+/// raise owed, and what this app keeps of its own payments. Nothing is written between the
+/// reads, as the list reads take `&self`.
 #[derive(Default)]
 pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
     denied: Option<std::collections::HashSet<[u8; 32]>>,
     floor: Option<crate::floor::FloorReads>,
-    open_payments: Option<Vec<crate::journal::JournalEntry>>,
+    payments: Option<OwnPayments>,
+}
+
+/// What this app keeps of its payments, for [`ListReads`].
+struct OwnPayments {
+    /// The journal entries still open, and those that show their payment made.
+    entries: Vec<crate::journal::JournalEntry>,
+    /// The obligations paid whatever their claim shows (Paykit spec 7.1, No new attempt once
+    /// paid): by an entry of this app ([`crate::journal::JournalEntry::shows_paid`]), a strong
+    /// sighting of an attempt's payment ([`crate::journal::PaidSource::is_strong`]), or the
+    /// mark of a claim seen SETTLED ([`crate::state::SettledObligation`]).
+    paid: std::collections::HashSet<[u8; 32]>,
+    /// The attempts in doubt as the method showed them running
+    /// ([`crate::journal::AttemptFacts::running_doubt`]), each with its obligation and whether
+    /// a finished journal entry holds it.
+    running: Vec<([u8; 16], [u8; 32], bool)>,
 }
 
 /// The request in a record, with its body.
@@ -2587,8 +2605,9 @@ impl Paykit {
     ///
     /// The status is as of the app's last read: it comes from the records and the claim
     /// views this app holds and the highest service time it verified, with no network
-    /// read. In order: paid, by the record or a SETTLED claim; rejected or cancelled, by the
-    /// record; then the claim's open attempt or doubt; then the expiry. [`Paykit::receive`]
+    /// read. In order: paid, by the record, a SETTLED claim or what this app keeps of its own
+    /// payment; rejected or cancelled, by the record; then the claim's open attempt or doubt,
+    /// or a doubt this app keeps of its own payment; then the expiry. [`Paykit::receive`]
     /// brings it up to date. A request kept to write into its record later shows as
     /// [`RequestStatus::Unrecorded`]. It is for display: while the records aren't listed,
     /// after a restore or a certificate that reads more, the copy may lack records the
@@ -2716,12 +2735,12 @@ impl Paykit {
         }
         // A period paid automatically at the request's amount has no record before its proof:
         // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
-        // while it may be paid.
+        // while it is or may be paid.
         let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
         let mut attempted = record.attempted_periods.clone();
         // A restored attempt may have no batch at the Dispatch: only its journal entry then
         // names the period (Paykit spec 7.2, "What a restore loses").
-        for entry in self.open_payments(reads).await? {
+        for entry in &self.own_payments(reads).await?.entries {
             if !entry.restored || entry.payee != payee || entry.request_hash()? != Some(hash) {
                 continue;
             }
@@ -2745,9 +2764,11 @@ impl Paykit {
             let obligation = self.obligation(&payee, &hash, named.start_secs());
             let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
-            period.may_be_paid = Box::pin(status).await? == Some(RequestStatus::MayBePaid);
+            let status = Box::pin(status).await?;
+            period.paid = status == Some(RequestStatus::Paid);
+            period.may_be_paid = status == Some(RequestStatus::MayBePaid);
         }
-        periods.retain(|period| period.may_be_paid || recorded.contains(&period.record));
+        periods.retain(|p| p.paid || p.may_be_paid || recorded.contains(&p.record));
         periods.sort_by_key(|period| period.billing_period.starts_at);
         let mut status = self
             .request_status(record, request, &payee, &hash, reads)
@@ -2981,17 +3002,46 @@ impl Paykit {
         })
     }
 
-    /// This app's open journal entries, read once for all of `reads`.
-    async fn open_payments<'a>(
-        &self,
-        reads: &'a mut ListReads,
-    ) -> Result<&'a [crate::journal::JournalEntry]> {
-        if reads.open_payments.is_none() {
-            let mut journal = self.journal().await?;
-            journal.retain(crate::journal::JournalEntry::open);
-            reads.open_payments = Some(journal);
+    /// What this app keeps of its payments, read once for all of `reads`.
+    async fn own_payments<'a>(&self, reads: &'a mut ListReads) -> Result<&'a OwnPayments> {
+        let payments = match reads.payments.take() {
+            Some(payments) => payments,
+            None => self.read_own_payments().await?,
+        };
+        Ok(reads.payments.insert(payments))
+    }
+
+    /// [`Paykit::own_payments`], read now.
+    async fn read_own_payments(&self) -> Result<OwnPayments> {
+        let (journal, loose) = self.journal_and_loose_facts().await?;
+        let mut paid = std::collections::HashSet::new();
+        for (key, _) in self
+            .local_scan::<crate::state::SettledObligation>(key::SETTLED_OBLIGATION)
+            .await?
+        {
+            let obligation = pubky_dispatch_core::enc::unb64_array::<32>(&key);
+            paid.insert(obligation.map_err(|_| PaykitError::corrupt())?);
         }
-        Ok(reads.open_payments.as_deref().unwrap_or_default())
+        let mut running = Vec::new();
+        let journaled = journal.iter().map(|(entry, facts)| (Some(entry), facts));
+        for (entry, facts) in journaled.chain(loose.iter().map(|facts| (None, facts))) {
+            paid.extend(entry.filter(|e| e.shows_paid()).map(|e| e.obligation));
+            let seen = facts.paid_seen.filter(|seen| seen.source.is_strong());
+            paid.extend(seen.map(|seen| seen.obligation));
+            if let Some(doubt) = facts.running_doubt() {
+                let finished = entry.is_some_and(|e| e.stage == crate::journal::Stage::Finished);
+                let attempt = AttemptId::parse(&facts.attempt_id);
+                let attempt = attempt.map_err(|_| PaykitError::corrupt())?;
+                running.push((attempt.to_bytes(), doubt, finished));
+            }
+        }
+        let mut entries: Vec<_> = journal.into_iter().map(|(entry, _)| entry).collect();
+        entries.retain(|entry| entry.open() || entry.shows_paid());
+        Ok(OwnPayments {
+            entries,
+            paid,
+            running,
+        })
     }
 
     /// Whether a restore left a payment of `obligation` by this app in doubt (Paykit spec 7.2,
@@ -3006,8 +3056,9 @@ impl Paykit {
         reads: &mut ListReads,
     ) -> Result<bool> {
         let open: Vec<&crate::journal::JournalEntry> = self
-            .open_payments(reads)
+            .own_payments(reads)
             .await?
+            .entries
             .iter()
             .filter(|e| &e.obligation == obligation)
             .collect();
@@ -3055,6 +3106,7 @@ impl Paykit {
         if view
             .as_ref()
             .is_some_and(|view| view.status == ClaimStatus::Settled)
+            || self.own_payments(reads).await?.paid.contains(&obligation)
         {
             return Ok(RequestStatus::Paid);
         }
@@ -3093,14 +3145,20 @@ impl Paykit {
         period: Option<PeriodRef>,
         reads: &mut ListReads,
     ) -> Result<Option<RequestStatus>> {
-        if let Some(view) = view {
+        // Read before the claim: what this app saw paid stays paid, whatever the claim shows or
+        // while no view of it is kept, as after a restore (Paykit spec 7.1, No new attempt once
+        // paid).
+        if self.own_payments(reads).await?.paid.contains(obligation) {
+            return Ok(Some(RequestStatus::Paid));
+        }
+        if let Some(view) = &view {
             match view.status {
                 ClaimStatus::Settled => return Ok(Some(RequestStatus::Paid)),
                 ClaimStatus::Attempting => {
                     // This app's own attempt a restore left in doubt may have paid, whichever
                     // app's attempt the claim shows open (Paykit spec 7.2).
                     if self
-                        .left_in_doubt_by_restore(obligation, Some(&view), reads)
+                        .left_in_doubt_by_restore(obligation, Some(view), reads)
                         .await?
                     {
                         return Ok(Some(RequestStatus::MayBePaid));
@@ -3164,6 +3222,16 @@ impl Paykit {
             .left_in_doubt_by_restore(obligation, None, reads)
             .await?
         {
+            return Ok(Some(RequestStatus::MayBePaid));
+        }
+        // An own attempt that failed though the method had shown its payment running holds as
+        // it holds the preview of a payment: one the claim shows `failed`, or a finished one the
+        // claim no longer lists (Paykit spec 7.1, No automatic payment of doubtful claims).
+        let running = &self.own_payments(reads).await?.running;
+        if running.iter().any(|(attempt, on, finished)| {
+            let listed = view.as_ref().is_some_and(|v| v.attempt(attempt).is_some());
+            on == obligation && (listed || *finished)
+        }) {
             return Ok(Some(RequestStatus::MayBePaid));
         }
         // A loss can leave no claim at the new service while another app paid before it

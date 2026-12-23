@@ -79,6 +79,8 @@ mod retained_receipts;
 mod routed_seams;
 mod single_use_lists;
 mod spam;
+mod status_after_restore;
+mod steps_before_a_restore;
 mod stored;
 mod unrequested;
 mod unrequested_claim;

@@ -649,8 +649,9 @@ pub(crate) struct AttemptFacts {
     pub(crate) ledger_dropped: bool,
     /// The method showed this app's payment still running, or made on a record that
     /// couldn't vouch for it after a restore, before any word that it failed: a doubt only
-    /// the method's history, showing the handoff failed, ends (Paykit spec 7.2, 7.3). It
-    /// names the claim of the attempt's obligation.
+    /// the method's history, showing the handoff failed, ends (Paykit spec 7.2, 7.3), which
+    /// is kept beside it ([`RunningSeen::settled`]). It names the claim of the attempt's
+    /// obligation.
     ///
     /// Who reads it, each through the verdict ([`crate::Paykit`]'s `verdict`), and only for
     /// an attempt this app made:
@@ -660,7 +661,8 @@ pub(crate) struct AttemptFacts {
     /// - the reconcile, for an attempt no entry holds that the claim shows open or
     ///   `unknown`;
     /// - the check before a new payment of the obligation, for an attempt the claim shows
-    ///   `failed`, entry or not.
+    ///   `failed`, entry or not; and, without asking the method, the list of the requests and
+    ///   a preview.
     ///
     /// No reader is left once the claim is settled (a claim read, or the settled mark this
     /// app keeps), or no longer lists the attempt, or is gone: no new payment of a settled
@@ -690,6 +692,12 @@ pub(crate) struct RunningSeen {
     /// The claim key of the attempt's obligation.
     #[serde(with = "serde_b64")]
     pub(crate) obligation: [u8; 32],
+    /// The method's history showed the handoff failed after it was last shown running, while
+    /// it vouched for it: that ended the doubt, which a restore doesn't bring back (Paykit
+    /// spec 7.2, 7.3). Taken back when the history shows the payment running again
+    /// ([`AttemptFacts::see_running`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) settled: bool,
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -709,6 +717,31 @@ impl AttemptFacts {
             attempt_id: attempt.to_text(),
             ..Self::default()
         }
+    }
+
+    /// Keep what the method's history showed of this attempt's payment on `obligation`: the
+    /// doubt of one it showed running (`running`), or that a doubt kept is settled, as it then
+    /// showed the handoff failed ([`AttemptFacts::running_seen`]). No doubt is kept beside a
+    /// proof.
+    pub(crate) fn see_running(&mut self, obligation: &[u8; 32], running: bool) {
+        match &mut self.running_seen {
+            Some(seen) => seen.settled = !running,
+            None if running && self.proof.is_none() => {
+                self.running_seen = Some(RunningSeen {
+                    obligation: *obligation,
+                    settled: false,
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// The obligation these facts leave in doubt: the method showed the payment running, and
+    /// its history hasn't settled that since ([`AttemptFacts::running_seen`]). An attempt with
+    /// a settled doubt is judged as one never seen running.
+    pub(crate) fn running_doubt(&self) -> Option<[u8; 32]> {
+        let seen = self.running_seen.filter(|seen| !seen.settled)?;
+        Some(seen.obligation)
     }
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
@@ -739,8 +772,9 @@ impl AttemptFacts {
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its
     /// time and the `msg_id` it was sent under once each is held, and the method's failure
     /// once said, and the sighting, which only a strong one may replace where a weak one is
-    /// held ([`PaidSeen`]). Only the recheck's own flag may go. A write that would lose any of
-    /// them is refused.
+    /// held ([`PaidSeen`]). Only the recheck's own flag may go, and whether a running payment's
+    /// doubt is settled may change both ways ([`AttemptFacts::see_running`]). A write that
+    /// would lose any of them is refused.
     pub(crate) fn grows_to(&self, next: &Self) -> bool {
         next.attempt_id == self.attempt_id
             && (self.proof.is_none() || next.proof == self.proof)
@@ -754,7 +788,10 @@ impl AttemptFacts {
                 (Some(_), None) => false,
             }
             && (!self.ledger_dropped || next.ledger_dropped)
-            && (self.running_seen.is_none() || next.running_seen == self.running_seen)
+            && self.running_seen.is_none_or(|held| {
+                next.running_seen
+                    .is_some_and(|next| next.obligation == held.obligation)
+            })
             && (!self.history_listed || next.history_listed)
     }
 
@@ -776,6 +813,18 @@ impl AttemptFacts {
         if self.attempt_id != other.attempt_id {
             return Err(PaykitError::corrupt());
         }
+        // Settled only as every copy that holds the doubt says: which of them the history
+        // answered last isn't known.
+        let running_seen = match (self.running_seen, other.running_seen) {
+            (Some(a), Some(b)) if a.obligation != b.obligation => {
+                return Err(PaykitError::corrupt())
+            }
+            (Some(a), Some(b)) => Some(RunningSeen {
+                settled: a.settled && b.settled,
+                ..a
+            }),
+            (a, b) => a.or(b),
+        };
         let paid_seen = match (self.paid_seen, other.paid_seen) {
             (Some(a), Some(b)) if a.obligation != b.obligation => {
                 return Err(PaykitError::corrupt())
@@ -791,7 +840,6 @@ impl AttemptFacts {
         let proof = merge_immutable(self.proof, other.proof)?;
         let paid_at_ms = merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
         let proof_msg_id = other.proof_msg_id.or(self.proof_msg_id);
-        let running_seen = merge_immutable(self.running_seen, other.running_seen)?;
         Ok(Self {
             attempt_id: self.attempt_id,
             ask_again: (self.ask_again || other.ask_again) && proof.is_none(),
@@ -1773,6 +1821,16 @@ impl JournalEntry {
             self.stage,
             Stage::AcceptanceOwed | Stage::Finished | Stage::Abandoned
         )
+    }
+
+    /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
+    /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
+    /// restored handoff no claim shows was paid, or the entry holds the method's proof and is
+    /// finished or restored. One of this installation that holds the proof while its outcome
+    /// is still to be written is its payment in progress. The user's word on an attempt its
+    /// claim shows isn't enough by itself: the claim it settled is.
+    pub(crate) fn shows_paid(&self) -> bool {
+        self.user_paid || self.rail_proof.is_some() && (self.restored || !self.open())
     }
 
     /// Whether the entry is an active payment that blocks another attempt. A definitive
@@ -2871,6 +2929,7 @@ pub(crate) mod tests {
         let seen = AttemptFacts {
             running_seen: Some(RunningSeen {
                 obligation: [3; 32],
+                settled: false,
             }),
             ..AttemptFacts::of(&attempt)
         };
@@ -2881,11 +2940,59 @@ pub(crate) mod tests {
         let elsewhere = AttemptFacts {
             running_seen: Some(RunningSeen {
                 obligation: [4; 32],
+                settled: false,
             }),
             ..AttemptFacts::of(&attempt)
         };
         assert!(!seen.grows_to(&elsewhere));
         seen.check().unwrap();
+    }
+
+    /// A doubt kept is settled when the history shows the handoff failed and raised again when
+    /// it shows the payment running once more, neither losing the claim it is on. Nothing is
+    /// settled where no doubt is kept, and none is kept beside a proof.
+    #[test]
+    fn test_journal_facts_running_seen_settled_and_raised_again() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let mut facts = AttemptFacts::of(&attempt);
+        facts.see_running(&[3; 32], false);
+        assert_eq!(facts.running_seen, None);
+        facts.see_running(&[3; 32], true);
+        assert_eq!(facts.running_doubt(), Some([3; 32]));
+        let raised = facts.clone();
+        facts.see_running(&[3; 32], false);
+        assert_eq!(facts.running_doubt(), None);
+        assert!(facts.running_seen.is_some());
+        assert!(raised.grows_to(&facts) && facts.grows_to(&raised));
+        facts.see_running(&[3; 32], true);
+        assert_eq!(facts, raised);
+        let mut proved = AttemptFacts {
+            proof: Some(serde_json::Map::new()),
+            ..AttemptFacts::of(&attempt)
+        };
+        proved.see_running(&[3; 32], true);
+        assert_eq!(proved.running_seen, None);
+    }
+
+    /// An in-place restore keeps a doubt settled only as each copy that holds it says.
+    #[test]
+    fn test_journal_facts_running_seen_settled_in_every_copy_holding_it() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let mut raised = none.clone();
+        raised.see_running(&[3; 32], true);
+        let mut settled = raised.clone();
+        settled.see_running(&[3; 32], false);
+        for (backup, kept, doubt) in [
+            (&settled, &settled, None),
+            (&settled, &none, None),
+            (&none, &settled, None),
+            (&settled, &raised, Some([3; 32])),
+            (&raised, &settled, Some([3; 32])),
+        ] {
+            let merged = backup.clone().merged(kept.clone()).unwrap();
+            assert_eq!(merged.running_doubt(), doubt);
+        }
     }
 
     /// That the history listed the attempt ([`AttemptFacts::history_listed`]) only grows, and
@@ -2915,6 +3022,7 @@ pub(crate) mod tests {
         let seen = AttemptFacts {
             running_seen: Some(RunningSeen {
                 obligation: [3; 32],
+                settled: false,
             }),
             ..AttemptFacts::of(&attempt)
         };
@@ -2931,6 +3039,7 @@ pub(crate) mod tests {
         let elsewhere = AttemptFacts {
             running_seen: Some(RunningSeen {
                 obligation: [4; 32],
+                settled: false,
             }),
             ..AttemptFacts::of(&attempt)
         };
@@ -2950,6 +3059,7 @@ pub(crate) mod tests {
         let seen = AttemptFacts {
             running_seen: Some(RunningSeen {
                 obligation: [3; 32],
+                settled: false,
             }),
             ..AttemptFacts::of(&attempt)
         };

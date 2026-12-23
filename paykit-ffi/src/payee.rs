@@ -422,7 +422,9 @@ pub struct PeriodView {
     /// The payee's signed period details valid against the request, latest first. Each stays
     /// valid until its own expiry (Paykit wire 4.9, 5.3).
     pub details: Vec<PeriodDetailsView>,
-    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire 4.10).
+    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire
+    /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
+    /// request's `Paid` (Paykit spec 7.1).
     pub paid: bool,
     /// The payer's: the period isn't shown paid, but a payment of it may have been made
     /// (Paykit spec 7.2, 7.3). Show it as a one-time request's `MayBePaid`. Never set on the

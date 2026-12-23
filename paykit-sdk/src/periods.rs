@@ -94,7 +94,8 @@ pub enum PeriodPrice<'a> {
 }
 
 /// One Billing Period of a recurring request, from the period record the app holds (Paykit
-/// wire 5.3), or, on the payer's side, one attempted with no record yet that may be paid.
+/// wire 5.3), or, on the payer's side, one attempted with no record yet that is or may be
+/// paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeriodView {
@@ -106,7 +107,9 @@ pub struct PeriodView {
     /// first (Paykit wire 4.9, 5.3): the latest is the payer's default, and each stays valid
     /// until its own expiry. Details invalid against the request aren't shown.
     pub details: Vec<PeriodDetailsView>,
-    /// The record holds a proof of the period's payment, credited or not.
+    /// The record holds a proof of the period's payment, credited or not. The payer's also
+    /// where the period's claim is SETTLED or this app keeps that it was paid, as a one-time
+    /// request shows with [`crate::RequestStatus::Paid`] (Paykit spec 7.1).
     pub paid: bool,
     /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
     /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
