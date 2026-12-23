@@ -42,6 +42,10 @@ After a provider loss the publisher waits for its own recovery upload before res
 
 An extension scope prefix starts with `paykit-`. Reject a prefix that lacks the hyphen (wire 3.1, 4.3 and A14).
 
+### One app for a selling label
+
+While the newest `identity.json` lists app A with a certificate naming `paykit_request:shop1`, the signer refuses that label to another app B, and names the label and A (Section 3.1; Dispatch wire 3.9 step 7). Required cases: B's request at its review; B's request reviewed before A was approved, at its approval; and a renewal of B without a request that adds the label. A renews with the label. Once the newest `identity.json` no longer lists A, or lists a certificate without the label for it, B's request passes. Two apps may both hold plain `paykit_request`. A reader accepts two certificates that name the same label.
+
 ### Mixed protocol certificate
 
 A certificate holding another protocol's scopes beside Paykit's (Section 3.2, wire 3.1 "Several protocols"): its `permissions` hold every permission Paykit's scopes need and may hold more, Paykit's rules and bounds count only Paykit's scopes, and those scopes alone authorize Paykit's kinds (`documents.json` `multi_protocol_certificates`, `messages.json` `multi_protocol_senders`).
