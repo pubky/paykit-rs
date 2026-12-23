@@ -104,6 +104,18 @@ impl Paykit {
     /// with its next receive; durable duty events remain the client's (Dispatch spec 12.4).
     /// A removed app is refused first ([`Paykit::refuse_removed`]).
     pub(crate) async fn first_read_before_writing(&mut self) -> Result<()> {
+        self.make_first_read().await?;
+        self.require_first_read()?;
+        // A host can read through the App, or reload between its commit and Paykit's.
+        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
+            Box::pin(self.refresh_lists_when_due()).await?;
+        }
+        Ok(())
+    }
+
+    /// The reads of [`Paykit::first_read_before_writing`], which can end with the first read
+    /// still pending.
+    pub(crate) async fn make_first_read(&mut self) -> Result<()> {
         self.refuse_removed()?;
         if self.first_read_pending() {
             // Allow one listing page per registered Paykit collection. A larger listing
@@ -121,11 +133,6 @@ impl Paykit {
                     break;
                 }
             }
-        }
-        self.require_first_read()?;
-        // A host can read through the App, or reload between its commit and Paykit's.
-        if self.certificate_refused().is_none() && Box::pin(self.take_restore_verdict()).await? {
-            Box::pin(self.refresh_lists_when_due()).await?;
         }
         Ok(())
     }

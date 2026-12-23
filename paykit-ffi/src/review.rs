@@ -549,6 +549,10 @@ pub enum NotNowKind {
     /// certificate Paykit refuses, or for good, such as at the app's removal, returns that
     /// refusal instead.
     RecordReadOwed,
+    /// The app refused the renewed certificate its signer issued last: only the app record
+    /// waits, for the signer's next renewal. Show nothing and keep the edit; make it again once
+    /// a later renewal is taken.
+    RecordRenewalRefused,
     /// A raise of the block floor left unwritten waits before it is tried again.
     FloorRaiseWaiting,
     /// No service time is verified yet; a read of the Dispatch clears this.
@@ -676,6 +680,7 @@ impl From<&paykit_sdk::NotNowReason> for NotNowKind {
             R::FloorUnreadable => Self::FloorUnreadable,
             R::EndpointChangeUntold => Self::EndpointChangeUntold,
             R::RecordReadOwed => Self::RecordReadOwed,
+            R::RecordRenewalRefused => Self::RecordRenewalRefused,
             R::FloorRaiseWaiting => Self::FloorRaiseWaiting,
             R::NoServiceTime(_) => Self::NoServiceTime,
             R::ReadAgain(_) => Self::ReadAgain,

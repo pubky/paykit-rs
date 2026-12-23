@@ -1876,6 +1876,38 @@ async fn test_own_record_restored_changes_wait_for_confirmed_first_read() {
 }
 
 #[tokio::test]
+async fn test_own_record_change_answers_the_failure_of_its_read_as_itself() {
+    // Another session of the app's store registered a receive key since this one was loaded:
+    // the read the edit makes is refused for now, and only the client's own record is a wait of
+    // the record (Dispatch spec 3.6, 4.2). The same edit made again goes through.
+    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
+    let w = World::new();
+    let storage = store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let shop = w.join_with(&w.bob, "shop", scopes, publishing(), Arc::clone(&storage));
+    let app_id = shop.await.app_id();
+    let load = || {
+        let clock = Arc::clone(&w.clock);
+        w.load_with(&w.bob, Arc::clone(&storage), app_id, clock, publishing())
+    };
+    let mut here = load().await;
+    let mut there = load().await;
+    assert!(there.app_mut().rotate().await.unwrap());
+    drop(there);
+    let error = change_record(&mut here, RecordChange::Set)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
+        ),
+        "{error:?}"
+    );
+    change_record(&mut here, RecordChange::Set).await.unwrap();
+}
+
+#[tokio::test]
 async fn test_own_record_restored_upkeep_waits_for_a_completed_read() {
     use std::sync::Arc;
     let w = World::new();

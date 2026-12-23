@@ -511,6 +511,7 @@ fn not_now_code(reason: &crate::NotNowKind) -> &'static str {
         R::FloorUnreadable => "floor_unreadable",
         R::EndpointChangeUntold => "endpoint_change_untold",
         R::RecordReadOwed => "record_read_owed",
+        R::RecordRenewalRefused => "record_renewal_refused",
         R::FloorRaiseWaiting => "floor_raise_waiting",
         R::NoServiceTime => "no_service_time",
         R::ReadAgain => "read_again",
