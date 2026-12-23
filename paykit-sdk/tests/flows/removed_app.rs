@@ -316,11 +316,11 @@ async fn test_removed_app_open_payment_stays_in_doubt_for_the_new_approval() {
 }
 
 #[tokio::test]
-async fn test_removed_app_is_refused_by_the_steps_direct_calls_share() {
+async fn test_removed_app_is_refused_by_the_steps_its_calls_share() {
     // The removal is known from a read of the Homeserver alone: the client still takes itself
-    // for current. The step a host runs before a direct call of the client, the read of the
-    // lists and every end of reconcile mode refuse it, also after a restart with no network.
-    // What the wallet holds still reads.
+    // for current. The step a host runs before a direct call of the client, the calls that act,
+    // the read of the lists and every end of reconcile mode refuse it, also after a restart with
+    // no network. What the wallet holds still reads.
     let w = World::new();
     let kept = store();
     let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
@@ -339,6 +339,11 @@ async fn test_removed_app_is_refused_by_the_steps_direct_calls_share() {
         assert!(held.listed_cert(&app_id).is_some());
         assert_removed(wallet.refuse_removed());
         assert_removed(wallet.read_first_after_restore().await);
+        assert_removed(wallet.flush().await);
+        assert_removed(wallet.block(&w.bob_id()).await);
+        assert_removed(wallet.unblock(&w.bob_id()).await);
+        assert_removed(wallet.allow_connect(&w.bob_id()).await);
+        assert_removed(wallet.update_own_record().await);
         assert_removed(wallet.allow_list().await);
         assert_removed(wallet.finish_reconcile().await);
         assert_removed(
