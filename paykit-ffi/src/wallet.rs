@@ -40,7 +40,7 @@ enum Command {
 pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
     /// When the worker stops whatever it is doing, once the user signs out.
-    leave_by: watch::Sender<Option<Instant>>,
+    pub(crate) leave_by: watch::Sender<Option<Instant>>,
     /// How the leave ended, set once the worker has stopped and released the store.
     left: watch::Receiver<Option<LeaveOutcome>>,
     rail: Arc<crate::HostRail>,
@@ -339,11 +339,10 @@ impl NativeWallet {
     /// otherwise.
     ///
     /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
-    /// call, the leave included, and released its store. Delete the store and the keys. A
-    /// call the host was already given, such as `pay`, runs to its own end and its answer is
-    /// not used. A [`NativeWallet::feed_wait`] in progress touches neither the store nor the
-    /// keys, and ends by itself. Nothing is kept or tried again later. The App ID is never
-    /// approved again: signing in again is a new enrollment.
+    /// call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
+    /// Delete the store and the keys. A call the host was already given, such as `pay`, runs to
+    /// its own end and its answer is not used. Nothing is kept or tried again later. The App ID is never approved again:
+    /// signing in again is a new enrollment.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
@@ -362,10 +361,12 @@ impl NativeWallet {
             let _ = self.commands.send(Command::Leave);
             let mut left = self.left.clone();
             let ended = left.wait_for(Option::is_some);
-            match tokio::time::timeout_at((asked + limit).into(), ended).await {
-                Ok(Ok(outcome)) => (*outcome).ok_or(WalletError::Closed),
-                // The wallet was closed before without a leave.
-                Ok(Err(_)) => Err(WalletError::Closed),
+            let ended = tokio::time::timeout_at((asked + limit).into(), ended)
+                .await
+                .map(|outcome| outcome.ok().and_then(|outcome| *outcome));
+            match ended {
+                // None: the wallet was closed before without a leave.
+                Ok(outcome) => outcome.ok_or(WalletError::Closed),
                 // The host's own store still holds up its release.
                 Err(_) => Ok(LeaveOutcome::Pending),
             }

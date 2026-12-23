@@ -171,6 +171,27 @@ async fn leave_stops_a_busy_wallet(world: &World) -> TestResult {
     Ok(())
 }
 
+/// The wallet's feed loop is waiting when the user signs out: the leave ends the wait too, also
+/// while the Dispatch doesn't answer the leave.
+async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, _app, _signer) = wallet.await?;
+    wallet.receive().await?;
+    world.hold_back("POST", LEAVE);
+    let leaving = async {
+        while world.held_reads() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wallet.clone().leave_dispatch(1_000).await
+    };
+    let (waited, answer) = tokio::join!(Box::pin(wallet.feed_wait(25)), leaving);
+    assert!(matches!(waited, Err(WalletError::Closed)));
+    assert_eq!(answer?, LeaveOutcome::Pending);
+    Ok(())
+}
+
 /// The store can't confirm its release at the sign-out: the host deletes it all the same, so
 /// the process keeps no hold of it for a retry.
 async fn leave_gives_up_a_failed_release(world: &World) -> TestResult {
@@ -222,6 +243,11 @@ fn test_leave_stops_after_five_seconds_whatever_was_asked_for() {
 #[test]
 fn test_leave_stops_a_busy_wallet_at_the_limit() {
     run(Backend::Scripted, leave_stops_a_busy_wallet);
+}
+
+#[test]
+fn test_leave_ends_a_feed_wait() {
+    run(Backend::Scripted, leave_ends_a_feed_wait);
 }
 
 #[test]
