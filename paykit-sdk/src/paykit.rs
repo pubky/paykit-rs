@@ -1559,9 +1559,11 @@ impl Paykit {
     ///
     /// While it stands, no payment is handed off, nothing is written or sent and no backup is
     /// taken: each such call is refused with the client's `Paused`, and what the app holds
-    /// stays as it is and readable. Only [`Paykit::restore`] over the same store ends it, on
-    /// the user's own choice to go on with this device; there is nothing to ask them. A server
-    /// whose own older store was put back goes on with [`Paykit::restore_from_store`].
+    /// stays as it is and readable. A read of records the app hadn't all listed when it paused,
+    /// as soon after a restore, is refused the same way rather than show a part of them. Only
+    /// [`Paykit::restore`] over the same store ends it, on the user's own choice to go on with
+    /// this device; there is nothing to ask them. A server whose own older store was put back
+    /// goes on with [`Paykit::restore_from_store`].
     pub fn paused(&self) -> Option<crate::Pause> {
         self.app.pause()
     }
@@ -2038,7 +2040,7 @@ impl Paykit {
         // this would lose the mark for good.
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
-                self.keep_settled_mark(claim_key).await?;
+                self.keep_settled_mark(claim_key, None).await?;
             }
         }
         // Taken at the generation the read ended at, which may be of a provider loss it

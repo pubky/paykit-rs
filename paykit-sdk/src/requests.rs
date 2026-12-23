@@ -2597,7 +2597,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// [`Refusal::NotNow`] while the records aren't listed; the client's `Paused` for a paused
+    /// app that may lack some of them ([`Paykit::paused`]); a store failure.
     pub async fn requests(&self) -> Result<ActivityList<RequestView>> {
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.requests_inner()).await
@@ -3489,7 +3490,7 @@ impl Paykit {
         };
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if !recurring {
-            if let Some(read) = self.app.read_claim(&obligation).await? {
+            if let Some(read) = self.read_claim_and_keep_mark(&obligation).await? {
                 refuse_on_claim(&read.view)?;
             }
         }

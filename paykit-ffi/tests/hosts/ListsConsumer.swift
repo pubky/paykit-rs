@@ -64,4 +64,11 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     }
     precondition(received.count == 2 && received.first == original && received.last != original)
     try await seller.shutdown()
+    // The restored copy took over: the first copy pauses at its next read (Dispatch spec 3.6).
+    do {
+        _ = try await fixture.proposeAllowance(role: .allowee)
+        preconditionFailure("the shop's first copy went on after its restore")
+    } catch let WalletError.Recovery(failure) {
+        precondition(failure.code() == "paused")
+    }
 }

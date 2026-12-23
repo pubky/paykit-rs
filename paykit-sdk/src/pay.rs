@@ -52,7 +52,7 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, DispatchCopy, Initiator, KeptBatch,
+    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchCopy, Initiator, KeptBatch,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
     Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
@@ -4840,13 +4840,27 @@ impl Paykit {
     /// it, where that shows the claim SETTLED: a proof from the answer to this app's own
     /// write or a feed item, or the signed answer of a read (Paykit spec 7.2, Kept proofs;
     /// Dispatch wire 6.8). The mark keeps the later of the bounds the two give, so a claim
-    /// later shown FREE or gone stays paid. Nothing is written where the evidence doesn't
-    /// show the claim SETTLED, so no mark stands without a settled claim behind it.
-    pub(crate) async fn keep_settled_mark(&mut self, claim_key: &[u8; 32]) -> Result<()> {
-        let Some(evidence) = self.app.claim_evidence(claim_key).await? else {
-            return Ok(());
-        };
-        let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) else {
+    /// later shown FREE or gone stays paid. Nothing is written where neither shows the claim
+    /// SETTLED, so no mark stands without a settled claim behind it.
+    ///
+    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
+    /// it says that this service held the claim SETTLED where the evidence is still a lost
+    /// one's: the client keeps the view with more steps ([`Paykit::settled_before_a_loss`]).
+    pub(crate) async fn keep_settled_mark(
+        &mut self,
+        claim_key: &[u8; 32],
+        read: Option<&ClaimView>,
+    ) -> Result<()> {
+        let generation = self.app.cursor().generation;
+        let shown =
+            read.and_then(|view| crate::state::SettledObligation::from_view(view, generation));
+        let kept = self
+            .app
+            .claim_evidence(claim_key)
+            .await?
+            .as_ref()
+            .and_then(crate::state::SettledObligation::from_evidence);
+        let Some(seen) = crate::state::SettledObligation::merge_opt(shown, kept) else {
             return Ok(());
         };
         let slot = key::settled_obligation(claim_key);
@@ -4859,6 +4873,21 @@ impl Paykit {
             self.local_put(&slot, &merged).await?;
         }
         Ok(())
+    }
+
+    /// The claim `claim_key` read now, with its SETTLED mark kept where the answer shows it
+    /// SETTLED ([`Paykit::keep_settled_mark`]).
+    pub(crate) async fn read_claim_and_keep_mark(
+        &mut self,
+        claim_key: &[u8; 32],
+    ) -> Result<Option<ClaimRead>> {
+        let read = self.app.read_claim(claim_key).await?;
+        if let Some(read) = &read {
+            if read.view.status == ClaimStatus::Settled {
+                self.keep_settled_mark(claim_key, Some(&read.view)).await?;
+            }
+        }
+        Ok(read)
     }
 
     /// The write of `obligation`'s SETTLED mark that goes in the batch carrying its `done`,
@@ -4874,7 +4903,8 @@ impl Paykit {
         deadline: Option<u64>,
     ) -> Result<LocalWrite> {
         let slot = key::settled_obligation(obligation);
-        let at_done = state::SettledObligation::at_done(deadline, self.service_time());
+        let generation = self.app.cursor().generation;
+        let at_done = state::SettledObligation::at_done(deadline, self.service_time(), generation);
         let held = self.local_get::<state::SettledObligation>(&slot).await?;
         let mark = state::SettledObligation::merge_opt(held, Some(at_done)).unwrap_or(at_done);
         state::local_put(&slot, &mark)
@@ -4884,11 +4914,15 @@ impl Paykit {
     /// that a FREE view of it isn't a rollback by the service followed now, which never held
     /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
     /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
-    /// kept beyond what that proof shows. A view or a mark without one names no service, so it
-    /// may be the followed one's, and its loss of the claim still raises the alarm.
+    /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
+    /// which counts the proof's: the client keeps the lost service's proof also once the
+    /// followed one showed the claim SETTLED at a lower step. A view or a mark without a proof
+    /// names no service, so it may be the followed one's, and its loss of the claim still
+    /// raises the alarm.
     async fn settled_before_a_loss(
         &self,
         kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
+        mark: crate::state::SettledObligation,
     ) -> Result<bool> {
         let Some(kept) = kept else {
             return Ok(false);
@@ -4905,7 +4939,7 @@ impl Paykit {
             && self
                 .history_start()
                 .await?
-                .is_some_and(|start| proof.envelope().generation < start))
+                .is_some_and(|start| mark.settled_at_generation.is_some_and(|seen| seen < start)))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
@@ -4959,7 +4993,10 @@ impl Paykit {
                             fresh_evidence
                                 .as_ref()
                                 .and_then(crate::state::SettledObligation::from_evidence),
-                            crate::state::SettledObligation::from_view(view),
+                            crate::state::SettledObligation::from_view(
+                                view,
+                                self.app.cursor().generation,
+                            ),
                         ),
                     ),
                 );
@@ -4985,7 +5022,9 @@ impl Paykit {
             }
             if view.is_some()
                 && !settled.deletable(self.service_time())
-                && !self.settled_before_a_loss(before_evidence.as_ref()).await?
+                && !self
+                    .settled_before_a_loss(before_evidence.as_ref(), settled)
+                    .await?
             {
                 let alarm = self
                     .app

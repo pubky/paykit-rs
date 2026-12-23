@@ -644,19 +644,27 @@ impl Paykit {
     /// which only a listing writes, so a read that takes a certificate and fails, a failed
     /// write, a crash or a restart before the next listing loses nothing.
     pub(crate) async fn unlisted(&self) -> Result<Option<Unlisted>> {
+        let besides = self.unlisted_besides_missed().await?;
+        if besides != Some(Unlisted::Restore)
+            && self
+                .local_get::<bool>(key::MISSED_UNLISTED)
+                .await?
+                .is_some()
+        {
+            return Ok(Some(Unlisted::Missed));
+        }
+        Ok(besides)
+    }
+
+    /// [`Paykit::unlisted`] without a `missed` item's mark, which can stand beside another
+    /// cause.
+    async fn unlisted_besides_missed(&self) -> Result<Option<Unlisted>> {
         if self
             .local_get::<bool>(key::RECORDS_UNLISTED)
             .await?
             .is_some()
         {
             return Ok(Some(Unlisted::Restore));
-        }
-        if self
-            .local_get::<bool>(key::MISSED_UNLISTED)
-            .await?
-            .is_some()
-        {
-            return Ok(Some(Unlisted::Missed));
         }
         let Some(listed) = self.listed_cert().await? else {
             return Ok(Some(Unlisted::FirstListing));
@@ -1202,12 +1210,23 @@ impl Paykit {
             })
     }
 
+    /// `wait`, the refusal of a call until the app has read more, or in a paused app the
+    /// client's `Paused`: it reads nothing more, so calling again changes nothing until it is
+    /// restored on this device (Dispatch spec 3.6).
+    pub(crate) fn wait_unless_paused(&self, wait: PaykitError) -> PaykitError {
+        match self.app.pause() {
+            Some(_) => AppError::Refused(ClientRefusal::Paused).into(),
+            None => wait,
+        }
+    }
+
     /// Refused as not now while a wider certificate's scope keys are still missing: the
     /// records it adds can't be listed yet, and a call that acts on what they hold waits,
     /// with a reason of its own, so the host can tell the user the signer must come online.
+    /// A paused app never takes them ([`Paykit::wait_unless_paused`]).
     pub(crate) async fn refuse_while_scope_keys_missing(&self) -> Result<()> {
         if self.scope_keys_awaited().await?.is_some() {
-            return Err(keys_awaited());
+            return Err(self.wait_unless_paused(keys_awaited()));
         }
         Ok(())
     }
@@ -1290,12 +1309,22 @@ impl Paykit {
     /// For a call that only reads: refused as not now while the records aren't listed since
     /// a restore, or under the certificate held now, rather than showing a copy that may
     /// lack them as the records.
+    ///
+    /// A paused app lists nothing more. It shows what it held when a `missed` item alone
+    /// leaves its records unlisted, as the read that pauses it can leave behind: it held them
+    /// all before that item. For any other cause it may never have held some, and says that
+    /// it is paused ([`Paykit::wait_unless_paused`]).
     pub(crate) async fn refuse_while_unlisted(&self) -> Result<()> {
         self.refuse_while_scope_keys_missing().await?;
-        if self.unlisted().await?.is_some() {
-            return Err(unlisted());
+        let cause = if self.app.pause().is_some() {
+            self.unlisted_besides_missed().await?
+        } else {
+            self.unlisted().await?
+        };
+        match cause {
+            Some(_) => Err(self.wait_unless_paused(unlisted())),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the

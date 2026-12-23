@@ -247,9 +247,10 @@ impl WalletHost {
     /// can't sign now are answered as in `WalletHost::review_app`. A failure of one approval
     /// leaves it `Pending`, and one of the periodic work is
     /// `ResumedAppApprovals::periodic_work_error`. An error of the call itself ends all of it:
-    /// `Storage`, `NotSigner`, `UpdateRequired`, or `SignerRestoreRequired` where the signer's
-    /// records are behind, or no longer read or verify. It gives no outcome of the approvals the
-    /// call had already finished, and does no periodic work. After `Storage` the next call goes
+    /// `Storage`, `NotSigner`, `UpdateRequired`, `RetryLater` while an earlier step of the signer
+    /// isn't finished, or `SignerRestoreRequired` where the signer's records are behind, or no
+    /// longer read or verify. It gives no outcome of the approvals the call had already
+    /// finished, and does no periodic work. After `Storage` or `RetryLater` the next call goes
     /// on. On `SignerRestoreRequired` the wallet calls `WalletHost::restore_own_signer` by
     /// itself and then this again.
     ///
