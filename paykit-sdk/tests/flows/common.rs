@@ -1826,11 +1826,11 @@ pub struct FailNextKeep {
     settled: std::sync::atomic::AtomicBool,
     outbox_unread: std::sync::atomic::AtomicBool,
     outbox_down: std::sync::atomic::AtomicBool,
-    outbox_once: std::sync::atomic::AtomicBool,
     outbox_read: std::sync::atomic::AtomicBool,
     pending_unread: std::sync::atomic::AtomicBool,
     pending_down: std::sync::atomic::AtomicBool,
     keep_after_settle: std::sync::atomic::AtomicBool,
+    outbox_after_confirmation: std::sync::atomic::AtomicBool,
 }
 
 impl pubky_dispatch_client::store::StateStore for FailNextKeep {
@@ -1922,12 +1922,6 @@ impl FailNextKeep {
         self.pending_down
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    /// Once the client's next commit that queues a message applied, fail its next read of
-    /// the outbox, once.
-    pub fn fail_next_outbox_read_after_queue(&self) {
-        self.outbox_once
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
     /// Fail the client's next read of the outbox, once.
     pub fn fail_next_outbox_read(&self) {
         self.outbox_read
@@ -1937,6 +1931,12 @@ impl FailNextKeep {
     /// its outbox until [`FailNextKeep::heal_outbox`].
     pub fn fail_outbox_after_queue(&self) {
         self.outbox_unread
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Once a commit that keeps the user's confirmation of a list applied, fail the client's
+    /// next read of the outbox, once.
+    pub fn fail_next_outbox_read_after_confirmation(&self) {
+        self.outbox_after_confirmation
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn heal_outbox(&self) {
@@ -1990,6 +1990,10 @@ impl FailNextKeep {
             .writes()
             .iter()
             .any(|write| matches!(write, Write::Put { key, .. } if key.starts_with(b"out/")));
+        let confirms = batch.writes().iter().any(|write| {
+            matches!(write, Write::Put { value, .. }
+                if value.windows(16).any(|part| part == br#""confirmed":true"#))
+        });
         if keeps && self.before.swap(false, Ordering::SeqCst) {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
@@ -2006,7 +2010,7 @@ impl FailNextKeep {
         if queues && self.outbox_unread.swap(false, Ordering::SeqCst) {
             self.outbox_down.store(true, Ordering::SeqCst);
         }
-        if queues && self.outbox_once.swap(false, Ordering::SeqCst) {
+        if confirms && self.outbox_after_confirmation.swap(false, Ordering::SeqCst) {
             self.outbox_read.store(true, Ordering::SeqCst);
         }
         if settles && self.keep_after_settle.swap(false, Ordering::SeqCst) {
