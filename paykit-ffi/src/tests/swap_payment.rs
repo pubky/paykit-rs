@@ -1,6 +1,7 @@
 //! Paying a Paykit attempt with a swap (`specs/v0.2/capabilities-and-routing.md` Section 4.2).
 
 use super::{
+    contacts::host_with_fault,
     method::Account,
     reconcile::{receive, shop},
     storage::DeviceStore,
@@ -8,28 +9,33 @@ use super::{
     wallet::{enrolled_wallet, run},
     TestResult,
 };
+use crate::swap::{deadline_between, funding_deadline_ms, quote_of, shows_end};
+use crate::swap_payment::settled;
+use crate::swap_requests::may_lack;
 use crate::{
-    NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions, PaymentOutcome, PaymentStage,
-    SwapFunding, SwapHeldKind, SwapLockup, SwapPayment, SwapSent, SwapWrite, WalletError,
-    WalletHost, WalletScopes,
+    swap_payment_outcome, NativeWallet, PaymentDecision, PaymentEntry, PaymentOptions,
+    PaymentOutcome, PaymentStage, SwapFacts, SwapFunding, SwapHeldKind, SwapLockup, SwapPayment,
+    SwapPaymentOutcome, SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost,
+    WalletScopes,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
 };
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
-use pubky_dispatch_client::app::{LocalWrite, RecordTarget};
+use pubky_dispatch_client::app::{LocalWrite, RecordContent, RecordTarget, SharedRecord};
 use pubky_dispatch_core::enc::{b64, pubky_id};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use swap_protocol::collection;
 use swap_protocol::kinds::{uuid_bytes, Dir};
 use swap_protocol::record::SwapRecord;
+use swap_protocol::PROTOCOL;
 
 const LIGHTNING: &str = "btc-lightning-bolt11";
 const ONCHAIN: &str = "btc-regtest-p2wpkh";
@@ -284,6 +290,16 @@ impl Buyer {
 
     /// The identity's Dispatch provider is lost, and the wallet uploads its records to another.
     async fn lose_provider(&mut self, world: &World) -> TestResult {
+        self.declare_loss(world).await?;
+        self.wallet = self.host.load(self.app_id.clone()).await?;
+        for _ in 0..8 {
+            let _ = Box::pin(self.wallet.receive()).await;
+        }
+        Ok(())
+    }
+
+    /// The identity's Dispatch provider is lost, with the wallet stopped.
+    async fn declare_loss(&mut self, world: &World) -> TestResult {
         self.wallet.shutdown().await?;
         let owner = world.identity("buyer")?;
         Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
@@ -294,10 +310,6 @@ impl Buyer {
             pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
         ))
         .await?;
-        self.wallet = self.host.load(self.app_id.clone()).await?;
-        for _ in 0..8 {
-            let _ = Box::pin(self.wallet.receive()).await;
-        }
         Ok(())
     }
 
@@ -312,8 +324,12 @@ impl Buyer {
     async fn put(&self, change: impl FnOnce(&mut Value)) -> TestResult {
         let mut record = serde_json::to_value(self.read().await?)?;
         change(&mut record);
+        self.put_value(serde_json::to_vec(&record)?).await
+    }
+
+    /// Puts `value` in the record's place, whatever it holds.
+    async fn put_value(&self, value: Vec<u8>) -> TestResult {
         let target = self.target()?;
-        let value = serde_json::to_vec(&record)?;
         self.wallet
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -407,9 +423,21 @@ fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
 }
 
+/// Conflicting copies that no wait settles.
+fn conflicts<T>(result: Result<T, WalletError>) -> bool {
+    matches!(result, Err(WalletError::NeedsUser { failure })
+        if failure.code() == "swap_copies_conflict")
+}
+
 /// A refusal no repeat clears, with `code`.
 fn needs_user<T>(result: Result<T, WalletError>, code: &str) -> bool {
     matches!(result, Err(error) if swap::needs_user(&error, code))
+}
+
+/// The refusal of a second commit to a quote.
+fn quote_used<T>(result: Result<T, WalletError>) -> bool {
+    matches!(result, Err(WalletError::Permanent { failure })
+        if failure.code() == "swap_quote_used")
 }
 
 fn invalid<T>(result: Result<T, WalletError>) -> bool {
@@ -625,7 +653,7 @@ fn test_swap_payment_with_no_commit_fails_on_its_own() {
         buyer.assert_never_paid(&attempt).await?;
         // Its commit can't be made any more.
         assert!(invalid(buyer.commit(&attempt).await));
-        assert!(buyer.wallet.swap_records().await?.is_empty());
+        assert!(buyer.wallet.swap_records().await?.records.is_empty());
         Ok(())
     });
 }
@@ -873,6 +901,83 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
     });
 }
 
+/// A commit whose answer was lost stands in the swap's record: the same commit made again is
+/// `swap_quote_used`, and the record names the attempt, which goes on with that swap.
+#[test]
+fn test_swap_payment_commit_repeated_after_a_lost_answer_finds_its_own_record() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        world.lose_answer("POST", "/ops");
+        let lost = buyer.commit(&attempt).await;
+        assert!(
+            matches!(&lost, Err(WalletError::OutcomeUnknown { .. })),
+            "{lost:?}"
+        );
+        assert!(quote_used(buyer.commit(&attempt).await));
+        let names = buyer
+            .read()
+            .await?
+            .paykit
+            .and_then(|paykit| paykit.attempt_id);
+        assert_eq!(names.as_ref(), Some(&attempt));
+        // Its swap may still be made, so the attempt isn't ended for another quote yet.
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
+/// A record that doesn't parse is the user's to see from either call, whether the attempt
+/// waits or ended: no wait changes it.
+#[test]
+fn test_swap_payment_with_an_unreadable_record_is_no_wait() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer.put_value(br#"{"v":1}"#.to_vec()).await?;
+        for ended in [false, true] {
+            if ended {
+                buyer.cancelled().await?;
+            }
+            let code = "swap_record_unreadable";
+            assert!(needs_user(buyer.fund(world, &attempt).await, code));
+            assert!(needs_user(buyer.fail(&attempt).await, code));
+            assert_eq!(buyer.payment(&attempt).await?.commit_pending, !ended);
+        }
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// A record that reads but can't be relied on now stays a wait, as one that doesn't open yet
+/// does: each of the two calls reads the record through `settled` first.
+#[test]
+fn test_swap_payment_waits_while_its_record_is_doubtful() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        let held = buyer
+            .wallet
+            .with_wallet(|app| {
+                Box::pin(async move { Ok(app.app().records_of(collection::SWAPS).await?) })
+            })
+            .await?;
+        let held = held.into_iter().next().ok_or("no record")?;
+        assert!(settled(&held)?.is_some());
+        for doubt in [
+            (|held| held.doubtful = true) as fn(&mut SharedRecord),
+            |held| held.flagged = true,
+            |held| held.not_taken = true,
+        ] {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(waits(settled(&held)));
+        }
+        Ok(())
+    });
+}
+
 #[test]
 fn test_swap_payment_with_its_record_lost_waits_for_it() {
     run(Backend::Scripted, async |world: &World| {
@@ -896,6 +1001,8 @@ fn test_swap_payment_with_its_record_lost_waits_for_it() {
             .await?;
         assert!(waits(buyer.fail(&attempt).await));
         assert!(buyer.payment(&attempt).await?.commit_pending);
+        // Nor is it committed again, which would replace the hash its record is known by.
+        assert!(quote_used(buyer.commit(&attempt).await));
         // The same once the attempt ended by itself, from either call.
         buyer.cancelled().await?;
         buyer.assert_never_paid(&attempt).await?;
@@ -1123,6 +1230,279 @@ fn test_swap_payment_ended_and_refused_before_a_provider_loss_is_no_wait() {
     });
 }
 
+/// Each of a record's deadlines counts as passed during a read when it lies between the
+/// service times before and after it.
+#[test]
+fn test_swap_record_deadline_can_pass_while_it_is_read() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        let record = buyer.read().await?;
+        let quote = quote_of(record.quote.as_deref().ok_or("no quote")?).ok_or("no quote")?;
+        let funding = funding_deadline_ms(&record).ok_or("no contract")?;
+        let mut ends = [quote.body.valid_until * 1000, funding];
+        ends.sort_unstable();
+        assert!(ends[0] + 4 < ends[1]);
+        for end in ends {
+            let between = |before, after| deadline_between(&record, before, Some(after));
+            assert!(between(Some(end - 1), end + 1) && between(Some(end), end + 1));
+            assert!(!between(Some(end - 2), end - 1) && !between(Some(end + 1), end + 2));
+        }
+        assert!(deadline_between(&record, None, Some(ends[0] + 1)));
+        assert!(!deadline_between(&record, None, None));
+        Ok(())
+    });
+}
+
+/// A record whose quote ended since the last answer is read twice, and judged at the time
+/// before the second read; one with no deadline in between is read once.
+#[test]
+fn test_swap_record_read_across_a_deadline_is_read_again() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        let sent = async || -> Res<(usize, u64)> {
+            let before = world.requests_sent();
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), QID.into())
+                .await?
+                .ok_or("no record")?;
+            let at_ms = read.service_time_ms.ok_or("no time")?;
+            Ok((world.requests_sent() - before, at_ms))
+        };
+        let (once, at_ms) = sent().await?;
+        world.advance_ms(VALID_MS + 1000);
+        let (twice, later_ms) = sent().await?;
+        assert_eq!(twice, 2 * once);
+        assert!(later_ms > at_ms + VALID_MS);
+        assert_eq!(sent().await?.0, once);
+        Ok(())
+    });
+}
+
+/// Funding goes by the latest time verified: once the record is read again, a deadline or an
+/// invoice's life that ran out during those reads starts no payment.
+#[test]
+fn test_swap_payment_is_not_funded_when_its_time_runs_out_while_the_record_is_read() {
+    // The first record read from here on takes `ms`.
+    fn slow_read(world: &World, ms: u64) {
+        let (clock, slow) = (world.clock().clone(), AtomicBool::new(true));
+        world.distort(move |request, _| {
+            if request.method == "GET"
+                && request.url().contains("/records")
+                && slow.swap(false, Ordering::SeqCst)
+            {
+                clock.advance_ms(ms);
+            }
+        });
+    }
+    run(Backend::Scripted, async |world: &World| {
+        // Funding evidence is written already, so no fenced write stands before the handoff.
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        world.unreachable("GET", "/claims");
+        assert!(buyer.fund(world, &attempt).await.is_err());
+        assert!(buyer.read().await?.funding_started);
+        world.advance_ms(VALID_MS + 1000);
+        slow_read(world, FUND_MS - VALID_MS);
+        assert_eq!(
+            ended(buyer.fund(world, &attempt).await)?,
+            ("unfunded", "failed")
+        );
+        buyer.assert_never_paid(&attempt).await
+    });
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        let attempt = buyer.contracted(world).await?;
+        world.advance_ms(VALID_MS + 1000);
+        let lockup = SwapLockup {
+            txid: TXID.into(),
+            invoice_expires_at_s: world.now_ms() / 1000 + 600 + 600 * 7 + 50,
+        };
+        slow_read(world, 100_000);
+        let funding = Box::pin(
+            buyer
+                .wallet
+                .swap_fund_payment(attempt.clone(), Some(lockup)),
+        );
+        assert_eq!(ended(funding.await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// Whatever the copy that is read shows, conflicting copies fund and end no attempt: each of
+/// those calls reads the record through `settled` first.
+#[test]
+fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        let held = buyer
+            .wallet
+            .with_wallet(|app| {
+                Box::pin(async move { Ok(app.app().records_of(collection::SWAPS).await?) })
+            })
+            .await?;
+        let mut held = held.into_iter().next().ok_or("no record")?;
+        assert!(settled(&held)?.is_some());
+        assert!(!may_lack(&held));
+        let mut other = held.clone();
+        other.different_write_at_held_version = true;
+        assert!(may_lack(&other));
+        other.different_write_at_held_version = false;
+        other.divergent = true;
+        assert!(may_lack(&other));
+        held.divergent = true;
+        assert!(waits(settled(&held)));
+        // Waiting settles no copy that shows an end.
+        let RecordContent::Value(json) = held.content.clone() else {
+            return Err("no value".into());
+        };
+        let mut ended: Value = serde_json::from_slice(&json)?;
+        ended["refusal"] = json!({"message": ended["commit"], "request": null});
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(conflicts(settled(&held)));
+        // So does a copy beside another write at its version.
+        held.divergent = false;
+        held.different_write_at_held_version = true;
+        assert!(conflicts(settled(&held)));
+        held.different_write_at_held_version = false;
+        held.divergent = true;
+        // A newer write may still come to be taken.
+        held.not_taken = true;
+        assert!(waits(settled(&held)));
+        held.not_taken = false;
+        // The write over a timeout pair undoes it, so waiting for one settles that copy.
+        ended["refusal"] = Value::Null;
+        for member in ["unfunded", "timed_out"] {
+            ended[member] = json!(true);
+        }
+        ended["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(waits(settled(&held)));
+        // A pair the swap became final on after the mark is an end.
+        ended["uploaded"] = json!(true);
+        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
+        assert!(conflicts(settled(&held)));
+        held.divergent = false;
+        // A deleted record is none only while nothing about it is in doubt.
+        held.content = RecordContent::Deleted;
+        assert!(settled(&held)?.is_none());
+        let doubts: [fn(&mut SharedRecord); 6] = [
+            |held| held.divergent = true,
+            |held| held.doubtful = true,
+            |held| held.flagged = true,
+            |held| held.not_taken = true,
+            |held| held.different_write_at_held_version = true,
+            |held| held.authenticated = false,
+        ];
+        for doubt in doubts {
+            let mut held = held.clone();
+            doubt(&mut held);
+            assert!(waits(settled(&held)));
+        }
+        Ok(())
+    });
+}
+
+/// Which records say by themselves, once marked `uploaded`, that nothing pays the payee.
+#[test]
+fn test_swap_record_shows_an_end_that_a_lost_copy_may_undo() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        let record = serde_json::to_value(buyer.read().await?)?;
+        let ends = |change: fn(&mut Value)| -> Res<bool> {
+            let mut record = record.clone();
+            change(&mut record);
+            Ok(shows_end(&serde_json::from_value(record)?))
+        };
+        let pair = |record: &mut Value| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+        };
+        assert!(!ends(|_| {})?);
+        assert!(ends(|record| record["unfunded"] = json!(true))?);
+        // A timeout pair is undone by the mark, unless the record became final after it.
+        assert!(!ends(pair)?);
+        assert!(ends(|record| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+            record["uploaded"] = json!(true);
+        })?);
+        assert!(!ends(|record| {
+            record["unfunded"] = json!(true);
+            record["timed_out"] = json!(true);
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        })?);
+        // A refusal is an end only while no contract stands beside it.
+        assert!(!ends(
+            |record| record["refusal"] = json!({"message": record["commit"], "request": null})
+        )?);
+        assert!(ends(|record| {
+            record["refusal"] = json!({"message": record["commit"], "request": null});
+            record["contract"] = Value::Null;
+        })?);
+        assert!(ends(|record| {
+            record["compacted"] = json!({
+                "quote": b64(&[1; 32]), "commit": b64(&[2; 32]), "contract": null,
+                "refusal": null, "valid_until": 1, "amount_sat": "1",
+                "payment_hash": "11".repeat(32), "provider_pubkey": null, "lock": null,
+            });
+        })?);
+        Ok(())
+    });
+}
+
+/// While its quote's record names another attempt, one with a commit of its own waits, and one
+/// that made none ends.
+#[test]
+fn test_swap_payment_waits_for_its_own_commit_beside_a_record_of_another_attempt() {
+    beside_another_attempt(false, "failed");
+}
+
+#[test]
+fn test_swap_payment_ended_waits_for_its_own_commit_beside_a_record_of_another_attempt() {
+    beside_another_attempt(true, "resolved");
+}
+
+fn beside_another_attempt(cancelled: bool, outcome: &'static str) {
+    run(Backend::Scripted, async move |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer
+            .put(|record| record["paykit"]["attempt_id"] = json!("0".repeat(32)))
+            .await?;
+        if cancelled {
+            buyer.cancelled().await?;
+        }
+        assert!(waits(buyer.fund(world, &attempt).await));
+        assert!(waits(buyer.fail(&attempt).await));
+        assert_eq!(buyer.payment(&attempt).await?.commit_pending, !cancelled);
+        let key = format!("committed/{attempt}").into_bytes();
+        assert!(local(&buyer.wallet, key.clone()).await?.is_some());
+        buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let forget = LocalWrite::Delete { key };
+                    app.app_mut().protocol_commit(PROTOCOL, &[forget]).await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        if !cancelled {
+            assert!(invalid(buyer.fund(world, &attempt).await));
+        }
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", outcome));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
 /// A compacted record that names no attempt, uploaded after a provider loss, ends the wait of
 /// an attempt, and is no wait for one that ended.
 fn compacted(cancelled: bool, funds: bool, outcome: &'static str) {
@@ -1329,6 +1709,24 @@ fn test_swap_write_record_takes_no_recovered_mark_on_a_live_record() {
 }
 
 #[test]
+fn test_swap_write_record_rebuilds_a_lost_record_only_as_recovered() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let commit = buyer.commit_with(Value::Null).await?;
+        let mut record = serde_json::to_value(buyer.read().await?)?;
+        record["contract"] = buyer.contract(world, &commit).await?;
+        // Under an ID the Dispatch holds no record for.
+        record["quote_id"] = json!("0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b11");
+        for (recovered, written) in [(false, false), (true, true)] {
+            record["recovered"] = json!(recovered);
+            let write = buyer.wallet.swap_write_record(None, record.to_string());
+            assert_eq!(write.await.is_ok(), written);
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
     run(Backend::Scripted, async |world: &World| {
         let buyer = buyer(world, Dir::Reverse).await?;
@@ -1471,6 +1869,731 @@ fn test_swap_payment_opens_only_what_the_quote_delivers() {
             .await?
             .iter()
             .any(|payment| payment.commit_pending));
+        Ok(())
+    });
+}
+
+/// What `read` answers for `attempt` with `change` over its record.
+fn answers(
+    attempt: &str,
+    read: &SwapRecordRead,
+    change: &Value,
+    facts: &SwapFacts,
+) -> Res<SwapPaymentOutcome> {
+    let mut record: Value = serde_json::from_str(&read.json)?;
+    for (member, value) in change.as_object().ok_or("change")? {
+        record[member] = value.clone();
+    }
+    let mut read = read.clone();
+    read.json = record.to_string();
+    Ok(swap_payment_outcome(attempt.into(), read, facts.clone())?)
+}
+
+fn compacted_with(contract: bool, payment_hash: &str) -> Value {
+    json!({"quote": null, "commit": null, "contract": null, "refusal": null,
+        "compacted": {"quote": "x", "commit": "x", "contract": contract.then_some("x"),
+            "refusal": null, "valid_until": 1, "amount_sat": "20000",
+            "payment_hash": payment_hash, "provider_pubkey": null, "lock": null}})
+}
+
+fn with(mut base: Value, more: Value) -> Value {
+    for (member, value) in more.as_object().into_iter().flatten() {
+        base[member] = value.clone();
+    }
+    base
+}
+
+/// The attempt, and its swap's record read before and after its contract.
+async fn outcome_reads(
+    world: &World,
+    dir: Dir,
+) -> Res<(Buyer, String, SwapRecordRead, SwapRecordRead)> {
+    let buyer = buyer(world, dir).await?;
+    let attempt = buyer.open().await?;
+    let commit = buyer.commit(&attempt).await?;
+    let provider = pubky_id(&buyer.provider);
+    let read = || buyer.wallet.swap_read_record(provider.clone(), QID.into());
+    let committed = read().await?.ok_or("no record")?;
+    let contract = buyer.contract(world, &commit).await?;
+    buyer
+        .write(|record| {
+            record["contract"] = contract;
+            record["recovered"] = json!(false);
+        })
+        .await?;
+    let contracted = read().await?.ok_or("no record")?;
+    let listed = buyer.wallet.swap_records().await?.records;
+    assert_eq!(listed.first().ok_or("no record")?.service_time_ms, None);
+    Ok((buyer, attempt, committed, contracted))
+}
+
+/// `read` as of `ms` after it was made.
+fn after(read: &SwapRecordRead, ms: u64) -> Res<SwapRecordRead> {
+    let mut read = read.clone();
+    read.service_time_ms = Some(read.service_time_ms.ok_or("no time")? + ms);
+    Ok(read)
+}
+
+fn upload(read: &SwapRecordRead) -> SwapRecordRead {
+    let mut read = read.clone();
+    read.upload_current = true;
+    read
+}
+
+fn conflicting(read: &SwapRecordRead) -> SwapRecordRead {
+    let mut read = read.clone();
+    read.divergent = true;
+    read
+}
+
+#[test]
+fn test_swap_outcome_without_a_contract() {
+    use SwapPaymentOutcome::{Failed, NotThisPayment, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, open, _) = outcome_reads(world, Dir::Reverse).await?;
+        let expired = after(&open, VALID_MS + 1_000)?;
+        let mut untimed = expired.clone();
+        untimed.service_time_ms = None;
+        let forked = conflicting(&expired);
+        let none = SwapFacts::default();
+        let ruled_out = SwapFacts {
+            earlier_funding_ruled_out: true,
+            ..none.clone()
+        };
+        let resolved = json!({"user_resolved": true, "uploaded": true});
+        for (read, change, facts, answer) in [
+            // The provider may still answer, and no time read proves no expiry.
+            (&open, json!({}), &none, Unavailable),
+            (&untimed, json!({}), &none, Unavailable),
+            (&expired, json!({}), &none, Failed),
+            // A provider loss may have cut the contract.
+            (&upload(&expired), json!({}), &none, Unavailable),
+            // Nor do conflicting copies, whatever this one says; the user ends it.
+            (&forked, json!({}), &none, Unavailable),
+            (
+                &forked,
+                compacted_with(false, PAYMENT_HASH),
+                &none,
+                Unavailable,
+            ),
+            (
+                &forked,
+                json!({"paykit": {"attempt_id": null}}),
+                &none,
+                Unavailable,
+            ),
+            (&forked, resolved.clone(), &none, Unavailable),
+            (&forked, resolved.clone(), &ruled_out, Failed),
+            (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // The user's word alone is no evidence, nor is the history without it.
+            (&expired, resolved.clone(), &none, Unavailable),
+            (&upload(&expired), resolved.clone(), &ruled_out, Failed),
+            (&expired, json!({"uploaded": true}), &ruled_out, Unavailable),
+            // Only a final record is compacted, so an upload of it counts too.
+            (
+                &upload(&open),
+                compacted_with(false, PAYMENT_HASH),
+                &none,
+                Failed,
+            ),
+            // A swap of another payment, of none, and one rebuilt without its payment.
+            (
+                &expired,
+                json!({"paykit": {"attempt_id": "x"}}),
+                &none,
+                NotThisPayment,
+            ),
+            (
+                &expired,
+                json!({"paykit": {"attempt_id": null}}),
+                &none,
+                NotThisPayment,
+            ),
+            (&expired, json!({"paykit": null}), &none, NotThisPayment),
+            (
+                &expired,
+                json!({"paykit": null, "recovered": true}),
+                &none,
+                Unavailable,
+            ),
+            // A swap for no payment stays so once uploaded, finished or not.
+            (
+                &upload(&expired),
+                json!({"paykit": null}),
+                &none,
+                NotThisPayment,
+            ),
+            (
+                &upload(&expired),
+                with(json!({"paykit": null}), compacted_with(true, PAYMENT_HASH)),
+                &none,
+                NotThisPayment,
+            ),
+            // Another of the conflicting copies may name the attempt.
+            (&forked, json!({"paykit": null}), &none, Unavailable),
+            (
+                &forked,
+                json!({"paykit": {"attempt_id": "x"}}),
+                &none,
+                Unavailable,
+            ),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        for doubt in [
+            |read: &mut SwapRecordRead| read.doubtful = true,
+            |read: &mut SwapRecordRead| read.not_taken = true,
+            |read: &mut SwapRecordRead| read.flagged = true,
+        ] {
+            let mut read = expired.clone();
+            doubt(&mut read);
+            assert_eq!(answers(&attempt, &read, &json!({}), &none)?, Unavailable);
+        }
+        assert!(answers(&attempt, &open, &json!({"v": 2}), &none).is_err());
+        let mut unread = open.clone();
+        unread.json = "{}".into();
+        assert!(invalid(swap_payment_outcome(attempt, unread, none)));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_refused_commit() {
+    use SwapPaymentOutcome::{Failed, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let read = buyer
+            .wallet
+            .swap_read_record(pubky_id(&buyer.provider), QID.into())
+            .await?
+            .ok_or("no record")?;
+        for (code, answer) in [("busy", Failed), ("internal_error", Unavailable)] {
+            let body = json!({"code": code, "reason": "no"});
+            let message = buyer
+                .kept(world, "swap.refusal", &commit.hash, body)
+                .await?;
+            let refused = json!({"refusal": {"message": message, "request": null}});
+            let none = SwapFacts::default();
+            assert_eq!(answers(&attempt, &read, &refused, &none)?, answer, "{code}");
+            // Conflicting copies may hold a contract instead.
+            let forked = answers(&attempt, &conflicting(&read), &refused, &none)?;
+            assert_eq!(forked, Unavailable, "{code}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_reverse_contract() {
+    use SwapPaymentOutcome::{Failed, NotThisPayment, Paid, Pending, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, _, open) = outcome_reads(world, Dir::Reverse).await?;
+        let late = after(&open, FUND_MS + 1_000)?;
+        let none = SwapFacts::default();
+        let spent = |spend| SwapFacts {
+            spend: Some(spend),
+            ..none.clone()
+        };
+        let (paid, other, refunded) = (
+            spent(SwapSpend::PaidPayee),
+            spent(SwapSpend::PaidOther),
+            spent(SwapSpend::Refunded),
+        );
+        let quiet = SwapFacts {
+            no_claim_broadcast: true,
+            ..none.clone()
+        };
+        let answered = SwapFacts {
+            answered_failed: true,
+            ..none.clone()
+        };
+        let answered_paid = SwapFacts {
+            answered_failed: true,
+            ..paid.clone()
+        };
+        let started = json!({"funding_started": true});
+        let back = json!({"funding_started": true, "failed_back": true});
+        let recovered = json!({"recovered": true, "uploaded": true});
+        let resolved = with(recovered.clone(), json!({"user_resolved": true}));
+        let pair = json!({"unfunded": true, "timed_out": true});
+        let claimed = json!({"observed": {"claim_txid": TXID}});
+        let lockup = json!({"observed": {"funding_txid": TXID}});
+        let invalidated = SwapFacts {
+            invalidated_funding_txid: Some(TXID.into()),
+            ..none.clone()
+        };
+        for (read, change, facts, answer) in [
+            // Nothing started: only the deadline ends it, on a record that would show a start.
+            (&open, json!({}), &none, Unavailable),
+            (&late, json!({}), &none, Failed),
+            (&upload(&late), json!({}), &none, Pending),
+            (&late, recovered.clone(), &none, Pending),
+            (
+                &late,
+                json!({"recovered": true, "paykit": null}),
+                &none,
+                Unavailable,
+            ),
+            (&late, json!({"paykit": null}), &none, NotThisPayment),
+            // Started, it is pending until an end shows.
+            (&late, started.clone(), &none, Pending),
+            (&late, claimed.clone(), &none, Pending),
+            (&late, started.clone(), &paid, Paid),
+            (&late, started.clone(), &refunded, Failed),
+            (&late, started.clone(), &other, Pending),
+            // A payment failed back ends it only with no claim broadcast.
+            (&late, back.clone(), &none, Pending),
+            (&late, back.clone(), &quiet, Failed),
+            (&late, with(back.clone(), claimed), &quiet, Pending),
+            (&upload(&late), back.clone(), &quiet, Pending),
+            (
+                &late,
+                with(back.clone(), recovered.clone()),
+                &quiet,
+                Pending,
+            ),
+            (&late, started.clone(), &quiet, Pending),
+            // Of conflicting copies, none ends it: only the chain does.
+            (
+                &conflicting(&late),
+                json!({"unfunded": true}),
+                &none,
+                Pending,
+            ),
+            (
+                &conflicting(&late),
+                with(back.clone(), compacted_with(true, PAYMENT_HASH)),
+                &quiet,
+                Pending,
+            ),
+            (&conflicting(&late), started.clone(), &refunded, Failed),
+            (&conflicting(&late), started.clone(), &other, Pending),
+            (
+                &conflicting(&late),
+                with(started.clone(), json!({"user_resolved": true})),
+                &other,
+                Failed,
+            ),
+            (&conflicting(&late), json!({"unfunded": true}), &paid, Paid),
+            // Recorded unfunded by its funder, or past the timeout on a live record only.
+            (&open, json!({"unfunded": true}), &none, Failed),
+            (&open, json!({"unfunded": true}), &other, Pending),
+            (&open, with(started.clone(), pair.clone()), &none, Failed),
+            (
+                &upload(&open),
+                with(started.clone(), pair.clone()),
+                &none,
+                Pending,
+            ),
+            // A lockup seen undoes the pair, unless a conflicting transaction invalidated it.
+            (
+                &open,
+                with(started.clone(), with(pair.clone(), lockup.clone())),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(started.clone(), with(pair.clone(), lockup.clone())),
+                &invalidated,
+                Failed,
+            ),
+            // Another lockup than the invalidated one stands.
+            (
+                &open,
+                with(
+                    with(started.clone(), pair.clone()),
+                    json!({"observed": {"funding_txid": "ab".repeat(32)}}),
+                ),
+                &invalidated,
+                Pending,
+            ),
+            (
+                &open,
+                with(started.clone(), lockup.clone()),
+                &invalidated,
+                Pending,
+            ),
+            (
+                &open,
+                with(recovered.clone(), with(pair.clone(), lockup)),
+                &invalidated,
+                Pending,
+            ),
+            // Nor with a claim that may have been broadcast.
+            (
+                &open,
+                with(
+                    with(started.clone(), pair.clone()),
+                    json!({"observed": {"funding_txid": TXID, "claim_txid": TXID}}),
+                ),
+                &invalidated,
+                Pending,
+            ),
+            // A spend the host saw undoes the pair before the record shows it.
+            (&open, with(started.clone(), pair.clone()), &other, Pending),
+            // Reopened, the pair stays undone once the swap is final or compacted.
+            (
+                &open,
+                with(
+                    with(pair.clone(), recovered.clone()),
+                    json!({"final_at": "2026-12-18T12:00:00.000Z"}),
+                ),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(
+                    compacted_with(true, PAYMENT_HASH),
+                    with(pair.clone(), recovered.clone()),
+                ),
+                &none,
+                Pending,
+            ),
+            (
+                &open,
+                with(
+                    compacted_with(true, PAYMENT_HASH),
+                    with(back.clone(), recovered.clone()),
+                ),
+                &none,
+                Pending,
+            ),
+            // The user's answer stands against a contract recovered later, not against payment.
+            (&late, resolved.clone(), &none, Pending),
+            (&late, resolved.clone(), &answered, Failed),
+            (&late, resolved.clone(), &answered_paid, Paid),
+            (&late, resolved, &other, Failed),
+            (&late, started.clone(), &answered, Pending),
+            // Compacted, it answers as the full record did, an upload too.
+            (&open, compacted_with(true, PAYMENT_HASH), &none, Pending),
+            (&open, compacted_with(true, PAYMENT_HASH), &paid, Paid),
+            (
+                &upload(&open),
+                with(compacted_with(true, PAYMENT_HASH), pair),
+                &none,
+                Failed,
+            ),
+            (
+                &upload(&open),
+                with(compacted_with(true, PAYMENT_HASH), back),
+                &none,
+                Failed,
+            ),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_outcome_of_a_submarine_contract() {
+    use SwapPaymentOutcome::{Failed, Paid, Pending, Unavailable};
+    run(Backend::Scripted, async move |world: &World| {
+        let (_buyer, attempt, _, open) = outcome_reads(world, Dir::Submarine).await?;
+        let late = after(&open, FUND_MS + 1_000)?;
+        let preimage = "11".repeat(32);
+        // The SHA-256 of 32 bytes of 0x11.
+        let hash = "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc";
+        let mut commit: Value = serde_json::from_str::<Value>(&open.json)?["commit"].clone();
+        let msg = commit["msg"].as_str().ok_or("msg")?;
+        let msg = String::from_utf8(pubky_dispatch_core::enc::unb64(msg)?)?;
+        commit["msg"] = json!(b64(msg.replace(PAYMENT_HASH, hash).as_bytes()));
+        let hashed = json!({"commit": commit});
+        let started = with(hashed.clone(), json!({"observed": {"funding_txid": TXID}}));
+        let none = SwapFacts::default();
+        let known = SwapFacts {
+            preimage: Some(preimage.clone()),
+            ..none.clone()
+        };
+        let invalidated = SwapFacts {
+            invalidated_funding_txid: Some(TXID.into()),
+            ..none.clone()
+        };
+        let pair = json!({"unfunded": true, "timed_out": true});
+        let refunded = SwapFacts {
+            spend: Some(SwapSpend::Refunded),
+            ..none.clone()
+        };
+        let claimed = SwapFacts {
+            spend: Some(SwapSpend::PaidPayee),
+            ..none.clone()
+        };
+        for (read, change, facts, answer) in [
+            (&open, hashed.clone(), &none, Unavailable),
+            (&late, hashed.clone(), &none, Failed),
+            (&late, started.clone(), &none, Pending),
+            // The preimage pays, from the record or the host, if it is this invoice's.
+            (&late, started.clone(), &known, Paid),
+            (
+                &late,
+                with(started.clone(), json!({"preimage": preimage})),
+                &none,
+                Paid,
+            ),
+            (
+                &late,
+                json!({"observed": {"funding_txid": TXID}}),
+                &known,
+                Pending,
+            ),
+            (
+                &late,
+                with(started.clone(), json!({"preimage": "x"})),
+                &none,
+                Pending,
+            ),
+            (&upload(&open), compacted_with(true, hash), &known, Paid),
+            // Only a reverse lockup counts as never seen once invalidated.
+            (&open, with(started.clone(), pair.clone()), &none, Pending),
+            (
+                &open,
+                with(started.clone(), pair.clone()),
+                &invalidated,
+                Pending,
+            ),
+            (&open, with(hashed.clone(), pair.clone()), &none, Failed),
+            (&open, with(hashed.clone(), pair), &refunded, Pending),
+            (
+                &open,
+                with(hashed.clone(), json!({"unfunded": true})),
+                &refunded,
+                Pending,
+            ),
+            // Conflicting copies end nothing, an owner's refund included.
+            (
+                &conflicting(&late),
+                with(hashed.clone(), json!({"unfunded": true})),
+                &none,
+                Pending,
+            ),
+            (&conflicting(&late), started.clone(), &refunded, Pending),
+            // The provider may have paid before the owner's refund, and a spend is no preimage.
+            (&late, started.clone(), &refunded, Pending),
+            (&late, started, &claimed, Pending),
+        ] {
+            assert_eq!(answers(&attempt, read, &change, facts)?, answer, "{change}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_are_not_complete_with_one_unread() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        receive(&buyer.wallet, 0).await?;
+        assert!(buyer.wallet.swap_records().await?.complete);
+        // Another version's record, which this one can't parse.
+        buyer
+            .put(|record| record["dir"] = json!("sideways"))
+            .await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty() && !listed.complete);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_record_of_a_later_version_is_not_read() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        receive(&buyer.wallet, 0).await?;
+        buyer.put(|record| record["v"] = json!(2)).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty() && !listed.complete);
+        assert!(buyer.read().await.is_err());
+        // No wait makes it readable, so the payment that rests on it is the user's to see.
+        assert!(needs_user(
+            buyer.fail(&attempt).await,
+            "swap_record_unreadable"
+        ));
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_name_an_attempt_whose_commit_may_land() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        receive(&buyer.wallet, 0).await?;
+        assert!(buyer.wallet.swap_records().await?.complete);
+        world.unreachable("POST", "/ops");
+        assert!(buyer.commit(&attempt).await.is_err());
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.is_empty());
+        assert_eq!(listed.unrecorded_attempts, [attempt]);
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && listed.complete);
+        assert!(listed.unrecorded_attempts.is_empty());
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_name_an_attempt_whose_record_is_missing() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        buyer.commit(&attempt).await?;
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.complete && listed.unrecorded_attempts.is_empty());
+        // Rebuilt from the provider's listing it names no attempt, and holds the commit.
+        buyer
+            .put(|record| {
+                record["paykit"] = Value::Null;
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        receive(&buyer.wallet, 0).await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.complete);
+        assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+        // Nor does the user's mark on it tell the attempt was no swap's.
+        buyer
+            .put(|record| record["paykit"] = json!({"attempt_id": null}))
+            .await?;
+        let listed = buyer.wallet.swap_records().await?;
+        assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+        // A restored backup still names the commit of a record lost with its provider, and one
+        // whose write can't be told any more.
+        let committed = format!("committed/{}", b64(&[7; 16])).into_bytes();
+        let committing = format!("committing/{}", b64(&[8; 16])).into_bytes();
+        buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let lost = [(committed, vec![7; 32]), (committing, vec![8; 16])]
+                        .map(|(key, value)| LocalWrite::Put { key, value });
+                    app.app_mut().protocol_commit(PROTOCOL, &lost).await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        // Each holds up its own attempt only.
+        let listed = buyer.wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && listed.complete);
+        let mut unrecorded = [attempt, b64(&[7; 16]), b64(&[8; 16])];
+        unrecorded.sort();
+        let mut named = listed.unrecorded_attempts;
+        named.sort();
+        assert_eq!(named, unrecorded);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_name_a_restored_attempt_only_after_a_provider_loss() {
+    for lost in [true, false] {
+        run(Backend::Scripted, async move |world: &World| {
+            let mut buyer = buyer(world, Dir::Reverse).await?;
+            // One that ended before the backup made no commit after it.
+            let over = buyer.open().await?;
+            assert_eq!(ended(buyer.fail(&over).await)?, ("unfunded", "failed"));
+            let attempt = buyer.open().await?;
+            // The backup knows the attempt's swap, not the commit made since.
+            let backup = buyer.wallet.backup().await?;
+            if lost {
+                buyer.commit(&attempt).await?;
+                buyer.declare_loss(world).await?;
+            } else {
+                buyer.wallet.shutdown().await?;
+            }
+            buyer.wallet = buyer.host.restore(buyer.app_id.clone(), backup).await?;
+            for _ in 0..8 {
+                let _ = Box::pin(buyer.wallet.receive()).await;
+            }
+            receive(&buyer.wallet, 0).await?;
+            let listed = buyer.wallet.swap_records().await?;
+            assert!(listed.records.is_empty() && listed.complete);
+            // With the provider kept, no record in a whole read proves that no commit was made.
+            let unrecorded = if lost { vec![attempt] } else { Vec::new() };
+            assert_eq!(listed.unrecorded_attempts, unrecorded);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn test_swap_records_forget_a_commit_that_never_went_out_once_its_attempt_ends() {
+    for cancelled in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            let mut buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.open().await?;
+            // Its write was refused so long ago that the client no longer tells.
+            let key = format!("committing/{attempt}").into_bytes();
+            buyer
+                .wallet
+                .with_wallet(move |app| {
+                    Box::pin(async move {
+                        let value = vec![8; 16];
+                        let old = [LocalWrite::Put { key, value }];
+                        app.app_mut().protocol_commit(PROTOCOL, &old).await?;
+                        Ok(())
+                    })
+                })
+                .await?;
+            let listed = buyer.wallet.swap_records().await?;
+            assert_eq!(listed.unrecorded_attempts, [attempt.as_str()]);
+            if cancelled {
+                buyer.cancelled().await?;
+            }
+            let told = if cancelled { "resolved" } else { "failed" };
+            assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", told));
+            let listed = buyer.wallet.swap_records().await?;
+            assert!(listed.unrecorded_attempts.is_empty());
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
+    run(Backend::Scripted, async move |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        buyer.declare_loss(world).await?;
+        let (host, fault) = host_with_fault(buyer.host);
+        fault.fail_on(Some("/recovery/upload"));
+        let wallet = host.load(buyer.app_id).await?;
+        for _ in 0..4 {
+            let _ = Box::pin(wallet.receive()).await;
+        }
+        let listed = wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && !listed.complete);
+        fault.fail_on(None);
+        for _ in 0..8 {
+            let _ = Box::pin(wallet.receive()).await;
+        }
+        // The first answer after the upload makes the next read list the records anew.
+        assert!(!wallet.swap_records().await?.complete);
+        receive(&wallet, 0).await?;
+        assert!(wallet.swap_records().await?.complete);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_records_are_not_complete_before_a_read_of_this_load() {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.commit_with(Value::Null).await?;
+        buyer.wallet.shutdown().await?;
+        let wallet = buyer.host.load(buyer.app_id).await?;
+        let listed = wallet.swap_records().await?;
+        assert!(listed.records.len() == 1 && !listed.complete);
+        receive(&wallet, 0).await?;
+        assert!(wallet.swap_records().await?.complete);
         Ok(())
     });
 }

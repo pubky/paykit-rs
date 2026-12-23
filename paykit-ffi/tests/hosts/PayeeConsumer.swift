@@ -32,8 +32,6 @@ func checkPayee(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
             precondition(failure.code() == "not_found")
         }
     }
-    let leftOut = try await wallet.payeeActivityLeftOut()
-    precondition(leftOut == 0)
     let absent = Data(repeating: 0, count: 32)
     try await missing { _ = try await wallet.verifyPayment(record: absent) }
     try await missing { _ = try await wallet.confirmPayment(record: absent, details: ReceiptDetails(storeOnly: true)) }

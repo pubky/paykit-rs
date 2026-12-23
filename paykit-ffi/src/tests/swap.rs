@@ -241,7 +241,7 @@ async fn commit_and_record(world: &World) -> TestResult {
             .await,
         Err(WalletError::InvalidInput { .. })
     ));
-    assert!(wallet.swap_records().await?.is_empty());
+    assert!(wallet.swap_records().await?.records.is_empty());
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),
@@ -293,7 +293,9 @@ async fn commit_and_record(world: &World) -> TestResult {
     let sent = wallet
         .swap_commit(pubky_id(&provider), commit_body(), record.clone(), None)
         .await?;
-    let records = wallet.swap_records().await?;
+    let listed = wallet.swap_records().await?;
+    assert!(listed.complete);
+    let records = listed.records;
     assert_eq!(records.len(), 1);
     let stored: SwapRecord = serde_json::from_str(&records[0].json)?;
     let kept = stored.commit.clone().ok_or("no commit kept")?;
@@ -958,6 +960,259 @@ async fn timeout_over_upload(world: &World) -> TestResult {
     assert!(written.uploaded && written.unfunded && written.timed_out);
     assert!(written.final_at.is_none());
     Ok(())
+}
+
+/// Another app of the identity `signer` keeps, enrolled for `swap`.
+async fn laptop_of(
+    world: &World,
+    signer: &mut pubky_dispatch_signer::Signer,
+) -> Res<Arc<NativeWallet>> {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
+    let reference = vec![44; 16];
+    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let auth = AuthRequest {
+        client_id: "laptop.example".into(),
+        client_key: [7; 32],
+        caps: format!("{}:rw", info.app_record_path),
+        secret: [13; 32],
+    };
+    let request = enrollment
+        .prepare_enrollment(
+            reference.clone(),
+            auth.client_id.clone(),
+            auth.client_key.into(),
+            auth.caps.clone(),
+            auth.secret.into(),
+            scopes,
+        )
+        .await?;
+    let review = signer.review(&serde_json::from_slice(&request.signed_request)?, &auth)?;
+    let approved = Box::pin(signer.approve(review)).await?;
+    let owner = world.identity("buyer")?.public();
+    enrollment
+        .accept_approval(reference.clone(), owner.into(), approved.claim.clone())
+        .await?;
+    let laptop = Box::pin(host(world, root.path(), account).complete_enrollment(reference)).await?;
+    signer.claim_delivered(&approved.request).await?;
+    laptop.receive().await?;
+    std::mem::forget(root);
+    Ok(laptop)
+}
+
+/// Puts the record `wallet` reads now with `change`, past the swap rules.
+async fn put_past_rules(
+    wallet: &NativeWallet,
+    provider: [u8; 32],
+    change: impl FnOnce(&mut Value),
+) -> TestResult {
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    let mut record: Value = serde_json::from_str(&read.json)?;
+    change(&mut record);
+    let value = serde_json::to_vec(&record)?;
+    let natural = collection::natural_key(&provider, &uuid_bytes(QID).ok_or("qid")?);
+    let target = RecordTarget::new(collection::collection(), &natural);
+    wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut()
+                    .put_record(&target, &value, Vec::new())
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    Ok(())
+}
+
+/// After a provider loss the laptop writes over its older copy, and the wallet's newer one,
+/// which shows a funding, comes in as a conflicting upload. The laptop's next write would
+/// remove it: it needs the user where its own copy shows the swap's `end`, and otherwise leaves
+/// the record marked as one whose missing members prove nothing.
+async fn conflicting_copies(world: &World, end: End) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (_, wallet, _, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    let owner = world.identity("buyer")?;
+    let provider = world.identity("provider")?.public();
+    let laptop = Box::pin(laptop_of(world, &mut signer)).await?;
+    wallet.receive().await?;
+    let record = record(&wallet, provider, owner.public(), world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), record, None)
+        .await?;
+    put_past_rules(&wallet, provider, |record| {
+        match end {
+            End::None => contract(record),
+            End::Unfunded => {
+                contract(record);
+                record["unfunded"] = json!(true);
+            }
+            End::Timeout | End::TimedOut => {
+                timed_out(record);
+                record["uploaded"] = json!(matches!(end, End::TimedOut));
+                record["final_at"] = json!("2026-12-18T11:00:00.000Z");
+            }
+            // Any kept message serves: the write goes by the refusal being there.
+            End::Refused => {
+                record["refusal"] = json!({"message": record["commit"], "request": null});
+            }
+        }
+    })
+    .await?;
+    laptop.receive().await?;
+    let read = || laptop.swap_read_record(pubky_id(&provider), QID.into());
+    assert!(!read().await?.ok_or("no record")?.divergent);
+    put_past_rules(&wallet, provider, |record| {
+        contract(record);
+        record["refusal"] = Value::Null;
+        for member in ["unfunded", "timed_out", "uploaded"] {
+            record[member] = json!(false);
+        }
+        record["final_at"] = Value::Null;
+        record["funding_started"] = json!(true);
+    })
+    .await?;
+
+    Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
+    let successor = "https://swap-successor.payments.test";
+    world.add_dispatch(successor, &[&owner]).await?;
+    Box::pin(signer.declare_provider_loss(
+        successor,
+        pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+    ))
+    .await?;
+    world.advance_ms(11 * 60_000);
+    upload(&laptop).await;
+    // Unmarked, as a live write that no rule saw may stand.
+    put_past_rules(&laptop, provider, |record| {
+        record["detail"] = json!("lockup_pending");
+    })
+    .await?;
+    upload(&wallet).await;
+    upload(&laptop).await;
+    let conflicted = read().await?.ok_or("no record")?;
+    assert!(conflicted.divergent && !conflicted.upload_current);
+    let held: SwapRecord = serde_json::from_str(&conflicted.json)?;
+    assert!(!held.funding_started);
+    assert_eq!(held.uploaded, matches!(end, End::TimedOut));
+    assert_eq!(
+        held.unfunded,
+        matches!(end, End::Unfunded | End::Timeout | End::TimedOut)
+    );
+    assert_eq!(held.holds_refusal(), matches!(end, End::Refused));
+
+    let mut mine: Value = serde_json::from_str(&conflicted.json)?;
+    mine["state_at"] = json!("2026-12-18T12:00:05.000Z");
+    let write =
+        |mine: &Value| laptop.swap_write_record(Some(conflicted.json.clone()), mine.to_string());
+    let written = write(&mine).await;
+    let after = read().await?.ok_or("no record")?;
+    if !matches!(end, End::None | End::Timeout) {
+        assert!(
+            matches!(&written, Err(WalletError::NeedsUser { failure }) if failure.code() == "swap_copies_conflict"),
+            "{written:?}"
+        );
+        assert!(after.divergent);
+        // Nor does the user's word settle it.
+        mine["user_resolved"] = json!(true);
+        let resolved = write(&mine).await;
+        assert!(
+            matches!(&resolved, Err(WalletError::NeedsUser { failure }) if failure.code() == "swap_copies_conflict"),
+            "{resolved:?}"
+        );
+        // Evidence that undoes the end goes through: a contract recovered beside the refusal, or
+        // a funding seen after a timeout.
+        mine["user_resolved"] = json!(false);
+        match end {
+            End::Refused => {
+                contract(&mut mine);
+                mine["recovered"] = json!(true);
+            }
+            End::TimedOut => mine["observed"]["funding_txid"] = json!("ab".repeat(32)),
+            End::None | End::Timeout | End::Unfunded => return Ok(()),
+        }
+        let undone = write(&mine).await;
+        assert!(
+            matches!(undone, Ok(SwapWrite::Written { .. })),
+            "{undone:?}"
+        );
+        let after = read().await?.ok_or("no record")?;
+        assert!(!after.divergent);
+        let after: SwapRecord = serde_json::from_str(&after.json)?;
+        assert!(after.uploaded && after.final_at.is_none());
+    } else {
+        assert!(
+            matches!(written, Ok(SwapWrite::Written { .. })),
+            "{written:?}"
+        );
+        assert!(!after.divergent);
+        let after: SwapRecord = serde_json::from_str(&after.json)?;
+        assert!(after.uploaded && after.final_at.is_none());
+    }
+    Ok(())
+}
+
+/// What the laptop's own copy shows of the swap's end.
+#[derive(Clone, Copy)]
+enum End {
+    None,
+    Unfunded,
+    /// A timeout from before any mark, which any write undoes.
+    Timeout,
+    /// A timeout the swap became final on after the mark.
+    TimedOut,
+    Refused,
+}
+
+#[test]
+fn test_swap_record_write_over_conflicting_copies_undoes_a_timeout() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Timeout).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_over_conflicting_copies_marks_it() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::None).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_needs_the_user_where_a_conflicting_copy_may_undo_its_end() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Unfunded).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_needs_the_user_on_a_timed_out_swap_in_conflict() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::TimedOut).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_needs_the_user_on_a_refused_swap_in_conflict() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Refused).await
+    });
 }
 
 /// Writes `change` over the record read now, expecting it refused for `member`.

@@ -1090,10 +1090,13 @@ impl Paykit {
                 // An error that names no kept batch means none was kept, but for a store
                 // failure: the client gives it when it can't read whether it kept one, and
                 // when the batch applied and saving that failed. The store says which, unless
-                // it still can't be read.
+                // it still can't be read. A delivery that failed is of a batch the client
+                // dropped: nothing of it was recorded or queued, so there is no request.
                 (None, AppError::Store(store)) => match self.app.delivery(&msg_id).await {
+                    Ok(None | Some(Delivery::Failed { .. })) => {
+                        return Err(AppError::Store(store).into())
+                    }
                     Ok(Some(delivery)) => MessageDelivery::of(delivery),
-                    Ok(None) => return Err(AppError::Store(store).into()),
                     Err(_) => return Err(PaykitError::MaybeSent(store)),
                 },
                 (None, error) => return Err(error.into()),

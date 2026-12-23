@@ -191,8 +191,8 @@ pub struct ProviderLoss {
     /// The acceptance time to ask re-sends from: the time of the cursor at the old service
     /// (Dispatch spec 12.6 step 4).
     pub accepted_from_ms: u64,
-    /// Until when an attempt could have been authorized at the old service: the declaration plus
-    /// the residual window and the offset between the services' clocks.
+    /// Until when an attempt could have been authorized at the old service, by that service's
+    /// time: 35 minutes after the declaration (Dispatch spec 12.6, Residual risk).
     pub uncertain_until_ms: u64,
     /// Items the new service counted as unverified in the app's signed evidence upload, a
     /// total across the upload (Dispatch wire 7.4.14).

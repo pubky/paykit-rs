@@ -95,6 +95,17 @@ impl NativeWallet {
     }
 }
 
+/// Whether a rotation was refused because the app keeps no push key to replace, before
+/// anything was sent. The Dispatch client says so in the text of its `NotNow` only, which it
+/// gives for its waits too: a text this doesn't know stays one of those.
+fn no_push_key(error: &app::AppError) -> bool {
+    matches!(
+        error,
+        app::AppError::Refused(app::Refusal::NotNow(why))
+            if why == "no push registration at this service" || why == "no push key to replace"
+    )
+}
+
 /// Refuses, as `field`, a relay URL the relay at `host` would refuse: one that isn't `https`
 /// on port 443 without user info (Dispatch wire 8.1), or that names another host than the
 /// relay origin's, as `HttpPushRelay` refuses it. The relay refuses it only after the service
@@ -227,9 +238,11 @@ impl NativeWallet {
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
     /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-    /// `push_not_registered` without a finished registration at the current service: call
-    /// `register_push`, which also finishes one that was interrupted. Refused as
-    /// `client_not_now` when the registration kept changing, as for `register_push`. After a
+    /// `push_not_registered`, with nothing sent, when the app keeps no push key at the current
+    /// service: call `register_push`, which also finishes a registration interrupted before it
+    /// got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
+    /// Refused as `client_not_now` when the registration kept changing, as for
+    /// `register_push`. After a
     /// `push_relay_refused` the old push key may no longer be active and the saved setting holds
     /// the refused inputs: call `register_push` again with correct ones. When a first read is
     /// owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
@@ -248,15 +261,12 @@ impl NativeWallet {
                 app.read_first_after_restore().await?;
                 // The rotation sends the saved relay URL to this relay: one on another host
                 // would be refused only after the new key replaced the working one.
-                let current = app.app().push_registration().await?;
-                if let Some(current) = &current {
+                if let Some(current) = app.app().push_registration().await? {
                     check_relay_url(&host, &current.relay_url, "push relay origin")?;
                 }
                 match app.app_mut().rotate_push_key(&relay).await {
                     Ok(rotated) => Ok(rotated.into()),
-                    // With none finished, a rotation that finds one interrupted and one that
-                    // kept changing end the same way: `register_push` is the call to make.
-                    Err(error) if current.is_none() => Err(crate::error::not_now_as(
+                    Err(error) if no_push_key(&error) => Err(crate::error::not_now_as(
                         error.into(),
                         crate::error::PUSH_NOT_REGISTERED,
                     )),

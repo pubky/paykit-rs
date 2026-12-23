@@ -888,11 +888,11 @@ pub(crate) fn store_bundle_from(
     cert: &pubky_dispatch_core::records::AppCert,
     first: u64,
 ) {
-    store_bundle_at(w, w.alice.dispatch(), app, cert, first);
+    store_bundle_at(&w.alice, w.alice.dispatch(), app, cert, first);
 }
 
 pub(crate) fn store_bundle_at(
-    w: &World,
+    signer: &pubky_dispatch_client::testing::TestSigner,
     dispatch: &pubky_dispatch_client::testing::ScriptedDispatch,
     app: [u8; 16],
     cert: &pubky_dispatch_core::records::AppCert,
@@ -902,7 +902,7 @@ pub(crate) fn store_bundle_at(
     let epoch = dispatch.identity_doc().unwrap().data_epoch();
     let protocol = paykit_sdk::PaykitProtocol::new();
     let parts = pubky_dispatch_core::records::seal_bundle_parts(
-        w.alice.identity().key(),
+        signer.identity().key(),
         cert,
         first,
         epoch,

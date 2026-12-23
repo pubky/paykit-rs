@@ -512,7 +512,8 @@ impl WalletHost {
     /// `InvalidInput`, field `sign-in link`, and one whose relay isn't public HTTPS is the same,
     /// field `sign-in link relay`. `ApprovalRefused` answers a request made to
     /// another identity, the wallet's own app, scopes that are unknown or break their
-    /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
+    /// protocol's rules, Homeserver paths the app chose itself, and an App ID removed earlier.
+    /// `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
     /// behind. An unfinished enrollment, a restore that takes over from another installation, a
     /// recovery, a hand-over and an erasure are refused too: an unfinished enrollment or such a
@@ -544,6 +545,11 @@ impl WalletHost {
                 refuse_on_alarm(signer)?;
                 refuse_own_app(store, &link.request().body().app_id).await?;
                 let review = signer.review_link(&text).map_err(call_error)?;
+                // The user must see each path the app chose itself (Dispatch spec 3.4), and
+                // `AppReviewView` can't show one yet.
+                if review.grant_paths.iter().any(|path| path.purpose.is_none()) {
+                    return Err(WalletError::ApprovalRefused);
+                }
                 let dispatch_origin = stored_origin(signer)
                     .map_err(call_error)?
                     .ok_or(WalletError::NotSigner)?;

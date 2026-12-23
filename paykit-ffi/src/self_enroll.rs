@@ -5,12 +5,12 @@ use crate::{fixed, runtime::SIGNER_TURN_LIMIT, SignerStore, WalletError, WalletH
 use paykit_sdk::PaykitError;
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, HomeserverWriter, Refusal as AppRefusal},
-    error::StoreError,
+    error::{ClientError, StoreError},
     store::StoreHandle,
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{
-    records::{check_caps, is_origin, AppRequest, AuthRequest},
+    records::{check_caps, is_origin, AppRequest, AuthRequest, PathAccess},
     sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
@@ -104,6 +104,18 @@ impl Homeserver for SignerHomeserver {
 /// A failure of the signer that a later call may pass.
 fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
+}
+
+/// The failure of a survey, which only reads: an answer the service didn't sign, such as a
+/// proxy's `503`, leaves nothing behind that another call could repeat, unlike one to a
+/// request that changes something (Dispatch wire 7.1).
+fn map_survey_error(error: SignerError) -> WalletError {
+    match error {
+        SignerError::Dispatch(ClientError::BadServiceSignature { .. }) => {
+            retry_later("no usable answer about the account came from the service")
+        }
+        error => map_signer_error(error),
+    }
 }
 
 pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
@@ -299,8 +311,15 @@ impl WalletHost {
         let grant_paths = protocols
             .grant_paths(&body.app_id, &body.scopes)
             .map_err(map_signer_error)?;
-        let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
-        check_caps(&body.caps, &body.app_id, &extra).map_err(|_| WalletError::ApprovalRefused)?;
+        let further =
+            check_caps(&body.caps, &body.app_id).map_err(|_| WalletError::ApprovalRefused)?;
+        // No one reviews this request's paths, so it names none but the protocols' own.
+        let added = |path: &str, access| {
+            access == PathAccess::ReadWrite && grant_paths.iter().any(|p| p.path == path)
+        };
+        if !further.iter().all(|(path, access)| added(path, *access)) {
+            return Err(WalletError::ApprovalRefused);
+        }
         let asked: Vec<&str> = body
             .caps
             .split(',')
@@ -489,7 +508,7 @@ impl WalletHost {
                         let survey =
                             Signer::survey_key_recovery_new(env.clone(), open_keyring()?).await;
                         let _ = signer_store.finish_leases().await;
-                        if survey.map_err(map_signer_error)?.signer != saved {
+                        if survey.map_err(map_survey_error)?.signer != saved {
                             return Err(WalletError::NotSigner);
                         }
                     }
@@ -545,7 +564,7 @@ impl WalletHost {
                         Err(error @ SignerError::Refused(SignerRefusal::FlowInProgress)) => {
                             return Err(map_signer_error(resumed.err().unwrap_or(error)));
                         }
-                        Err(error) if saved.is_some() => return Err(map_signer_error(error)),
+                        Err(error) if saved.is_some() => return Err(map_survey_error(error)),
                         // The restore judges the copies itself, and takes some the survey
                         // refuses.
                         Err(_) => {}
