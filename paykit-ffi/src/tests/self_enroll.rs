@@ -8,14 +8,17 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    self_enroll::map_signer_error, EndpointSupport, HomeserverError, LocalSigner, NativeWallet,
-    ResumedAppApprovals, SelfEnrollmentApproval, SignerStore, WalletEnrollment, WalletError,
-    WalletHomeserver, WalletHost, WalletScopes,
+    self_enroll::{map_restore_error, map_signer_error},
+    EndpointSupport, HomeserverError, LocalSigner, NativeWallet, ResumedAppApprovals,
+    SelfEnrollmentApproval, SignerStore, WalletEnrollment, WalletError, WalletHomeserver,
+    WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
+    error::ClientError,
     store::MemoryStore,
     testing::TestIdentity,
+    transport::TransportError,
 };
 use pubky_dispatch_core::{
     enc::zbase32_encode,
@@ -1884,6 +1887,22 @@ fn test_self_enrollment_tells_an_update_from_a_restore() {
     ] {
         assert!(matches!(
             stop(passing),
+            WalletError::RetryLater { failure } if failure.code() == "dispatch_unavailable"
+        ));
+    }
+}
+
+/// An answer no one can check is one to try again, whether its signature doesn't verify or its
+/// signed headers don't read: the same restore finishes what a request before it changed.
+#[test]
+fn test_self_enrollment_restore_tries_an_unverified_answer_again() {
+    let unread = TransportError::UnreadableSignedHeader { status: 503 };
+    for unverified in [
+        ClientError::BadServiceSignature { status: 503 },
+        unread.into(),
+    ] {
+        assert!(matches!(
+            map_restore_error(SignerError::Dispatch(unverified)),
             WalletError::RetryLater { failure } if failure.code() == "dispatch_unavailable"
         ));
     }

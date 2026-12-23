@@ -123,14 +123,15 @@ fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
 }
 
-/// The failure of a restore. An answer the service didn't sign, such as a proxy's `503`, is one
-/// to try again: the same call finishes whatever a request before it changed (Dispatch spec
-/// 12.8).
-fn map_restore_error(error: SignerError) -> WalletError {
+/// The failure of a restore. An answer that can't be checked to be the service's, such as a
+/// proxy's `503` or one whose signed headers don't read, is one to try again: the same call
+/// finishes whatever a request before it changed (Dispatch spec 12.8).
+pub(crate) fn map_restore_error(error: SignerError) -> WalletError {
     match error {
-        SignerError::Dispatch(ClientError::BadServiceSignature { .. }) => {
-            retry_later("no usable answer about the account came from the service")
-        }
+        SignerError::Dispatch(
+            ClientError::BadServiceSignature { .. }
+            | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
+        ) => retry_later("no usable answer about the account came from the service"),
         error => map_signer_error(error),
     }
 }
