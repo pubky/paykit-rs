@@ -2486,11 +2486,21 @@ impl Paykit {
 
     /// Whether this app keeps a payee's cancellation that stops the request record at
     /// `target`, the kept-copy stop (Paykit spec 8.1), or its own of a subscription whose
-    /// batch got no answer (Paykit spec 8.2, "Ending"): read by every path that makes a new
-    /// attempt on the request, so a stop not yet placed in the record still refuses it.
+    /// batch got no answer ([`Paykit::own_cancellation_kept`]): read by every path that makes
+    /// a new attempt on the request, so a stop not yet placed in the record still refuses it,
+    /// and before a repeat. A Billing Period's automatic handoff reads the two apart
+    /// ([`Paykit::automatic_period_condition`]): only the payee's may cross a first one.
     pub(crate) async fn kept_stop(&self, target: &ActivityTarget) -> Result<bool> {
-        let own = key::unanswered_cancellation(&self.activity_key(target)?);
-        Ok(self.local_holds(&own).await? || self.kept_stop_message(target).await?.is_some())
+        Ok(self.own_cancellation_kept(target).await?
+            || self.kept_stop_message(target).await?.is_some())
+    }
+
+    /// Whether this app keeps its own cancellation of the subscription whose request record
+    /// is at `target`, from a batch that got no answer until the record shows the request
+    /// ended (Paykit spec 8.2, "Ending").
+    pub(crate) async fn own_cancellation_kept(&self, target: &ActivityTarget) -> Result<bool> {
+        self.local_holds(&key::unanswered_cancellation(&self.activity_key(target)?))
+            .await
     }
 
     /// Finish this app's own cancellations of subscriptions whose batch got no answer (Paykit
@@ -2840,10 +2850,9 @@ impl Paykit {
         } else {
             self.kept_stop_message(&target).await?
         };
-        let own_stop = key::unanswered_cancellation(&record_key);
         if live(&status)
             && (kept_stop.is_some()
-                || request.is_recurring() && self.local_holds(&own_stop).await?)
+                || request.is_recurring() && self.own_cancellation_kept(&target).await?)
         {
             status = RequestStatus::Cancelled;
         }

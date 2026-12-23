@@ -8,14 +8,14 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome, Paykit, PaykitError, Refusal,
-    RequestRef, RequestStatus,
+    CommitOutcome, ExecutorDecision, ExecutorPayOptions, PayOutcome, Paykit, PaykitError, Rail,
+    Refusal, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::Outcome;
 
-use super::{first_grant_in, terms};
+use super::{first_grant_in, repeat_without_method_history, terms};
 use crate::common::{draft, request_from, World};
 use crate::period_payments::{request_record, write_payer_record, StageStore};
 
@@ -90,6 +90,26 @@ impl Funded {
         );
         let read = self.payer.app_mut().read_claim(&obligation).await.unwrap();
         read.unwrap().view.attempts.last().unwrap().outcome
+    }
+
+    /// The next batch to alice's Dispatch doesn't reach it.
+    fn unreachable(&self) {
+        self.world.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    }
+
+    /// The executor's user cancels, and the batch gets no answer; `phone` writes the request
+    /// record again, its value the same, so the kept batch is refused once it is sent.
+    async fn cancels_with_no_answer(&mut self, phone: &mut Paykit) {
+        self.unreachable();
+        let kept = Box::pin(self.payer.cancel_request(&self.request, None)).await;
+        let kept = kept.unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        let natural = natural_key::request_record(&self.request.payee, &self.request.request_hash);
+        let record = request_record(&self.world, phone, &self.request).await;
+        Box::pin(write_payer_record(phone, &natural, &record)).await;
     }
 
     async fn status(&self) -> RequestStatus {
@@ -182,6 +202,73 @@ async fn test_executor_cancellation_keeps_the_reservation_until_the_payments_out
     }
 }
 
+/// How alice cancels once the executor handed a payment off.
+#[derive(Clone, Copy, Debug)]
+enum Cancels {
+    Executor,
+    Phone,
+    /// By the executor, in a batch the phone's write refuses, sent only once the resume goes
+    /// on.
+    Unrecorded,
+}
+
+#[tokio::test]
+async fn test_executor_cancelled_subscription_isnt_handed_off_again_at_a_resume() {
+    // The payment was handed off to a method that takes a repeat, and nothing tells what
+    // became of it. The resume repeats it, but never once the payer cancelled, from the
+    // executor or the phone or in a batch that isn't recorded yet: the attempt stays open
+    // and keeps its reservation.
+    for cancels in [
+        None,
+        Some(Cancels::Executor),
+        Some(Cancels::Phone),
+        Some(Cancels::Unrecorded),
+    ] {
+        let mut f = Box::pin(funded()).await;
+        let mut phone = f.phone.take().unwrap();
+        f.world.rail.next(Behaviour::Hang);
+        let attempt = Box::pin(f.payer.pay_period_under_allowance(&f.request, &f.period))
+            .await
+            .outcome
+            .unwrap()
+            .attempt_id();
+        // The method's history never lists it, so the resume finds no word of it.
+        f.world.rail.forget_history(&attempt);
+        Box::pin(phone.receive(None)).await.unwrap();
+        match cancels {
+            None => {}
+            Some(Cancels::Executor) => {
+                let cancelled = Box::pin(f.payer.cancel_request(&f.request, None)).await;
+                cancelled.unwrap();
+            }
+            Some(Cancels::Phone) => {
+                let cancelled = Box::pin(phone.cancel_request(&f.request, None)).await;
+                cancelled.unwrap();
+            }
+            Some(Cancels::Unrecorded) => {
+                f.cancels_with_no_answer(&mut phone).await;
+                f.unreachable();
+            }
+        }
+        f.world.clock.advance_ms(60_000);
+        let declared = f.world.rail.declaration();
+        repeat_without_method_history(&f.world);
+        Box::pin(f.payer.resume_payments()).await.unwrap();
+        let calls = 1 + u64::from(cancels.is_none());
+        assert_eq!(f.world.rail.pay_calls(&attempt), calls, "{cancels:?}");
+        if cancels.is_none() {
+            continue;
+        }
+        Box::pin(f.payer.resume_payments()).await.unwrap();
+        assert_eq!(f.world.rail.pay_calls(&attempt), 1, "{cancels:?}");
+        assert_eq!(f.outcome().await, Outcome::Open, "{cancels:?}");
+        assert_eq!(f.status().await, RequestStatus::Cancelled);
+        f.world.rail.set_declaration(declared);
+        f.world.rail.remember_history(&attempt);
+        assert_eq!(f.usage().await, (1, 0, "5".to_owned()), "{cancels:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_executor_cancellation_kept_refuses_payments_until_it_applies() {
     // The executor's user cancels, the batch gets no answer, and the phone's write makes it
@@ -204,17 +291,7 @@ async fn test_executor_cancellation_kept_refuses_payments_until_it_applies() {
             attempt = Some(waiting.attempt_id());
             Box::pin(phone.receive(None)).await.unwrap();
         }
-        f.world.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "/ops".into(),
-            after: 0,
-        });
-        let kept = Box::pin(f.payer.cancel_request(&f.request, None))
-            .await
-            .unwrap_err();
-        assert!(kept.kept_batch().is_some(), "{kept:?}");
-        let natural = natural_key::request_record(&f.request.payee, &f.request.request_hash);
-        let record = request_record(&f.world, &phone, &f.request).await;
-        Box::pin(write_payer_record(&mut phone, &natural, &record)).await;
+        f.cancels_with_no_answer(&mut phone).await;
         Box::pin(f.payer.flush()).await.unwrap();
         let refused = Box::pin(f.payer.pay_period_under_allowance(&f.request, &f.period))
             .await

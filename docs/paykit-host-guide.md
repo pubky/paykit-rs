@@ -1079,7 +1079,7 @@ read or believed: show no amount then, not zero. It is for display;
 | `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. |
 | `RequestStatus::Paid` | Show it as paid based on the settlement or held payment proof. |
 | `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
-| `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. |
+| `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. While it is absent, show that the subscription is being cancelled: the user's cancellation isn't recorded yet. |
 | `RequestStatus::Expired` | Show that the unpaid proposal expired. |
 | `RequestStatus::Held` | Show the current restore or missed-item hold and ask for confirmation. |
 | `RequestStatus::Unrecorded` | Show the received request while its record is still owed. Keep payment actions disabled. |
@@ -1188,12 +1188,13 @@ so keep calling `receive` and `resume_payments` as before. A failed payment that
 of the user's wallets made keeps it set here, since only that wallet's payment method can
 tell that nothing was paid (Paykit spec 7.1).
 
-When the call fails and the error's `kept_batch()` names a batch, don't call it again: the
-subscription already shows `RequestStatus::Cancelled`, with no `stopped_by` until it is
-recorded, this wallet starts no payment of it, and `receive` or `resume_payments` finishes
-the cancellation, with nothing to tell the user. A `PaykitError::Conflict` means that the
-user's other wallets kept writing the request through 3 tries: nothing was cancelled, so
-call it again.
+When the call fails and the error's `kept_batch()` names a batch, don't call it again: this
+wallet starts no payment of the subscription any more, and `receive` or `resume_payments`
+finishes the cancellation, with nothing to ask the user. Until it is recorded, the
+subscription shows `RequestStatus::Cancelled` with no `stopped_by`, and another of the
+user's wallets may still pay it. Show that state as being cancelled, not as done, until
+`stopped_by` is set. A `PaykitError::Conflict` means that the user's other wallets kept
+writing the request through 3 tries: nothing was cancelled, so call it again.
 
 ## Blocked counterparties
 

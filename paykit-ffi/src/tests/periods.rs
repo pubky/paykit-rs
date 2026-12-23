@@ -1180,6 +1180,32 @@ fn test_requests_list_who_stopped_and_the_other_sides_reason() {
     run(Backend::Service, listed_stop_reason);
 }
 
+async fn listed_unrecorded_cancellation(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    world.unreachable("POST", "/ops");
+    let failure = refusal(
+        w.payer.cancel_request(id.clone(), None).await,
+        "outcome_unknown",
+        "transport",
+    )?;
+    assert!(failure.kept_batch().is_some());
+    let view = w.request(&id).await?;
+    assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
+    assert_eq!(view.stopped_by, None);
+    receive(&w.payer).await?;
+    let view = w.request(&id).await?;
+    assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
+    assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
+    w.close().await
+}
+
+#[test]
+fn test_requests_show_a_cancellation_that_isnt_recorded_yet() {
+    run(Backend::Scripted, listed_unrecorded_cancellation);
+    run(Backend::Service, listed_unrecorded_cancellation);
+}
+
 async fn listed_crossing_cancellation(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, false)).await?;
     for recurring in [false, true] {

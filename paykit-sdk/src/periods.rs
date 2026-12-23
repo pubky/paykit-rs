@@ -1118,6 +1118,7 @@ impl Paykit {
                 || !accepted(&record)
                 || !held.authenticated
                 || held.written_at_ms.is_none()
+                || self.own_cancellation_kept(target).await?
                 || self
                     .kept_stop_message(target)
                     .await?
