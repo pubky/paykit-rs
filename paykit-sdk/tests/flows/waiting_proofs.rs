@@ -4991,6 +4991,27 @@ async fn test_waiting_proofs_backup_with_a_kept_proof_without_its_generation_is_
     // A proof kept over a divergent record carries the whole feed position its entry was read
     // at, which orders it among the kept replies once the record is gone (Paykit spec 8.4,
     // "Opened once verified"). A backup that keeps one without its generation isn't restored.
+    refused_with_a_kept_proof(|message| assert!(message.remove("generation").is_some())).await;
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_backup_with_a_kept_proof_marked_as_a_held_list_is_refused() {
+    // Only a held list says that it was held under missing history (Paykit spec 6). A proof
+    // kept over a divergent record with that member would be filed as a kept reply no read
+    // takes, so a backup that holds one isn't restored.
+    refused_with_a_kept_proof(|message| {
+        assert!(message
+            .insert("missing_history".into(), true.into())
+            .is_none());
+    })
+    .await;
+}
+
+/// A backup whose proof kept over a divergent record is changed by `change` isn't restored,
+/// and the same backup unchanged is.
+async fn refused_with_a_kept_proof(
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -5000,9 +5021,9 @@ async fn test_waiting_proofs_backup_with_a_kept_proof_without_its_generation_is_
     let good: serde_json::Value = serde_json::from_slice(&backup).unwrap();
     let mut state = crate::restore::layer_of(&good);
     let kept = state.iter_mut().find(|(key, _)| key.starts_with(b"dw/"));
-    let message = kept.unwrap().1["d"]["message"].as_object_mut().unwrap();
-    assert!(message.remove("generation").is_some());
+    change(kept.unwrap().1["d"]["message"].as_object_mut().unwrap());
     let bad = crate::restore::with_layer(&good, state);
     let refused = restored_from(&w, &serde_json::to_vec(&bad).unwrap()).await;
     assert!(refused.is_err_and(|error| crate::restore::is_refused(&error)));
+    assert!(restored_from(&w, &backup).await.is_ok());
 }

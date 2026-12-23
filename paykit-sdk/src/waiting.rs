@@ -973,7 +973,7 @@ impl Paykit {
         all: &Pending,
     ) -> Result<Option<ProofWait>> {
         // A batch that opens the record with this very proof may still apply: the method is
-        // asked nothing about it meanwhile, as its answer could change nothing.
+        // asked neither to verify it nor who paid meanwhile, as that could change nothing.
         if self.held_write_kept(&one.stored).await? {
             return Ok(Some(ProofWait::OpeningPending));
         }

@@ -75,7 +75,8 @@
 //!   with no mark written, the user's confirmation replaces it at the write held, and every
 //!   other record goes on. A kept message that doesn't point to its record, kept over a
 //!   later write, isn't written, holds nothing back, and is given up at its 30 days as any
-//!   kept message.
+//!   kept message. A proof of a payment without a request whose record is gone is filed
+//!   without one, as above: that acts on no record.
 //!
 //! **Seen at every read.** A view is taken wherever the SDK reads a record to act on it, in
 //! the receive step with the cursor move and in its calls. The client's report that a view
@@ -720,9 +721,10 @@ impl DivergentWrite {
     /// (`state::Stored`): a message from that sender, of that `msg_id`, that verifies for
     /// `own`, accepted by its inbox, of that role, whose record, as `record_key` derives it
     /// from the message and the settlement kept, is the one its key names, with a settlement
-    /// and the feed generation kept exactly for a proof of a payment without a request. The
-    /// one check for a restore and for every read at runtime; a value that fails it is a
-    /// corrupt store.
+    /// and the feed generation kept exactly for a proof of a payment without a request, and
+    /// with none of the members only a held list or a kept stop carries: filed as a kept
+    /// reply, it would fail that family's check. The one check for a restore and for every
+    /// read at runtime; a value that fails it is a corrupt store.
     pub(crate) fn bind_to(
         &self,
         record: &[u8; 32],
@@ -745,6 +747,9 @@ impl DivergentWrite {
             || self.message.seq().is_none()
             || settled != settlement.is_some()
             || settled != self.message.position().is_some()
+            || self.message.missing_history
+            || self.message.pending_create.is_some()
+            || self.message.ended_acceptance.is_some()
         {
             return Err(PaykitError::corrupt());
         }
@@ -1674,6 +1679,12 @@ impl Paykit {
     /// stays, holding up nothing ([`waits_behind`]), and is tried again at the next receive:
     /// it drops no other reply. It stays too while the payee's records aren't all listed, when
     /// an absent record decides nothing, and while the client keeps a batch of its write.
+    ///
+    /// The write it was seen at isn't asked for ([`points_to`]): filing it writes nothing into
+    /// the record, the message itself names that record ([`DivergentWrite::bind_to`]), and it
+    /// is judged from then on as the same proof is when the payer sends it again. Left here
+    /// over an earlier deleted write, a true proof would be given up at its 30 days.
+    ///
     /// Whether any message is kept over a divergent record after it: with none, a receive has
     /// nothing for [`Paykit::place_divergent_writes`].
     ///
