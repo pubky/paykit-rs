@@ -59,7 +59,7 @@
 - **Related terms**: Scope, Dispatch permission, Labelled selling scope, Extension scope
 
 ### Permission table
-- **Definition**: Paykit's table of the Dispatch permissions each Paykit scope needs (Paykit spec 3.2). The signer writes the certificate's `permissions` from it; Paykit's verifiers derive the list again and refuse a certificate whose `permissions` differ.
+- **Definition**: Paykit's table of the Dispatch permissions each Paykit scope needs (Paykit spec 3.2). The signer writes the certificate's `permissions` from it; an app refuses its own certificate when one of them is missing, and readers of other apps' certificates don't compare.
 - **NOT**: Something the Dispatch enforces; it enforces only the signed list.
 - **Related terms**: Paykit scope, Dispatch permission, App certificate
 
