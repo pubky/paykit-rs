@@ -116,6 +116,7 @@
 
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::derive::natural_key;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
@@ -280,7 +281,9 @@ impl Paykit {
     /// What binds a value read here to its key: this app's identity, and its naming key's
     /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
-        read(&Binder::for_app(&self.app))
+        let mut binder = Binder::for_app(&self.app);
+        binder.verified = Some(&self.certificates);
+        read(&binder)
     }
 
     /// Refuse a store holding Paykit state of another version ([`other_version_held`]), as
@@ -601,6 +604,8 @@ pub(crate) struct Binder<'a> {
     app_id: Option<[u8; 16]>,
     cert: Option<&'a AppCert>,
     keys: Option<&'a dyn KeyDerivation>,
+    /// The certificates the handle verified, for a read through one ([`Paykit::binding`]).
+    verified: Option<&'a std::sync::Mutex<crate::records::Certificates>>,
 }
 
 impl<'a> Binder<'a> {
@@ -631,6 +636,7 @@ impl<'a> Binder<'a> {
             app_id: Some(cert.app_id()),
             cert: Some(cert),
             keys: Some(keys),
+            verified: None,
         }
     }
 
@@ -641,6 +647,7 @@ impl<'a> Binder<'a> {
             app_id: None,
             cert: None,
             keys: None,
+            verified: None,
         }
     }
 
@@ -661,6 +668,18 @@ impl<'a> Binder<'a> {
 
     fn keys(&self) -> Result<&'a dyn KeyDerivation> {
         self.keys.ok_or_else(PaykitError::corrupt)
+    }
+
+    /// The `payee_activity` value `value`, read and checked in full, its certificates through
+    /// those the handle verified where the binding is a handle's.
+    pub(crate) fn payee_activity(&self, value: &[u8]) -> Result<ActivityRecord> {
+        let (own, side) = (&self.own, ActivitySide::Payee);
+        Ok(match (self.verified, self.cert) {
+            (Some(verified), Some(cert)) => {
+                crate::records::read_through(verified, cert, value, own, side)?
+            }
+            _ => ActivityRecord::read(value, own, side)?,
+        })
     }
 
     /// The opaque collection ID of `name`, as the Dispatch client derives it (Dispatch wire 1.5).
@@ -2325,10 +2344,17 @@ impl Stored for crate::settlement_marks::ObservedMark {
 impl sealed::Sealed for crate::deletions::ReceiptEvidence {}
 impl Stored for crate::deletions::ReceiptEvidence {
     fn bind(&self, key: &str, _: &StateKey, binder: &Binder<'_>) -> Result<()> {
-        if key != self.key() {
-            return corrupt();
-        }
-        self.check(&binder.own, |target| binder.record_key(target))
+        self.checked(key, binder).map(|_| ())
+    }
+}
+
+impl sealed::Sealed for crate::deletions::RetainedEntry {}
+/// A retained receipt with the signed roles its check read, so none is read twice.
+impl BoundRead for crate::deletions::RetainedEntry {
+    fn read_at(key: &str, _: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let evidence = crate::deletions::ReceiptEvidence::read_bytes(bytes, binder)?;
+        let activity = evidence.checked(key, binder)?;
+        Ok(Self { evidence, activity })
     }
 }
 
