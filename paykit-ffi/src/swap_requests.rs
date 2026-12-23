@@ -766,16 +766,18 @@ async fn served(
             reason: reason @ (KeptReason::Unreachable(_) | KeptReason::DispatchRefused { .. }),
             ..
         } => return Err(crate::swap::unread(reason)),
-        // An answer from before the write held says nothing of the record now.
         RecordRead::Kept {
-            reason: KeptReason::Overtaken { .. },
+            reason: KeptReason::NotFound | KeptReason::Refused | KeptReason::Older(_),
             ..
-        } => {
+        } => None,
+        // Any other answer, such as one from before the write held or one that can't be
+        // placed, says nothing of the record now: it is read again later, never taken as no
+        // record.
+        _ => {
             return Err(crate::swap::unread(KeptReason::Unreachable(
-                "the Dispatch's answer is older than the record held".into(),
+                "the Dispatch's answer says nothing of the record now".into(),
             )))
         }
-        _ => None,
     })
 }
 
