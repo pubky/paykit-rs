@@ -1025,9 +1025,9 @@ async fn put_past_rules(
 
 /// After a provider loss the laptop writes over its older copy, and the wallet's newer one,
 /// which shows a funding, comes in as a conflicting upload. The laptop's next write would
-/// remove it: it waits where its own copy shows the swap `unfunded`, and otherwise leaves the
-/// record marked as one whose missing members prove nothing.
-async fn conflicting_copies(world: &World, unfunded: bool) -> TestResult {
+/// remove it: it needs the user where its own copy shows the swap's `end`, and otherwise leaves
+/// the record marked as one whose missing members prove nothing.
+async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -1046,14 +1046,25 @@ async fn conflicting_copies(world: &World, unfunded: bool) -> TestResult {
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
         .await?;
     put_past_rules(&wallet, provider, |record| {
-        contract(record);
-        record["unfunded"] = json!(unfunded);
+        match end {
+            End::None => contract(record),
+            End::Unfunded => {
+                contract(record);
+                record["unfunded"] = json!(true);
+            }
+            // Any kept message serves: the write goes by the refusal being there.
+            End::Refused => {
+                record["refusal"] = json!({"message": record["commit"], "request": null});
+            }
+        }
     })
     .await?;
     laptop.receive().await?;
     let read = || laptop.swap_read_record(pubky_id(&provider), QID.into());
     assert!(!read().await?.ok_or("no record")?.divergent);
     put_past_rules(&wallet, provider, |record| {
+        contract(record);
+        record["refusal"] = Value::Null;
         record["unfunded"] = json!(false);
         record["funding_started"] = json!(true);
     })
@@ -1079,20 +1090,29 @@ async fn conflicting_copies(world: &World, unfunded: bool) -> TestResult {
     let conflicted = read().await?.ok_or("no record")?;
     assert!(conflicted.divergent && !conflicted.upload_current);
     let held: SwapRecord = serde_json::from_str(&conflicted.json)?;
-    assert!(held.unfunded == unfunded && !held.funding_started && !held.uploaded);
+    assert!(!held.funding_started && !held.uploaded);
+    assert_eq!(held.unfunded, matches!(end, End::Unfunded));
+    assert_eq!(held.holds_refusal(), matches!(end, End::Refused));
 
     let mut mine: Value = serde_json::from_str(&conflicted.json)?;
     mine["state_at"] = json!("2026-12-18T12:00:05.000Z");
-    let written = laptop
-        .swap_write_record(Some(conflicted.json), mine.to_string())
-        .await;
+    let write =
+        |mine: &Value| laptop.swap_write_record(Some(conflicted.json.clone()), mine.to_string());
+    let written = write(&mine).await;
     let after = read().await?.ok_or("no record")?;
-    if unfunded {
+    if !matches!(end, End::None) {
         assert!(
-            matches!(written, Err(WalletError::RetryLater { .. })),
+            matches!(written, Err(WalletError::NeedsUser { .. })),
             "{written:?}"
         );
         assert!(after.divergent);
+        // Nor does the user's word settle it.
+        mine["user_resolved"] = json!(true);
+        let resolved = write(&mine).await;
+        assert!(
+            matches!(resolved, Err(WalletError::NeedsUser { .. })),
+            "{resolved:?}"
+        );
     } else {
         assert!(
             matches!(written, Ok(SwapWrite::Written { .. })),
@@ -1104,17 +1124,32 @@ async fn conflicting_copies(world: &World, unfunded: bool) -> TestResult {
     Ok(())
 }
 
+/// What the laptop's own copy shows of the swap's end.
+#[derive(Clone, Copy)]
+enum End {
+    None,
+    Unfunded,
+    Refused,
+}
+
 #[test]
 fn test_swap_record_write_over_conflicting_copies_marks_it() {
     run(Backend::Scripted, async |world: &World| {
-        conflicting_copies(world, false).await
+        conflicting_copies(world, End::None).await
     });
 }
 
 #[test]
-fn test_swap_record_write_waits_while_a_conflicting_copy_may_undo_its_end() {
+fn test_swap_record_write_needs_the_user_where_a_conflicting_copy_may_undo_its_end() {
     run(Backend::Scripted, async |world: &World| {
-        conflicting_copies(world, true).await
+        conflicting_copies(world, End::Unfunded).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_needs_the_user_on_a_refused_swap_in_conflict() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Refused).await
     });
 }
 

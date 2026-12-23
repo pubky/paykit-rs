@@ -5,9 +5,10 @@
 
 use crate::swap::{
     fresh, fresh_at, funding_deadline_ms, funding_evidence, later, not_now, other_identity,
-    quote_of, refuse_blocked, refused_now, runs_swap, target, write_record,
+    quote_of, refuse_blocked, refused_now, runs_swap, shows_end, target, write_record,
+    ENDED_IN_CONFLICT,
 };
-use crate::swap_requests::{deleted, pair_doubted, trusted_record};
+use crate::swap_requests::{deleted, may_lack, pair_doubted, trusted_record};
 use crate::{
     fixed, Amount, BillingPeriod, NativeWallet, PaymentOptions, PaymentOutcome, PaymentResult,
     RequestId, SwapWrite, WalletError,
@@ -307,7 +308,8 @@ impl NativeWallet {
     /// refused, and `resume_payments` finishes it. So is one a restore brought back.
     ///
     /// `RetryLater` while the record holds no contract yet, the payment is held before its
-    /// handoff, its swap's record holds conflicting copies, which a newer write to it settles,
+    /// handoff, its swap's record holds conflicting copies, which a newer write to it settles
+    /// (`NeedsUser` where the copy read shows the swap's end: [`Self::swap_write_record`]),
     /// or the attempt ended and that record awaits its recovery; `NeedsUser` for a record that
     /// can't be funded on any more, such as one from before a provider loss:
     /// `swap_fail_payment` ends its attempt past the funding deadline. `NeedsUser` comes for a
@@ -464,7 +466,8 @@ impl NativeWallet {
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
     /// copies, which a newer write to it settles, also once the attempt ended. `NeedsUser` for
-    /// a swap with no contract that the user resolved, or a record this version can't read,
+    /// a swap with no contract that the user resolved, conflicting copies of which the one read
+    /// shows the swap's end ([`Self::swap_write_record`]), or a record this version can't read,
     /// which needs an update of the app. An attempt handed off, or one a restore brought back,
     /// is refused.
     pub async fn swap_fail_payment(&self, attempt_id: String) -> Result<SwapFunding, WalletError> {
@@ -770,8 +773,17 @@ pub(crate) fn settled(held: &SharedRecord) -> Result<Option<SwapRecord>, WalletE
     {
         return Err(not_now("this version can't read the stored record"));
     }
-    if held.divergent {
-        return Err(later(AWAITS_RECOVERY));
+    if may_lack(held) {
+        // Waiting settles no copy that shows an end, the write over it needs the user, unless a
+        // newer write only waits to be taken.
+        let ended = !held.not_taken
+            && matches!(&held.content, RecordContent::Value(json)
+                if crate::swap::known_record(json).is_some_and(|record| shows_end(&record)));
+        return Err(if ended {
+            not_now(ENDED_IN_CONFLICT)
+        } else {
+            later(AWAITS_RECOVERY)
+        });
     }
     if deleted(held) {
         return Ok(None);

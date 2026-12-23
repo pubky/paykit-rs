@@ -611,7 +611,7 @@ impl NativeWallet {
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
     /// A write over conflicting copies removes the others, so it sets `uploaded`: the record's
-    /// missing members prove nothing any more, and nobody funds it. `RetryLater` where the
+    /// missing members prove nothing any more, and nobody funds it. `NeedsUser` where the
     /// record would show the swap unfunded, refused or compacted, since a removed copy may show
     /// its funding.
     ///
@@ -717,7 +717,7 @@ pub(crate) async fn write_record(
         // The copy this write would remove may show a funding, and with it gone nothing would
         // question an end this one shows (`swap_payment_outcome`).
         if conflicting && shows_end(&mine) {
-            return Err(later("conflicting copies of an ended swap's record"));
+            return Err(not_now(ENDED_IN_CONFLICT));
         }
         if !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
@@ -747,12 +747,15 @@ pub(crate) async fn write_record(
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
 
-/// Whether `record`, marked `uploaded`, still says by itself that nothing pays the payee:
-/// unfunded other than by a timeout pair that isn't final, which the mark undoes, refused, or
-/// compacted.
+pub(crate) const ENDED_IN_CONFLICT: &str = "conflicting copies of an ended swap's record";
+
+/// Whether `record` still says by itself that nothing pays the payee once a write marks it
+/// `uploaded`: unfunded other than by a timeout pair, which the mark undoes unless the pair
+/// became final after it, refused, or compacted.
 pub(crate) fn shows_end(record: &SwapRecord) -> bool {
     record.compacted.is_some()
-        || (record.unfunded && (record.final_at.is_some() || !pair_doubted(record, true)))
+        || (record.unfunded
+            && (record.uploaded && record.final_at.is_some() || !pair_doubted(record, true)))
         || (record.holds_refusal() && !record.holds_contract())
 }
 
@@ -1258,7 +1261,7 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
     match &record.content {
         RecordContent::Value(json) => known_record(json)
             .map(Some)
-            .ok_or_else(|| not_now("the stored record doesn't parse")),
+            .ok_or_else(|| not_now("this version can't read the stored record")),
         RecordContent::Deleted => Ok(None),
         RecordContent::Unreadable(_) => Err(later("the record doesn't open yet")),
     }
