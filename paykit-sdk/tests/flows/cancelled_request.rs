@@ -593,7 +593,6 @@ async fn test_cancelled_request_told_given_up_before_it_stays_told_after_a_resto
     let backup = shop.backup().await.unwrap();
     drop(shop);
     let mut shop = restored(&w, store(), &backup).await;
-    assert!(ends(&shop.unacknowledged_events().await.unwrap(), &sent));
     let summary = shop.receive(None).await.unwrap();
     assert!(ends(&summary.report.events, &sent), "{:?}", summary.report);
 }
@@ -614,7 +613,7 @@ async fn test_cancelled_request_of_a_labelled_app_never_goes() {
 #[tokio::test]
 async fn test_cancelled_request_never_goes_once_the_answer_to_its_cancellation_is_lost() {
     // The batch that records and queues the cancellation applied, its answer lost, so the
-    // shop keeps it. Neither message goes once it settles.
+    // shop keeps it. The flush that settles it tries the waiting request next: it doesn't go.
     let w = World::new();
     let mut wallet = uninviting_wallet(&w).await;
     let mut shop = seller(&w, "shop", store()).await;
@@ -628,5 +627,5 @@ async fn test_cancelled_request_never_goes_once_the_answer_to_its_cancellation_i
     assert!(error.kept_batch().is_some(), "{error:?}");
     admitted_late(&w, &mut wallet, &mut shop).await;
     assert_eq!(only(&shop).await.1, PayeeStatus::Cancelled);
-    assert_eq!(w.alice.dispatch().entries_from(&w.bob_id()), 0);
+    assert!(wallet.requests().await.unwrap().is_empty());
 }

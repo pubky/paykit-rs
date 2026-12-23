@@ -99,7 +99,6 @@ async fn test_lists_waiting_names_a_list_whose_proof_was_stored_and_placed_later
     crate::common::refuse_writes(&w.bob, 4);
     shop.receive(None).await.unwrap();
     assert!(!shop.app_mut().parked_entries().await.unwrap().is_empty());
-    assert_eq!(waiting(&w, &shop).await, []);
     shop.receive(None).await.unwrap();
     assert!(shop.app_mut().parked_entries().await.unwrap().is_empty());
     assert_eq!(

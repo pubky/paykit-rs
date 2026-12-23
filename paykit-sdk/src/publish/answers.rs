@@ -736,10 +736,10 @@ pub(crate) fn note(
 
 impl Paykit {
     /// As [`note_proof`], for a proof with a request that was kept before its record, or one
-    /// from an entry the client stored, that is placed now. Its sender is judged now, by the spam rule on a known copy of the lists: one
-    /// behind them is read again first. While the copy can't be known, and for a sender it
-    /// shows blocked or flagged, the proof gives no evidence, and the payer's own list request
-    /// covers it later (Paykit spec 8.1, 8.4, 9).
+    /// from an entry the client stored, that is placed now. Its sender is judged now, by the
+    /// spam rule on a known copy of the lists: one behind them is read again first. While the
+    /// copy can't be known, and for a sender it shows blocked or flagged, the proof gives no
+    /// evidence, and the payer's own list request covers it later (Paykit spec 8.1, 8.4, 9).
     pub(crate) async fn note_kept_proof(&mut self, stored: &StoredMessage) -> Result<()> {
         let paykit_lib::Body::PaymentProof(proof) = stored.body() else {
             return Ok(());
