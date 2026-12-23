@@ -614,6 +614,40 @@ impl Paykit {
         Ok(out)
     }
 
+    /// The condition on the `payment_lists` record at `key` that its current write is still
+    /// the one `list` was read from, at `version` ([`Paykit::lists_read_of`]).
+    ///
+    /// Over a write taken from a recovery upload, the version alone never holds, and two
+    /// uploads can share one: the client's condition names the exact write instead (Dispatch
+    /// wire 6.2, 6.3). It is taken only while the app still builds on the very write the list
+    /// was read from. Over any other, one it refused included, the condition stays on that
+    /// version, which the record is no longer at, so the attempt fails (Paykit spec 8.4,
+    /// wire 5.4).
+    pub(crate) async fn list_condition(
+        &self,
+        key: [u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+    ) -> Result<Condition> {
+        if let Some(held) = self.app.shared_record(&key).await? {
+            let selected = held.version == version
+                && !held.flagged
+                && !held.not_taken
+                && !held.different_write_at_held_version;
+            let read = held
+                .content
+                .value()
+                .filter(|_| selected)
+                .and_then(|value| PaymentListRecord::read(value, &self.identity()).ok());
+            if let Some(read) = read {
+                if read.to_json()? == list.to_json()? {
+                    return Ok(self.app.record_condition(&key).await?);
+                }
+            }
+        }
+        Ok(Condition::RecordVersion { key, version })
+    }
+
     /// Sign `body` once as a message of `kind` to `to`, keeping nothing and sending nothing
     /// (Dispatch spec 8.2): its hash is known before anything that names it is written.
     pub(crate) fn sign(

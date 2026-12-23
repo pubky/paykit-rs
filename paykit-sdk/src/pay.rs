@@ -6905,7 +6905,7 @@ impl Paykit {
                 let key = self
                     .app
                     .record_key(&list_target(&list.payee, &list.app_id))?;
-                conditions.push(Condition::RecordVersion { key, version });
+                conditions.push(self.list_condition(key, &list, version).await?);
                 entry.destination.single_use.then_some(list)
             }
             None => None,
