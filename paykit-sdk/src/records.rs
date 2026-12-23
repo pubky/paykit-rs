@@ -392,6 +392,17 @@ pub(crate) fn content_disputed(record: &SharedRecord) -> bool {
             ))
 }
 
+/// Whether the app holds the write at `version` in `held` and its next write builds on that
+/// very write: not on one it refused or didn't take, nor on another upload at the same version
+/// (Dispatch spec 8.2, 12.6).
+fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
+    !version.is_none()
+        && held.version == version
+        && !held.flagged
+        && !held.not_taken
+        && !held.different_write_at_held_version
+}
+
 /// A recovery upload can leave the app's accepted contents and its next write at
 /// different signed operations of the same version (Dispatch spec 12.6). A record seen
 /// divergent is paused instead, for the user's confirmation ([`crate::divergent`]).
@@ -618,31 +629,33 @@ impl Paykit {
     /// the one `list` was read from, at `version` ([`Paykit::lists_read_of`]).
     ///
     /// Over a write taken from a recovery upload, the version alone never holds, and two
-    /// uploads can share one: the client's condition names the exact write instead (Dispatch
-    /// wire 6.2, 6.3). It is taken only while the app still builds on the very write the list
-    /// was read from. Over any other, one it refused included, the condition stays on that
-    /// version, which the record is no longer at, so the attempt fails (Paykit spec 8.4,
+    /// uploads can share one: the client's `record_current` names the exact write instead
+    /// (Dispatch wire 6.2, 6.3). It is taken only while the app still builds on the very write
+    /// the list was read from. Over any other, one it refused included, the condition stays on
+    /// that version, which the record is no longer at, so the attempt fails (Paykit spec 8.4,
     /// wire 5.4).
+    ///
+    /// No other condition of the client's is taken. For a record the service no longer holds
+    /// it names the absent record, version `{0, 0}`, which would hold there: the attempt would
+    /// pay from a list whose marks are gone, and a single-use endpoint's would create the
+    /// record again. The app keeps its copy of such a record and pays nothing from it (Paykit
+    /// spec 6, "Missing history" and "A record that disappears").
     pub(crate) async fn list_condition(
         &self,
         key: [u8; 32],
         list: &PaymentListRecord,
         version: RecordVersion,
     ) -> Result<Condition> {
-        if let Some(held) = self.app.shared_record(&key).await? {
-            let selected = held.version == version
-                && !held.flagged
-                && !held.not_taken
-                && !held.different_write_at_held_version;
-            let read = held
-                .content
-                .value()
-                .filter(|_| selected)
-                .and_then(|value| PaymentListRecord::read(value, &self.identity()).ok());
-            if let Some(read) = read {
-                if read.to_json()? == list.to_json()? {
-                    return Ok(self.app.record_condition(&key).await?);
-                }
+        let held = self.app.shared_record(&key).await?;
+        let read = held
+            .filter(|held| builds_on_write_at(held, version))
+            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
+        if let Some(read) = read {
+            let current = self.app.record_condition(&key).await?;
+            if matches!(current, Condition::RecordCurrent { key: at, deleted: false, .. } if at == key)
+                && read.to_json()? == list.to_json()?
+            {
+                return Ok(current);
             }
         }
         Ok(Condition::RecordVersion { key, version })
@@ -1025,6 +1038,48 @@ pub(crate) fn conflict(error: PaykitError) -> PaykitError {
         PaykitError::Conflict("the record changed meanwhile".into())
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod list_condition_tests {
+    use super::*;
+    use pubky_dispatch_client::app::RecordContent;
+
+    #[test]
+    fn test_list_condition_names_only_the_write_the_list_was_read_from() {
+        let version = RecordVersion::new(1, 2);
+        let held = SharedRecord {
+            key: [4; 32],
+            collection: Collection::PaymentLists.name().into(),
+            policy: Collection::PaymentLists.fixed_policy(),
+            version,
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: Some(10),
+            content: RecordContent::Value(b"{}".to_vec()),
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        };
+        assert!(builds_on_write_at(&held, version));
+        assert!(!builds_on_write_at(&held, RecordVersion::new(1, 3)));
+        for follow in [
+            |r: &mut SharedRecord| r.flagged = true,
+            |r: &mut SharedRecord| r.not_taken = true,
+            |r: &mut SharedRecord| r.different_write_at_held_version = true,
+        ] {
+            let mut other = held.clone();
+            follow(&mut other);
+            assert!(!builds_on_write_at(&other, version), "{other:?}");
+        }
+        let absent = SharedRecord {
+            version: RecordVersion::NONE,
+            ..held
+        };
+        assert!(!builds_on_write_at(&absent, RecordVersion::NONE));
     }
 }
 

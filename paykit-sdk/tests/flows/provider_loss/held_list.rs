@@ -1,6 +1,7 @@
 //! Paying from a Private Payment List held since before a provider loss: its record's
 //! current write at the new service was taken from a recovery upload, which a version alone
-//! doesn't name (Paykit spec 8.4; Dispatch wire 6.2, 6.3).
+//! doesn't name (Paykit spec 8.4; Dispatch wire 6.2, 6.3). A list whose record the service no
+//! longer holds is never paid from, after a loss or without one (Paykit spec 6).
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_sdk::{
@@ -8,11 +9,12 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::OpBatch;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::{declare_loss, doubt_of, executions, follow_loss, held_after_loss};
-use crate::common::{btc, draft, endpoint, list_version, request_from, World};
+use crate::common::{btc, draft, endpoint, list_version, request_from, World, HOUR_MS};
 use crate::unrequested::{list_record, stored_list, used_entries};
 
 const SINGLE_USE: &str = "btc-bitcoin-p2wpkh";
@@ -23,6 +25,21 @@ async fn asked(w: &World, shop: &mut Paykit, value: &str) -> RequestRef {
     let mut any = draft(value, w.clock.now_ms());
     any.destination = RequestDestination::Any;
     request_from(shop, w.alice_id(), any).await
+}
+
+/// Bob's request, received well past the loss's window, which ends at `uncertain_until_ms`, and
+/// past the block floor written again after the loss: it may be paid automatically.
+async fn asked_after(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+    uncertain_until_ms: u64,
+) -> RequestRef {
+    let after = uncertain_until_ms + CLOCK_TOLERANCE_MS + HOUR_MS;
+    w.clock.advance_ms(after.saturating_sub(w.clock.now_ms()));
+    let request = asked(w, shop, "1").await;
+    wallet.receive(None).await.unwrap();
+    request
 }
 
 fn at(id: &str) -> PayOptions {
@@ -43,6 +60,48 @@ async fn from_an_upload(w: &World, app: &Paykit) -> bool {
         app.app().record_condition(&key).await.unwrap(),
         Condition::RecordCurrent { .. }
     )
+}
+
+/// `app` pays the one-time `request` at the list's endpoint `id`, by hand or automatically.
+async fn pays_request(
+    app: &mut Paykit,
+    request: &RequestRef,
+    id: &str,
+    automatic: bool,
+) -> paykit_sdk::Result<PayOutcome> {
+    if automatic {
+        app.pay_request_automatically(request, at(id)).await
+    } else {
+        app.pay_request(request, at(id)).await
+    }
+    .outcome
+}
+
+/// The two endpoints of bob's list, each by hand and automatically.
+const WAYS: [(&str, bool); 4] = [
+    (SINGLE_USE, false),
+    (SINGLE_USE, true),
+    (REUSABLE, false),
+    (REUSABLE, true),
+];
+
+/// Every try to pay `request` from the list, whose record `service` holds nothing for, ends in
+/// a conflict: the method is never called, and the record isn't created again.
+async fn never_paid_from(
+    w: &World,
+    app: &mut Paykit,
+    service: &ScriptedDispatch,
+    request: &RequestRef,
+    (id, automatic): (&str, bool),
+) {
+    let key = app.app().record_key(&list_record(app, w).await.0).unwrap();
+    for tried in 1..=3 {
+        let refused = pays_request(app, request, id, automatic).await;
+        assert!(conflicts(&refused), "{id} {automatic} {tried}: {refused:?}");
+        assert!(service.record(&key).is_none(), "{id} {automatic} {tried}");
+    }
+    assert!(w.rail.all_pay_calls().is_empty());
+    assert_eq!(executions(w), 0);
 }
 
 fn conflicts(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
@@ -83,7 +142,7 @@ async fn test_provider_loss_list_held_before_pays_a_request_by_hand() {
 
 #[tokio::test]
 async fn test_provider_loss_list_held_before_pays_a_later_request() {
-    for id in [SINGLE_USE, REUSABLE] {
+    for (id, automatic) in WAYS {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -93,17 +152,58 @@ async fn test_provider_loss_list_held_before_pays_a_later_request() {
         w.clock.advance_ms(60_000);
         declare_loss(&w);
         let uncertain_until_ms = follow_loss(&mut wallet).await;
-        let after = uncertain_until_ms + CLOCK_TOLERANCE_MS + 1_000;
-        w.clock.advance_ms(after.saturating_sub(w.clock.now_ms()));
-        let request = asked(&w, &mut shop, "1").await;
-        wallet.receive(None).await.unwrap();
+        let request = asked_after(&w, &mut shop, &mut wallet, uncertain_until_ms).await;
         assert!(from_an_upload(&w, &wallet).await);
-        let paid = wallet.pay_request(&request, at(id)).await.outcome;
+        let paid = pays_request(&mut wallet, &request, id, automatic).await;
         assert!(
             matches!(paid, Ok(PayOutcome::Paid { .. })),
-            "{id}: {paid:?}"
+            "{id} {automatic}: {paid:?}"
         );
         assert_eq!(executions(&w), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_list_absent_at_the_new_service_is_not_paid() {
+    // The new service holds nothing for the list's record: a list of that payee may have been
+    // used up or withdrawn (Paykit spec 6, "Missing history"). No try pays over it or creates it
+    // again.
+    for way in WAYS {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+            .await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(60_000);
+        let next = declare_loss(&w);
+        let target = list_record(&wallet, &w).await.0;
+        let key = wallet.app().record_key(&target).unwrap();
+        wallet.app_mut().refresh_identity().await.unwrap();
+        wallet.app_mut().follow_provider().await.unwrap();
+        next.drop_record(&key).unwrap();
+        let uncertain_until_ms = follow_loss(&mut wallet).await;
+        let request = asked_after(&w, &mut shop, &mut wallet, uncertain_until_ms).await;
+        never_paid_from(&w, &mut wallet, &next, &request, way).await;
+    }
+}
+
+#[tokio::test]
+async fn test_list_whose_record_disappeared_is_not_paid() {
+    // With no provider loss, the service stops holding the live record of the list (Paykit
+    // spec 6, "A record that disappears"): the app keeps its copy, and pays nothing from it.
+    for way in WAYS {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
+            .await;
+        let request = asked(&w, &mut shop, "1").await;
+        wallet.receive(None).await.unwrap();
+        let target = list_record(&wallet, &w).await.0;
+        let key = wallet.app().record_key(&target).unwrap();
+        w.alice.dispatch().drop_record(&key).unwrap();
+        never_paid_from(&w, &mut wallet, w.alice.dispatch(), &request, way).await;
     }
 }
 
