@@ -147,7 +147,8 @@ pub enum FeedWake {
 impl NativeWallet {
     /// Wait on the feed and apply the native loop's retry pause before returning.
     /// The wait holds up no other wallet call. A host that stops waiting ends the wait and
-    /// leaves the durable cursor unchanged.
+    /// leaves the durable cursor unchanged. [`NativeWallet::leave_dispatch`] ends it with
+    /// [`WalletError::Closed`].
     pub async fn feed_wait(&self, seconds: u32) -> Result<FeedWake, WalletError> {
         let wait = self
             .with_wallet(move |app| Box::pin(async move { Ok(app.app().feed_wait(seconds)) }))
@@ -156,24 +157,32 @@ impl NativeWallet {
         // A host that stops waiting (a cancelled Kotlin coroutine) ends the long poll and the
         // pause, so a restarted feed loop never holds two reads at once. A cancelled Swift task
         // keeps waiting for the answer.
+        let mut leave = self.leave_by.subscribe();
         crate::runtime::run_while_waited(move || async move {
-            let requested = wait.seconds();
-            let started = std::time::Instant::now();
-            let wake = wait.wait().await;
-            let pause = pace
-                .lock()
-                .await
-                .after_wait(wake, requested, started.elapsed());
-            if let Some(pause) = pause {
-                tokio::time::sleep(pause).await;
+            let waited = async {
+                let requested = wait.seconds();
+                let started = std::time::Instant::now();
+                let wake = wait.wait().await;
+                let pause = pace
+                    .lock()
+                    .await
+                    .after_wait(wake, requested, started.elapsed());
+                if let Some(pause) = pause {
+                    tokio::time::sleep(pause).await;
+                }
+                Ok(match wake {
+                    Woken::Ready => FeedWake::Ready,
+                    Woken::Quiet => FeedWake::Quiet,
+                    Woken::ReadNow => FeedWake::ReadNow,
+                    Woken::ReadLater => FeedWake::ReadLater,
+                    _ => FeedWake::Other,
+                })
+            };
+            tokio::select! {
+                woken = waited => woken,
+                // The user signs out: the wallet's leave ends the wait too.
+                _ = leave.wait_for(Option::is_some) => Err(WalletError::Closed),
             }
-            Ok(match wake {
-                Woken::Ready => FeedWake::Ready,
-                Woken::Quiet => FeedWake::Quiet,
-                Woken::ReadNow => FeedWake::ReadNow,
-                Woken::ReadLater => FeedWake::ReadLater,
-                _ => FeedWake::Other,
-            })
         })
         .await
     }

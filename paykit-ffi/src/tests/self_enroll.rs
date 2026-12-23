@@ -18,6 +18,7 @@ use pubky_dispatch_client::{
 use pubky_dispatch_core::{
     enc::zbase32_encode,
     keys::AppKeys,
+    labels,
     records::{
         app_record_path, AppRequest, AppRequestBody, AuthRequest, IdentityDoc, IDENTITY_PATH,
         SIGNER_BACKUP_PATH,
@@ -48,7 +49,7 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: format!("{}:rw,{}", info.app_record_path, super::FURTHER_PATHS),
         secret: [13; 32],
     };
     let request = enrollment
@@ -540,25 +541,24 @@ async fn self_enrollment_rejects_bad_scopes_and_caps_before_enrolling(world: &Wo
         client_id: "bitkit.example".into(),
         client_key: [3; 32],
         caps: format!(
-            "{}:rw,/pub/not-allowed:rw",
+            "{}:rw,{IDENTITY_PATH}:rw",
             app_record_path(&bad_cap_app.app_id_bytes())
         ),
         secret: [4; 32],
     };
-    let bad_cap_req = AppRequest::sign(
+    // Signed by hand: `AppRequest::sign` refuses the path too.
+    let bad_cap_body = AppRequestBody::new(
         &bad_cap_app,
-        AppRequestBody::new(
-            &bad_cap_app,
-            vec!["paykit_pay".into(), "paykit_contacts".into()],
-            &bad_cap_auth,
-        ),
-    )?;
+        vec!["paykit_pay".into(), "paykit_contacts".into()],
+        &bad_cap_auth,
+    );
+    let bad_cap_req = bad_cap_app.sign_doc(labels::sig::APP_REQUEST, &[], bad_cap_body.to_json()?);
     assert!(matches!(
         wallet_host
             .approve_own_enrollment(
                 secret.into(),
                 origin.into(),
-                serde_json::to_vec(bad_cap_req.signed())?,
+                serde_json::to_vec(&bad_cap_req)?,
                 bad_cap_auth.client_id.clone(),
                 bad_cap_auth.client_key.into(),
                 bad_cap_auth.caps.clone(),

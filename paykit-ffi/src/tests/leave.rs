@@ -1,0 +1,262 @@
+//! Leaving the identity when the user signs out (Dispatch spec 12.3).
+
+use super::{
+    method::Account,
+    wallet::{enrolled_wallet, run},
+};
+use crate::{
+    runtime, LeaveOutcome, NativeWallet, WalletConfig, WalletError, WalletScopes, WalletStore,
+};
+use pubky_dispatch_core::records::app_record_path;
+use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::{AppStanding, Signer};
+use std::{
+    error::Error,
+    future::Future,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const LEAVE: &str = "/leave";
+const FEED: &str = "/feed";
+const WHOLE_LIMIT_MS: u64 = 5_000;
+
+/// A selling wallet that publishes its record leaves: the record goes, the signer finds the
+/// departure and unlists the app, and the store no longer opens as a wallet.
+async fn leave_unlists_the_app(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let config = WalletConfig {
+        publishes_record: Some(true),
+        ..Default::default()
+    };
+    let wallet = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        scopes,
+        Some(config),
+    ));
+    let (host, wallet, app, mut signer) = wallet.await?;
+    let identity: [u8; 32] = wallet.identity().await?.try_into().unwrap();
+    let app_id: [u8; 16] = app.clone().try_into().unwrap();
+    wallet
+        .set_public_endpoint("btc-lightning-bolt11".into(), "lnbc1sale".into())
+        .await?;
+    let record = || world.files().file(identity, &app_record_path(&app_id));
+    assert!(record().is_some());
+
+    // A repeat gets the same answer.
+    for _ in 0..2 {
+        let left = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+        assert_eq!(left, LeaveOutcome::Left);
+    }
+    assert!(record().is_none());
+    // The leave closed the wallet and released its store: another handle opens it at once.
+    assert_closed(wallet.app_id()).await;
+    assert!(left_for_good(host.load(app).await));
+
+    signer.run_due().await?;
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Removed));
+    Ok(())
+}
+
+/// The Dispatch can't be reached: the host lets go of the wallet and deletes its store all the
+/// same. The app stays listed until the user removes it at the identity's signer.
+async fn leave_unreached_ends_with_the_users_removal(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (host, wallet, app, mut signer) = wallet.await?;
+    let app_id: [u8; 16] = app.try_into().unwrap();
+    world.unreachable("POST", LEAVE);
+    let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+    assert_eq!(answer, LeaveOutcome::Pending);
+    drop((wallet, host));
+    root.close()?;
+
+    signer.run_due().await?;
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Listed));
+    let confirmed = pubky_dispatch_signer::UserConfirmed::shown_and_confirmed();
+    signer.revoke(app_id, None, confirmed).await?;
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Removed));
+    Ok(())
+}
+
+fn left_for_good(opened: Result<Arc<NativeWallet>, WalletError>) -> bool {
+    matches!(opened, Err(WalletError::Recovery { failure }) if failure.code == "left")
+}
+
+fn standing(signer: &Signer, app_id: [u8; 16]) -> Option<AppStanding> {
+    let apps = signer.apps().unwrap();
+    let app = apps.iter().find(|app| app.app_id == app_id);
+    app.map(|app| app.standing)
+}
+
+/// The wallet refuses `call` as closed. A wallet that isn't closed could hold it forever.
+async fn assert_closed<T>(call: impl Future<Output = Result<T, WalletError>>) {
+    let answer = tokio::time::timeout(Duration::from_secs(30), Box::pin(call)).await;
+    let answer = answer.expect("the wallet still holds the call");
+    assert!(matches!(answer, Err(WalletError::Closed)));
+}
+
+/// Wait until nothing in the process holds the wallet's store, so nothing can write to it. The
+/// thread that released it may take a moment to let go of it.
+async fn unused(store: &Weak<dyn WalletStore>) {
+    let freed = async {
+        while store.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), freed).await;
+    assert!(waited.is_ok(), "the wallet's store is still in use");
+}
+
+/// The Dispatch doesn't answer the leave: the user waits no longer than the limit, and never
+/// longer than a few seconds, whatever the host asks for. The leave stops there. The host
+/// deletes the store, and nothing comes back into it once the network does.
+async fn leave_stops_at_its_limit(world: &World, asked: u64, limit: Duration) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (host, wallet, app, mut signer) = wallet.await?;
+    let store = Arc::downgrade(&host.store);
+    world.hold_back("POST", LEAVE);
+    let started = Instant::now();
+    let answer = wallet.clone().leave_dispatch(asked).await?;
+    let waited = started.elapsed();
+    assert_eq!(answer, LeaveOutcome::Pending);
+    assert_eq!(world.held_back_now(), 1);
+    let expected = limit / 2..limit + Duration::from_secs(2);
+    assert!(expected.contains(&waited), "{waited:?}");
+    assert_closed(wallet.app_id()).await;
+
+    // The request is still held back, and the store is free already.
+    drop((wallet, host));
+    unused(&store).await;
+    let path = root.path().to_owned();
+    root.close()?;
+    std::fs::create_dir(&path)?;
+    world.let_go();
+    signer.run_due().await?;
+    assert_eq!(std::fs::read_dir(&path)?.count(), 0);
+    std::fs::remove_dir(&path)?;
+    let app_id = app.try_into().unwrap();
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Listed));
+    Ok(())
+}
+
+/// A read the wallet is busy with outlasts the leave's limit: the read stops too, and the leave
+/// never starts.
+async fn leave_stops_a_busy_wallet(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (host, wallet, app, mut signer) = wallet.await?;
+    let store = Arc::downgrade(&host.store);
+    world.hold_back("GET", FEED);
+    let leaving = async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wallet.clone().leave_dispatch(100).await
+    };
+    let ((), answer) = tokio::join!(assert_closed(wallet.receive()), leaving);
+    assert_eq!(answer?, LeaveOutcome::Pending);
+    drop((wallet, host));
+    unused(&store).await;
+    world.let_go();
+    signer.run_due().await?;
+    let app_id = app.try_into().unwrap();
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Listed));
+    Ok(())
+}
+
+/// The wallet's feed loop is waiting when the user signs out: the leave ends the wait too, also
+/// while the Dispatch doesn't answer the leave.
+async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, _app, _signer) = wallet.await?;
+    wallet.receive().await?;
+    world.hold_back("POST", LEAVE);
+    let leaving = async {
+        while world.held_reads() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wallet.clone().leave_dispatch(1_000).await
+    };
+    let ((), answer) = tokio::join!(assert_closed(wallet.feed_wait(25)), leaving);
+    assert_eq!(answer?, LeaveOutcome::Pending);
+    Ok(())
+}
+
+/// The store can't confirm its release at the sign-out: the host deletes it all the same, so
+/// the process keeps no hold of it for a retry.
+async fn leave_gives_up_a_failed_release(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (host, wallet, _app, _signer) = wallet.await?;
+    let store = Arc::downgrade(&host.store);
+    std::fs::write(root.path().join("hold-release"), [])?;
+    let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+    assert_eq!(answer, LeaveOutcome::Left);
+    drop((wallet, host));
+    unused(&store).await;
+    Ok(())
+}
+
+#[test]
+fn test_leave_unlists_the_app_on_scripted() {
+    run(Backend::Scripted, leave_unlists_the_app);
+}
+
+#[test]
+fn test_leave_unlists_the_app_on_postgresql() {
+    run(Backend::Service, leave_unlists_the_app);
+}
+
+#[test]
+fn test_leave_unreached_leaves_the_app_listed_until_the_user_removes_it() {
+    run(
+        Backend::Scripted,
+        leave_unreached_ends_with_the_users_removal,
+    );
+}
+
+#[test]
+fn test_leave_stops_at_the_limit_asked_for() {
+    run(Backend::Scripted, async |world: &World| {
+        leave_stops_at_its_limit(world, 1_000, Duration::from_secs(1)).await
+    });
+}
+
+#[test]
+fn test_leave_stops_after_five_seconds_whatever_was_asked_for() {
+    run(Backend::Scripted, async |world: &World| {
+        leave_stops_at_its_limit(world, u64::MAX, runtime::LEAVE_LIMIT).await
+    });
+}
+
+#[test]
+fn test_leave_stops_a_busy_wallet_at_the_limit() {
+    run(Backend::Scripted, leave_stops_a_busy_wallet);
+}
+
+#[test]
+fn test_leave_ends_a_feed_wait() {
+    run(Backend::Scripted, leave_ends_a_feed_wait);
+}
+
+#[test]
+fn test_leave_gives_up_a_failed_release() {
+    run(Backend::Scripted, leave_gives_up_a_failed_release);
+}

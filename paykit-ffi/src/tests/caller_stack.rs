@@ -53,6 +53,7 @@ const EXPORTS: &[&str] = &[
     "load",
     "drop_wallet",
     "restore",
+    "leave_dispatch",
     "restore_own_signer",
     "take_over_signing",
     "approve_own_enrollment",
@@ -243,6 +244,11 @@ async fn lifecycle(world: &World) -> TestResult {
     let restoring = host(world, device.path(), moved);
     let restored = call("restore", move || {
         block_on(restoring.restore(app_id, backup))
+    })
+    .await?;
+    let leaving = restored.clone();
+    call("leave_dispatch", move || {
+        block_on(leaving.leave_dispatch(5_000))
     })
     .await?;
     restored.shutdown().await?;

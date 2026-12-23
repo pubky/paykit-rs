@@ -14,7 +14,9 @@
 import {
   AppApprovalOutcome,
   GrantError,
+  LeaveOutcome,
   MethodError,
+  PathAccessKind,
   PaymentDecision_Tags,
   PaymentOptions,
   PaymentOutcome_Tags,
@@ -204,8 +206,9 @@ class Grants implements GrantApprover {
 
 /**
  * The Kotlin and Swift approval consumers: a wallet that holds its identity's
- * key enrolls itself, approves another app from its sign-in link, and
- * finishes the approval at the next start.
+ * key enrolls itself, approves another app from its sign-in link,
+ * finishes the approval at the next start, and leaves. Both apps ask for
+ * further paths on the Homeserver.
  */
 async function stepApproveApp(): Promise<string> {
   const fixture = await enrolledTestCheckout(
@@ -223,7 +226,11 @@ async function stepApproveApp(): Promise<string> {
   const signIn = filled(32, 9);
   const owner = new WalletEnrollment(store);
   const info = await owner.beginEnrollment(reference);
-  const capabilities = `${info.appRecordPath}:rw`;
+  const capabilities = [
+    `${info.appRecordPath}:rw`,
+    '/pub/pubky.app/files/:rw',
+    '/priv/social/v1/_migrated.json:r',
+  ].join(',');
   const request = await owner.prepareEnrollment(
     reference,
     'wallet.example',
@@ -241,6 +248,7 @@ async function stepApproveApp(): Promise<string> {
     capabilities,
     signIn
   );
+  check(own.caps === capabilities, 'the further paths were not granted');
   await owner.acceptApproval(reference, own.identity, own.claim);
   const wallet = await host.completeEnrollment(reference);
 
@@ -248,6 +256,13 @@ async function stepApproveApp(): Promise<string> {
   const grants = new Grants();
   const app = await host.reviewApp(identity, link);
   const shown = app.summary();
+  check(
+    shown.grantPaths.length === 1 &&
+      shown.grantPaths[0]!.path === '/pub/pubky.app/profile.json' &&
+      shown.grantPaths[0]!.access === PathAccessKind.ReadWrite &&
+      shown.grantPaths[0]!.purpose === undefined,
+    'the review does not show the path the app asks for'
+  );
   const first = await app.approve(identity, grants);
   check(first === AppApprovalOutcome.Pending, 'the approval did not wait');
   const resumed = await host.resumeAppApprovals(identity, grants);
@@ -264,6 +279,8 @@ async function stepApproveApp(): Promise<string> {
     'the grant was not asked for as reviewed'
   );
   await owned.appJoins();
+  const left = await wallet.leaveDispatch(5_000n);
+  check(left === LeaveOutcome.Left, 'the wallet did not leave');
   await wallet.shutdown();
   await fixture.finish();
   return 'approved another app and finished it at the next start';

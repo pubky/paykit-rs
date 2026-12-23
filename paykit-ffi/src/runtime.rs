@@ -24,6 +24,10 @@ pub(crate) const HOST_CALL_LIMIT: Duration = Duration::from_secs(10);
 /// Homeserver calls can take longer, and the user waits for some of these calls.
 pub(crate) const SIGNER_TURN_LIMIT: Duration = Duration::from_secs(5);
 
+/// The longest a host can wait for its app to leave ([`crate::NativeWallet::leave_dispatch`]):
+/// the user is signing out.
+pub(crate) const LEAVE_LIMIT: Duration = Duration::from_secs(5);
+
 const WORKER_THREADS: usize = 2;
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, WalletError> {
