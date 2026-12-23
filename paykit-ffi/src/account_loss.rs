@@ -7,7 +7,7 @@ use crate::{
         clear_records_replaced, keyring_of, map_restore_error, map_signer_error, own_secret,
         paykit_protocols,
     },
-    LocalSigner, SignerStore, WalletError, WalletHost,
+    LocalSigner, NativeWallet, SignerStore, WalletError, WalletHost,
 };
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_client::transport::TransportError;
@@ -105,6 +105,48 @@ impl WalletHost {
                 released?;
             }
             answer
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl NativeWallet {
+    /// Whether the identity's account has to start again, and what
+    /// `WalletHost::start_account_again` takes for it (Dispatch spec 12.6). It sends no request:
+    /// it answers what the last `NativeWallet::receive` found, also after
+    /// `WalletHost::load`, so a host asks after each `receive`.
+    ///
+    /// The host offers the start, in a pop-up and in its settings, only while this answers a
+    /// loss. An outage is never one, however long it lasts, nor is a recovery notice the
+    /// Dispatch hasn't called permanent: its operator may still bring the data back. A wallet
+    /// that another copy took over from ([`NativeWallet::paused`]) answers none, since that copy
+    /// is the one to ask. After the account started again, the next `receive` that follows it
+    /// ends the loss.
+    pub async fn account_loss(&self) -> Result<Option<AccountLoss>, WalletError> {
+        self.with_wallet(move |wallet| {
+            Box::pin(async move {
+                // Local inspection reloads a failed commit without handing duties to the host.
+                wallet.app_mut().pending_duty_events().await?;
+                if wallet.paused().is_some() {
+                    return Ok(None);
+                }
+                let app = wallet.app();
+                let reason = if app.recovery_required().is_some_and(|told| told.permanent) {
+                    AccountLossReason::DataLost
+                } else if app.alarm().is_some() {
+                    // Only a later generation ends an alarm.
+                    AccountLossReason::DataContradicts
+                } else {
+                    return Ok(None);
+                };
+                let own = app.own_identity();
+                Ok(Some(AccountLoss {
+                    dispatch_origin: own.inbox().url.clone(),
+                    generation: own.generation(),
+                    reason,
+                }))
+            })
         })
         .await
     }

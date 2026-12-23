@@ -543,3 +543,111 @@ async fn raise_alarm(wallet: &NativeWallet) -> TestResult {
         .await?;
     Ok(())
 }
+
+/// No loss while the Dispatch serves the account, in an outage, or on a notice whose data the
+/// operator may still bring back.
+async fn no_loss_on_a_passing_failure(world: &World) -> TestResult {
+    let [id] = identities(world, ["passing"]).await?;
+    let (_own, wallet, _) = joined(world, &id).await?;
+    assert_eq!(wallet.account_loss().await?, None);
+    Box::pin(world.set_account_missing(ORIGIN, &id, true)).await?;
+    assert!(wallet.receive().await?.stopped);
+    let told = wallet.recovery_required().await?.ok_or("no notice")?;
+    assert!(!told.permanent);
+    assert_eq!(wallet.account_loss().await?, None);
+    Box::pin(world.set_account_missing(ORIGIN, &id, false)).await?;
+    wallet.receive().await?;
+    world.lose_dispatch(ORIGIN);
+    for _ in 0..4 {
+        assert!(wallet.receive().await.is_err());
+        world.advance_ms(3_600_000);
+    }
+    assert_eq!(wallet.account_loss().await?, None);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_account_loss_is_none_on_a_failure_that_can_pass() {
+    run(Backend::Scripted, no_loss_on_a_passing_failure);
+    run(Backend::Service, no_loss_on_a_passing_failure);
+}
+
+/// The operator said that the data stays lost: the wallet answers it, also reopened, until it
+/// followed the new start.
+async fn data_lost(world: &World) -> TestResult {
+    let [id] = identities(world, ["lost"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    lose(world, &id, true).await?;
+    assert!(wallet.receive().await?.stopped);
+    assert_eq!(wallet.account_loss().await?, Some(loss(FIRST)));
+    let app = wallet.app_id().await?;
+    wallet.shutdown().await?;
+    let wallet = own.host.load(app).await?;
+    assert_eq!(wallet.account_loss().await?, Some(loss(FIRST)));
+    own.start_again(&saved, FIRST).await?;
+    wallet.receive().await?;
+    assert_eq!(wallet.account_loss().await?, None);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_account_loss_names_data_that_stays_lost() {
+    run(Backend::Scripted, data_lost);
+    run(Backend::Service, data_lost);
+}
+
+/// The wallet stopped over data that contradicts its own.
+async fn data_contradicts(world: &World) -> TestResult {
+    let [id] = identities(world, ["contradicts"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    raise_alarm(&wallet).await?;
+    let told = AccountLoss {
+        reason: AccountLossReason::DataContradicts,
+        ..loss(FIRST)
+    };
+    assert_eq!(wallet.account_loss().await?, Some(told));
+    own.start_again(&saved, FIRST).await?;
+    wallet.receive().await?;
+    assert_eq!(wallet.account_loss().await?, None);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_account_loss_names_data_that_contradicts() {
+    run(Backend::Scripted, data_contradicts);
+    run(Backend::Service, data_contradicts);
+}
+
+/// A copy on another device took over: this one offers nothing, whatever stopped it.
+async fn none_while_paused(world: &World) -> TestResult {
+    let [id] = identities(world, ["paused"]).await?;
+    let (_own, wallet, _) = joined(world, &id).await?;
+    let phone = Installation::new(world, &id)?;
+    let copy = phone
+        .host
+        .restore(wallet.app_id().await?, wallet.backup().await?)
+        .await?;
+    copy.receive().await?;
+    for _ in 0..4 {
+        if wallet.paused().await?.is_some() {
+            break;
+        }
+        let _ = wallet.receive().await;
+    }
+    assert!(wallet.paused().await?.is_some());
+    raise_alarm(&wallet).await?;
+    assert!(wallet.restore_state().await?.alarm.is_some());
+    assert_eq!(wallet.account_loss().await?, None);
+    copy.shutdown().await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_account_loss_is_none_while_another_copy_took_over() {
+    run(Backend::Scripted, none_while_paused);
+    run(Backend::Service, none_while_paused);
+}
