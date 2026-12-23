@@ -127,8 +127,12 @@ impl Homeserver for SignerHomeserver {
     }
 }
 
+/// Why a call about the account is to be made again.
+pub(crate) const NO_USABLE_ANSWER: &str =
+    "no usable answer about the account came from the service";
+
 /// A failure of the signer that a later call may pass.
-fn retry_later(reason: &str) -> WalletError {
+pub(crate) fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
 }
 
@@ -140,7 +144,7 @@ pub(crate) fn map_restore_error(error: SignerError) -> WalletError {
         SignerError::Dispatch(
             ClientError::BadServiceSignature { .. }
             | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
-        ) => retry_later("no usable answer about the account came from the service"),
+        ) => retry_later(NO_USABLE_ANSWER),
         error => map_signer_error(error),
     }
 }
@@ -198,7 +202,7 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
             KeyRecoveryStop::NotServing
             | KeyRecoveryStop::DispatchCopy
             | KeyRecoveryStop::SurveyChanged,
-        )) => retry_later("no usable answer about the account came from the service"),
+        )) => retry_later(NO_USABLE_ANSWER),
         SignerError::Refused(SignerRefusal::FlowInProgress) => {
             retry_later("a step the signer took before isn't finished yet")
         }

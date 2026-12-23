@@ -1082,8 +1082,13 @@ impl<'a> Installation<'a> {
 
 /// The version of `identity.json` the Dispatch holds, as any reader gets it.
 async fn at_dispatch(world: &World, id: &TestIdentity) -> TestResult<IdentityDoc> {
+    held_at(world, ORIGIN, id).await
+}
+
+/// The version of `identity.json` the Dispatch at `origin` holds.
+async fn held_at(world: &World, origin: &str, id: &TestIdentity) -> TestResult<IdentityDoc> {
     let path = format!("/v1/{}/identity", zbase32_encode(&id.public()));
-    let answer = world.request("GET", ORIGIN, &path).await?;
+    let answer = world.request("GET", origin, &path).await?;
     let body: serde_json::Value = serde_json::from_slice(&answer.body)?;
     let signed: SignedDoc = serde_json::from_value(body["identity"].clone())?;
     Ok(IdentityDoc::verify(&signed, &id.public())?)

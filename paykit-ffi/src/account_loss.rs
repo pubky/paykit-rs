@@ -5,14 +5,14 @@ use crate::{
     fixed,
     self_enroll::{
         clear_records_replaced, keyring_of, map_restore_error, map_signer_error, own_secret,
-        paykit_protocols, stored_origin,
+        paykit_protocols, retry_later, stored_origin, NO_USABLE_ANSWER,
     },
     LocalSigner, NativeWallet, SignerStore, WalletError, WalletHost,
 };
 use pubky_dispatch_client::client::{Credentials, DispatchClient};
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_client::transport::TransportError;
-use pubky_dispatch_core::http::{ErrorCode, RecoveryNotice};
+use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{
     is_origin, IdentityDoc, SignerBackup, IDENTITY_PATH, SIGNER_BACKUP_PATH,
@@ -20,8 +20,8 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     Alert, AppFate, IdentitySecret, KeyRecoveryConfirmed, KeyRecoveryKind, KeyRecoveryStop,
-    KeyRecoverySurvey, RecordsFault, Refusal, Signer, SignerEnv, SignerError, SignerStatus,
-    UserAction,
+    KeyRecoverySurvey, RecordsFault, Refusal, RestoredSigner, Signer, SignerEnv, SignerError,
+    SignerStatus, Source, UserAction,
 };
 use std::sync::Arc;
 
@@ -73,11 +73,10 @@ impl WalletHost {
     /// With no `signer_id`, this device signs from now on, whichever installation signed before,
     /// and the account starts again in the same call: the way on where that installation is gone,
     /// as with a lost phone. Pass none only on the user's own tap to manage the pubky on this
-    /// device, the one that calls `WalletHost::take_over_signing`. That call can't take over an
-    /// account that is lost. When it fails with the code `dispatch_recovery_required`,
-    /// `dispatch_unavailable` or `dispatch_not_found`, the same tap calls this, and the host asks
-    /// nothing more. The installation that signed before no longer signs: with its own saved ID
-    /// this returns `WalletError::NotSigner` there.
+    /// device, and no `loss` then. While the Dispatch serves the account this does what
+    /// `WalletHost::take_over_signing` does, which can't take over an account that is lost. The
+    /// installation that signed before no longer signs: with its own saved ID this returns
+    /// `WalletError::NotSigner` there.
     ///
     /// Without a wallet to answer `NativeWallet::account_loss`, as on a new phone, or while it
     /// answers none, `loss` is none. This then asks the identity's Dispatch, and starts the
@@ -91,8 +90,8 @@ impl WalletHost {
     /// After a failure, call this again with the same `signer_id` and `loss`, or again with
     /// none: it finishes a start that had begun, and begins no second one. It begins another only
     /// where the first can't end: the Dispatch refused it for good, no longer answers it under
-    /// the key it was made for, or lost the account again. Called again after it returned, it
-    /// changes nothing. `WalletError::RetryLater` means that the Dispatch or the Homeserver gave
+    /// the key it was made for, went back to an earlier version, or lost the account again.
+    /// Called again after it returned, it changes nothing. `WalletError::RetryLater` means that the Dispatch or the Homeserver gave
     /// no usable answer for now, as in an outage. `WalletError::UpdateRequired` means that a
     /// newer version of the signer wrote this device's records or the signer's backup: nothing
     /// changes, and the updated app goes on.
@@ -204,6 +203,31 @@ struct StartAgain {
     loss: Option<AccountLoss>,
 }
 
+/// What the Homeserver and this device hold of the account, read before its Dispatch is asked.
+struct Held {
+    /// The account's Dispatch. The survey, each question about the account and the declaration
+    /// all go to this one.
+    origin: String,
+    /// The generation of the copy or the loss that names it, zero where neither does.
+    generation: u64,
+    /// The newest generation a Dispatch is known to have taken, zero with none: the published
+    /// copy's or that of this device's records. The signer's backup is written before the
+    /// delivery, so it doesn't tell, and nor do records restored from one in the middle of a
+    /// start.
+    delivered: u64,
+    /// Whether the Homeserver shows an `identity.json`, which it does only past a delivery.
+    published: bool,
+    /// The service key the newest copy names there. An account that hasn't followed a change of
+    /// the service's key still answers under it (Dispatch spec 12.5).
+    service_key: Option<[u8; 32]>,
+    /// The installation this device's signer records are of, where they read.
+    install: Option<[u8; 16]>,
+    /// Whether these records hold a start its Dispatch hasn't taken.
+    pending: bool,
+    /// Whether these records don't read, so that a start replaces them.
+    unreadable: bool,
+}
+
 /// What is lost of an account.
 #[derive(Clone, Copy)]
 enum Lost {
@@ -214,62 +238,89 @@ enum Lost {
     All,
 }
 
-/// What [`StartAgain::found`] saw of a start for the loss.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Found {
-    /// None has begun.
-    Nothing,
-    /// None has begun, and this device's signer records don't read, so the start replaces them.
-    Unreadable,
-    /// One has begun: these records hold it, or a copy at a later generation shows it.
-    Begun,
+/// What the Dispatch answers about the account, to a request signed for this one question.
+enum Told {
+    /// It serves the account at this generation.
+    Serves(u64),
+    /// Only a recovery notice is left of it (Dispatch wire 7.6).
+    Notice { generation: u64, permanent: bool },
+    /// It holds no version of it: an enrollment waits for one where `enrolled`, else it holds
+    /// nothing at all.
+    Nothing { enrolled: bool },
 }
 
 impl StartAgain {
     async fn run(&self) -> Result<LocalSigner, WalletError> {
         // It reads only, from whatever the store holds, and asks the Dispatch first: in an
         // outage nothing changes, and past it the Dispatch is known to answer.
-        let origin = self.origin().await?;
-        let survey = Signer::survey_provider_loss_with_key(
-            self.env.clone(),
-            keyring_of(&self.secret)?,
-            &origin,
-        );
-        let survey = Box::pin(survey).await.map_err(map_restore_error)?;
-        self.store.finish_leases().await?;
+        let held = self.held().await?;
+        let survey = self.survey(&held).await?;
+        // With the ID the wallet saved, only that installation or the one these records are of
+        // starts the account again.
+        let own = |id| {
+            self.saved
+                .is_none_or(|saved| id == saved || held.install == Some(id))
+        };
+        if has_copy(&survey) && !own(survey.signer) {
+            return Err(WalletError::NotSigner);
+        }
         let lost = match &self.loss {
             Some(loss) => Some(Lost::Generation(loss.generation)),
-            None => Box::pin(self.lost_for_good(&origin, &survey)).await?,
+            None => Box::pin(self.lost_for_good(&held, &survey)).await?,
         };
-        let found = self.found(&survey, lost).await?;
-        // Without a loss, all there is to do is to sign here. A start that has begun was made
-        // for one.
-        let needed = lost.is_some() || found == Found::Begun;
-        if found == Found::Begun || !needed {
-            if let Some(done) = self.finish(&survey, lost, needed).await? {
+        // Without a loss, all there is to do is to sign here. A start these records hold was
+        // made for one.
+        let needed = lost.is_some() || held.pending;
+        let later = matches!(lost, Some(Lost::Generation(lost)) if survey.generation > lost);
+        let mut shown = None;
+        if held.pending || later || !needed {
+            if let Some(done) = self.finish(&held, &survey, lost, needed).await? {
                 return Ok(done);
             }
             self.store.finish_leases().await?;
+            // It may have signed another version meanwhile, which the next one is built on.
+            shown = Some(self.survey(&held).await?);
         }
         // The user's tap is the confirmation.
-        let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
+        let shown = shown.as_ref().unwrap_or(&survey);
+        let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(shown, &[]);
         let declared = Signer::declare_provider_loss_with_key(
             self.env.clone(),
             keyring_of(&self.secret)?,
             confirmed,
         );
-        let signer = Box::pin(declared).await.map_err(map_restore_error)?;
-        let replaced = found == Found::Unreadable;
-        self.answer(signer, &survey, Vec::new(), replaced).await
+        let mut signer = Box::pin(declared).await.map_err(map_restore_error)?;
+        // An alarm of the lost generation would hold the new one back from the Homeserver, and
+        // a provider loss is the way out of an alarm (Dispatch spec 12.6).
+        let mut settled = clear_alarms(&mut signer).await;
+        // The copies can all be older than the loss the wallet or the Dispatch names. The next
+        // call starts from this one, so it gets past that loss.
+        if settled.is_ok() && !past_the_loss(lost, &survey, generation_of(&signer)?) {
+            settled = Err(Refusal::FlowInProgress.into());
+        }
+        if let Err(error) = settled {
+            let _ = signer.close().await;
+            return Err(map_restore_error(error));
+        }
+        let answer = self.answer(signer, &survey, Vec::new(), held.unreadable);
+        Ok(answer.await)
     }
 
-    /// The Dispatch to ask: the one the loss names, else the one the newest copy of
-    /// `identity.json` names, else the host's. A Dispatch the identity was never at says
-    /// truthfully that it doesn't host it, which is no loss while another serves the account.
-    async fn origin(&self) -> Result<String, WalletError> {
-        if let Some(loss) = &self.loss {
-            return Ok(loss.dispatch_origin.clone());
-        }
+    /// Survey what a start at the account's Dispatch would do. It reads only.
+    async fn survey(&self, held: &Held) -> Result<KeyRecoverySurvey, WalletError> {
+        let (env, keyring) = (self.env.clone(), keyring_of(&self.secret)?);
+        let survey = Signer::survey_provider_loss_with_key(env, keyring, &held.origin);
+        let survey = Box::pin(survey).await.map_err(map_restore_error)?;
+        self.store.finish_leases().await?;
+        Ok(survey)
+    }
+
+    /// Read the published `identity.json`, the signer's backup and this device's signer records.
+    /// Whichever is newest of them and the loss names the account's Dispatch, else the host does.
+    /// The Homeserver can show files from before the account went on elsewhere, and a Dispatch
+    /// the identity left or was never at says truthfully that it doesn't host it, which is no
+    /// loss while another serves the account.
+    async fn held(&self) -> Result<Held, WalletError> {
         let key = IdentityKey::from_secret(*self.secret.as_bytes());
         let read = |path| async move {
             let file = self.env.homeserver.get(path).await;
@@ -284,86 +335,22 @@ impl StartAgain {
             .and_then(|file| serde_json::from_slice::<SignerBackup>(&file).ok())
             .and_then(|backup| backup.open(&key).ok())
             .map(|records| records.identity_doc().clone());
-        let newest = published
-            .into_iter()
-            .chain(backed_up)
-            .max_by_key(|doc| (doc.generation(), doc.version()));
-        if let Some(newest) = newest {
-            return Ok(newest.inbox().url.clone());
-        }
-        let opened = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await;
-        let mut stored = None;
-        if let Ok(signer) = opened {
-            stored = stored_origin(&signer).ok().flatten();
-            let _ = signer.close().await;
-        }
-        self.store.finish_leases().await?;
-        Ok(stored.unwrap_or_else(|| self.dispatch_origin.clone()))
-    }
 
-    /// What the Dispatch says stays lost, for a host with no wallet to tell it. None when it
-    /// serves the account, fails, or gives a notice its operator may still clear
-    /// (Dispatch wire 7.4.15, 7.6). The answer verifies with the key the survey checked.
-    ///
-    /// A Dispatch that lost its mark of the account too answers `not_found`: it doesn't host
-    /// the identity. Once a start stopped after its enrollment, it answers that or `staged`, as
-    /// it holds no `identity.json` naming it (Dispatch wire 7.4.15). It is the one the newest
-    /// copy names, so the account of that copy is gone. With no copy the identity may never have
-    /// had an account, and is set up as new.
-    async fn lost_for_good(
-        &self,
-        origin: &str,
-        survey: &KeyRecoverySurvey,
-    ) -> Result<Option<Lost>, WalletError> {
-        let key = IdentityKey::from_secret(*self.secret.as_bytes());
-        let identity = key.public();
-        let client = DispatchClient::new(
-            origin,
-            identity,
-            Credentials::Signer {
-                identity,
-                key: Arc::new(key),
-            },
-            Some(survey.service_key),
-            self.env.transport.clone(),
-            self.env.clock.clone(),
-        );
-        let client = client.map_err(|error| map_signer_error(SignerError::Dispatch(error)))?;
-        let error = match client.public_identity().await {
-            Ok(_) => return Ok(None),
-            Err(error) => error,
-        };
-        Ok(match &error {
-            ClientError::Dispatch {
-                code: ErrorCode::RecoveryRequired,
-                current,
-                ..
-            } => RecoveryNotice::from_current(current)
-                .ok()
-                .filter(|notice| notice.permanent)
-                .map(|notice| Lost::Generation(notice.generation)),
-            ClientError::Dispatch {
-                code: ErrorCode::NotFound | ErrorCode::Staged,
-                ..
-            } => has_copy(survey).then_some(Lost::All),
-            ClientError::Dispatch { .. } => None,
-            _ => return Err(map_restore_error(SignerError::Dispatch(error))),
-        })
-    }
-
-    /// What this device and the newest copy show of a start for this loss. With the ID the
-    /// wallet saved, refuses when that copy names another installation than the one with that ID
-    /// and the one these records are of.
-    async fn found(
-        &self,
-        survey: &KeyRecoverySurvey,
-        lost: Option<Lost>,
-    ) -> Result<Found, WalletError> {
-        let opened = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await;
-        let mut unreadable = false;
-        let mut here = match opened {
-            Ok(signer) => Some(signer),
-            Err(SignerError::Refused(Refusal::NotSetUp)) => None,
+        let (mut stored, mut begun, mut first) = (None, None, None);
+        let (mut install, mut unreadable) = (None, false);
+        match Signer::open(self.env.clone(), keyring_of(&self.secret)?).await {
+            Ok(signer) => {
+                stored = signer.identity_doc().ok().flatten();
+                first = stored_origin(&signer).ok().flatten();
+                install = Some(signer.install_id());
+                if let SignerStatus::Recovering { origin }
+                | SignerStatus::RecoveryRefused { origin } = signer.status()
+                {
+                    begun = Some(origin);
+                }
+                let _ = signer.close().await;
+            }
+            Err(SignerError::Refused(Refusal::NotSetUp)) => {}
             Err(
                 SignerError::StoredData(_)
                 | SignerError::Records(
@@ -372,134 +359,360 @@ impl StartAgain {
                     | RecordsFault::Incomplete
                     | RecordsFault::Damaged(_),
                 ),
-            ) => {
-                unreadable = true;
-                None
-            }
+            ) => unreadable = true,
             Err(error) => return Err(map_signer_error(error)),
-        };
-        let own = |id| match self.saved {
-            Some(saved) => id == saved || here.as_ref().is_some_and(|s| s.install_id() == id),
-            None => true,
-        };
-        let another_signs = has_copy(survey) && !own(survey.signer);
-        let later = matches!(lost, Some(Lost::Generation(lost)) if survey.generation > lost);
-        let pending = here.as_ref().is_some_and(recovering);
-        let told = match &mut here {
-            // Delivered, and held back from the Homeserver by an alarm of the lost generation.
-            Some(signer) if later && !pending && !another_signs => clear_alarms(signer).await,
-            _ => Ok(()),
-        };
-        if let Some(signer) = here {
-            let _ = signer.close().await;
         }
         self.store.finish_leases().await?;
-        if another_signs {
-            return Err(WalletError::NotSigner);
+
+        let generation = |doc: &Option<IdentityDoc>| doc.as_ref().map_or(0, |d| d.generation());
+        let pending = begun.is_some();
+        let taken = if pending { 0 } else { generation(&stored) };
+        let delivered = generation(&published).max(taken);
+        let mut named: Vec<(u64, u64, String)> = Vec::new();
+        if let Some(loss) = &self.loss {
+            named.push((loss.generation, u64::MAX, loss.dispatch_origin.clone()));
         }
-        told.map_err(map_restore_error)?;
-        Ok(if later || pending {
-            Found::Begun
-        } else if unreadable {
-            Found::Unreadable
-        } else {
-            Found::Nothing
+        if let Some(origin) = begun {
+            // Past the generation these records were at.
+            named.push((generation(&stored).saturating_add(1), 0, origin));
+        }
+        let shown = published.is_some();
+        let docs = [published, backed_up, stored];
+        let place = |doc: &IdentityDoc| (doc.generation(), doc.version(), doc.inbox().url.clone());
+        named.extend(docs.iter().flatten().map(place));
+        let (generation, _, origin) = named.into_iter().max().unwrap_or_else(|| {
+            let host = || self.dispatch_origin.clone();
+            (0, 0, first.unwrap_or_else(host))
+        });
+        let service_key = docs
+            .iter()
+            .flatten()
+            .filter(|doc| doc.inbox().url == origin)
+            .max_by_key(|doc| (doc.generation(), doc.version()))
+            .map(|doc| doc.inbox().service_key);
+        Ok(Held {
+            origin,
+            generation,
+            delivered,
+            published: shown,
+            service_key,
+            install,
+            pending,
+            unreadable,
+        })
+    }
+
+    /// Ask the Dispatch about the account. Only an answer to a request signed for this question
+    /// counts, so that no earlier one can be shown again (Dispatch wire 7.4.15, 7.6). It is
+    /// signed with the key the survey checked or, for an account that hasn't followed a change
+    /// of it, the one the newest copy names (Dispatch spec 12.5).
+    async fn ask(&self, held: &Held, survey: &KeyRecoverySurvey) -> Result<Told, WalletError> {
+        let failed = |error| map_restore_error(SignerError::Dispatch(error));
+        let now = self.client(held, survey.service_key)?;
+        let seen = now.observe_account().await.map_err(failed)?;
+        let Some(created) = seen.body().created else {
+            return Ok(Told::Nothing { enrolled: false });
+        };
+        let mut answer = now
+            .with_account_created(created)
+            .map_err(failed)?
+            .apps()
+            .await;
+        let earlier = held.service_key.filter(|key| *key != survey.service_key);
+        if let (Err(ClientError::BadServiceSignature { .. }), Some(earlier)) = (&answer, earlier) {
+            let client = self.client(held, earlier)?.with_account_created(created);
+            answer = client.map_err(failed)?.apps().await;
+        }
+        match answer {
+            Ok(answer) => {
+                let identity = IdentityKey::from_secret(*self.secret.as_bytes()).public();
+                let doc = answer.identity.as_ref();
+                let doc = doc.and_then(|signed| IdentityDoc::verify(signed, &identity).ok());
+                Ok(doc.map_or(Told::Nothing { enrolled: true }, |doc| {
+                    Told::Serves(doc.generation())
+                }))
+            }
+            Err(ClientError::Dispatch {
+                code: ErrorCode::RecoveryRequired,
+                current,
+                ..
+            }) => {
+                let (generation, permanent) = match RecoveryNotice::from_current(&current) {
+                    // From before a generation the account is known to have reached: it says
+                    // nothing about that one.
+                    Ok(notice)
+                        if notice.generation < held.delivered
+                            && notice.reason != NoticeReason::MarkLost =>
+                    {
+                        return Err(retry_later(NO_USABLE_ANSWER));
+                    }
+                    Ok(notice) => (notice.generation.max(held.delivered), notice.permanent),
+                    Err(_) => (held.delivered, false),
+                };
+                Ok(Told::Notice {
+                    generation,
+                    permanent,
+                })
+            }
+            Err(ClientError::Dispatch {
+                code: ErrorCode::Staged,
+                ..
+            }) => Ok(Told::Nothing { enrolled: true }),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// A client that signs as the account's signer, for the Dispatch that `held` names.
+    fn client(&self, held: &Held, service_key: [u8; 32]) -> Result<DispatchClient, WalletError> {
+        let key = IdentityKey::from_secret(*self.secret.as_bytes());
+        let identity = key.public();
+        let client = DispatchClient::new(
+            &held.origin,
+            identity,
+            Credentials::Signer {
+                identity,
+                key: Arc::new(key),
+            },
+            Some(service_key),
+            self.env.transport.clone(),
+            self.env.clock.clone(),
+        );
+        client.map_err(|error| map_signer_error(SignerError::Dispatch(error)))
+    }
+
+    /// What the Dispatch says stays lost, for a host with no wallet to tell it. None when it
+    /// serves the account, or gives a notice its operator may still clear (Dispatch wire 7.6).
+    ///
+    /// A Dispatch that lost its mark of the account too holds nothing of it. That is a loss only
+    /// of the account the newest copy names there. With no copy the identity may never have had
+    /// an account, and is set up as new. One that only the survey found, as in records that read
+    /// in part, may be at another Dispatch. And a first version the Homeserver doesn't show,
+    /// where an enrollment waits for one, is a set-up to finish, as for a restore.
+    async fn lost_for_good(
+        &self,
+        held: &Held,
+        survey: &KeyRecoverySurvey,
+    ) -> Result<Option<Lost>, WalletError> {
+        let known = has_copy(survey) && held.generation >= survey.generation;
+        let first = !held.published && survey.version == 1;
+        Ok(match self.ask(held, survey).await? {
+            Told::Notice {
+                generation,
+                permanent: true,
+            } => Some(Lost::Generation(generation)),
+            Told::Nothing { enrolled } if known && !(enrolled && first) => Some(Lost::All),
+            Told::Serves(_) | Told::Notice { .. } | Told::Nothing { .. } => None,
         })
     }
 
     /// Finish the start that has begun, and sign here. `None` when it can't be finished, so
-    /// another one is needed: the Dispatch, which just answered the survey, refused it for good,
-    /// answers under another key than the one it was made for, or no longer holds the account.
-    /// Where nothing shows a loss, `needed` is false, and that failure is the answer.
+    /// another one is needed ([`StartAgain::another_start`]). Where nothing shows a loss,
+    /// `needed` is false: this only signs here, and a failure is the answer.
     async fn finish(
         &self,
+        held: &Held,
         survey: &KeyRecoverySurvey,
         lost: Option<Lost>,
         needed: bool,
     ) -> Result<Option<LocalSigner>, WalletError> {
-        let (env, keyring) = (self.env.clone(), keyring_of(&self.secret)?);
-        let started = UserAction::started();
-        let finished = match self.saved {
-            Some(saved) => Box::pin(Signer::restore_own(env, keyring, saved, started)).await,
-            None => Box::pin(Signer::take_over_signing(env, keyring, started)).await,
+        if needed {
+            // An alarm from before would hold the new generation back from the Homeserver, and
+            // a provider loss is the way out of an alarm (Dispatch spec 12.6). One that still
+            // stands comes back below.
+            let _ = self.clear_held_alarms().await?;
+        }
+        let mut signed = self.sign_here().await?;
+        if needed && matches!(signed, Err(SignerError::Alarm(_))) {
+            signed = match self.clear_held_alarms().await? {
+                Ok(()) => self.sign_here().await?,
+                Err(error) => Err(error),
+            };
+        }
+        let settled = match signed {
+            Ok(finished) => settle(finished, needed).await,
+            Err(error) => Err(error),
         };
-        let mut finished = match finished {
+        let finished = match settled {
             Ok(finished) => finished,
             Err(error) if !needed => return Err(map_restore_error(error)),
-            Err(error) => return unfinished(error),
-        };
-        // The restore returns the signer also when the delivery failed. The same step made once
-        // more says why.
-        if let SignerStatus::Recovering { .. } = finished.signer.status() {
-            if let Err(error) = finished.signer.resume().await {
-                let _ = finished.signer.close().await;
-                return unfinished(error);
+            Err(error) => {
+                self.another_start(held, survey, lost, error).await?;
+                return Ok(None);
             }
-        }
-        let generation = finished
-            .signer
-            .identity_doc()
-            .map_err(map_signer_error)?
-            .map_or(0, |doc| doc.generation());
-        let past_the_loss = match lost {
-            Some(Lost::Generation(lost)) => generation > lost,
-            // It was delivered just now. A later copy shows that apps are past it already.
-            Some(Lost::All) => generation >= survey.generation,
-            None => true,
         };
-        if recovering(&finished.signer) || !past_the_loss {
+        let generation = generation_of(&finished.signer)?;
+        if recovering(&finished.signer) || !past_the_loss(lost, survey, generation) {
             let _ = finished.signer.close().await;
-            return Ok(None);
+            // The next call finds the start here, and goes on with it.
+            let waits = map_signer_error(Refusal::FlowInProgress.into());
+            return if needed { Ok(None) } else { Err(waits) };
         }
         let (cut_off, replaced) = (finished.cut_off, finished.records_replaced);
         let answer = self.answer(finished.signer, survey, cut_off, replaced);
-        answer.await.map(Some)
+        Ok(Some(answer.await))
     }
 
-    /// The answer, once the new generation is on the Homeserver too: an alarm of the lost one
-    /// would hold it back there, and a provider loss is the way out of an alarm (Dispatch spec
-    /// 12.6). Past that nothing fails the call, whose answer alone names the apps that were
-    /// disconnected.
+    /// Sign here as `WalletHost::restore_own_signer` and `WalletHost::take_over_signing` do.
+    async fn sign_here(&self) -> Result<Result<RestoredSigner, SignerError>, WalletError> {
+        let (env, keyring) = (self.env.clone(), keyring_of(&self.secret)?);
+        let started = UserAction::started();
+        Ok(match self.saved {
+            Some(saved) => Box::pin(Signer::restore_own(env, keyring, saved, started)).await,
+            None => Box::pin(Signer::take_over_signing(env, keyring, started)).await,
+        })
+    }
+
+    /// Clear the alarms this device's signer holds ([`clear_alarms`]).
+    async fn clear_held_alarms(&self) -> Result<Result<(), SignerError>, WalletError> {
+        self.store.finish_leases().await?;
+        let opened = Signer::open(self.env.clone(), keyring_of(&self.secret)?).await;
+        let cleared = match opened {
+            Ok(mut signer) => {
+                let cleared = clear_alarms(&mut signer).await;
+                let _ = signer.close().await;
+                cleared
+            }
+            Err(error) => Err(error),
+        };
+        self.store.finish_leases().await?;
+        Ok(cleared)
+    }
+
+    /// Whether the start that failed with `error` can't be finished, so that another one is
+    /// made, which leaves its generation behind. The error where trying again may finish it.
+    ///
+    /// Only what the Dispatch signed ends a start: its copy, which raised an alarm that came
+    /// back once it was cleared, or its word that it doesn't serve the start after it refused
+    /// it, or answered under another key than the one the start was made for. An outage never
+    /// does, however long it lasts.
+    async fn another_start(
+        &self,
+        held: &Held,
+        survey: &KeyRecoverySurvey,
+        lost: Option<Lost>,
+        error: SignerError,
+    ) -> Result<(), WalletError> {
+        let ends = match &error {
+            SignerError::Alarm(
+                Alert::Rollback {
+                    source: Source::Dispatch,
+                    ..
+                }
+                | Alert::Equivocation {
+                    source: Source::Dispatch,
+                    ..
+                },
+            ) if lost.is_some() => return Ok(()),
+            // A `5xx` with no signature is an intermediary's, or the Dispatch's in an outage.
+            SignerError::Alarm(_)
+            | SignerError::Dispatch(ClientError::BadServiceSignature { status: 500.. }) => {
+                Some(false)
+            }
+            SignerError::Dispatch(
+                ClientError::BadServiceSignature { .. }
+                | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
+            )
+            | SignerError::Refused(Refusal::KeyRecovery(
+                KeyRecoveryStop::NotServing | KeyRecoveryStop::DispatchCopy,
+            )) => Some(true),
+            // The enrollment was signed for a mark or an absence that is gone (Dispatch account
+            // binding 3), and the signer renews what it can by itself.
+            SignerError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::Conflict,
+                current,
+                ..
+            }) if current.get("binding").is_some() => Some(true),
+            _ => None,
+        };
+        let error = map_restore_error(error);
+        let ends = ends.unwrap_or(matches!(
+            error,
+            WalletError::Recovery { .. } | WalletError::Permanent { .. }
+        ));
+        if !ends {
+            return Err(error);
+        }
+        match self.ask(held, survey).await? {
+            Told::Serves(generation) if past_the_loss(lost, survey, generation) => Err(error),
+            Told::Serves(_) | Told::Notice { .. } | Told::Nothing { .. } => Ok(()),
+        }
+    }
+
+    /// The answer, once the new generation is on the Homeserver too. Nothing fails the call past
+    /// that, whose answer alone names the apps that were disconnected.
     async fn answer(
         &self,
         mut signer: Signer,
         survey: &KeyRecoverySurvey,
         mut cut_off: Vec<[u8; 16]>,
         records_replaced: bool,
-    ) -> Result<LocalSigner, WalletError> {
-        let answer = async {
-            clear_alarms(&mut signer).await?;
-            // Also of a restore these records hold that never told it.
-            let records_replaced =
-                records_replaced || signer.alerts().contains(&Alert::RecordsReplaced);
-            clear_records_replaced(&mut signer).await;
-            cut_off.extend(survey.apps.iter().filter_map(|(app, fate)| {
-                matches!(fate, AppFate::CertificateNotFound).then_some(*app)
-            }));
-            let newest = signer.identity_doc().ok().flatten();
-            cut_off.retain(|app| {
-                newest
-                    .as_ref()
-                    .is_none_or(|doc| doc.listed_cert(app).is_none())
-            });
-            cut_off.sort_unstable();
-            cut_off.dedup();
-            Ok(LocalSigner {
-                signer_id: signer.install_id().into(),
-                cut_off: cut_off.into_iter().map(Vec::from).collect(),
-                records_replaced,
-            })
-        }
-        .await;
+    ) -> LocalSigner {
+        // Also of a restore these records hold that never told it.
+        let records_replaced =
+            records_replaced || signer.alerts().contains(&Alert::RecordsReplaced);
+        clear_records_replaced(&mut signer).await;
+        cut_off.extend(survey.apps.iter().filter_map(|(app, fate)| {
+            matches!(fate, AppFate::CertificateNotFound).then_some(*app)
+        }));
+        // One that is still listed stays connected, unless its removal only waits to be sent.
+        let newest = signer.identity_doc().ok().flatten();
+        cut_off.retain(|app| {
+            let listed = newest
+                .as_ref()
+                .is_some_and(|doc| doc.listed_cert(app).is_some());
+            !listed || removal_waits(&signer, app)
+        });
+        cut_off.sort_unstable();
+        cut_off.dedup();
+        let answer = LocalSigner {
+            signer_id: signer.install_id().into(),
+            cut_off: cut_off.into_iter().map(Vec::from).collect(),
+            records_replaced,
+        };
         // The account started again whether or not its records close in time.
         let _ = signer.close().await;
-        answer.map_err(map_restore_error)
+        answer
     }
 }
 
 /// Whether a copy of `identity.json` was found. With none, nothing names a signer.
 fn has_copy(survey: &KeyRecoverySurvey) -> bool {
     survey.kind != KeyRecoveryKind::ProviderLoss { lost: None }
+}
+
+/// Whether an account at `generation` is one started again after the loss.
+fn past_the_loss(lost: Option<Lost>, survey: &KeyRecoverySurvey, generation: u64) -> bool {
+    match lost {
+        Some(Lost::Generation(lost)) => generation > lost,
+        // A later copy shows that apps are past it already.
+        Some(Lost::All) | None => generation >= survey.generation,
+    }
+}
+
+/// The generation of the newest version a Dispatch took from `signer`, zero with none.
+fn generation_of(signer: &Signer) -> Result<u64, WalletError> {
+    let newest = signer.identity_doc().map_err(map_signer_error)?;
+    Ok(newest.map_or(0, |doc| doc.generation()))
+}
+
+/// Go on with a start the restored signer holds: it is returned also when the delivery failed,
+/// and the same step made once more says why. With `needed`, clear the alarms met meanwhile.
+async fn settle(mut restored: RestoredSigner, needed: bool) -> Result<RestoredSigner, SignerError> {
+    let signer = &mut restored.signer;
+    let mut settled = Ok(());
+    if let SignerStatus::Recovering { .. } = signer.status() {
+        settled = signer.resume().await;
+    }
+    if settled.is_ok() && needed {
+        settled = clear_alarms(signer).await;
+    }
+    match settled {
+        Ok(()) => Ok(restored),
+        Err(error) => {
+            let _ = restored.signer.close().await;
+            Err(error)
+        }
+    }
 }
 
 /// Whether `signer` holds a start its Dispatch hasn't taken.
@@ -510,7 +723,17 @@ fn recovering(signer: &Signer) -> bool {
     )
 }
 
-/// Clear the alarms `signer` holds, and publish what they held back.
+/// Whether the Dispatch couldn't be told yet that `app` is removed. The signer tells it on a
+/// later run (Dispatch spec 12.2).
+fn removal_waits(signer: &Signer, app: &[u8; 16]) -> bool {
+    signer
+        .alerts()
+        .iter()
+        .any(|alert| matches!(alert, Alert::RevocationPending { app_id, .. } if app_id == app))
+}
+
+/// Clear the alarms `signer` holds, and publish what they held back. The Dispatch is asked
+/// again, so an alarm its copy still raises comes back as the error.
 async fn clear_alarms(signer: &mut Signer) -> Result<(), SignerError> {
     let mut held = false;
     for told in signer.alert_occurrences() {
@@ -526,21 +749,4 @@ async fn clear_alarms(signer: &mut Signer) -> Result<(), SignerError> {
         signer.resume().await?;
     }
     Ok(())
-}
-
-/// What a start that wasn't finished answers: `None` where trying again wouldn't finish it.
-fn unfinished(error: SignerError) -> Result<Option<LocalSigner>, WalletError> {
-    match error {
-        SignerError::Dispatch(
-            ClientError::BadServiceSignature { .. }
-            | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
-        )
-        | SignerError::Refused(Refusal::KeyRecovery(
-            KeyRecoveryStop::NotServing | KeyRecoveryStop::DispatchCopy,
-        )) => Ok(None),
-        error => match map_restore_error(error) {
-            WalletError::Recovery { .. } | WalletError::Permanent { .. } => Ok(None),
-            error => Err(error),
-        },
-    }
 }
