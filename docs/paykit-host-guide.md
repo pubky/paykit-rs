@@ -992,7 +992,8 @@ The Dispatch client stops new attempts, including manual payments (Dispatch
 spec 10.1). The signer ends it: it declares a provider loss, at the same
 service or another one, or moves the identity or changes the service key. Keep
 calling `receive` at the usual pause meanwhile. The receive that follows the
-later generation reports `AppEvent::AlarmEnded`: stop showing the alarm. After
+later generation reports `AppEvent::AlarmEnded`: stop showing the alarm, then
+acknowledge the event, which stays in `unacknowledged_events` until then. After
 a provider loss, finish the reconciliation before payments go again. A payment
 whose claim this app saw settled at the lost service still counts as made, and
 the new service showing that claim free raises no alarm. Where the new service

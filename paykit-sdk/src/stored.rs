@@ -680,10 +680,6 @@ impl Paykit {
                 Box::pin(self.take_divergent_event(record, id)).await?;
                 true
             }
-            // Nothing is kept for an alarm, so nothing is left to drop: every payment asks the
-            // client whether it may go, and after a provider loss the client is in reconcile
-            // mode first (Dispatch spec 10.1, "What ends an alarm"; Paykit spec 7.3).
-            AppEvent::AlarmEnded { .. } => true,
             // The Dispatch owns the member and its expiry policy, including any pending
             // edit. Normal record upkeep runs after this receive completes.
             AppEvent::MemberChanged { protocol, .. }

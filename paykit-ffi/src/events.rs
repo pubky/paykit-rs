@@ -1109,8 +1109,8 @@ project_event_families! {
             value: DispatchAlarm => value.into(),
         } as (Source::Alarm(value)),
         /// The alarm that stopped the app ended: it follows a later generation of the
-        /// identity (Dispatch spec 10.1). Stop showing the alarm. After a provider loss the
-        /// wallet reconciles first (Paykit spec 7.3).
+        /// identity (Dispatch spec 10.1). Stop showing the alarm, then acknowledge the event.
+        /// After a provider loss the wallet reconciles first (Paykit spec 7.3).
         AlarmEnded {
             /// The alarm that ended.
             alarm: DispatchAlarm => alarm.into(),

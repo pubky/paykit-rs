@@ -148,32 +148,41 @@ async fn test_alarm_end_at_a_new_service_key_takes_a_list_of_the_same_read() {
 }
 
 #[tokio::test]
-async fn test_alarm_end_event_is_acknowledged_with_the_duties_paykit_takes() {
-    // Paykit takes the end of an alarm with the client's other duties: the host sees it once
-    // in the read's report, and no reload hands it out again (Dispatch spec 10.1).
+async fn test_alarm_end_event_stays_until_the_host_acknowledges_it() {
+    // The host may stop before it took the alarm off the screen: the end of the alarm is told
+    // after every load until the host acknowledges it, and never again after (Dispatch spec
+    // 10.1).
     let w = World::new();
     let disk = crate::common::store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&disk)).await;
     wallet.receive(None).await.unwrap();
     let app_id = wallet.app_id();
-    stop(&mut wallet).await;
+    let load = || {
+        let clock = Arc::clone(&w.clock);
+        w.load_on_clock(&w.alice, Arc::clone(&disk), app_id, clock)
+    };
+    let alarm = stop(&mut wallet).await;
     change_key(&w);
     let read = wallet.receive(None).await.unwrap();
-    assert_eq!(ends(&read.report.events).len(), 1);
-    let owed = wallet.app_mut().pending_duty_events().await.unwrap();
-    assert!(owed.is_empty(), "{owed:?}");
+    assert_eq!(ends(&read.report.events), [(alarm.clone(), 2)]);
     drop(wallet);
-    let mut wallet = w
-        .load_with(
-            &w.alice,
-            Arc::clone(&disk),
-            app_id,
-            Arc::clone(&w.clock),
-            paykit_sdk::PaykitConfig::default(),
-        )
-        .await;
+
+    let mut wallet = load().await;
+    wallet.receive(None).await.unwrap();
+    let owed = wallet.unacknowledged_events().await.unwrap();
+    assert_eq!(ends(&owed), [(alarm, 2)]);
+    let id = owed
+        .iter()
+        .find(|event| matches!(event, AppEvent::AlarmEnded { .. }))
+        .and_then(AppEvent::id)
+        .unwrap();
+    wallet.app_mut().ack_events_for("paykit", id).await.unwrap();
+    drop(wallet);
+
+    let mut wallet = load().await;
     let read = wallet.receive(None).await.unwrap();
     assert_eq!(ends(&read.report.events), []);
+    assert_eq!(ends(&wallet.unacknowledged_events().await.unwrap()), []);
 }
 
 /// Bob's request, whose claim the phone saw settled at alice's service by another of her
