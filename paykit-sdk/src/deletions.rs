@@ -80,16 +80,18 @@ impl ReceiptEvidence {
         key::retained_receipt(&self.hash)
     }
 
-    pub(crate) fn check(
-        &self,
-        own: &[u8; 32],
-        record_key: impl Fn(&pubky_dispatch_client::app::RecordTarget) -> Result<[u8; 32]>,
-    ) -> Result<()> {
+    /// Check in full the evidence kept at `key`, and give its signed roles as the check read
+    /// them.
+    pub(crate) fn checked(&self, key: &str, binder: &state::Binder<'_>) -> Result<ActivityRecord> {
+        if key != self.key() {
+            return Err(PaykitError::corrupt());
+        }
         let label = self.label.as_deref().map(Label::parse).transpose()?;
-        let activity = ActivityRecord::read(&self.value, own, ActivitySide::Payee)?;
+        let activity = binder.payee_activity(&self.value)?;
         activity.check_label(label.as_ref())?;
-        let target = ActivityTarget::payee(activity.natural_key(own)?, label.as_ref());
-        if record_key(&target.record_target())? != self.record
+        let natural_key = activity.natural_key(binder.identity())?;
+        let target = ActivityTarget::payee(natural_key, label.as_ref());
+        if binder.record_key(&target.record_target())? != self.record
             || activity.proof.is_none()
             || activity.receipt.as_ref().map(|r| r.hash()) != Some(self.hash)
             || self.value != Self::signed_roles(&activity)?
@@ -97,7 +99,7 @@ impl ReceiptEvidence {
             return Err(PaykitError::corrupt());
         }
         if !self.parent.is_empty() {
-            let parent = ActivityRecord::read(&self.parent, own, ActivitySide::Payee)?;
+            let parent = binder.payee_activity(&self.parent)?;
             parent.check_label(label.as_ref())?;
             if !matches!(activity.binding()?, RecordBinding::Period { .. })
                 || receipt_binding(&activity, Some(&parent)) != ReceiptBinding::Verified
@@ -106,7 +108,7 @@ impl ReceiptEvidence {
                 return Err(PaykitError::corrupt());
             }
         }
-        Ok(())
+        Ok(activity)
     }
 
     /// Take the signed request another copy of the same receipt holds, when this one has
@@ -189,12 +191,13 @@ impl RetainedScan {
     }
 }
 
-/// A retained receipt (`rc/`) as one read of them holds it, not yet checked
+/// A retained receipt (`rc/`) as one read of them holds it, bound to its key and its signed
+/// messages checked, how its receipt binds to its request not judged yet
 /// ([`Paykit::retained_index`]).
 #[derive(Clone)]
 pub(crate) struct RetainedEntry {
-    evidence: ReceiptEvidence,
-    /// Its signed roles, read.
+    pub(crate) evidence: ReceiptEvidence,
+    /// Its signed roles, as its check read them.
     pub(crate) activity: ActivityRecord,
 }
 
@@ -368,33 +371,27 @@ impl Paykit {
         Ok(receipt_binding(activity, parent.as_ref()))
     }
 
-    /// Every receipt this app retained (`rc/`), read once for one answer of who a
-    /// settlement is credited to, unchecked: each is matched to the settlement or the
-    /// occurrence asked about first, and only then checked ([`Paykit::retained_status`]).
+    /// Every receipt this app retained (`rc/`), each read and checked once for one answer of
+    /// who a settlement is credited to: each is matched to the settlement or the occurrence
+    /// asked about first, and only then is how its receipt binds judged
+    /// ([`Paykit::retained_status`]).
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, and the refusal of a value that doesn't read or bind to its key: no
+    /// settlement is answered for while one is damaged.
     pub(crate) async fn retained_index(&self) -> Result<Vec<RetainedEntry>> {
         if let Some(kept) = self.kept_retained() {
             return Ok(kept);
         }
-        let own = self.identity();
-        let mut out = Vec::new();
-        for (_, evidence) in self
-            .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
+        let index: Vec<RetainedEntry> = self
+            .local_scan(key::RETAINED_RECEIPTS)
             .await?
-        {
-            // A value whose signed roles don't read says nothing of any settlement, as one
-            // whose own check is refused.
-            let Ok(activity) = ActivityRecord::read(&evidence.value, &own, ActivitySide::Payee)
-            else {
-                continue;
-            };
-            out.push(RetainedEntry { evidence, activity });
-        }
-        self.keep_retained(&out);
-        Ok(out)
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect();
+        self.keep_retained(&index);
+        Ok(index)
     }
 
     /// Check `entry`, already matched to what is asked: how its receipt binds, read only.
@@ -481,9 +478,8 @@ impl Paykit {
     /// A local store failure.
     pub async fn retained_payee_receipts(&self) -> Result<Vec<RetainedPayeeReceipt>> {
         let mut result = Vec::new();
-        for (_, evidence) in self
-            .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
-            .await?
+        for (_, RetainedEntry { evidence, activity }) in
+            self.local_scan(key::RETAINED_RECEIPTS).await?
         {
             let label = evidence.label.as_deref().map(Label::parse).transpose()?;
             if !self
@@ -493,8 +489,6 @@ impl Paykit {
             {
                 continue;
             }
-            let activity =
-                ActivityRecord::read(&evidence.value, &self.identity(), ActivitySide::Payee)?;
             if self.receipt_status(&evidence, &activity).await? != ReceiptBinding::Verified {
                 continue;
             }

@@ -768,6 +768,185 @@ async fn test_credit_once_retained_receipt_counts_while_the_method_cant_name_its
     assert!(credited(&till).await.is_empty());
 }
 
+/// `shop` takes `count` payments of `wallet`'s, each in a settlement of its own, and credits
+/// them.
+async fn credits(w: &World, shop: &mut Paykit, wallet: &mut Paykit, count: u8) {
+    for n in 1..=count {
+        let (_, record) = paid_request(w, shop, wallet, SECOND_ON, [n; 32]).await;
+        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn test_credit_once_reads_each_earlier_sale_and_receipt_once() {
+    // A credit looks through every earlier sale and every receipt retained, since one of
+    // them may be of the same settlement (Paykit spec 6, "Verified receipts"), each once:
+    // the pause check after it opens no sale again. So each earlier credited sale costs the
+    // next credit one opening of its record and one read of its receipt.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut costs = Vec::new();
+    for n in 1..=4 {
+        let (_, record) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, [n; 32]).await;
+        let (binds, reads) = (shop.activity_binds(), shop.activity_reads());
+        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+        costs.push((shop.activity_binds() - binds, shop.activity_reads() - reads));
+    }
+    for pair in costs.windows(2) {
+        assert_eq!(pair[1].0 - pair[0].0, 1, "records opened: {costs:?}");
+        assert_eq!(pair[1].1 - pair[0].1, 2, "with receipts read: {costs:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_credit_once_retained_receipts_verify_each_certificate_once() {
+    // The receipts a shop retained share the certificates of its own and of one payer: a
+    // fresh handle verifies each once, and none on a repeat read.
+    let w = World::new();
+    let device = store();
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            selling(),
+            Default::default(),
+            Arc::clone(&device),
+        )
+        .await;
+    let mut wallet = w.wallet("wallet").await;
+    credits(&w, &mut shop, &mut wallet, 3).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let shop = w
+        .load_on_clock(&w.bob, device, app_id, Arc::clone(&w.clock))
+        .await;
+    let (verified, reads) = (shop.certificate_verifications(), shop.activity_reads());
+    for again in 1..=2 {
+        assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 3);
+        assert_eq!(shop.certificate_verifications() - verified, 2);
+        assert_eq!(shop.activity_reads() - reads, 3 * again);
+    }
+}
+
+/// How a retained receipt's row is damaged, and whether the store is then corrupt, or its
+/// signed contents break a rule.
+type RowDamage = (&'static str, fn(&mut Vec<u8>, &mut serde_json::Value), bool);
+
+/// The signed roles kept in `row`, changed by `edit`.
+fn edit_roles(row: &mut serde_json::Value, edit: impl FnOnce(String) -> String) {
+    use pubky_dispatch_core::enc::{b64, unb64};
+    let roles = unb64(row["d"]["value"].as_str().unwrap()).unwrap();
+    let edited = edit(String::from_utf8(roles).unwrap());
+    row["d"]["value"] = b64(edited.as_bytes()).into();
+}
+
+#[tokio::test]
+async fn test_credit_once_damaged_retained_receipt_refuses_every_credit() {
+    // A retained receipt that doesn't read, isn't what its key names or fails a check may be
+    // of any settlement: no sale is credited while the shop holds one, whatever its damage,
+    // and the credit goes once the receipt reads again (Paykit spec 6, "Verified receipts").
+    use pubky_dispatch_client::app::{AppError, LocalWrite};
+    use pubky_dispatch_client::store::StoreError;
+    use pubky_dispatch_core::enc::b64;
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    credits(&w, &mut shop, &mut wallet, 1).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    let rows = shop.app().protocol_scan("paykit", b"rc/").await.unwrap();
+    let [(at, good)] = rows.as_slice() else {
+        panic!("one retained receipt: {}", rows.len());
+    };
+    let damages: [RowDamage; 9] = [
+        ("not a row", |_, row| *row = "junk".into(), true),
+        (
+            "another key",
+            |at, _| *at = format!("rc/{}", b64(&[7; 32])).into_bytes(),
+            true,
+        ),
+        (
+            "another receipt",
+            |_, row| row["d"]["hash"] = b64(&[7; 32]).into(),
+            true,
+        ),
+        (
+            "another record",
+            |_, row| row["d"]["record"] = b64(&[7; 32]).into(),
+            true,
+        ),
+        ("a label", |_, row| row["d"]["label"] = "till".into(), false),
+        (
+            "a request it has no use for",
+            |_, row| row["d"]["parent"] = row["d"]["value"].clone(),
+            true,
+        ),
+        (
+            "another form of the same value",
+            |_, row| edit_roles(row, |roles| roles + " "),
+            true,
+        ),
+        (
+            "no signed value",
+            |_, row| edit_roles(row, |_| "{}".into()),
+            false,
+        ),
+        (
+            "a changed byte in a signature",
+            |_, row| {
+                edit_roles(row, |roles| {
+                    let from = roles.rfind("\"signature\":\"").unwrap() + 13;
+                    let other = if &roles[from..=from] == "A" { "B" } else { "A" };
+                    [&roles[..from], other, &roles[from + 1..]].concat()
+                })
+            },
+            false,
+        ),
+    ];
+    for (name, damage, corrupt) in damages {
+        let mut key = at.clone();
+        let mut row: serde_json::Value = serde_json::from_slice(good).unwrap();
+        damage(&mut key, &mut row);
+        let swap = |gone: &[u8], key: &[u8], value: Vec<u8>| {
+            [
+                LocalWrite::Delete { key: gone.to_vec() },
+                LocalWrite::Put {
+                    key: key.to_vec(),
+                    value,
+                },
+            ]
+        };
+        let damaged = swap(at, &key, serde_json::to_vec(&row).unwrap());
+        shop.app_mut()
+            .protocol_commit("paykit", &damaged)
+            .await
+            .unwrap();
+        for refused in [
+            shop.verify_payment(&second).await.map(|_| ()),
+            shop.confirm_payment(&second).await.map(|_| ()),
+            shop.retained_payee_receipts().await.map(|_| ()),
+        ] {
+            let error = refused.expect_err(name);
+            let is_corrupt = matches!(
+                error,
+                PaykitError::Client(AppError::Store(StoreError::Corrupt))
+            );
+            assert_eq!(is_corrupt, corrupt, "{name}: {error:?}");
+            assert!(
+                corrupt || matches!(error, PaykitError::Lib(_)),
+                "{name}: {error:?}"
+            );
+        }
+        assert!(!credited(&shop).await.contains(&second), "{name}");
+        let mended = swap(&key, at, good.clone());
+        shop.app_mut()
+            .protocol_commit("paykit", &mended)
+            .await
+            .unwrap();
+    }
+    assert!(shop.confirm_payment(&second).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn test_credit_once_open_record_without_a_receipt_holds_no_other_credit() {
     // A payment without a request opened its record, and the method then can't name its proof.
