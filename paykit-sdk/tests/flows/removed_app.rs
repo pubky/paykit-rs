@@ -1,7 +1,7 @@
 //! An app its identity's signer removed (Dispatch spec 12.2): what proves the removal, what the
 //! app answers from then on, and what the user's new approval finds of its payments.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
 use paykit_sdk::rail::Behaviour;
@@ -11,7 +11,9 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use pubky_dispatch_core::records::{RemovedApp, IDENTITY_PATH};
 
 /// Alice's wallet, which pays and requests, on `kept`, with bob invited.
 async fn wallet_on(w: &World, name: &str, kept: Arc<dyn StateStore>) -> Paykit {
@@ -41,7 +43,7 @@ fn publish_removal(w: &World, app: [u8; 16]) {
     w.alice
         .next_doc(|body| {
             body.apps.retain(|listed| listed.app_id != app);
-            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+            body.removed.push(RemovedApp {
                 app_id: app,
                 distrust_from: now,
             });
@@ -311,4 +313,160 @@ async fn test_removed_app_open_payment_stays_in_doubt_for_the_new_approval() {
         );
     }
     assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_removed_app_is_refused_by_the_steps_direct_calls_share() {
+    // The removal is known from a read of the Homeserver alone: the client still takes itself
+    // for current. The step a host runs before a direct call of the client, the read of the
+    // lists and every end of reconcile mode refuse it, also after a restart with no network.
+    // What the wallet holds still reads.
+    let w = World::new();
+    let kept = store();
+    let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
+    let app_id = wallet.app_id();
+    remove(&w, app_id);
+    assert!(wallet.refuse_removed().is_ok());
+    assert!(wallet.confirm_removed().await.unwrap());
+    for restarted in [false, true] {
+        if restarted {
+            w.router.remove(ALICE_ORIGIN);
+            w.homeserver.set_down(true);
+            drop(wallet);
+            wallet = reload(&w, Arc::clone(&kept), app_id).await;
+        }
+        let held = wallet.app().own_identity();
+        assert!(held.listed_cert(&app_id).is_some());
+        assert_removed(wallet.refuse_removed());
+        assert_removed(wallet.read_first_after_restore().await);
+        assert_removed(wallet.allow_list().await);
+        assert_removed(wallet.finish_reconcile().await);
+        assert_removed(
+            wallet
+                .protocol_reconcile_held("paykit_pay", "payer_activity")
+                .await,
+        );
+        assert_removed(wallet.end_protocol_reconcile("paykit").await);
+        let confirmed = paykit_sdk::UserConfirmed::new();
+        assert_removed(wallet.end_reconcile_every_protocol(confirmed).await);
+        assert!(wallet.payments().await.unwrap().is_empty());
+        assert!(wallet.requests().await.unwrap().entries.is_empty());
+        wallet.unacknowledged_events().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_removed_app_is_known_before_its_mark_is_kept() {
+    // The store fails the write that keeps the removal, or applies it and loses the answer. The
+    // removal is known at once either way, and the next refused call writes it again: a restart
+    // with no network still knows it.
+    for lost in [false, true] {
+        let w = World::new();
+        let fault = Arc::new(FaultStore::new(store(), Fault::None));
+        let kept = Arc::clone(&fault) as Arc<dyn StateStore>;
+        let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
+        let app_id = wallet.app_id();
+        remove(&w, app_id);
+        if lost {
+            fault.apply_put_once_as_unknown(b"p/paykit/rm");
+        } else {
+            fault.fail_put_once(b"p/paykit/rm");
+        }
+        let failed = wallet.confirm_removed().await.unwrap_err();
+        assert_eq!(failed.refusal(), None, "{failed:?}");
+        assert!(wallet.app_removed());
+        assert_removed(wallet.receive(None).await);
+        drop(wallet);
+        w.router.remove(ALICE_ORIGIN);
+        w.homeserver.set_down(true);
+        let wallet = reload(&w, kept, app_id).await;
+        assert!(wallet.app_removed(), "lost: {lost}");
+    }
+}
+
+#[tokio::test]
+async fn test_removed_app_is_not_told_by_a_document_that_does_not_verify() {
+    // The Dispatch refuses the wallet, and the Homeserver serves the version that would remove
+    // it signed by another key, or bytes that are no document. Neither proves a removal.
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let app_id = wallet.app_id();
+    w.alice.dispatch().revoke(app_id).unwrap();
+    let mut body = wallet.app().own_identity().body().clone();
+    body.version += 1;
+    body.apps.retain(|listed| listed.app_id != app_id);
+    body.removed.push(RemovedApp {
+        app_id,
+        distrust_from: w.clock.now_ms(),
+    });
+    let forged = w.bob.identity().key().sign_doc(
+        pubky_dispatch_core::labels::sig::IDENTITY,
+        &[],
+        body.to_json().unwrap(),
+    );
+    let forged = serde_json::to_vec(&forged).unwrap();
+    let cut = forged[..forged.len() - 1].to_vec();
+    for served in [forged, cut, b"{}".to_vec()] {
+        w.homeserver.put(w.alice_id(), IDENTITY_PATH, served);
+        assert!(!wallet.confirm_removed().await.unwrap());
+        assert_not_told(&w, &mut wallet).await;
+    }
+}
+
+/// Alice's way to the Dispatch, on which her signer removes `app` before one request.
+struct RemovedMidway {
+    w: Arc<World>,
+    app: [u8; 16],
+    /// How many requests go first; `None` before a test sets it and once the app is removed.
+    first: Mutex<Option<usize>>,
+}
+
+impl Transport for RemovedMidway {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let mut first = self.first.lock().unwrap();
+        if *first == Some(0) {
+            remove(&self.w, self.app);
+        }
+        *first = first.and_then(|left| left.checked_sub(1));
+        drop(first);
+        self.w.router.send(request)
+    }
+}
+
+#[tokio::test]
+async fn test_removed_app_is_told_by_the_receive_the_removal_falls_into() {
+    // The signer removes the wallet before one request of a receive, each in turn, those after
+    // its read included. The receive ends well or tells the removal, never as the Dispatch's
+    // refusal, and the one after it tells it.
+    let mut told = 0;
+    for first in 0.. {
+        assert!(first < 100, "a receive makes fewer requests");
+        let w = Arc::new(World::new());
+        let kept = store();
+        let mut wallet = wallet_on(&w, "wallet", Arc::clone(&kept)).await;
+        wallet.receive(None).await.unwrap();
+        let app = wallet.app_id();
+        drop(wallet);
+        let mut shop = w.shop().await;
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let way = Arc::new(RemovedMidway {
+            w: Arc::clone(&w),
+            app,
+            first: Mutex::new(None),
+        });
+        let transport = Arc::clone(&way) as Arc<dyn Transport>;
+        let mut wallet = w.load_with_transport(&w.alice, kept, app, transport).await;
+        *way.first.lock().unwrap() = Some(first);
+        let read = wallet.receive(None).await;
+        if way.first.lock().unwrap().is_some() {
+            read.unwrap();
+            break;
+        }
+        if read.is_err() {
+            assert_removed(read);
+            told += 1;
+        }
+        assert_removed(wallet.receive(None).await);
+    }
+    assert!(told > 1, "{told}");
 }

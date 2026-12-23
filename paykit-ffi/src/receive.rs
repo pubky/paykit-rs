@@ -136,8 +136,8 @@ pub enum FeedWake {
     /// Reads stop where the last one did, for something no wait on the feed shows, and the handle
     /// sent nothing: the last read stopped (`ReceiveReport::stopped`: a key another device made
     /// that this one lacks, a provider change or a move awaited), its owed listing waits for a
-    /// scope key (`AppEvent::ListingWaitsForKey`), or the app is removed, gone, departed or
-    /// stopped on an alarm.
+    /// scope key (`AppEvent::ListingWaitsForKey`), or the app is gone, departed or stopped on an
+    /// alarm. An app its signer removed waits for nothing: `feed_wait` fails with `app_removed`.
     ReadLater,
     /// A native case that this binding does not recognize.
     Other,
@@ -147,7 +147,8 @@ pub enum FeedWake {
 impl NativeWallet {
     /// Wait on the feed and apply the native loop's retry pause before returning.
     /// The wait holds up no other wallet call. A host that stops waiting ends the wait and
-    /// leaves the durable cursor unchanged.
+    /// leaves the durable cursor unchanged. In a removed app it sends nothing and fails with
+    /// `app_removed`, as `receive` does: the host ends its feed loop.
     pub async fn feed_wait(&self, seconds: u32) -> Result<FeedWake, WalletError> {
         let wait = self
             .with_wallet(move |app| Box::pin(async move { Ok(app.app().feed_wait(seconds)) }))
@@ -196,7 +197,7 @@ impl NativeWallet {
     pub async fn recovery_required(
         &self,
     ) -> Result<Option<crate::WalletRecoveryNotice>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move { Ok(app.app().recovery_required().map(Into::into)) })
         })
         .await
@@ -205,7 +206,7 @@ impl NativeWallet {
     /// Recover the outstanding duties after reopening or a failed receive: Paykit's, and for a
     /// wallet that runs `swap`, that protocol's too.
     pub async fn unacknowledged_events(&self) -> Result<Vec<WalletEvent>, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 // A wallet that runs `swap` lists that protocol's duties too: these bindings
                 // acknowledge them with Paykit's (`acknowledge_events`).
@@ -225,7 +226,7 @@ impl NativeWallet {
     /// Paykit's, and an unacknowledged duty stays kept in the store and its backups.
     pub async fn acknowledge_events(&self, through: Vec<u8>) -> Result<(), WalletError> {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 let client = app.app_mut();
                 // Paykit and `swap` are every protocol the app runs: one commit acknowledges

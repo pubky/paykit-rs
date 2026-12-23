@@ -237,7 +237,7 @@ fn test_sign_statement_refuses_in_a_stopped_app() {
 
 /// Reopen `wallet` over a store that applies a commit and then answers that its outcome is
 /// unknown.
-async fn reopen_faulty(
+pub(super) async fn reopen_faulty(
     host: &WalletHost,
     wallet: Arc<NativeWallet>,
     fault: Fault,

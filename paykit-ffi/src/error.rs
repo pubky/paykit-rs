@@ -210,13 +210,17 @@ impl WalletError {
         Self::InvalidInput { field: s.into() }
     }
 
-    /// Whether the failure says that the Dispatch or its client no longer takes this app, as
-    /// after a removal, but also for other reasons (Dispatch wire 7.2).
+    /// Whether the failure says that this app was removed, or that the Dispatch or its client
+    /// no longer takes it, as after a removal, but also for other reasons (Dispatch wire 7.2).
     pub(crate) fn refuses_app(&self) -> bool {
         self.failure().is_some_and(|failure| {
             matches!(
                 failure.code.as_str(),
-                "gone" | "not_current" | "dispatch_not_current" | "dispatch_cert_expired"
+                "app_removed"
+                    | "gone"
+                    | "not_current"
+                    | "dispatch_not_current"
+                    | "dispatch_cert_expired"
             )
         })
     }

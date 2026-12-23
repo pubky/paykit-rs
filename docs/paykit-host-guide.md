@@ -1433,7 +1433,7 @@ In the Kotlin and Swift bindings, a wallet carries on as the signer by itself on
 
 ### After the signer removed this app
 
-The user can remove an app of their identity at any time in the app that signs for it, such as Pubky Ring. Only `Refusal::AppRemoved`, the code `app_removed`, says that this happened to this wallet: the identity's newest `identity.json`, verified, no longer lists it (Dispatch spec 12.2). `receive` returns it from the first call that reads the published removal, and so does every call that needs the approval, also after a restart and with no network. Such a call paid nothing and sends nothing. It is final: this app never becomes current again.
+The user can remove an app of their identity at any time in the app that signs for it, such as Pubky Ring. Only `Refusal::AppRemoved`, the code `app_removed`, says that this happened to this wallet: the identity's newest `identity.json`, verified, no longer lists it (Dispatch spec 12.2). `receive` returns it from the first call that reads the published removal, and from then on every call that needs the approval returns it before it does anything, also after a restart and with no network. The call that finds the removal goes no further, and what it finished before that stands: a payment that `resumePayments` settled first is still in `paymentOutcomes()`. It is final: this app never becomes current again.
 
 The wallet reads that document through the host's Homeserver reader. A signer app that removes an app usually revokes the app's Homeserver session too. When the session is refused for a path under `/pub/`, read it publicly, also for the user's own identity. A reader that fails there hides the removal, and `receive` keeps returning `dispatch_not_current`.
 
@@ -1441,8 +1441,8 @@ Nothing else is a sign of a removal: not `dispatch_not_current`, `gone`, a repor
 
 On `app_removed`:
 
-1. **Tell the user once.** Show it as the wallet's state, such as "Bitkit was disconnected in Ring", with one action, "Connect again". Stop the automatic calls of this wallet: `receive`, `resumePayments` and `reconcile`.
-2. **Keep the wallet's store.** Its reads still work: `payments()`, `paymentOutcomes()` and `messageDelivery`. Take from them what the host still shows, such as payment outcomes it hasn't shown yet. A message that is still `Queued` never goes out: show it as not sent. One that is still `Kept` never goes out again either, but may have arrived before the removal: show that its delivery is unknown.
+1. **Tell the user once.** Show it as the wallet's state, such as "Bitkit was disconnected in Ring", with one action, "Connect again". Stop the automatic calls of this wallet: `feedWait`, `receive`, `resumePayments` and `reconcile`.
+2. **Keep the wallet's store.** The calls that only read it still work, such as `payments()`, `paymentOutcomes()` and `messageDelivery`. Take from them what the host still shows, such as payment outcomes it hasn't shown yet. A message that is still `Queued` never goes out: show it as not sent. One that is still `Kept` never goes out again either, but may have arrived before the removal: show that its delivery is unknown.
 3. **Connect again as a new app.** Save a new random enrollment reference and have the user approve it in the signer app, as at the first enrollment. It makes new keys and a new App ID. Never open the earlier reference for this: it opens the removed app again. The new app starts with no public endpoints, shared Private Payment Lists or push registration: set them up as for a new wallet.
 4. **Read before offering a payment.** In the new wallet call `receive`, then `reconcile`, and `reconcile` again while it answers `records_unlisted`. Only then show a request as unpaid: before that, the wallet may not have read the payments of the removed app. A request the removed app paid shows `Paid`, and paying it is refused `already_paid`.
 

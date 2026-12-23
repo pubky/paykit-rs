@@ -413,7 +413,7 @@ impl NativeWallet {
     /// the local view up to date (Paykit spec 8.1, 8.2, 8.5). A record the wallet can't open
     /// or bind isn't in the entries; `left_out` counts those, from the same read.
     pub async fn recurring_requests(&self) -> Result<RecurringRequestList, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 let requests = app.requests().await?;
                 Ok(RecurringRequestList {

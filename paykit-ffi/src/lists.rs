@@ -273,7 +273,7 @@ impl NativeWallet {
 
     /// Read Private Payment Lists held over unreadable or deleted records (Paykit wire 5.4).
     pub async fn held_lists(&self) -> Result<Vec<HeldList>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .held_lists()
@@ -303,7 +303,7 @@ impl NativeWallet {
 
     /// Read the publisher's outstanding reports of conflicting reservations (Paykit wire 5.8).
     pub async fn publication_conflicts(&self) -> Result<Vec<ListPublicationConflict>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .publication_conflicts()
@@ -322,7 +322,7 @@ impl NativeWallet {
         conflict: ListPublicationConflict,
     ) -> Result<(), WalletError> {
         let report = conflict.try_into()?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_publication_conflict(&report).await?) })
         })
         .await

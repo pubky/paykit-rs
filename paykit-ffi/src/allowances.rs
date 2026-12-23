@@ -499,7 +499,7 @@ impl NativeWallet {
     /// List pending and permanent Allowances that bind, including kept conflicts over
     /// deleted records. An incomplete listing returns an error (Paykit spec 6, 8.3).
     pub async fn allowances(&self) -> Result<Vec<AllowanceView>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 Ok(app
                     .allowances()
@@ -515,7 +515,7 @@ impl NativeWallet {
     /// Read one Allowance as the list shows it. An absent record is refused (Paykit spec 6, 8.3).
     pub async fn allowance(&self, record: Vec<u8>) -> Result<AllowanceView, WalletError> {
         let record = fixed(record, "record")?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.allowance(&record).await?.into()) })
         })
         .await

@@ -1,7 +1,6 @@
 //! A host's own protocol signing under its own label with the app key (Dispatch spec 13.2).
 
 use crate::{NativeWallet, WalletError};
-use paykit_sdk::{PaykitError, Refusal};
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::labels::is_dispatch_label;
 
@@ -69,9 +68,7 @@ impl NativeWallet {
                 // Reload what a failed commit may have left stale: the alarm, the removal and
                 // the certificate read below.
                 app.app_mut().pending_duty_events().await?;
-                if app.app_removed() {
-                    return Err(PaykitError::Refused(Refusal::AppRemoved).into());
-                }
+                app.refuse_removed()?;
                 let app = app.app();
                 let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
                 let signature = app.sign_protocol(&label, &fields)?;

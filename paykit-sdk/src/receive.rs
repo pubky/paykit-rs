@@ -4499,9 +4499,14 @@ impl Paykit {
     /// The answer is a full read of both lists, so this app keeps it as its own read of
     /// them (`record_lists`, the one writer of its copy): the deny list, the
     /// flagged senders and the read's time in one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::AppRemoved`] in a removed app; the client's and the store's errors.
     pub async fn allow_list(
         &mut self,
     ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
+        self.refuse_removed()?;
         let keeps = self.certificate_refused().is_none() && reads_lists(self.app.cert().scopes());
         let now = self.now();
         let mut lists = self.read_lists().await??;

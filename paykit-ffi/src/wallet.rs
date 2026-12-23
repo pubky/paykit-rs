@@ -65,10 +65,29 @@ impl NativeWallet {
     }
 
     /// Run `call` on the wallet's worker and wait for its answer. The call runs to its end
-    /// whether or not the caller still waits. A call the Dispatch or its client refused because
-    /// it no longer takes this app answers `app_removed` where the signer removed it
-    /// (`Paykit::confirm_removed`), also a call made on the client itself.
+    /// whether or not the caller still waits. In a removed app it doesn't run: it answers
+    /// `app_removed` (`Paykit::refuse_removed`), as does a call the Dispatch or its client
+    /// refused because the signer removed this app (`Paykit::confirm_removed`), also one made
+    /// on the client itself. A call that needs no approval is a [`Self::read_wallet`].
     pub(crate) async fn with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.run(call, true).await
+    }
+
+    /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
+    /// neither signs nor sends: it runs in a removed app too.
+    pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.run(call, false).await
+    }
+
+    async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
@@ -77,11 +96,16 @@ impl NativeWallet {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |app| {
             Box::pin(async move {
-                let mut told = call(app).await;
-                if told.as_ref().is_err_and(WalletError::refuses_app)
-                    && matches!(app.confirm_removed().await, Ok(true))
-                {
-                    told = Err(PaykitError::Refused(paykit_sdk::Refusal::AppRemoved).into());
+                let mut told = match app.refuse_removed() {
+                    Err(removed) if needs_approval => Err(removed.into()),
+                    _ => call(app).await,
+                };
+                if told.as_ref().is_err_and(WalletError::refuses_app) {
+                    // A mark that couldn't be kept stays owed: each refused call tries again.
+                    let _ = app.confirm_removed().await;
+                    if let Err(removed) = app.refuse_removed() {
+                        told = Err(removed.into());
+                    }
                 }
                 let _ = answer.send(told);
             })
@@ -270,17 +294,17 @@ impl NativeWallet {
     }
     /// Read this installation's App ID.
     pub async fn app_id(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.app_id().into()) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.app_id().into()) }))
             .await
     }
     /// Read the identity key that approved this wallet.
     pub async fn identity(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
             .await
     }
     /// Produce the SDK backup for explicit protected storage by the host.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
+        self.read_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
             .await
     }
 }

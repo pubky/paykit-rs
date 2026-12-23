@@ -317,7 +317,7 @@ pub struct PaymentEntry {
 impl NativeWallet {
     /// Read attempts and receipts from the wallet's durable payment journal.
     pub async fn payments(&self) -> Result<Vec<PaymentEntry>, WalletError> {
-        self.with_wallet(|app| {
+        self.read_wallet(|app| {
             Box::pin(async move {
                 app.payments()
                     .await?
@@ -372,7 +372,7 @@ impl NativeWallet {
     /// List payment outcomes that the host has not yet acknowledged, including outcomes from
     /// background settles, cancelled calls, and restarts (Paykit spec 7.2).
     pub async fn payment_outcomes(&self) -> Result<Vec<PaymentOutcome>, WalletError> {
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .payment_outcomes()
@@ -394,7 +394,7 @@ impl NativeWallet {
         outcome: PaymentOutcome,
     ) -> Result<(), WalletError> {
         let outcome: PayOutcome = outcome.try_into()?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_payment_outcome(&outcome).await?) })
         })
         .await
@@ -402,7 +402,7 @@ impl NativeWallet {
     /// Read the seller's signed receipts for the original one-time request.
     pub async fn request_receipts(&self, id: RequestId) -> Result<Vec<Receipt>, WalletError> {
         let request = id.try_into()?;
-        self.with_wallet(move |app| {
+        self.read_wallet(move |app| {
             Box::pin(async move {
                 app.receipts(paykit_sdk::ReceiptsOf::Request(request))
                     .await?
