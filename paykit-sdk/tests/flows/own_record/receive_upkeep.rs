@@ -592,9 +592,7 @@ async fn test_own_record_restore_over_a_record_under_a_refused_renewal_waits_for
     crate::common::finish_listing(&mut third).await;
     assert_eq!(third.app().cert().hash(), next.hash());
     assert!(third.app().restore_held_cursor().is_some());
-    third.reconcile().await.unwrap();
-    third
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+    crate::common::FinishRestore::finish_restore(&mut third)
         .await
         .unwrap();
     let options = crate::common::over_hold(&third, &to_pay).await;

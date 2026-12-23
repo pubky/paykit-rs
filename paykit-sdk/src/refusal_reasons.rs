@@ -108,8 +108,6 @@ pub enum ListingRetry {
     OriginalAction,
     /// Call `reconcile` again.
     Reconcile,
-    /// Call `end_reconcile` again.
-    EndReconcile,
 }
 
 impl ListingRetry {
@@ -118,7 +116,6 @@ impl ListingRetry {
             Self::Receive => "Call receive again",
             Self::OriginalAction => "Retry the original action",
             Self::Reconcile => "Call reconcile again",
-            Self::EndReconcile => "Call end_reconcile again",
         }
     }
 }

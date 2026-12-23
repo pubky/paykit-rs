@@ -22,7 +22,7 @@ use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
 use crate::common::refuse_writes;
-use crate::common::{btc, draft, endpoint, list_version, request_from, World};
+use crate::common::{btc, draft, endpoint, list_version, request_from, FinishRestore, World};
 use crate::receipts::deliver_proved_receipt;
 use crate::restore::{kept, kept_message};
 
@@ -1347,7 +1347,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
     // Clearing the gap makes history continuous. The merged flag alone now prevents an
     // automatic {0, 0} creation with empty single-use marks.
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     assert!(!wallet.app().chain_gap());
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
@@ -1409,7 +1409,7 @@ async fn test_local_state_equal_version_in_place_restore_merges_missing_history(
 
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     for _ in 0..2 {
         restored.receive(None).await.unwrap();
     }
@@ -1591,10 +1591,7 @@ async fn test_local_state_held_withdrawal_survives_an_older_in_place_restore() {
     assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
     wallet.receive(None).await.unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     // The record reads again, with the older list.
     wallet
         .app_mut()

@@ -16,7 +16,7 @@ mod refusals;
 mod sibling;
 
 use super::{applied_put, terms, AllowanceRole, AllowanceStatus, Condition, Ledger};
-use crate::common::{finish_listing, ListsStore, TestTimer};
+use crate::common::{finish_listing, FinishRestore, ListsStore, TestTimer};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -522,7 +522,7 @@ async fn finish_restore(payer: &mut Paykit) -> TestResult {
         }
     }
     assert!(finished);
-    Box::pin(payer.end_reconcile(UserConfirmed::new())).await?;
+    Box::pin(payer.finish_restore()).await?;
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, FailingRecordReads, World, HOUR_MS};
+use crate::common::{draft, request_from, FailingRecordReads, FinishRestore, World, HOUR_MS};
 
 #[tokio::test]
 async fn test_one_time_credit_requires_the_requested_endpoint() {
@@ -1127,11 +1127,10 @@ async fn test_one_time_kept_stop_refuses_a_payment_after_a_restore() {
     // Establish the restored client's first page before refusing the SDK's placement.
     crate::common::first_client_read(&mut app).await;
     assert!(app.app().restore_held_cursor().is_some());
-    refuse_batches(&w, 1);
+    // Refused at the reconciliation, at the finish's receive and at the finish.
+    refuse_batches(&w, 3);
     let _ = app.reconcile().await;
-    app.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    app.finish_restore().await.unwrap();
     record_uncancelled(&app, &request).await;
     refuse_batches(&w, 1);
     let refused = app
@@ -1888,10 +1887,7 @@ async fn test_one_time_attempt_kept_at_the_backup_restored_never_pays_again() {
     .unwrap();
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     restored.resume_payments().await.unwrap();
     assert!(
         restored.payments().await.unwrap().iter().all(|p| !matches!(
@@ -2796,10 +2792,7 @@ async fn test_one_time_restore_asks_wait_for_a_sealed_records_key() {
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut restored).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     assert!(crate::common::asked(&restored, &w.bob_id())
         .await
@@ -3110,10 +3103,7 @@ async fn test_one_time_restore_asks_the_readable_now_and_the_sealed_once_open() 
     .unwrap();
     crate::common::restore_with_unknown_cursor(&mut restored).await;
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     restored.receive(None).await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(
@@ -3271,10 +3261,7 @@ async fn wallet_restored(w: &World, mut wallet: paykit_sdk::Paykit) -> paykit_sd
     .await
     .unwrap();
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     wallet
 }
 
@@ -3423,10 +3410,7 @@ async fn test_one_time_cancellation_kept_after_an_old_backup_survives_its_in_pla
     // The device ran after the backup: the restore took its key registrations since as its own
     // (Dispatch spec 12.4).
     wallet.reconcile().await.unwrap();
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    wallet.finish_restore().await.unwrap();
     w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &request);
     wallet.receive(None).await.unwrap();
     let request = paykit_sdk::RequestRef {

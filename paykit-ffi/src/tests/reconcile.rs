@@ -7,8 +7,8 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, run},
 };
 use crate::{
-    ConfirmedResolution, DoubtfulAttempt, NativeWallet, RuntimeTimer, WalletError,
-    WalletReconciliation, WalletScopes,
+    ConfirmedResolution, DoubtfulAttempt, NativeWallet, ReconciliationFinish, RuntimeTimer,
+    WalletError, WalletReconciliation, WalletScopes,
 };
 use paykit_lib::{
     collections::Collection,
@@ -53,6 +53,29 @@ pub(super) async fn receive(wallet: &NativeWallet, generation: u64) -> TestResul
         }
     }
     Err("wallet did not finish its record listing".into())
+}
+
+/// Finish Paykit's part of `wallet`'s reconciliation as a host does after each receive.
+pub(super) async fn finish(wallet: &NativeWallet) -> TestResult {
+    for _ in 0..8 {
+        match wallet.finish_reconciliation().await? {
+            ReconciliationFinish::Done { .. } => return Ok(()),
+            ReconciliationFinish::Later => {
+                wallet.receive().await?;
+            }
+        }
+    }
+    Err("Paykit's finish never got past Later".into())
+}
+
+/// As [`finish`], then `swap`'s part.
+pub(super) async fn finish_with_swap(wallet: &NativeWallet) -> TestResult {
+    finish(wallet).await?;
+    assert!(matches!(
+        wallet.finish_swap_reconciliation().await?,
+        ReconciliationFinish::Done { report: None }
+    ));
+    Ok(())
 }
 
 pub(super) async fn reconcile(wallet: &NativeWallet) -> TestResult<WalletReconciliation> {
@@ -135,7 +158,7 @@ async fn members(world: &World) -> TestResult {
     Box::pin(signer.end_staged_admission()).await?;
     receive(&wallet, opening.generation()).await?;
     reconcile(&wallet).await?;
-    wallet.end_confirmed_reconciliation().await?;
+    finish(&wallet).await?;
     world.advance_ms(3_000);
     let write = wallet
         .lend(async |app| Box::pin(publish_report(app, &opening, &commitments)).await)
@@ -215,7 +238,7 @@ async fn members_of_another_app(world: &World) -> TestResult {
     Box::pin(signer.end_staged_admission()).await?;
     receive(&wallet, opening.generation()).await?;
     reconcile(&wallet).await?;
-    wallet.end_confirmed_reconciliation().await?;
+    finish(&wallet).await?;
     world.advance_ms(3_000);
     // The laptop signs its report; the wallet publishes it (Paykit wire 5.10).
     let field = commitments.signing_field(&opening, &laptop_id)?;
@@ -676,6 +699,57 @@ async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult
     assert_eq!(account.count(), 0);
     restored.shutdown().await?;
     Ok(())
+}
+
+/// Another copy of the wallet, restored on another device, takes over: this one says so once it
+/// read it, also right after a load, and refuses each call that reads, sends or backs up. A
+/// restore of the other copy's newest backup on this device takes it back (Dispatch spec 3.6,
+/// 12.4).
+async fn another_copy_took_over(world: &World) -> TestResult {
+    let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, id, _signer) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    receive(&wallet, 0).await?;
+    let backup = wallet.backup().await?;
+    let account = Arc::new(Account::open(other.path(), world.clock().clone()));
+    let copy = super::wallet::host(world, other.path(), account)
+        .restore(id.clone(), backup)
+        .await?;
+    receive(&copy, 0).await?;
+    assert_eq!(copy.paused().await?, None);
+
+    assert_eq!(wallet.paused().await?, None);
+    assert!(wallet.receive().await?.stopped);
+    let pause = wallet
+        .paused()
+        .await?
+        .ok_or("the first copy didn't pause")?;
+    wallet.shutdown().await?;
+    let wallet = host.load(id.clone()).await?;
+    assert_eq!(wallet.paused().await?, Some(pause));
+    for refused in [
+        wallet.receive().await.err(),
+        wallet.backup().await.err(),
+        wallet.flush().await.err(),
+    ] {
+        let (category, failure) = refused.and_then(categorized).ok_or("a paused call went")?;
+        assert_eq!((category, failure.code().as_str()), ("recovery", "paused"));
+    }
+    wallet.shutdown().await?;
+
+    let newest = copy.backup().await?;
+    let back = host.restore(id, newest).await?;
+    assert_eq!(back.paused().await?, None);
+    receive(&back, 0).await?;
+    back.shutdown().await?;
+    copy.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_wallet_pauses_once_another_copy_took_over_until_a_restore_here() {
+    run(Backend::Scripted, another_copy_took_over);
+    run(Backend::Service, another_copy_took_over);
 }
 
 async fn late_answer_after_restore_in_flight(world: &World) -> TestResult {

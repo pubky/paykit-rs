@@ -9,7 +9,7 @@ use pubky_dispatch_client::store::{
     AcquireOutcome, CommitOutcome, KeyValue, MemoryStore, StateStore, StoreOwner, Write, WriteBatch,
 };
 
-use crate::common::World;
+use crate::common::{FinishRestore, World};
 
 struct CommitClock {
     inner: MemoryStore,
@@ -286,10 +286,7 @@ async fn test_offline_public_reload_on_either_side_of_recording_custody() {
             .unwrap();
             restored.receive(None).await.unwrap();
             restored.reconcile().await.unwrap();
-            restored
-                .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-                .await
-                .unwrap();
+            restored.finish_restore().await.unwrap();
             restored.resume_payments().await.unwrap();
             assert!(restored
                 .app_mut()

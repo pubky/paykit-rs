@@ -20,7 +20,7 @@ use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 
-use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
+use crate::common::{draft, request_from, store, FinishRestore, World, ALICE_ORIGIN};
 use crate::restore::{is_refused, layer_of, nothing_restored, refused_restore, with_layer};
 
 /// The new service's key secret.
@@ -142,7 +142,7 @@ pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
             app.acknowledge_payment_outcome(outcome).await.unwrap();
         }
     }
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     kept_loss(app).await.uncertain_until_ms()
 }
 
@@ -929,7 +929,7 @@ async fn pay_until_the_loss_doubt(
             Some(Refusal::HeldForUser(HeldForUserReason::DispatchClient(_))) => {
                 passed.push(Passed::Reconciliation);
                 app.reconcile().await.unwrap();
-                app.end_reconcile(UserConfirmed::new()).await.unwrap();
+                app.finish_restore().await.unwrap();
                 app.receive(None).await.unwrap();
             }
             _ => panic!("{refused:?}"),
@@ -2018,7 +2018,7 @@ async fn test_provider_loss_doubt_survives_a_restore_from_a_backup_after_the_los
     let mut app = restored(&w, &backup).await;
     app.receive(None).await.unwrap();
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     // The restore holds the request until the user has seen the payee may have cancelled
     // it; the loss's doubt comes after that, carried by the backup.
     let options = crate::common::over_hold(&app, &request).await;
@@ -3120,7 +3120,7 @@ async fn test_provider_loss_current_statement_and_boundary_survive_restore() {
     );
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.finish_restore().await.unwrap();
     let options = crate::common::over_hold(&restored, &request).await;
     let paid = restored
         .pay_request(&request, options)
@@ -3676,15 +3676,16 @@ async fn test_provider_loss_restored_handoff_paid_whose_outcome_isnt_written_is_
     follow_loss(&mut laptop).await;
     let mut app = restored(&w, &backup).await;
     follow_generation(&mut app).await;
-    // The outcome's write at the new service fails during reconciliation.
-    for _ in 0..2 {
+    // The outcome's write at the new service fails during reconciliation, and at the finish,
+    // which reconciles again.
+    for _ in 0..5 {
         next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/ops".into(),
             after: 0,
         });
     }
     app.reconcile().await.unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
     assert_eq!(
         stage_of(&app, &attempt_id).await,
         paykit_sdk::Stage::RailPaid
@@ -4088,7 +4089,7 @@ async fn reconcile_and_end(app: &mut Paykit) {
             app.acknowledge_payment_outcome(outcome).await.unwrap();
         }
     }
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.finish_restore().await.unwrap();
 }
 
 /// The block floor `app` holds in the identity's `block_floor` record (Paykit wire 5.6).
@@ -4667,49 +4668,4 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
     let again = wallet.pay_request(&request, options).await.outcome;
     assert_eq!(shown_generation(&doubt_of(&again)), 3, "{again:?}");
     assert_eq!(executions(&w), 0);
-}
-
-#[tokio::test]
-async fn test_provider_loss_confirmed_end_waits_for_the_evidence_upload() {
-    // While the loss's evidence upload is owed, the end for every protocol passes the
-    // client's refusal for now on, and Paykit's confirmed end fails as the unanswered upload
-    // does; neither ends anything. Once the upload went, it ends reconcile mode (Dispatch
-    // spec 12.6 step 3).
-    use paykit_sdk::AppScopes;
-    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
-    for stays in [true, false] {
-        let w = World::new();
-        let (mut app, _) =
-            loss_interrupted_at_upload(&w, AppScopes::new().pay().manage_contacts(), stays).await;
-        assert!(app.app().reconcile_mode());
-        if stays {
-            assert_eq!(
-                recovery_step(&app).await,
-                pubky_dispatch_client::app::RecoveryStep::Upload
-            );
-            let refused = app
-                .end_reconcile_every_protocol(UserConfirmed::new())
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(
-                    refused,
-                    PaykitError::Client(AppError::Refused(ClientRefusal::NotNow(_)))
-                ),
-                "{refused:?}"
-            );
-            // Paykit's end reads first, which tries the owed upload, the first write: it
-            // fails as the unanswered upload does.
-            let refused = app.end_reconcile(UserConfirmed::new()).await.unwrap_err();
-            assert!(
-                matches!(refused, PaykitError::Client(AppError::Transport(_))),
-                "{refused:?}"
-            );
-            assert!(app.app().reconcile_mode());
-        } else {
-            assert!(recovery_step(&app).await > pubky_dispatch_client::app::RecoveryStep::Upload);
-            reconcile_and_end(&mut app).await;
-            assert!(!app.app().reconcile_mode());
-        }
-    }
 }

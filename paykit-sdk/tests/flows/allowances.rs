@@ -15,7 +15,7 @@ use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Value};
 
 use crate::certificate::{is_not_now, list, renew, store_bundle};
-use crate::common::{list_version, World, HOUR_MS};
+use crate::common::{list_version, FinishRestore, World, HOUR_MS};
 
 fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
@@ -6923,7 +6923,7 @@ async fn test_allowances_dropped_answer_asked_before_payment_and_allowance_recor
                 }
             }
             for _ in 0..4 {
-                match wallet.end_reconcile(paykit_sdk::UserConfirmed::new()).await {
+                match wallet.finish_restore().await {
                     Ok(()) => break,
                     Err(error) => assert!(
                         matches!(

@@ -7,12 +7,13 @@
 use std::sync::Arc;
 
 use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
-use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use pubky_dispatch_harness::World;
 
-use super::{checkout, finish_listing, invoice, on_both_backends, Checkout, TestResult};
+use super::{
+    checkout, finish_listing, finish_reconciling, invoice, on_both_backends, Checkout, TestResult,
+};
 
 /// Where the payer's signer recovers the account.
 const RECOVERY_ORIGIN: &str = "https://payer-recovery.journey.test";
@@ -30,16 +31,7 @@ async fn follow(app: &mut Paykit) -> TestResult<u64> {
         Box::pin(app.receive(None)).await?;
     }
     Box::pin(finish_listing(app)).await?;
-    let mut reconciled = Box::pin(app.reconcile()).await;
-    for _ in 0..4 {
-        if reconciled.is_ok() {
-            break;
-        }
-        Box::pin(app.receive(None)).await?;
-        reconciled = Box::pin(app.reconcile()).await;
-    }
-    reconciled?;
-    Box::pin(app.end_reconcile(UserConfirmed::new())).await?;
+    Box::pin(finish_reconciling(app)).await?;
     let info = Box::pin(app.app().recovery_info())
         .await?
         .ok_or("the wallet follows no provider loss")?;

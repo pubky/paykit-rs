@@ -44,7 +44,7 @@
 //! other. The asks wait for the verdict, as the widening of the block marks does
 //! (`marks.rs`): none goes while it isn't known, and none for a clean restore. A host that
 //! ends reconcile mode before any verdict is known gets none from the client any more, so
-//! the restore counts as not clean then ([`Paykit::end_reconcile`]).
+//! the restore counts as not clean then ([`Paykit::finish_reconcile`]).
 
 use paykit_lib::collections::Collection;
 use paykit_lib::records::ActivityRecord;
@@ -1299,19 +1299,42 @@ impl Paykit {
     }
 
     /// Whether a reconcile still owes the payer pass since a restore: the restore sets the
-    /// mark in its own commit. A [`Paykit::reconcile`] that ran the payer pass, under
-    /// `paykit_pay`, clears it, and so does the end that follows the pass of a
-    /// [`Paykit::finish_reconcile`]: its own, or the user's confirmed end once the host was
-    /// handed the report (`false`, [`Paykit::payer_pass_told`]), in this load or a later one.
-    /// The backup doesn't hold the attempts made after it, and only
-    /// that pass finds them on the payer's obligations (Paykit spec 7.3), so until then no
-    /// new attempt is made and nothing is handed off, whatever the host does meanwhile, such
-    /// as [`Paykit::end_reconcile`] after a reconcile without `paykit_pay` skipped the pass.
+    /// mark in its own commit ([`PayerPass::Owed`]). A [`Paykit::reconcile`] that ran the
+    /// pass, under `paykit_pay`, ends the wait, and so does a [`Paykit::finish_reconcile`]
+    /// that ran it and ended the mode. Until then no new attempt is made and nothing is handed
+    /// off, also once reconcile mode ended after a pass skipped for want of `paykit_pay`.
     pub(crate) async fn payer_pass_owed(&self) -> Result<bool> {
-        Ok(self
-            .local_get::<bool>(key::PAYER_PASS_OWED)
-            .await?
-            .is_some())
+        Ok(self.payer_pass().await? == Some(PayerPass::Owed))
+    }
+
+    async fn payer_pass(&self) -> Result<Option<PayerPass>> {
+        self.local_get::<PayerPass>(key::PAYER_PASS_OWED).await
+    }
+
+    /// Whether a payer record the last pass couldn't open is open now, or gone: the pass runs
+    /// again for what it showed no one ([`PayerPass::Sealed`]). Nothing waits for that.
+    pub(crate) async fn payer_pass_due_again(&self) -> Result<bool> {
+        let Some(PayerPass::Sealed(before)) = self.payer_pass().await? else {
+            return Ok(false);
+        };
+        let sealed = self.sealed_payer_records().await?;
+        Ok(before.iter().any(|record| !sealed.contains(record)))
+    }
+
+    /// The keys of the payer's activity records that wait for a scope key ([`awaits_key`]), in
+    /// ascending order.
+    async fn sealed_payer_records(&self) -> Result<Vec<[u8; 32]>> {
+        let held = self
+            .app
+            .records_of(Collection::PayerActivity.name())
+            .await?;
+        let mut sealed: Vec<_> = held
+            .iter()
+            .filter(|held| awaits_key(&held.content))
+            .map(|held| held.key)
+            .collect();
+        sealed.sort_unstable();
+        Ok(sealed)
     }
 
     /// Refused with [`crate::RecoveryReason::PayerPassOwed`] while [`Paykit::payer_pass_owed`]:
@@ -1323,32 +1346,19 @@ impl Paykit {
         Ok(())
     }
 
-    /// A reconcile ran the payer pass: the restore's mark goes.
+    /// A reconcile ran the payer pass, over every payer record the app could open: the
+    /// restore's mark goes, or names the ones it couldn't, for a pass once they open.
     pub(crate) async fn payer_pass_ran(&mut self) -> Result<()> {
-        if self.payer_pass_owed().await? {
-            self.local_delete(key::PAYER_PASS_OWED).await?;
+        let Some(before) = self.payer_pass().await? else {
+            return Ok(());
+        };
+        let sealed = self.sealed_payer_records().await?;
+        if sealed.is_empty() {
+            return self.local_delete(key::PAYER_PASS_OWED).await;
         }
-        Ok(())
-    }
-
-    /// A finish that ended nothing hands the host the payer pass's report, for the user: the
-    /// mark stays, and says so for the confirmed end that answers it
-    /// ([`Paykit::payer_pass_answered`]).
-    pub(crate) async fn payer_pass_told(&mut self) -> Result<()> {
-        if self.payer_pass_owed().await? {
-            self.local_put(key::PAYER_PASS_OWED, &false).await?;
-        }
-        Ok(())
-    }
-
-    /// The user's confirmed end: it answers a payer pass whose report the host was handed,
-    /// so the mark goes. One no pass ran for, or whose report nobody saw, stays. It goes
-    /// before reconcile mode ends, so the mode's end is the confirmed end's last write:
-    /// stopped before it, the mode still refuses payments, as after a [`Paykit::reconcile`],
-    /// and the end is made again; stopped after it, nothing is left to ask or finish.
-    pub(crate) async fn payer_pass_answered(&mut self) -> Result<()> {
-        if self.local_get::<bool>(key::PAYER_PASS_OWED).await? == Some(false) {
-            self.local_delete(key::PAYER_PASS_OWED).await?;
+        let after = PayerPass::Sealed(sealed);
+        if after != before {
+            self.local_put(key::PAYER_PASS_OWED, &after).await?;
         }
         Ok(())
     }
@@ -1363,20 +1373,6 @@ impl Paykit {
             Collection::Allowances,
         ] {
             if self.collection_awaits_key(collection.name()).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether a record of any collection Paykit registers and the certificate reads holds
-    /// a value sealed under a scope key the app doesn't hold ([`awaits_key`]).
-    pub(crate) async fn read_records_await_key(&self) -> Result<bool> {
-        let scopes = self.app.cert().scopes();
-        for collection in self.protocol.collections() {
-            if scopes.iter().any(|scope| read_by_scope(&collection, scope))
-                && self.collection_awaits_key(&collection.name).await?
-            {
                 return Ok(true);
             }
         }
@@ -1405,9 +1401,6 @@ impl Paykit {
             .map(|(_, answer)| (answer.msg_id.clone(), answer))
             .collect();
         if owed.is_none() && held.is_empty() {
-            return Ok(());
-        }
-        if self.copy_awaits_key().await? {
             return Ok(());
         }
         let own = self.identity();
@@ -1898,7 +1891,7 @@ impl Paykit {
 
     /// A restore whose verdict Paykit hasn't taken yet counts as not clean, as an unknown
     /// verdict does: at the end of reconcile mode, after which the client may keep no
-    /// verdict ([`Paykit::end_reconcile`]). Its asks and its widening of the block marks go
+    /// verdict ([`Paykit::finish_reconcile`]). Its asks and its widening of the block marks go
     /// then, the lists made due for the widening.
     pub(crate) async fn restore_verdict_not_known_holds(&mut self) -> Result<()> {
         let Some(mut hold) = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await? else {
@@ -2028,6 +2021,20 @@ impl Paykit {
         self.local_commit(tx).await?;
         Ok(lists_due)
     }
+}
+
+/// What a restore still owes of the payer pass (`p/pp`), which reads every own attempt on the
+/// payer's obligations: the backup doesn't hold the attempts made after it, and only that pass
+/// finds them (Paykit spec 7.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PayerPass {
+    /// No pass ended since the restore: no payment goes until one does.
+    Owed,
+    /// A pass ended, over all but these payer records, sealed under a scope key the app
+    /// doesn't hold: their keys, sorted and unique. Payments go, and the pass runs again once
+    /// one of them opens, so a payment made after the backup still sends its proof.
+    Sealed(Vec<[u8; 32]>),
 }
 
 /// The restored-record scan (`p/ro`). Each restore starts a fresh scan. It finishes

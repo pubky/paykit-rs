@@ -17,8 +17,8 @@ use paykit_lib::identifiers::{PaymentEndpointIdentifier, PaymentEndpointPayload}
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{Asset, Decimal, PaymentAmount, PaymentReference};
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentMode, ReceiptsOf, Refusal,
-    RequestDraft, UnrequestedPayment,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentMode, ReceiptsOf,
+    ReconcileFinish, RequestDraft, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -808,21 +808,15 @@ async fn restore(lab: &Lab) -> TestResult {
         let mut restored = Box::pin(lab.restore(payer, "wallet", &backup)).await?;
         // In reconcile mode a read that got to the end of the feed also reads the store's mark
         // of an owed listing: a finish counts only a read that owes none (Dispatch spec 8.2).
-        Box::pin(restored.receive(None)).await?;
         for _ in 0..8 {
-            match Box::pin(restored.reconcile()).await {
-                Ok(report) => {
-                    assert!(report.doubtful.is_empty(), "{report:?}");
-                    // Its last store read looks for the mark of a payer pass a finish told the
-                    // host about, which this end answers (Paykit spec 7.3); none is here.
-                    Box::pin(restored.end_reconcile(UserConfirmed::new())).await?;
-                    return Ok(());
-                }
-                Err(error) if matches!(error.refusal(), Some(Refusal::NotNow(_))) => {}
-                Err(error) => return Err(error.into()),
+            Box::pin(restored.receive(None)).await?;
+            if let ReconcileFinish::Done(report) = Box::pin(restored.finish_reconcile()).await? {
+                let report = report.ok_or("nothing was to finish")?;
+                assert!(report.doubtful.is_empty(), "{report:?}");
+                return Ok(());
             }
         }
-        Err("the restored wallet's listing never finished".into())
+        Err("the restored wallet's reconciliation never finished".into())
     }))
     .await
 }

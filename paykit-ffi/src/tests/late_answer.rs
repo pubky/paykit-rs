@@ -3,7 +3,7 @@
 
 use super::{
     method::Account,
-    reconcile::{receive, reconcile, shop},
+    reconcile::{finish, receive, reconcile, shop},
     wallet::{enrolled_payer, host, run},
 };
 use crate::{
@@ -435,7 +435,7 @@ async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
     receive(&restored, 0).await?;
     if at != Restored::Read {
         let report = reconcile(&restored).await?;
-        restored.end_confirmed_reconciliation().await?;
+        finish(&restored).await?;
         let [doubtful] = report.doubtful.as_slice() else {
             return Err("expected one payment in doubt".into());
         };

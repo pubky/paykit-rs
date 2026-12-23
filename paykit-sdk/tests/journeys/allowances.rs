@@ -16,7 +16,7 @@ use pubky_dispatch_harness::World;
 use serde_json::json;
 
 use super::periods::{at_start, hourly, hourly_periods, period_paid_and_receipted, Due, How};
-use super::{connect, finish_listing, on_both_backends, Owner, TestResult};
+use super::{connect, finish_listing, finish_reconciling, on_both_backends, Owner, TestResult};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -283,21 +283,11 @@ async fn lifecycle(world: &World, proposer: AllowanceRole) -> TestResult {
     Ok(())
 }
 
-/// The restored app reconciles, its listing done over as many calls as it takes, and ends
-/// reconciling.
+/// The restored app finishes its reconciliation with nothing in doubt.
 async fn reconciled(app: &mut Paykit) -> TestResult {
-    for _ in 0..8 {
-        match Box::pin(app.reconcile()).await {
-            Ok(report) => {
-                assert!(report.doubtful.is_empty(), "{report:?}");
-                Box::pin(app.end_reconcile(UserConfirmed::new())).await?;
-                return Ok(());
-            }
-            Err(error) if matches!(error.refusal(), Some(Refusal::NotNow(_))) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err("the restored app's listing never finished".into())
+    let report = Box::pin(finish_reconciling(app)).await?;
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    Ok(())
 }
 
 /// The seller asks `wallet` for `amount` btc once, with a week to pay; the wallet reads it.

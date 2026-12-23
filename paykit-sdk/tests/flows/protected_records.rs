@@ -26,7 +26,7 @@ use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
 use crate::common::{
-    draft, inject_raw_value, receive_two_payer_requests, request_from, store, World,
+    draft, inject_raw_value, receive_two_payer_requests, request_from, store, FinishRestore, World,
 };
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
@@ -1343,14 +1343,14 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     // stays held until the user explicitly confirms it (`confirm_held_list`) or a newer list
     // arrives on a continuous history (Paykit spec 6, "Missing history").
     reloaded.reconcile().await.unwrap();
-    reloaded.end_reconcile(UserConfirmed::new()).await.unwrap();
+    reloaded.finish_restore().await.unwrap();
     assert!(!reloaded.app().chain_gap());
     assert!(!reloaded.app().reconcile_mode());
     reloaded.receive(None).await.unwrap();
     reloaded.receive(None).await.unwrap();
     assert!(
         reloaded.app().shared_record(&key).await.unwrap().is_none(),
-        "list held during an unproved chain gap must not auto-create at {{0, 0}} on end_reconcile"
+        "list held during an unproved chain gap must not auto-create at {{0, 0}} once the reconciliation ends"
     );
     let held = reloaded.held_lists().await.unwrap();
     assert_eq!(held.len(), 1);
@@ -2050,7 +2050,7 @@ async fn test_protected_chain_gap_with_real_loss_reports_real_boundary_and_refus
 
     // Finishing reconciliation clears `chain_gap` and allows confirming against `real_loss`.
     wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    wallet.finish_restore().await.unwrap();
     assert!(!wallet.app().chain_gap());
     wallet
         .confirm_not_paid_before_loss(&[7u8; 32], &real_loss, UserConfirmed::new())

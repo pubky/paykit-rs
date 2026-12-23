@@ -134,8 +134,8 @@ use crate::app_records::SeenRecords;
 use crate::error::{PaykitError, Result};
 use crate::hold::HeldAnswer;
 use crate::hold::MissedHold;
-use crate::hold::OwnResendOwed;
 use crate::hold::RestoreHold;
+use crate::hold::{OwnResendOwed, PayerPass};
 use crate::loss::LossBoundary;
 use crate::marks::{DropMark, KeyWaitMark};
 use crate::notices::KeptNotice;
@@ -1111,8 +1111,7 @@ impl Stored for crate::restore_held::HeldPass {
 }
 impl sealed::Sealed for bool {}
 
-/// A mark, which every writer sets `true`; the payer pass's is `false` once the host was
-/// handed its report (`Paykit::payer_pass_told`), and a taken event's while the host isn't
+/// A mark, which every writer sets `true`; a taken event's is `false` while the host isn't
 /// shown the event (`Paykit::shown_events`).
 impl Stored for bool {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
@@ -1139,7 +1138,7 @@ impl Stored for bool {
             {
                 Ok(())
             }
-            StateKey::PayerPassOwed | StateKey::Taken(_) => Ok(()),
+            StateKey::Taken(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -2068,6 +2067,25 @@ impl Stored for LossBoundary {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
             StateKey::LossBoundary if self.valid() => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for PayerPass {}
+
+/// The records a payer pass couldn't open are in ascending order, each once, and at least one
+/// (Paykit spec 7.3).
+impl Stored for PayerPass {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        let bound = match self {
+            Self::Owed => true,
+            Self::Sealed(records) => {
+                !records.is_empty() && records.windows(2).all(|pair| pair[0] < pair[1])
+            }
+        };
+        match family {
+            StateKey::PayerPassOwed if bound => Ok(()),
             _ => corrupt(),
         }
     }
@@ -4771,8 +4789,21 @@ mod tests {
             key::RECORDS_UNLISTED,
             serde_json::json!(false)
         ));
-        for owed in [true, false] {
-            assert!(reads::<bool>(key::PAYER_PASS_OWED, serde_json::json!(owed)));
+        // What is left of the payer pass: the records it couldn't open, sorted and unique.
+        let (one, two) = (vec![1u8; 32], vec![2u8; 32]);
+        for (owed, bound) in [
+            (serde_json::json!("owed"), true),
+            (serde_json::json!("told"), false),
+            (serde_json::json!({"sealed": [one, two]}), true),
+            (serde_json::json!({"sealed": []}), false),
+            (serde_json::json!({"sealed": [two, one]}), false),
+            (serde_json::json!(true), false),
+        ] {
+            assert_eq!(
+                reads::<PayerPass>(key::PAYER_PASS_OWED, owed.clone()),
+                bound,
+                "{owed}"
+            );
         }
         assert!(!reads::<bool>(&key::peer(&pubky), serde_json::json!(true)));
         // The restored-record scan binds to its own key and keeps counterparties in order.

@@ -12,7 +12,7 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, EntryKind};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, request_from, store, FinishRestore, World};
 
 /// Past a request's deadline, a day after it was sent, and the 30 days its claim is kept.
 const PAST_THE_CLAIM_MS: u64 = 32 * DAY_MS;
@@ -424,10 +424,7 @@ async fn test_notices_late_receipt_raised_by_an_owner_restored_from_before_the_f
     .unwrap();
     restored.receive(None).await.unwrap();
     restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.finish_restore().await.unwrap();
     assert!(restored.payments().await.unwrap().is_empty());
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     receipt(&mut shop).await;

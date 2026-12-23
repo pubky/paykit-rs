@@ -226,6 +226,25 @@ pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
     }
 }
 
+/// The end of a restore as its host makes it.
+pub trait FinishRestore {
+    /// Finish Paykit's part of reconcile mode, reading again while the finish waits for a read.
+    async fn finish_restore(&mut self) -> paykit_sdk::Result<()>;
+}
+
+impl FinishRestore for Paykit {
+    async fn finish_restore(&mut self) -> paykit_sdk::Result<()> {
+        for _ in 0..12 {
+            let finish = Box::pin(self.finish_reconcile()).await?;
+            if finish != paykit_sdk::ReconcileFinish::Later {
+                return Ok(());
+            }
+            Box::pin(self.receive(None)).await?;
+        }
+        panic!("the finish never got past Later");
+    }
+}
+
 /// Let `first` work on beside `second`, a copy of the same app restored from its backup: it
 /// takes `second`'s receive keys, as the devices of one app share them (Dispatch spec 3.1,
 /// 3.6), so it doesn't pause for a copy that took over. Called once `second` has read, before

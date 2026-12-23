@@ -578,8 +578,6 @@ pub enum ListingRetryKind {
     OriginalAction,
     /// Call `reconcile` again.
     Reconcile,
-    /// Call `endReconcile` again.
-    EndReconcile,
     /// A call these bindings don't know.
     Unknown,
 }
@@ -666,7 +664,6 @@ impl From<&paykit_sdk::NotNowReason> for NotNowKind {
                     L::Receive => ListingRetryKind::Receive,
                     L::OriginalAction => ListingRetryKind::OriginalAction,
                     L::Reconcile => ListingRetryKind::Reconcile,
-                    L::EndReconcile => ListingRetryKind::EndReconcile,
                     _ => ListingRetryKind::Unknown,
                 },
             },
