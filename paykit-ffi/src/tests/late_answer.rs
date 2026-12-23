@@ -1,0 +1,624 @@
+//! A host `pay` that answers after the wallet stopped waiting, while the wallet can't record
+//! what it says: the answer stays until its proof is in the journal (Paykit spec 7.2).
+
+use super::{
+    method::Account,
+    reconcile::{receive, reconcile, shop},
+    wallet::{enrolled_payer, host, run},
+};
+use crate::{
+    flights::{AppId, Flights, Waited},
+    wallet::{journaled, settle},
+    ConfirmedResolution, MethodError, MethodOutcome, NativeWallet, PaymentDecision, PaymentOptions,
+    PaymentOutcome, PaymentStage, RuntimeTimer,
+};
+use paykit_lib::{
+    Asset, AttemptId, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference,
+};
+use paykit_sdk::{
+    AppScopes, PayOptions, Paykit, RequestDestination, RequestDraft, RequestRef, Resolution, Stage,
+};
+use pubky_dispatch_client::{
+    app::UserConfirmed,
+    store::MemoryStore,
+    testing::{issue_cert, AppSpec, ProtocolSpec, Router, TestSigner},
+    transport::Transport,
+};
+use pubky_dispatch_core::{
+    ops::{KeyBundlePut, OpKind},
+    records::{seal_bundle_parts, RenewedCert, DAY_MS},
+};
+use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::{CertChange, Signer};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn draft() -> TestResult<RequestDraft> {
+    let amount = PaymentAmount {
+        asset: Asset::new("btc")?,
+        value: Decimal::new("1")?,
+    };
+    let endpoints = BTreeMap::from([(
+        PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+        PaymentEndpointPayload::new("lnbc1latepaid")?,
+    )]);
+    Ok(RequestDraft::new(
+        amount,
+        PaymentReference::new("late-paid")?,
+        RequestDestination::Endpoints(endpoints),
+    ))
+}
+
+/// The request of `draft` the shop sent to the buyer, held by `wallet`.
+async fn requested(
+    world: &World,
+    wallet: &NativeWallet,
+    draft: RequestDraft,
+) -> TestResult<RequestRef> {
+    receive(wallet, 0).await?;
+    let mut shop = Box::pin(shop(world, wallet)).await?;
+    let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft))
+        .await?
+        .request
+        .ok_or("missing request")?;
+    receive(wallet, 0).await?;
+    Ok(request)
+}
+
+/// Pay `request` with a `pay` the account holds past the wallet's wait. Returns the attempt,
+/// its `pay` still running and counted as in flight.
+async fn pay_held(wallet: &NativeWallet, request: &RequestRef) -> TestResult<String> {
+    let options = PaymentOptions::default();
+    let paying = Box::pin(wallet.pay_request((*request).into(), options)).await?;
+    let PaymentDecision::Outcome {
+        outcome: PaymentOutcome::Pending { attempt_id },
+    } = paying.decision
+    else {
+        return Err("expected the payment pending past the wallet's wait".into());
+    };
+    Flights::process().set_in_flight(&attempt_id, true);
+    Ok(attempt_id)
+}
+
+/// The held `pay` answers now, paid.
+async fn answer(account: &Account, attempt: &str) -> TestResult {
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    for _ in 0..1000 {
+        if !Flights::process().in_flight(attempt) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err("the held payment never answered".into())
+}
+
+/// Settle `wallet`'s late answers now, as its worker does. Whether it is done, with no resume to
+/// try again.
+async fn settled(wallet: &NativeWallet, app: &AppId) -> TestResult<bool> {
+    let flights = Flights::process();
+    Ok(wallet
+        .lend(async |sdk| settle(sdk, &flights, app).await)
+        .await?)
+}
+
+/// The answer kept for `attempt` says it was paid.
+fn keeps_paid(attempt: &str) -> bool {
+    matches!(
+        Flights::process().late(attempt),
+        Some(MethodOutcome::Paid { .. })
+    )
+}
+
+/// The proofs of `attempt` the wallet reports as sent, one for each paid outcome.
+async fn proofs(wallet: &NativeWallet, attempt: &str) -> TestResult<Vec<String>> {
+    let outcomes = wallet.payment_outcomes().await?;
+    Ok(outcomes
+        .into_iter()
+        .filter_map(|outcome| match outcome {
+            PaymentOutcome::Paid {
+                attempt_id,
+                proof_message_id: Some(proof),
+            } if attempt_id == attempt => Some(proof),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The kept answer is recorded with its proof and let go. Settling and resuming again sends
+/// no second proof, and nothing was paid twice.
+async fn recorded_once(
+    wallet: &NativeWallet,
+    app: &AppId,
+    account: &Account,
+    attempt: &str,
+) -> TestResult {
+    assert!(settled(wallet, app).await?);
+    assert!(Flights::process().late(attempt).is_none());
+    let sent = proofs(wallet, attempt).await?;
+    assert_eq!(sent.len(), 1);
+    let entries = wallet.payments().await?;
+    let [entry] = entries.as_slice() else {
+        return Err("expected one payment".into());
+    };
+    assert_eq!(entry.attempt_id, attempt);
+    assert!(entry.paid_by_method && matches!(entry.stage, PaymentStage::Finished));
+    assert!(settled(wallet, app).await?);
+    Box::pin(wallet.resume_payments()).await?;
+    assert_eq!(proofs(wallet, attempt).await?, sent);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(account.count(), 1);
+    Ok(())
+}
+
+/// Renew the wallet's certificate with `scopes`, and receive until it runs with it and holds
+/// its scope keys.
+async fn renewed(
+    world: &World,
+    signer: &mut Signer,
+    wallet: &NativeWallet,
+    app: AppId,
+    scopes: AppScopes,
+) -> TestResult {
+    let scopes = scopes.build()?.scopes;
+    let change = CertChange {
+        scopes: Some(scopes.clone()),
+        ..Default::default()
+    };
+    // Each renewal is issued after the one before.
+    world.advance_ms(1_000);
+    Box::pin(signer.renew(app, change)).await?;
+    for _ in 0..4 {
+        receive(wallet, 0).await?;
+        let ready = wallet
+            .lend(async |sdk| {
+                let sdk = sdk.app();
+                let held = |scope: &String| sdk.scope_key(sdk.data_epoch(), scope).is_some();
+                sdk.cert().scopes() == scopes.as_slice() && scopes.iter().all(held)
+            })
+            .await?;
+        if ready {
+            return Ok(());
+        }
+    }
+    Err("the wallet does not run with its renewed certificate".into())
+}
+
+/// The user marks a payment failed while its `pay` runs, and the wallet's certificate is
+/// renewed without `paykit_pay`. The `pay` then answers that it was paid, while the wallet
+/// can't look at finished payments again: the answer stays, and is recorded with its proof
+/// once the wallet has `paykit_pay` back (Paykit spec 7.2, "What a payment method declares").
+async fn late_paid_without_the_pay_scope(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    // Only the late answer says the payment was made.
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, id, mut signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    world.advance_ms(DAY_MS);
+    wallet
+        .lend(async |sdk| Box::pin(marked_failed(sdk, &attempt)).await)
+        .await??;
+    let contacts = AppScopes::new().contacts();
+    Box::pin(renewed(world, &mut signer, &wallet, app, contacts)).await?;
+
+    answer(&account, &attempt).await?;
+    assert!(!settled(&wallet, &app).await?);
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(proofs(&wallet, &attempt).await?.is_empty());
+
+    let pay = AppScopes::new().pay();
+    Box::pin(renewed(world, &mut signer, &wallet, app, pay)).await?;
+    recorded_once(&wallet, &app, &account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_without_the_pay_scope_stays_until_recorded() {
+    run(Backend::Scripted, late_paid_without_the_pay_scope);
+    run(Backend::Service, late_paid_without_the_pay_scope);
+}
+
+/// The user marks `sdk`'s one payment, `attempt`, failed.
+async fn marked_failed(sdk: &mut Paykit, attempt: &str) -> TestResult {
+    let obligation = sdk.payments().await?[0].obligation;
+    let attempt = AttemptId::parse(attempt)?;
+    let confirmed = UserConfirmed::new();
+    sdk.resolve_attempt(&obligation, attempt, Resolution::Failed, confirmed)
+        .await?;
+    Ok(())
+}
+
+/// The scopes Paykit gives keys to that the test's apps hold.
+const KEYED_SCOPES: [&str; 4] = [
+    "paykit_pay",
+    "paykit_request",
+    "paykit_settlements",
+    "paykit_contacts",
+];
+
+/// A signer that stores an app's scope keys only when the test says so, unlike
+/// [`pubky_dispatch_signer`], which stores them before the version that lists them.
+fn signer_without_keys(world: &World, name: &str, router: &Router) -> TestResult<TestSigner> {
+    let signer = TestSigner::at(
+        world.identity(name)?,
+        &format!("https://{name}.late.test"),
+        world.clock().clone(),
+        world.files().clone(),
+        ProtocolSpec {
+            keyed_scopes: KEYED_SCOPES.map(String::from).into(),
+            ..Default::default()
+        },
+    );
+    router.add_dispatch(signer.origin(), signer.dispatch());
+    Ok(signer)
+}
+
+/// `signer`'s app, holding `scopes`, paying through `account`.
+async fn joined(
+    signer: &TestSigner,
+    router: &Arc<Router>,
+    account: &Arc<Account>,
+    scopes: AppScopes,
+) -> TestResult<Paykit> {
+    let keys = signer.identity().app_keys("wallet");
+    let request = signer.approve(&keys, &granted(scopes)?)?;
+    let transport: Arc<dyn Transport> = router.clone();
+    let mut app = Box::pin(Paykit::join(
+        signer.env_with(Arc::new(MemoryStore::new()), transport),
+        Default::default(),
+        request,
+        Arc::new(account.rail()),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    Box::pin(app.receive(None)).await?;
+    Ok(app)
+}
+
+fn granted(scopes: AppScopes) -> TestResult<AppSpec> {
+    let asked = scopes.build()?;
+    let names: Vec<&str> = asked.scopes.iter().map(String::as_str).collect();
+    Ok(AppSpec::new(&names).with_permissions(&asked.permissions))
+}
+
+/// As [`late_paid_without_the_pay_scope`], with a wallet that holds `paykit_pay` and waits for
+/// its scope keys, which its signer hasn't stored yet: the payer's side of its records waits
+/// with them (Dispatch spec 3.5).
+async fn late_paid_while_the_payer_side_waits(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    account.throw_after_charge.store(true, Ordering::SeqCst);
+    let router = Arc::new(Router::new());
+    let buyer = signer_without_keys(world, "buyer", &router)?;
+    let seller = signer_without_keys(world, "shop", &router)?;
+    let mut wallet = joined(&buyer, &router, &account, AppScopes::new().pay()).await?;
+    let mut shop = joined(&seller, &router, &account, AppScopes::new().request()).await?;
+    wallet
+        .app_mut()
+        .allow_connect(&seller.identity().public())
+        .await?;
+    shop.app_mut()
+        .allow_connect(&buyer.identity().public())
+        .await?;
+    let sent = Box::pin(shop.send_request(buyer.identity().public(), draft()?)).await?;
+    let request = sent.request.ok_or("missing request")?;
+    Box::pin(wallet.receive(None)).await?;
+    // The account charges, and its answer is lost.
+    Box::pin(wallet.pay_request(&request, PayOptions::default()))
+        .await
+        .outcome?;
+    let attempt = wallet.payments().await?[0].attempt_id.to_text();
+    Box::pin(marked_failed(&mut wallet, &attempt)).await?;
+
+    // The wallet's certificate is renewed to read more, in a new data epoch, without its keys.
+    let (app, old) = (wallet.app_id(), wallet.app().cert().hash());
+    let wider = issue_cert(
+        buyer.identity().key(),
+        &buyer.identity().app_keys("wallet"),
+        &granted(AppScopes::new().pay().request())?,
+        world.now_ms().saturating_add(1),
+    )?;
+    world.advance_ms(1);
+    buyer.dispatch().signer_op(OpKind::CertPut {
+        target_app_id: app,
+        cert: wider.signed().clone(),
+    })?;
+    let doc = buyer.next_doc(|body| {
+        body.apps[0].cert = wider.hash();
+        body.renewed.push(RenewedCert {
+            app_id: app,
+            cert: old,
+            until: None,
+        });
+        body.data_epoch += 1;
+    })?;
+    Box::pin(wallet.receive(None)).await?;
+    let report = Box::pin(wallet.receive(None)).await?;
+    assert!(report.scope_keys_awaited);
+    let epoch = doc.data_epoch();
+    assert!(wallet.app().scope_key(epoch, "paykit_pay").is_none());
+
+    // The method's answer comes after all: it was paid.
+    let flights = Flights::process();
+    let (answered, answer) = oneshot::channel::<()>();
+    let paid = account.paid(&attempt);
+    let pay = async move {
+        let _ = answer.await;
+        Ok(paid)
+    };
+    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    assert!(matches!(waited.await, Waited::StillRunning));
+    answered.send(()).map_err(|()| "the payment is gone")?;
+    for _ in 0..1000 {
+        if keeps_paid(&attempt) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!Box::pin(settle(&mut wallet, &flights, &app)).await);
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(!wallet.payments().await?[0].paid_by_method);
+
+    // The signer stores the keys.
+    let has_keys = |scope: &str| buyer.spec().has_keys(scope);
+    for part in seal_bundle_parts(buyer.identity().key(), &wider, 1, epoch, &has_keys)? {
+        buyer
+            .dispatch()
+            .signer_op(OpKind::KeyBundlePut(KeyBundlePut {
+                target_app_id: app,
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            }))?;
+    }
+    for _ in 0..4 {
+        Box::pin(wallet.receive(None)).await?;
+    }
+    assert!(Box::pin(settle(&mut wallet, &flights, &app)).await);
+    assert!(flights.late(&attempt).is_none());
+    let payments = wallet.payments().await?;
+    let [payment] = payments.as_slice() else {
+        return Err("expected one payment".into());
+    };
+    assert!(payment.paid_by_method && payment.stage == Stage::Finished);
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_while_the_payer_side_waits_stays_until_recorded() {
+    run(Backend::Scripted, late_paid_while_the_payer_side_waits);
+}
+
+/// How far a restored wallet is when the late answer of a payment its journal lacks comes.
+#[derive(Clone, Copy, PartialEq)]
+enum Restored {
+    /// Before the restore's reconciliation.
+    Read,
+    /// After it ended, the payment left in doubt.
+    Reconciled,
+    /// After the user then marked the payment failed.
+    MarkedFailed,
+}
+
+/// The wallet is restored in this process, into a new store, from a backup older than a
+/// payment whose `pay` still runs, so its journal doesn't hold the payment. The `pay` then
+/// answers that it was paid. The answer stays, with no resume to try again, and no second
+/// payment goes. The next reconciliation records the payment with its proof, whatever the user
+/// said of it, and lets the answer go (Paykit spec 7.1, No new attempt once paid; 7.2, "What a
+/// restore loses"; 7.3).
+async fn late_paid_without_an_entry(world: &World, at: Restored) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(
+        Account::open_held(root.path(), world.clock().clone()).with_history_lost_at_restore(),
+    );
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id.clone(), "app id")?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let backup = wallet.backup().await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    wallet.shutdown().await?;
+    let directory = tempfile::tempdir()?;
+    let restored = host(world, directory.path(), account.clone())
+        .restore(id, backup)
+        .await?;
+    receive(&restored, 0).await?;
+    if at != Restored::Read {
+        let report = reconcile(&restored).await?;
+        restored.end_confirmed_reconciliation().await?;
+        let [doubtful] = report.doubtful.as_slice() else {
+            return Err("expected one payment in doubt".into());
+        };
+        if at == Restored::MarkedFailed {
+            let failed = ConfirmedResolution::Failed;
+            let first = doubtful.attempts[0].clone();
+            restored.resolve_confirmed_attempt(first, failed).await?;
+        }
+    }
+    assert!(restored.payments().await?.is_empty());
+
+    answer(&account, &attempt).await?;
+    assert!(settled(&restored, &app).await?);
+    assert!(keeps_paid(&attempt), "the late answer was dropped");
+    assert!(restored.payment_outcomes().await?.is_empty());
+    if at != Restored::Read {
+        let again =
+            Box::pin(restored.pay_request(request.into(), PaymentOptions::default())).await?;
+        let PaymentDecision::Error { error } = again.decision else {
+            return Err("a second payment was not refused".into());
+        };
+        let (_, failure) =
+            super::refusal::categorized(error).ok_or("expected a categorized refusal")?;
+        let refused = match at {
+            Restored::MarkedFailed => "already_paid",
+            _ => "payment_in_progress",
+        };
+        assert_eq!(failure.code(), refused);
+        assert!(keeps_paid(&attempt));
+        assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    }
+    reconcile(&restored).await?;
+    // The wallet's worker settles after the reconciliation, before this next call.
+    assert_eq!(restored.payments().await?.len(), 1);
+    assert!(
+        Flights::process().late(&attempt).is_none(),
+        "the recorded answer was kept"
+    );
+    recorded_once(&restored, &app, &account, &attempt).await?;
+    restored.shutdown().await?;
+    Ok(())
+}
+
+async fn late_paid_before_the_reconciliation(world: &World) -> TestResult {
+    late_paid_without_an_entry(world, Restored::Read).await
+}
+
+async fn late_paid_after_the_reconciliation(world: &World) -> TestResult {
+    late_paid_without_an_entry(world, Restored::Reconciled).await
+}
+
+async fn late_paid_after_marked_failed(world: &World) -> TestResult {
+    late_paid_without_an_entry(world, Restored::MarkedFailed).await
+}
+
+#[test]
+fn test_late_answer_paid_without_an_entry_recorded_by_the_restores_reconciliation() {
+    run(Backend::Scripted, late_paid_before_the_reconciliation);
+    run(Backend::Service, late_paid_before_the_reconciliation);
+}
+
+#[test]
+fn test_late_answer_paid_without_an_entry_recorded_by_a_later_reconciliation() {
+    run(Backend::Scripted, late_paid_after_the_reconciliation);
+    run(Backend::Service, late_paid_after_the_reconciliation);
+}
+
+#[test]
+fn test_late_answer_paid_without_an_entry_recorded_once_marked_failed() {
+    run(Backend::Scripted, late_paid_after_marked_failed);
+    run(Backend::Service, late_paid_after_marked_failed);
+}
+
+/// The `pay` answers that it was paid only once its claim's window is over: the resume that
+/// finishes the payment prunes it from the journal too. The answer goes with it, and no resume
+/// is tried again.
+async fn late_paid_past_its_window(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    let deadline = world.now_ms().saturating_add(DAY_MS);
+    let draft = draft()?.with_payment_deadline_ms(deadline);
+    let request = Box::pin(requested(world, &wallet, draft)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    world.advance_ms(32 * DAY_MS);
+    receive(&wallet, 0).await?;
+    assert_eq!(wallet.payments().await?.len(), 1);
+
+    answer(&account, &attempt).await?;
+    assert!(settled(&wallet, &app).await?);
+    assert!(wallet.payments().await?.is_empty());
+    assert!(
+        Flights::process().late(&attempt).is_none(),
+        "the answer of a pruned payment was kept"
+    );
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_paid_past_its_window_goes_with_its_entry() {
+    run(Backend::Scripted, late_paid_past_its_window);
+}
+
+/// A late "failed" is recorded once the journal shows the attempt over, never by an entry still
+/// at a stage before its handoff, as a restore brings one back.
+async fn late_failed_by_stage(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    let (_host, wallet, _id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let request = Box::pin(requested(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    let payments = wallet.lend(async |sdk| sdk.payments().await).await??;
+    let [entry] = payments.as_slice() else {
+        return Err("expected one payment".into());
+    };
+    for (stage, over) in [
+        (Stage::Recorded, false),
+        (Stage::Attempted, false),
+        (Stage::Paying, false),
+        (Stage::RailFailed, true),
+        (Stage::Finished, true),
+        (Stage::Abandoned, true),
+    ] {
+        let mut entry = entry.clone();
+        entry.stage = stage;
+        let recorded = journaled(&MethodOutcome::Failed, &entry);
+        assert_eq!(recorded, over, "{stage:?}");
+    }
+    answer(&account, &attempt).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_failed_recorded_only_once_the_attempt_is_over() {
+    run(Backend::Scripted, late_failed_by_stage);
+}
+
+/// The user signs out while a late answer is kept: it goes with the wallet.
+async fn leave_with_a_late_answer(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (_host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let app: AppId = crate::fixed(id, "app id")?;
+    // Of a payment the journal lacks, so no resume records it.
+    let attempt = AttemptId::generate()?.to_text();
+    let (answered, pay) = oneshot::channel::<MethodOutcome>();
+    let pay = async move {
+        pay.await.map_err(|_| MethodError::Unknown {
+            reason: "gone".into(),
+        })
+    };
+    let flights = Flights::process();
+    let waited = flights.handoff(attempt.clone(), Some(app), pay, Duration::ZERO);
+    assert!(matches!(waited.await, Waited::StillRunning));
+    assert!(answered.send(account.paid(&attempt)).is_ok());
+    for _ in 0..1000 {
+        if keeps_paid(&attempt) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled(&wallet, &app).await?);
+    assert!(keeps_paid(&attempt));
+    wallet.leave_dispatch(5_000).await?;
+    assert!(flights.late(&attempt).is_none());
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_goes_when_the_user_signs_out() {
+    run(Backend::Scripted, leave_with_a_late_answer);
+}

@@ -973,6 +973,13 @@ fn status(record: &AllowanceRecord, stopped: bool, conflict: bool) -> AllowanceS
     }
 }
 
+/// Whether `held`, a record of `allowances`, waits for its scope key
+/// ([`crate::hold::awaits_key`]). One under another policy holds nothing of Paykit's and is
+/// ignored (Paykit spec 6).
+fn waits_for_key(held: &pubky_dispatch_client::app::SharedRecord) -> bool {
+    held.policy == Collection::Allowances.fixed_policy() && crate::hold::awaits_key(&held.content)
+}
+
 /// The record key the consent list's entry `ac/<rest>` is kept under, read whole and
 /// strictly: any other key is corrupt state.
 fn consent_record(rest: &str) -> Result<[u8; 32]> {
@@ -2900,7 +2907,7 @@ impl Paykit {
         for held in Box::pin(self.app.records_of(Collection::Allowances.name())).await? {
             // A record waiting for its scope key would be left out: the list would be
             // partial, so it is refused for now instead.
-            if crate::hold::awaits_key(&held.content) {
+            if waits_for_key(&held) {
                 return Err(crate::hold::value_awaits_key());
             }
             if let Some(record) = Box::pin(self.held_allowance(&held.key)).await? {
@@ -3197,7 +3204,7 @@ impl Paykit {
     /// can't say yet what it holds ([`crate::hold::value_awaits_key`]).
     async fn refuse_while_awaiting_key(&self, record: &[u8; 32]) -> Result<()> {
         if let Some(held) = Box::pin(self.app.shared_record(record)).await? {
-            if crate::hold::awaits_key(&held.content) {
+            if waits_for_key(&held) {
                 return Err(crate::hold::value_awaits_key());
             }
         }

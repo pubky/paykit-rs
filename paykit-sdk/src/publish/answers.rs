@@ -313,10 +313,14 @@ impl Answers {
         self.daily.retain(|(_, at)| now < at.saturating_add(DAY));
         self.other
             .retain(|(_, at)| now < at.saturating_add(PRIVATE_LIST_MAX_AGE_MS));
+        // The newest that arrived stays, however old: the version after it asks for it
+        // ([`Answers::arrived_before`]).
+        let newest = self.offers.last().map(|offer| offer.version);
         let expired = self
             .offers
             .extract_if(.., |offer| {
-                now >= offer.expires.saturating_add(PRIVATE_LIST_MAX_AGE_MS)
+                Some(offer.version) != newest
+                    && now >= offer.expires.saturating_add(PRIVATE_LIST_MAX_AGE_MS)
             })
             .filter_map(|o| Some((o.version, o.answered?)))
             .collect::<Vec<_>>();

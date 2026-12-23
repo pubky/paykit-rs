@@ -3158,8 +3158,10 @@ pub enum CurrentBucket<'a> {
     /// the missing bucket predates the loss and this payment is eligible under Section 8.1
     /// step 4. Its retained marks still count and must be included in the new bucket.
     AbsentAfterLoss,
-    /// A current write that doesn't open, a read that failed, or a view that shows the
-    /// bucket divergent (Paykit spec 6, Divergent records).
+    /// A current write that doesn't open or that the app doesn't take, or a view that shows
+    /// the bucket divergent (Paykit spec 6, Settlement marks). A read that says nothing of the
+    /// bucket now has no current write: the decision waits for a later read (Section 8.1
+    /// step 4).
     Unopened,
     /// The opened plaintext of the current write, read at `key`.
     Opened {

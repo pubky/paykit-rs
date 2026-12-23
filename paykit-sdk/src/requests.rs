@@ -1303,6 +1303,8 @@ impl Paykit {
     /// Period's record whose request record the app holds but can't open or bind yet;
     /// [`Refusal::MaybeCredited`] while
     /// whether another record credits the settlement can't be told;
+    /// [`Refusal::DispatchUnavailable`] while the settlement's bucket can't be read for now,
+    /// with no notice: call again once the Dispatch answers;
     /// [`Refusal::PaymentTimeOutside`] for a payment the method verified at a time the
     /// occurrence doesn't allow: before the request's `created_at` less the method's declared
     /// tolerance, after its payment deadline, or outside the validity of the destination or
@@ -1979,7 +1981,8 @@ impl Paykit {
     /// As [`Paykit::confirm_payment`]; [`PaykitError::Lib`] for a `payment_reference` on a
     /// receipt of a request, whose reference applies, with nothing sent. With
     /// [`ReceiptDetails::with_maybe_credited_confirmed`], [`Refusal::MaybeCredited`] isn't
-    /// given: the payment is credited unless a credit the app can see refuses it.
+    /// given while another record leaves it untold: the payment is credited unless a credit
+    /// the app can see refuses it. No confirmation credits one whose bucket can't be read.
     pub async fn confirm_payment_with(
         &mut self,
         record: &[u8; 32],
@@ -2928,7 +2931,7 @@ impl Paykit {
     ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(reason)?, None)),
+            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(&reason)?, None)),
             // A read a later client names: nothing shows the Dispatch's write held now.
             _ => return Ok((Fresh::Unreadable, None)),
         };
@@ -3756,22 +3759,32 @@ pub(crate) enum Fresh {
 
 /// What a read that kept the earlier copy says of the request record now
 /// ([`Paykit::fresh_request`]).
-fn fresh_kept(reason: KeptReason) -> Result<Fresh> {
+fn fresh_kept(reason: &KeptReason) -> Result<Fresh> {
+    match read_failure(reason) {
+        Some(error) => Err(error),
+        None if *reason == KeptReason::NotFound => Ok(Fresh::Missing),
+        // Refused, no newer than the write held, or a reason a later client names.
+        None => Ok(Fresh::Unreadable),
+    }
+}
+
+/// The error of a read that showed nothing of the record, as the Dispatch couldn't be read
+/// for now or refused the read. `None` for every other reason, also an answer overtaken by the
+/// write held, which says nothing of the record now either.
+pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
-        KeptReason::NotFound => Ok(Fresh::Missing),
-        KeptReason::Unreachable(why) => Err(Refusal::DispatchUnavailable(why).into()),
-        KeptReason::DispatchRefused { code } => Err(PaykitError::Client(AppError::Dispatch(
+        KeptReason::Unreachable(why) => Some(Refusal::DispatchUnavailable(why.clone()).into()),
+        KeptReason::DispatchRefused { code } => Some(PaykitError::Client(AppError::Dispatch(
             ClientError::Dispatch {
                 status: code.status(),
-                code,
+                code: *code,
                 message: "the Dispatch refused the record's read".into(),
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
             },
         ))),
-        // Refused, no newer than the write held, or a reason a later client names.
-        _ => Ok(Fresh::Unreadable),
+        _ => None,
     }
 }
 

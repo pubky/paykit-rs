@@ -6,7 +6,7 @@ use super::{
     refusal::categorized,
     statement::reopen_faulty,
     swap::QID,
-    wallet::{enrolled_payer, enrolled_wallet, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
     fixed, wallet::settle, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult,
@@ -540,6 +540,35 @@ async fn tidies_up(world: &World) -> TestResult {
     assert!(wallet.swap_held().await?.is_empty());
     wallet.shutdown().await?;
     Ok(())
+}
+
+/// The resume a late answer asks for makes a restored wallet's first read, which finds the
+/// removal: the settle is over with it, and none is tried again.
+async fn settle_finds_the_removal(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(enrolled_payer(world, root.path(), Arc::clone(&account)));
+    let (_host, wallet, id, mut signer) = wallet.await?;
+    Box::pin(receive(&wallet)).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let app_id = fixed(id.clone(), "app id")?;
+    Box::pin(signer.revoke(app_id, None, UserConfirmed::shown_and_confirmed())).await?;
+
+    let directory = tempfile::tempdir()?;
+    let restored = Box::pin(host(world, directory.path(), account).restore(id, backup)).await?;
+    let flights = restored.rail().flights().clone();
+    let (known, settled) = restored
+        .lend(async |app| (app.app_removed(), settle(app, &flights, &app_id).await))
+        .await?;
+    assert!(!known && settled);
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_removed_app_settles_nothing_more_once_a_settle_finds_the_removal() {
+    run(Backend::Scripted, settle_finds_the_removal);
 }
 
 #[test]

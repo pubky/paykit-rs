@@ -55,7 +55,7 @@ pub(super) async fn receive(wallet: &NativeWallet, generation: u64) -> TestResul
     Err("wallet did not finish its record listing".into())
 }
 
-async fn reconcile(wallet: &NativeWallet) -> TestResult<WalletReconciliation> {
+pub(super) async fn reconcile(wallet: &NativeWallet) -> TestResult<WalletReconciliation> {
     for _ in 0..12 {
         match wallet.reconcile().await {
             // The records are still being listed: a wait.

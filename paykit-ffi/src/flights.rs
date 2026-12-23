@@ -10,14 +10,16 @@
 //! host's `pay` answers after the limit, the wallet open for that App ID resumes its payments.
 //! A paid or failed outcome the SDK can read is kept under its attempt ID for that App ID, as
 //! the method's answer to that handoff, given to whoever judges the attempt without asking the
-//! host. It stays kept, and the resume is retried, until a resume completes, or the next
-//! wallet to open for that App ID records it. A new handoff of the attempt by that App ID is
+//! host. It stays kept, and the resume is retried, until the journal of a wallet open for that
+//! App ID holds what it says, for a paid one its proof, or lets the payment go past its time.
+//! An answer for a payment that journal lacks, as after a restore, waits for the wallet's next
+//! reconciliation, with no resume retried. A new handoff of the attempt by that App ID is
 //! answered with a kept `Paid`, and the attempt is not paid again; a kept `Failed` is dropped,
-//! and the new call's own answer comes back or is kept in its place. A `pay` that never
-//! answers stops counting as in flight after [`STALE_AFTER`] times its limit: the host's
-//! lookup then decides. Everything here is in memory: a kept answer, with its proof, and the
-//! entry of a `pay` that never answers stay until a wallet of that app records it or the
-//! process ends. After a restart the host's lookup answers instead.
+//! and the new call's own answer comes back or is kept in its place. A `pay` that never answers
+//! stops counting as in flight after [`STALE_AFTER`] times its limit: the host's lookup then
+//! decides. Everything here is in memory: a kept answer, with its proof, stays until a wallet of
+//! that app records it or the user signs out, and the entry of a `pay` that never answers until
+//! the process ends. After a restart the host's lookup answers instead.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
@@ -198,6 +200,14 @@ impl Flights {
         late.filter(|(_, (owner, _))| owner.as_ref() == Some(app))
             .map(|(attempt, _)| attempt.clone())
             .collect()
+    }
+
+    /// Have `app`'s open wallet settle again if an outcome is still kept for it: its journal may
+    /// hold the payment now.
+    pub(crate) fn settle_kept(&self, app: AppId) {
+        if !self.late_of(&app).is_empty() {
+            self.wake(Some(app));
+        }
     }
 
     /// The journal has recorded this attempt's outcome: its late answer is no longer needed.

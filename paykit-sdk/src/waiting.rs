@@ -415,8 +415,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure. The method's errors aren't errors here: the proof shows
-    /// [`ProofWait::MethodUnavailable`].
+    /// A store failure, or an alarm met while the lists are read for a proof that goes. The
+    /// method's errors aren't errors here: the proof shows [`ProofWait::MethodUnavailable`].
     pub async fn waiting_proofs(&mut self) -> Result<Vec<WaitingProof>> {
         let all = self.waiting().await?;
         let mut out = Vec::with_capacity(all.len());
@@ -522,7 +522,7 @@ impl Paykit {
     /// endpoint doesn't declare that it states who paid: it goes at once, before the method is
     /// asked anything about it (Paykit spec 8.4, "Who paid"), unless a batch of its write is
     /// still kept ([`Paykit::keep_nothing_of`]).
-    async fn undeclared(&mut self, at: &str, stored: &StoredMessage) -> Result<bool> {
+    pub(crate) async fn undeclared(&mut self, at: &str, stored: &StoredMessage) -> Result<bool> {
         let declared = unrequested_proof(stored)
             .is_none_or(|proof| self.states_payer(&proof.payment_endpoint_identifier));
         Ok(!declared && self.keep_nothing_of(at, stored).await?)
@@ -532,7 +532,9 @@ impl Paykit {
     /// paid"): a kept copy (`pr/`, `dw/`) is retired, and a stored entry's note (`se/`) ended
     /// with its entry, as its placement ends it ([`Paykit::end_stored_note`]). `false`, with
     /// nothing done, while the client keeps a batch of its write, which may still apply
-    /// (Paykit spec 8.1, "Kept batch").
+    /// (Paykit spec 8.1, "Kept batch"). A stored entry's step was refused with all its effects,
+    /// so what its proof says of the list it names is told first, whichever call ends it
+    /// ([`Paykit::note_kept_proof`]; Paykit spec 8.4, "Who paid"; 9).
     async fn keep_nothing_of(&mut self, at: &str, stored: &StoredMessage) -> Result<bool> {
         if !at.starts_with(key::STORED_NOTES) {
             let ended = self
@@ -544,6 +546,9 @@ impl Paykit {
             return Ok(false);
         }
         if let Some(note) = self.local_get::<crate::stored::StoredNote>(at).await? {
+            if !note.placed {
+                Box::pin(self.note_kept_proof(stored)).await?;
+            }
             self.end_stored_note(at, note).await?;
         }
         Ok(true)

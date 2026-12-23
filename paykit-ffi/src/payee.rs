@@ -836,7 +836,9 @@ impl NativeWallet {
     ///
     /// `confirm_payment` runs every check this call runs, so either can fail with
     /// `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
-    /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). A time
+    /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`), or with
+    /// `dispatch_unavailable` (`RetryLater`) while the settlement's bucket can't be read for
+    /// now, with no notice: call again once the Dispatch answers (Paykit spec 8.1 step 4). A time
     /// from this call doesn't promise a credit: `confirm_payment` can also fail with
     /// `divergent` (`NeedsUser`), with `settlement_bucket_full` when the Dispatch refuses the
     /// bucket's write for its size, and with `conflict`. It writes no receipt, but reads the
@@ -858,7 +860,9 @@ impl NativeWallet {
     ///
     /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
     /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
-    /// (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
+    /// (`NeedsUser`), as `verify_payment` does, and with `dispatch_unavailable` (`RetryLater`),
+    /// whatever the user confirmed, while the settlement's bucket can't be read for now: nothing
+    /// is credited, and the same call decides again later. It can also fail with `divergent` (`NeedsUser`)
     /// while this record, or another of the same payer, is held as divergent. A payment without
     /// a request fails with none of the refusals a user can confirm: it returns no ID while its
     /// credit can't be made, and is never credited by hand (Paykit spec 8.1). Show the risk, and

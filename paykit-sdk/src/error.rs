@@ -129,10 +129,11 @@ pub enum Refusal {
     Recurring,
     /// Whether this payment is credited already to another occurrence of the payer's can't
     /// be told now: a record of the payee's the app holds can't be opened, or its copy of
-    /// them may lack records. One payment credits one occurrence, so nothing is credited
-    /// or receipted. Tried again once that clears; or credited when the user, shown that
-    /// it may be credited already, confirms
-    /// ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]).
+    /// them may lack records; or the settlement's bucket, as the Dispatch shows it, doesn't
+    /// say. One payment credits one occurrence, so nothing is credited or receipted. Tried
+    /// again once that clears; or credited when the user, shown that it may be credited
+    /// already, confirms ([`crate::ReceiptDetails::with_maybe_credited_confirmed`]). Never
+    /// for a bucket the app couldn't read for now, which is [`Refusal::DispatchUnavailable`].
     #[error(
         "Paykit spec 8.4: whether this payment is credited to another occurrence can't be told now"
     )]
@@ -381,8 +382,11 @@ pub enum Refusal {
     /// or, while the account may have been erased, the wait before the app takes it as gone
     /// (`AppError::NotAnsweringAsAccount`, Dispatch spec 12.7). Paykit spec 8.4 lets a payment
     /// without a request to a reusable public endpoint go ahead without it; this SDK doesn't
-    /// make one, and pays only attempt-first (Paykit spec 7.2). Nothing was written or paid.
-    #[error("Paykit spec 8.4: the own Dispatch doesn't answer: {0}")]
+    /// make one, and pays only attempt-first (Paykit spec 7.2). Nothing was written or paid. A
+    /// credit answers it while the settlement's bucket can't be read for now: nothing is
+    /// credited, whatever the user confirmed, and the same call decides again once the Dispatch
+    /// answers (Paykit spec 8.1 step 4).
+    #[error("Paykit spec 8.1, 8.4: the own Dispatch doesn't answer: {0}")]
     DispatchUnavailable(String),
     /// The identity's deny list holds the payee: what is open with it is paused, and its
     /// request is paid only once the user confirms (Paykit spec 8.1, "Blocked

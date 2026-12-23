@@ -9482,7 +9482,11 @@ impl Paykit {
     /// Whether the call of the handoff of `attempt_id`, which the own app `maker` made, still
     /// runs, and the method's own answer to it. Asked in that order, so a call that ends in
     /// between shows either running or with its answer, never as over with none.
-    fn own_answer(&self, attempt_id: AttemptId, maker: [u8; 16]) -> (bool, Option<RailOutcome>) {
+    pub(crate) fn own_answer(
+        &self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+    ) -> (bool, Option<RailOutcome>) {
         let runs = self.rail.handoff_running(attempt_id);
         (runs, self.rail.handoff_answer(attempt_id, maker))
     }
@@ -10046,7 +10050,15 @@ impl Paykit {
                 }
                 continue;
             }
-            if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
+            let asks = entry.failed_by_method || entry.ask_method;
+            if entry.stage != Stage::Finished || (!asks && entry.rail_proof.is_some()) {
+                continue;
+            }
+            let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
+            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
+            // Not asked about any more, and without a proof: only the method's own `Paid` is
+            // still taken, which needs no history, whenever it comes.
+            if !asks && !own_paid {
                 continue;
             }
             let kept = declaration.history
@@ -10063,8 +10075,6 @@ impl Paykit {
             // sends its proof"). The question also stays while the call itself is still
             // running, whose answer may yet be `Paid`. Any other own answer lets it go, as the
             // window does.
-            let (call_runs, own) = self.own_answer(attempt_id, self.app_id());
-            let own_paid = matches!(own, Some(RailOutcome::Paid(_)));
             let running = call_runs || matches!(own, Some(RailOutcome::Pending));
             if !kept && !own_paid && !running {
                 // The recheck's own flag, which only it clears; the method's word stays.

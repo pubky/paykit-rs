@@ -15,7 +15,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
 
 use crate::activity::ActivityTarget;
-use crate::error::{Refusal, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::notices::SettlementSubject;
 use crate::paykit::Paykit;
 
@@ -101,9 +101,11 @@ impl Paykit {
         let number = settlement_bucket(&tag);
         let target = crate::settlement_marks::target(number);
         let key = self.app.record_key(&target)?;
-        let seen = self.known_marks(number, &key).await?;
-
         let read = self.read_settlement_bucket(number, &target, &key).await?;
+        // After the read, so the marks of the write it took count as seen, also those of a
+        // divergent bucket: a settlement marked anywhere is credited, whatever the user
+        // confirms (Paykit spec 8.1 step 4; Paykit wire 5.7, Reading).
+        let seen = self.known_marks(number, &key).await?;
         let version = match &read {
             RecordRead::Fresh(record) => Some(record.version),
             _ => None,
@@ -174,6 +176,14 @@ impl Paykit {
                 None
             }
             CreditDecision::NeedsUser | CreditDecision::Lost => {
+                // Such a read says nothing of the bucket now, and no credit could be
+                // written over it, by hand or not: it is decided again at a later read
+                // (Paykit spec 8.1 step 4).
+                if let RecordRead::Kept { reason, .. } = &read {
+                    if let Some(error) = bucket_unread(reason) {
+                        return Err(error);
+                    }
+                }
                 self.raise_settlement_notice(SettlementSubject::Tag(tag), payer)
                     .await?;
                 if !consent.maybe_credited || version.is_none() || decision == CreditDecision::Lost
@@ -355,6 +365,22 @@ impl Paykit {
             self.local_delete(key).await?;
         }
         Ok(())
+    }
+}
+
+/// The error of a bucket's read that says nothing of the bucket now: it failed, its answer
+/// was overtaken by the write the app holds (Dispatch spec 10.3), or its reason is one a later
+/// client names. `None` where the Dispatch shows a write the app doesn't take, or none, as the
+/// settlement may then be credited already (Paykit spec 8.1 step 4).
+fn bucket_unread(reason: &KeptReason) -> Option<PaykitError> {
+    match reason {
+        KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
+        _ => Some(crate::requests::read_failure(reason).unwrap_or_else(|| {
+            Refusal::DispatchUnavailable(
+                "its answer says nothing of the settlement's bucket now".into(),
+            )
+            .into()
+        })),
     }
 }
 

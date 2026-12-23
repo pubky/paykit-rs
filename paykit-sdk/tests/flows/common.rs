@@ -25,7 +25,11 @@ use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
-use pubky_dispatch_client::transport::Transport;
+use pubky_dispatch_client::transport::{Request, Response, Transport};
+use pubky_dispatch_core::http::{
+    header, sign_response, BodyField, ReceivedHeaders, ReceivedRequest, ResponseParts,
+};
+use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
@@ -60,6 +64,41 @@ pub async fn put_floor_note(app: &mut Paykit, prefix: &str, request: &RequestRef
         .unwrap();
 }
 
+/// Sign `response` to `request` again with the service key `service_secret` makes, after a
+/// test changed it, as an authentic answer of the Dispatch would be.
+pub fn sign_again(service_secret: [u8; 32], request: &Request, response: &mut Response) {
+    let headers = ReceivedHeaders::of(
+        request
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_bytes())),
+    );
+    let server_time = response.header(header::SERVER_TIME).unwrap().to_owned();
+    let head = response.header(header::HEAD).map(str::to_owned);
+    let sig = sign_response(
+        &IdentityKey::from_secret(service_secret),
+        &ResponseParts {
+            status: response.status,
+            request: ReceivedRequest {
+                method: &request.method,
+                path_and_query: &request.path_and_query,
+                body: BodyField::read(&request.body),
+                origin: &request.origin,
+                headers: &headers,
+            },
+            server_time: &server_time,
+            head: head.as_deref(),
+            body: &response.body,
+        },
+    );
+    let signature = response
+        .headers
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
+        .unwrap();
+    signature.value = pubky_dispatch_core::enc::b64(&sig);
+}
+
 /// Write `value` at `target` as `writer`, bypassing the SDK's own record checks while keeping
 /// the operation's key derivation, expected version, certificate and sealing authentic. The
 /// current service version makes this an update; `RecordVersion::NONE` creates the record.
@@ -69,6 +108,20 @@ pub async fn inject_raw_value(
     writer: &mut Paykit,
     target: &RecordTarget,
     value: &[u8],
+) {
+    let key = writer.app().record_key(target).unwrap();
+    inject_value_sealed_at(signer, writer_name, writer, target, value, &key).await;
+}
+
+/// [`inject_raw_value`], the value sealed for the record key `sealed_at`: at any other key
+/// than `target`'s it doesn't open, so every app refuses the write.
+pub async fn inject_value_sealed_at(
+    signer: &TestSigner,
+    writer_name: &str,
+    writer: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+    sealed_at: &[u8; 32],
 ) {
     let key = writer.app().record_key(target).unwrap();
     let expected_version = signer
@@ -83,7 +136,7 @@ pub async fn inject_raw_value(
         &writer.identity(),
         epoch,
         scope,
-        &key,
+        sealed_at,
         value,
     )
     .unwrap();
