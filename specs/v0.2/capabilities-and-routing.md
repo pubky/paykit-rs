@@ -691,9 +691,11 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        refund of a reverse lockup, or a claim of it as item 6 says, has 6 confirmations, or once
        it holds `user_resolved: true` and the wallet has accounted for earlier funding as below,
        with a contract or without one; otherwise `Pending` with a contract, and
-       `Err(RailError::Unavailable)` without one. While its copies stand, an attempt it doesn't
-       name answers `Unavailable` too, unless another record names it, since another copy may. A `Failed` already answered on
-       `user_resolved: true` stays, as above.
+       `Err(RailError::Unavailable)` without one. An attempt that no record names answers
+       `Unavailable` too while the copies of any record stand, and while any disputed record holds
+       no `paykit`, since a copy dropped or not uploaded may name it. The user ends the second by
+       marking that record as paying no Paykit request (swap spec Section 6, `paykit`). A `Failed`
+       already answered on `user_resolved: true` stays, as above.
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
@@ -713,12 +715,12 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        tip is past the latest timeout the quote allows, and: for a submarine swap, the commit's
        invoice has expired and the owner's on-chain history since the quote shows no spend,
        confirmed or unconfirmed, that it can't place; for a reverse swap, the owner's Lightning
-       history shows no payment of the commit's `payment_hash` at all, failed back or not, and
+       history shows no payment of the commit's `payment_hash` at all, failed back or not (where
+       the record holds a contract, one that failed back is no bar), and
        neither the chain nor the mempool shows an output paying `paykit.pay_to`'s exact address and
-       amount since the quote; and for either, where the record holds a contract, neither the
-       chain, the mempool nor those histories ever showed a payment to its lockup, refunded or
-       not, `observed` holds no txid, and no claim was possibly broadcast (swap spec Section 6,
-       Record before revealing). A wallet missing either history can't account for it. After that
+       amount since the quote; and for either, where the record holds a contract, the wallet
+       shows that nothing was ever locked, as swap spec Section 6, Several devices, asks before
+       the word is written: no lockup means no claim that could still pay the payee. A wallet missing either history can't account for it. After that
        answer, a contract recovered later changes it only with evidence of payment, which this check
        rules out (swap spec Section 6, Several devices). Until then it answers `Unavailable`. It
        never answers
@@ -760,7 +762,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      in `compacted` too) on a submarine swap, never the swap's fees. It answers `None`, so the
      Executor treats the history as incomplete, whenever it can't read `swap.swaps` in full or
      would answer `Unavailable` above for any swap's attempt (an upload in progress, an
-     unmarked rebuilt record, a funding history it can't read now). A swap that item 6 fails
+     unmarked rebuilt or disputed record, a funding history it can't read now). A swap that item 6 fails
      as "Nothing was funded" is not listed, as Paykit spec 8.3 says of a handoff that never
      happened: one with no funding started, or with `unfunded` set without `timed_out` (the
      funder stopped before the handoff, or the funding deadline passed). A swap with funding
