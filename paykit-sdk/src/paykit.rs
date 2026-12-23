@@ -2040,7 +2040,7 @@ impl Paykit {
         // this would lose the mark for good.
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
-                self.keep_settled_mark(claim_key).await?;
+                self.keep_settled_mark(claim_key, None).await?;
             }
         }
         // Taken at the generation the read ended at, which may be of a provider loss it

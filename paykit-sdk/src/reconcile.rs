@@ -562,7 +562,8 @@ impl Paykit {
             // feed's read of it does: it outlasts the claim and the client's evidence of it
             // (Paykit spec 7.2, Kept proofs).
             if settled {
-                self.keep_settled_mark(&obligation.claim_key).await?;
+                self.keep_settled_mark(&obligation.claim_key, read.as_ref().map(|read| &read.view))
+                    .await?;
             }
             let before_loss = if settled {
                 None
@@ -658,10 +659,18 @@ impl Paykit {
                 let seen = match read.get(&claim) {
                     Some(seen) => seen.clone(),
                     None if may_read => {
-                        let seen = self.app.read_claim(&claim).await?.map(|read| ClaimSeen {
-                            settled: read.view.status == ClaimStatus::Settled,
-                            attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
-                        });
+                        let seen =
+                            self.read_claim_and_keep_mark(&claim)
+                                .await?
+                                .map(|read| ClaimSeen {
+                                    settled: read.view.status == ClaimStatus::Settled,
+                                    attempts: read
+                                        .view
+                                        .attempts
+                                        .iter()
+                                        .map(|a| a.attempt_id)
+                                        .collect(),
+                                });
                         read.insert(claim, seen.clone());
                         seen
                     }
@@ -1247,7 +1256,7 @@ impl Paykit {
         // to keep the bound leaves only the bound, which the next read of the feed keeps, and
         // is not the call's.
         if on_claim && resolution == Resolution::Done {
-            let _ = self.keep_settled_mark(obligation).await;
+            let _ = self.keep_settled_mark(obligation, None).await;
         }
         Ok(())
     }
