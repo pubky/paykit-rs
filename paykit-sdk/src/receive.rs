@@ -5191,17 +5191,18 @@ impl Paykit {
 
     /// Check the deny list after this operation has already tried its due read (Paykit spec
     /// 8.1, "Blocked counterparties"): [`crate::Refusal::NotNow`] while the copy isn't known,
-    /// which a read of the lists clears, and [`crate::Refusal::HeldForUser`] while the copy
-    /// holds `pubky`, which the user unblocking it clears.
+    /// which a read of the lists clears, or the client's `Paused` in a paused app, which reads
+    /// none ([`Paykit::wait_unless_paused`]), and [`crate::Refusal::HeldForUser`] while the
+    /// copy holds `pubky`, which the user unblocking it clears.
     pub(crate) async fn require_sends_allowed(&self, pubky: &[u8; 32]) -> crate::error::Result<()> {
         match self.deny_decides(pubky).await? {
             // A copy that can't tell: an own block or unblock settled since, or a block in a
             // copy due for a read. A read of the lists judges it; no block for the user to
             // lift.
-            None => Err(
+            None => Err(self.wait_unless_paused(
                 crate::error::Refusal::NotNow(crate::NotNowReason::ReadAgain(DENY_COPY_UNKNOWN))
                     .into(),
-            ),
+            )),
             Some(true) => Err(crate::error::Refusal::HeldForUser(
                 crate::HeldForUserReason::CounterpartyBlocked(SENDS_BLOCKED),
             )
