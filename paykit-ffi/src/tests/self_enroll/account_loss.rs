@@ -530,6 +530,44 @@ fn test_start_account_again_asks_for_an_update_where_a_newer_signer_wrote() {
     run(Backend::Service, over_a_newer_signer);
 }
 
+/// This device holds a note that its signer records were replaced, and can't clear it yet: the
+/// answer still names the app the start disconnected, which no later one does. Another phone had
+/// connected that app, and only its lost backup held the app's certificate.
+async fn past_a_note_that_stays(world: &World) -> TestResult {
+    let [id] = identities(world, ["note"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    own.damage()?;
+    DeviceStore::keep_records_replaced(own.root.path(), true);
+    assert!(own.restored(&saved).await?.records_replaced);
+    let phone = Installation::new(world, &id)?;
+    phone.take_over().await?;
+    let wallet = phone.join(phone.ask(2).await?).await?;
+    let app = wallet.app_id().await?;
+    wallet.shutdown().await?;
+    world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+    lose(world, &id, false).await?;
+
+    let told = own.start(None, ORIGIN, Some(loss(FIRST))).await?;
+    assert!(told.records_replaced);
+    assert_eq!(told.cut_off, [app]);
+    started(world, &id, 2, &told.signer_id).await?;
+    DeviceStore::keep_records_replaced(own.root.path(), false);
+    for replaced in [true, false] {
+        let later = own.start_again(&told.signer_id, FIRST).await?;
+        assert_eq!(later.signer_id, told.signer_id);
+        assert_eq!(later.records_replaced, replaced);
+        assert!(later.cut_off.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_never_loses_its_answer_to_a_note() {
+    run(Backend::Scripted, past_a_note_that_stays);
+    run(Backend::Service, past_a_note_that_stays);
+}
+
 /// The Dispatch loses the account again before the wallet read the first start: that start is
 /// lost too, so the call makes another one instead of answering that it is done. So it does
 /// where the Dispatch lost all it knew of the account, and then answers that it doesn't host it.
