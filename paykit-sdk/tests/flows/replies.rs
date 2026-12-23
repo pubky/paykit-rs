@@ -208,7 +208,7 @@ async fn test_replies_kept_proof_of_a_payer_the_lists_do_not_show_uses_up_no_lis
                 "paykit",
                 &[pubky_dispatch_client::app::LocalWrite::Put {
                     key: b"lf".to_vec(),
-                    value: serde_json::to_vec(&json!({ "v": 7, "d": true })).unwrap(),
+                    value: serde_json::to_vec(&json!({ "v": 8, "d": true })).unwrap(),
                 }],
             )
             .await
@@ -2915,7 +2915,7 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":7,"d":{
+        json!({"v":8,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
@@ -2931,7 +2931,7 @@ fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":7,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":8,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
     )
 }
 
