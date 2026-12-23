@@ -118,6 +118,9 @@ impl From<ResumedApproval> for ResumedAppApproval {
 /// What `WalletHost::resume_app_approvals` did.
 #[derive(uniffi::Record)]
 pub struct ResumedAppApprovals {
+    /// This installation's signer ID (Dispatch spec 4.3), from its own records. Save it where it
+    /// differs from the saved one: the app may have lost the answer of a restore.
+    pub signer_id: Vec<u8>,
     /// The approvals it found unfinished. An `Unconfirmed` one is answered by each call until
     /// its hour is over.
     pub approvals: Vec<ResumedAppApproval>,
@@ -244,9 +247,12 @@ impl WalletHost {
     /// can't sign now are answered as in `WalletHost::review_app`. A failure of one approval
     /// leaves it `Pending`, and one of the periodic work is
     /// `ResumedAppApprovals::periodic_work_error`. An error of the call itself ends all of it:
-    /// `Storage`, `NotSigner`, or `SignerRestoreRequired` where the signer's records are behind.
-    /// It gives no outcome of the approvals the call had already finished, and does no periodic
-    /// work. After `Storage` the next call goes on.
+    /// `Storage`, `NotSigner`, `UpdateRequired`, `RetryLater` while an earlier step of the signer
+    /// isn't finished, or `SignerRestoreRequired` where the signer's records are behind, or no
+    /// longer read or verify. It gives no outcome of the approvals the call had already
+    /// finished, and does no periodic work. After `Storage` or `RetryLater` the next call goes
+    /// on. On `SignerRestoreRequired` the wallet calls `WalletHost::restore_own_signer` by
+    /// itself and then this again.
     ///
     /// The wallet can stay open. The identity secret is handled as in
     /// `WalletHost::approve_own_enrollment`.
@@ -264,6 +270,7 @@ impl WalletHost {
                 let resumed = signer.resume_approvals(&link_host).await;
                 let resumed = resumed.map_err(call_error)?;
                 Ok(ResumedAppApprovals {
+                    signer_id: signer.install_id().into(),
                     approvals: resumed.approvals.into_iter().map(Into::into).collect(),
                     periodic_work_error: resumed.due.err().map(call_error),
                 })
