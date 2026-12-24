@@ -502,8 +502,8 @@ impl NativeWallet {
     /// the swap (`user_resolved`).
     ///
     /// `NeedsUser` with `swap_resolved` for a swap that the user resolved whose record holds no
-    /// contract, or is disputed and holds a recovered one or shows a claim or the payee's
-    /// preimage: the attempt stays open,
+    /// contract, or is disputed and holds a recovered one or shows a claim, the payee's
+    /// preimage or a reverse swap's lockup: the attempt stays open,
     /// and with `swap_record_unreadable` for a record this version can't read,
     /// which needs an update of the app. An attempt handed off, or one a restore brought back,
     /// is refused.
@@ -1110,10 +1110,10 @@ async fn fail(
 
 /// Why the attempt of a disputed `record` can't end as unfunded, if it can't: its funding deadline
 /// and `final_at` say nothing of what was funded, so only the user's word counts here (routing
-/// Section 4.2 items 5 and 6), and not against a record that shows a claim or the payee's
-/// preimage. On a recovered contract the word may be older than the contract, which needs
-/// evidence of its own then (swap spec Section 6, Several devices), and the record doesn't tell
-/// which came first.
+/// Section 4.2 items 5 and 6), and not against a record that shows a claim, the payee's
+/// preimage or a reverse swap's lockup, which the provider funds only once it was paid. On a
+/// recovered contract the word may be older than the contract, which needs evidence of its own
+/// then (swap spec Section 6, Several devices), and the record doesn't tell which came first.
 fn dispute_left_open(record: &SwapRecord) -> Option<WalletError> {
     if !disputed(record) {
         None
@@ -1122,6 +1122,7 @@ fn dispute_left_open(record: &SwapRecord) -> Option<WalletError> {
     } else if record.recovered != Some(false)
         || record.preimage.is_some()
         || record.observed.claim_txid.is_some()
+        || (record.dir == Dir::Reverse && record.observed.funding_txid.is_some())
     {
         Some(own_failure(SWAP_RESOLVED))
     } else {

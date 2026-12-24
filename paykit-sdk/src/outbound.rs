@@ -34,6 +34,15 @@ impl Paykit {
         self.feed_reads.at(self.app.cursor().generation)
     }
 
+    /// Whether the last read showed every message on the feed that can be judged now: no sender
+    /// is still to be asked for the `identity.json` their message waits for, or being asked. The
+    /// message may be the receipt or the stop that a restored wallet has to know of before it
+    /// ends its reconciliation or decides what it held (Paykit spec 7.2, 7.3). A sender whose
+    /// request failed holds nothing, so none who can't be reached holds the wallet up.
+    pub(crate) fn senders_all_asked(&self) -> bool {
+        !self.app.awaits_first_answers()
+    }
+
     /// A restore in reconcile mode has no verdict until its identity-confirmed first page.
     /// A directory may settle the verdict while adopting an identity not yet confirmed
     /// on the Homeserver. A load repeats that unsettled read; the verdict alone is not enough.
@@ -158,7 +167,7 @@ impl Paykit {
             return self.send_later(msg_id).await;
         }
         let _delivery = self.delivery_operation();
-        self.service_time_for_delivery().await?;
+        self.service_time_for_delivery(Some(msg_id)).await?;
         Box::pin(self.app.flush_message(msg_id)).await
     }
 
@@ -173,7 +182,7 @@ impl Paykit {
         Box::pin(self.carried_lists_owed()).await?;
         Box::pin(self.give_up_expired_held()).await?;
         let _delivery = self.delivery_operation();
-        self.service_time_for_delivery().await?;
+        self.service_time_for_delivery(None).await?;
         if !self.senders.apart {
             return Ok(Box::pin(self.app.flush_outbox()).await?);
         }
@@ -198,12 +207,15 @@ impl Paykit {
     }
 
     /// Before the client delivers, keep the highest verified service time as `sv` and make
-    /// the delivery operation observe one when a held message waits for it (Paykit spec
-    /// 8.1, [`crate::send_holds::DeliveryClock`]).
-    async fn service_time_for_delivery(&mut self) -> std::result::Result<(), AppError> {
+    /// the delivery operation observe one when a held message it sends, `only` or any, waits
+    /// for it (Paykit spec 8.1, [`crate::send_holds::DeliveryClock`]).
+    async fn service_time_for_delivery(
+        &mut self,
+        only: Option<&str>,
+    ) -> std::result::Result<(), AppError> {
         let kept = async {
             Box::pin(self.note_service_time()).await?;
-            Box::pin(self.observe_for_delivery()).await
+            Box::pin(self.observe_for_delivery(only)).await
         };
         kept.await.map_err(|error| match error {
             crate::error::PaykitError::Client(error) => error,

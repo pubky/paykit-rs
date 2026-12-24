@@ -20,6 +20,7 @@ use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::Signer;
 use std::{
+    collections::BTreeSet,
     error::Error,
     future::{poll_fn, Future},
     panic::Location,
@@ -572,6 +573,28 @@ fn test_lookups_of_swap_providers_hold_up_no_call() {
     run(Backend::Service, provider_lookups_hold_up_no_call);
 }
 
+/// A swap provider whose offers are read is looked up in the same way.
+async fn offers_hold_up_no_call(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, _, silent) = Box::pin(opened(world, root.path(), account)).await?;
+    let asking = tokio::spawn(wallet.clone().swap_offers(pubky_id(&silent)));
+    homes.asked(1).await;
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!asking.is_finished());
+    homes.gate.close();
+    assert!(soon(asking).await??.offers.is_empty());
+    homes.asked(1).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_swap_offers_hold_up_no_call() {
+    run(Backend::Scripted, offers_hold_up_no_call);
+    run(Backend::Service, offers_hold_up_no_call);
+}
+
 /// How many times the queued message `msg_id` was tried.
 async fn tries(wallet: &NativeWallet, msg_id: String) -> TestResult<u64> {
     match soon(wallet.message_delivery(msg_id)).await? {
@@ -910,6 +933,30 @@ fn test_lookups_that_fail_at_once_end() {
     run(Backend::Scripted, lookups_that_fail_at_once_end);
 }
 
+/// The App ID and the identity are read once, when the wallet opens: both answer while a call
+/// holds the wallet's worker, and after a shutdown.
+async fn own_ids_wait_for_nothing(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    let ids = async || -> TestResult<(Vec<u8>, Vec<u8>)> {
+        Ok((soon(wallet.app_id()).await?, soon(wallet.identity()).await?))
+    };
+    // Lending the SDK value holds the worker, as a long call does.
+    let (own, held) = wallet
+        .lend(async |app| ((app.app_id().into(), app.identity().into()), ids().await))
+        .await?;
+    assert_eq!(held?, own);
+    wallet.shutdown().await?;
+    assert_eq!(ids().await?, own);
+    Ok(())
+}
+
+#[test]
+fn test_lookups_own_ids_wait_for_nothing() {
+    run(Backend::Scripted, own_ids_wait_for_nothing);
+}
+
 /// A flush whose host stops waiting leaves the sends going, one for each contact. They end with
 /// the wallet that shuts down or leaves.
 async fn lookups_end_with_the_wallet(world: &World) -> TestResult {
@@ -924,7 +971,8 @@ async fn lookups_end_with_the_wallet(world: &World) -> TestResult {
     assert!(flushing.await.unwrap_err().is_cancelled());
     // The next flush waits for the same lookup.
     let flushing = flush(&wallet);
-    let app_id = soon(wallet.app_id()).await?;
+    let app_id = wallet.app_id().await?;
+    soon(wallet.payments()).await?;
     homes.asked(1).await;
     assert!(!flushing.is_finished());
     soon(wallet.shutdown()).await?;
@@ -1057,6 +1105,70 @@ async fn flush_waits_for_the_senders(world: &World) -> TestResult {
 fn test_lookups_of_senders_end_before_a_flush_does() {
     run(Backend::Scripted, flush_waits_for_the_senders);
     run(Backend::Service, flush_waits_for_the_senders);
+}
+
+/// More senders wrote than are looked up at once. One flush waits for them all, also for those
+/// whose look-up began only as another's ended.
+async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
+    const PLACES: usize = 32;
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    let mut sellers = Vec::new();
+    for n in 0..PLACES + 2 {
+        let (name, scopes) = (format!("seller-{n}"), AppScopes::new().request());
+        let seller = joined(world, &host, &name, scopes, Default::default());
+        let (seller, mut app) = Box::pin(seller).await?;
+        Box::pin(app.allow_connect(&own)).await?;
+        Box::pin(receive(&mut app)).await?;
+        wallet.allow_connect(seller.public().into()).await?;
+        sellers.push(app);
+    }
+    let silent = sellers.iter().map(Paykit::identity);
+    homes.silent.lock().unwrap().extend(silent);
+    world.advance_ms(DOC_CACHE_MS);
+    let mut sent = BTreeSet::new();
+    for seller in &mut sellers {
+        let draft = draft("many").try_into()?;
+        sent.insert(Box::pin(seller.send_request(own, draft)).await?.msg_id);
+    }
+    let report = soon(Box::pin(wallet.receive())).await?;
+    assert_eq!(report.senders_awaited as usize, sent.len());
+    homes.asked(PLACES).await;
+    let flushing = flush(&wallet);
+    // The first ones answer, and the last two begin.
+    homes.gate.add_permits(PLACES);
+    homes.asked(sent.len()).await;
+    let gate = {
+        let homes = homes.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            homes.gate.close();
+        })
+    };
+    assert!(!soon(flushing).await??);
+    assert_eq!(homes.waiting.load(Ordering::SeqCst), 0, "none is left out");
+    gate.await?;
+    let mut applied = BTreeSet::new();
+    loop {
+        let report = soon(Box::pin(wallet.receive())).await?;
+        applied.extend(report.applied);
+        if !report.more {
+            break;
+        }
+    }
+    assert_eq!(applied, sent);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_more_senders_than_places_end_before_a_flush_does() {
+    run(
+        Backend::Scripted,
+        flush_waits_for_the_senders_past_the_places,
+    );
 }
 
 /// A turn that receives asks no other identity's Homeserver, neither for a sender new to the

@@ -4937,6 +4937,31 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
     assert!(pays(&w, &mut alice_wallet).await);
 }
 
+#[tokio::test]
+async fn test_publication_restore_withdraws_every_list_that_arrived() {
+    let w = World::new();
+    let (mut shop, _, _) = two_recipients(&w, crate::common::store()).await;
+    shop.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut restored = Paykit::restore(
+        w.env(&w.bob, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    receive_and_send(&mut restored).await;
+    for to in [w.alice_id(), w.carol_id()] {
+        assert_eq!(
+            lists_signed_to(&restored, &to).await.last(),
+            Some(&(version(2), Vec::new()))
+        );
+    }
+}
+
 /// Half of a Private Payment List's lifetime: past it, the list is renewed (Paykit wire
 /// 4.13, Renewal).
 pub(crate) const HALF_LIFETIME_MS: u64 = paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS / 2;
@@ -5279,6 +5304,42 @@ async fn test_publishing_a_queued_list_is_no_failure_when_its_delivery_fails() {
     assert_eq!(queued(&shop).await, 1);
     shop.flush().await.unwrap();
     assert_eq!(queued(&shop).await, 0);
+}
+
+#[tokio::test]
+async fn test_publishing_a_list_that_arrived_tries_only_a_repeat_still_queued() {
+    let w = World::new();
+    let (mut shop, mut wallet, store) = shop_on_a_failing_outbox(&w).await;
+    let (payer, publisher) = (w.alice_id(), shop.app_id());
+    let offer = || offered("lno1second");
+    shop.publish_list_to(payer, offered("lno1first"))
+        .await
+        .unwrap();
+    shop.publish_list_to(payer, offer()).await.unwrap();
+    // Known to have arrived: the same list set again looks for no message to deliver.
+    store.fail_next_outbox_read();
+    shop.publish_list_to(payer, offer()).await.unwrap();
+    shop.flush().await.unwrap_err();
+    // The payer names the first version: the second goes again, and its first try has no
+    // answer.
+    w.clock.advance_ms(2 * crate::common::HOUR_MS);
+    send_list_request(&mut wallet, &shop, publisher, Some(version(1))).await;
+    let unanswered = pubky_dispatch_client::testing::Fault::Unanswered {
+        path: "/inbox".into(),
+        after: 0,
+    };
+    w.alice.dispatch().fail_next(unanswered);
+    shop.receive(None).await.unwrap();
+    assert_eq!(queued(&shop).await, 1);
+    let repeats = async |shop: &Paykit| {
+        let lists = published(shop, &wallet).await;
+        lists.iter().map(|list| list.repeats).collect::<Vec<_>>()
+    };
+    assert_eq!(repeats(&shop).await, [0, 0]);
+    // The host's call still sends the repeat owed.
+    shop.publish_list_to(payer, offer()).await.unwrap();
+    assert_eq!(queued(&shop).await, 0);
+    assert_eq!(repeats(&shop).await, [0, 1]);
 }
 
 #[tokio::test]

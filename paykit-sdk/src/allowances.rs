@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::HeldWrites;
 use crate::heap::on_heap;
-use crate::hold::RecordSide;
+use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
 use crate::receive::{self, Fail};
 use crate::records::{conflict, KeptMessage};
@@ -2417,7 +2417,17 @@ impl Paykit {
             Box::pin(self.local_delete(&mark)).await?;
         }
         // The reply placement step can create a proved withdrawal. Deliver it
-        // here, after that read and its conditional write have finished.
+        // here, after that read and its conditional write have finished. The queue is
+        // listed, with every message's holds, only while such an end is kept.
+        let mut withdrawn = std::collections::BTreeMap::new();
+        for (_, origin) in self.local_scan::<EndOrigin>(key::END_ORIGINS).await? {
+            if origin.cause == EndCause::ProviderLoss {
+                withdrawn.insert(origin.msg_id, origin.message_hash);
+            }
+        }
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
         for queued in self
             .app
             .queued_messages(crate::protocol::BACKUP_NAME)
@@ -2426,15 +2436,9 @@ impl Paykit {
             if queued.kind == "paykit.allowance_end"
                 && queued.kept_batch.is_none()
                 && !queued.resend
+                && withdrawn.get(&queued.msg_id) == Some(&queued.hash)
             {
-                let origin = self
-                    .local_get::<EndOrigin>(&key::end_origin(&queued.msg_id))
-                    .await?;
-                if origin.is_some_and(|o| {
-                    o.cause == EndCause::ProviderLoss && o.message_hash == queued.hash
-                }) {
-                    Box::pin(self.delivered(&queued.msg_id)).await;
-                }
+                Box::pin(self.delivered(&queued.msg_id)).await;
             }
         }
         Ok(())
@@ -3516,7 +3520,7 @@ impl Paykit {
 
     /// How the Allowance at `record` has stopped, as the record this app holds or a kept
     /// conflict shows it; `None` while it runs.
-    async fn stopped_as(&mut self, record: &[u8; 32]) -> Result<Option<ConsentEnd>> {
+    pub(crate) async fn stopped_as(&mut self, record: &[u8; 32]) -> Result<Option<ConsentEnd>> {
         Ok(match Box::pin(self.held_allowance(record)).await? {
             Some(held) if held.conflicted.is_some() => Some(ConsentEnd::Conflicted),
             Some(held) if held.end.is_some() => Some(ConsentEnd::Ended),
@@ -3535,11 +3539,12 @@ impl Paykit {
     /// already only goes; one whose record isn't held, or doesn't hold the acceptance the
     /// end names yet, stays kept, 30 days from its acceptance, and longer while a stored
     /// message of the Allowance is kept to write; one that can't be written now stays for
-    /// the next run. Nothing runs while the copy of `allowances` may lack records.
-    pub(crate) async fn place_allowance_stops(&mut self) -> Result<()> {
+    /// the next run. Nothing runs while the copy of `allowances` may lack records, as
+    /// `listing` shows it.
+    pub(crate) async fn place_allowance_stops(&mut self, listing: &Listing) -> Result<()> {
         if !self.holds("paykit_allowance")
             || Box::pin(self.scope_keys_awaited()).await?.is_some()
-            || Box::pin(self.side_unlisted(RecordSide::Allowances)).await?
+            || listing.side_unlisted(RecordSide::Allowances, self.app.cert())
         {
             return Ok(());
         }

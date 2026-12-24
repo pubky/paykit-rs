@@ -11,7 +11,8 @@ pub(crate) struct FeedReads {
     /// A read got a feed page under the confirmed own identity (`Paykit::first_read_pending`).
     pub(crate) first_read_done: bool,
     /// The last read got to the end of the feed, with no listing owed
-    /// (`Paykit::read_to_feed_end`). Kept only for reconcile mode, whose end needs it
+    /// (`Paykit::read_to_feed_end`) and no sender still to be asked
+    /// (`Paykit::senders_all_asked`). Kept only for reconcile mode, whose end needs it
     /// (Dispatch spec 12.4 step 2.4). A read that failed, stopped or left more takes it back.
     pub(crate) at_end: bool,
     /// The last read said that a listing waits for a scope key (Dispatch spec 3.5).

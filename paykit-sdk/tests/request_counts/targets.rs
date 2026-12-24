@@ -709,6 +709,21 @@ const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
     },
 };
 
+/// As [`PAY_UNDER_ALLOWANCE`], for a request received before, by a wallet that has paid under
+/// the Allowance already.
+const PAY_AGAIN_UNDER_ALLOWANCE: Row = Row {
+    action: "pay_again_under_allowance",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_UNDER_ALLOWANCE.target,
+};
+
+/// As [`PAY_PERIOD_UNDER_ALLOWANCE`], for a period after one paid.
+const PAY_LATER_PERIOD_UNDER_ALLOWANCE: Row = Row {
+    action: "pay_later_period_under_allowance",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
+};
+
 /// As [`PAY_PERIOD_UNDER_ALLOWANCE`], paid by hand: the subscription and period records are
 /// read (Paykit spec 14, Payment checks). The first payment also reads whether the period has
 /// a record yet.
@@ -882,6 +897,8 @@ pub const TARGETS: &[Row] = &[
     ACCEPT_ALLOWANCE,
     PAY_UNDER_ALLOWANCE,
     PAY_PERIOD_UNDER_ALLOWANCE,
+    PAY_AGAIN_UNDER_ALLOWANCE,
+    PAY_LATER_PERIOD_UNDER_ALLOWANCE,
     PAY_FIRST_PERIOD_BY_HAND,
     PAY_LATER_PERIOD_BY_HAND,
     PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,

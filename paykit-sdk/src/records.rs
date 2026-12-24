@@ -1163,6 +1163,7 @@ mod list_condition_tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         };
@@ -1415,6 +1416,7 @@ mod own_message_tests {
                 ("allowances/original/withdrawal.rs", 1),
                 ("allowances/pending.rs", 1),
                 ("pay.rs", 1),
+                ("periods.rs", 1),
                 ("records.rs", 2),
                 ("requests.rs", 3),
             ]),
@@ -1456,6 +1458,12 @@ mod own_message_tests {
         // as the side a cancellation is sent from, which its delivery is judged by.
         assert!(queue.contains(".queue_signed_with(crate::protocol::BACKUP_NAME, signed, &local)"));
         assert!(!queue.contains("self.app.queue_signed(signed)"));
+        // The copy of period details made to see whether the record has room is stored nowhere:
+        // they go as every other.
+        let details = body(text("periods.rs"), "send_period_details_inner");
+        assert_eq!(details.matches("&copy").count(), 1);
+        assert!(details.contains("has_room_for_details(&copy)"));
+        assert!(details.contains(".send_with_record("));
         // The held path queues nothing and owes the message in the same batch.
         let held = body(text("records.rs"), "record_held");
         assert!(held.contains("self.own_copy(&signed)"));

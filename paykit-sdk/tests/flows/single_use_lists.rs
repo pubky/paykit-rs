@@ -100,6 +100,46 @@ async fn test_single_use_list_is_paid_once_until_the_host_sets_another() {
 }
 
 #[tokio::test]
+async fn test_single_use_marks_go_with_the_list_they_belong_to() {
+    // Each payment marks its list used in the payer's record. The write that installs the
+    // next list carries over none of the marks, so the record doesn't grow with the payments,
+    // and another own app, which saw them, takes that write (Paykit wire 5.4).
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    for payment in 0..4 {
+        shop.publish_list_to(payer, reserved(&format!("lno1next{payment}")))
+            .await
+            .unwrap();
+        buyer.receive(None).await.unwrap();
+        phone.receive(None).await.unwrap();
+        for app in [&buyer, &phone] {
+            assert_eq!(marks_held(&w, app, &shop).await, 0, "{payment}");
+        }
+        assert!(pays(&w, &mut buyer).await);
+        phone.receive(None).await.unwrap();
+        for app in [&buyer, &phone] {
+            assert_eq!(marks_held(&w, app, &shop).await, 1, "{payment}");
+        }
+        // The other app can't pay the list again.
+        assert!(!pays(&w, &mut phone).await);
+    }
+}
+
+/// The single-use marks in the record of `shop`'s list, as `app` holds it.
+async fn marks_held(w: &World, app: &Paykit, shop: &Paykit) -> usize {
+    let key = crate::divergent::list_record(w, app, shop);
+    let held = app.app().shared_record(&key).await.unwrap().unwrap();
+    paykit_lib::records::PaymentListRecord::read(held.content.value().unwrap(), &app.identity())
+        .unwrap()
+        .used
+        .len()
+}
+
+#[tokio::test]
 async fn test_single_use_list_is_not_signed_again_for_a_request_its_expiry_or_a_reload() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

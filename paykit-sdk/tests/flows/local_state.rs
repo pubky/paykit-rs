@@ -30,7 +30,7 @@ use crate::restore::{kept, kept_message};
 const OTHER_MSG_ID: &str = "223e4567-e89b-42d3-a456-426614174000";
 
 /// Whether `error` is the store holding a value that doesn't bind.
-fn corrupt(error: &PaykitError) -> bool {
+pub(crate) fn corrupt(error: &PaykitError) -> bool {
     matches!(
         error,
         PaykitError::Client(AppError::Store(StoreError::Corrupt))
