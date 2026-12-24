@@ -67,6 +67,16 @@ impl Senders {
         };
     }
 
+    /// Forget what was noted for the contacts that `ended` takes, and with the last contact
+    /// what its sends went on with.
+    fn forget(&mut self, ended: impl Fn(&[u8; 32], &Noted) -> bool) {
+        self.noted.retain(|to, noted| !ended(to, noted));
+        if self.noted.is_empty() {
+            self.time = CarriedTime::default();
+            self.told = None;
+        }
+    }
+
     /// Whether this value gave out `sending`, and waits for it.
     fn owns(&self, sending: &Sending) -> bool {
         let noted = self.noted.get(&sending.to);
@@ -234,10 +244,7 @@ impl Paykit {
         let to = sending.to;
         let step = Box::pin(self.send_step_inner(sending)).await;
         if !matches!(step, Ok(SendStep::Ask(_) | SendStep::Again(_))) {
-            self.senders.noted.remove(&to);
-            if self.senders.noted.is_empty() {
-                self.senders.time = CarriedTime::default();
-            }
+            self.senders.forget(|contact, _| *contact == to);
         }
         step
     }
@@ -310,8 +317,11 @@ impl Paykit {
         Ok(left)
     }
 
-    /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart.
-    pub(crate) fn sending_apart_to(&self) -> BTreeSet<[u8; 32]> {
+    /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart. A contact whose
+    /// [`Sending`] was dropped is the flush's again.
+    pub(crate) fn sending_apart_to(&mut self) -> BTreeSet<[u8; 32]> {
+        let dropped = |noted: &Noted| !noted.due && noted.open.strong_count() == 0;
+        self.senders.forget(|_, noted| dropped(noted));
         self.senders.noted.keys().copied().collect()
     }
 

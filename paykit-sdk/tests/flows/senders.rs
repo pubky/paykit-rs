@@ -287,6 +287,23 @@ async fn test_senders_flush_leaves_a_contact_to_its_sending() {
     assert_eq!(received(&mut wallet).await, [first, second]);
 }
 
+/// What a dropped task leaves is the next flush's, which itself tries what needs no lookup.
+#[tokio::test]
+async fn test_senders_flush_tries_what_a_dropped_sending_left() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    finish_all(&mut shop).await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    drop(sending(&mut shop));
+    let from = w.router.log().len();
+    assert!(!shop.flush().await.unwrap());
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert!(shop.take_sendings().is_empty());
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
 /// Nobody asks for a contact whose messages are held.
 #[tokio::test]
 async fn test_senders_blocked_contact_is_not_looked_up() {
