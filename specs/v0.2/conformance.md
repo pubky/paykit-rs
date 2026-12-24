@@ -524,6 +524,16 @@ A resume makes no repeat of an automatic attempt's payment of a request whose re
 
 A payee's cancellation is kept as the stop at once, whatever the request record's value, never waiting for a scope key and never lifted by giving its entry up, and dropped once the record holds a cancellation; a stop for a request whose record the app doesn't hold is gated by the spam rule, kept at most 64 per sender identity and 128 in all, counted apart from kept replies, and may be dropped 30 days after its acceptance, but never while the copy may lack records or a stored message of the request waits to be written, when it counts outside the bounds and is never evicted (Section 8.1, Messages that cross).
 
+### Messages not judged yet
+
+A payer app makes no automatic payment to a payee, by its own policy or under an Allowance, no repeat at a resume, and no automatic acceptance of the payee's recurring request, while a message naming that payee as its sender waits to be judged (Section 8.1). Required cases:
+
+- A payee's cancellation of a one-time request and of a subscription, and an Allowee's `allowance_end`, each waiting because the sender's Homeserver can't be read, which answers again before the payment: the automatic payment is refused as one to try again later, with nothing attempted and nothing handed off, while one the user starts goes. Once the message is processed, the request shows cancelled or the Allowance ended.
+- An executor asked to accept a recurring request while its cancellation, or the `allowance_end` of the Allowance, waits: it writes no acceptance and sends none. The user can accept it.
+- The message is on the feed when the app plans the payment, comes between the plan and the last check before the handoff, and waits at a resume: in the second case nothing is handed off and the attempt stays open, and in the third the repeat is withheld and its attempt stays open.
+- Such a cancellation or `allowance_end` moves from the feed to local storage unjudged, because its sender couldn't be checked, the store failed or the records aren't listed yet: it holds back the same. So does a stored message of the payee that can't be read.
+- A waiting message of another identity holds back nothing. Neither does an entry already processed ahead of the cursor, nor a message of the payee that is stored for another reason and is no cancellation or `allowance_end`, such as a request whose record waits for room.
+
 ### One response per request
 
 A payer app sends at most one response, an acceptance or a rejection, to a request, and only while the request record holds neither a response nor a cancellation: after an acceptance it may cancel, after a rejection it neither accepts nor cancels, and after a cancellation it sends no response; it judges this from the request record, so a response another own app recorded counts, and sends none while its copy may lack that record or can't open it (Section 8.1, Rejecting and cancelling).

@@ -12,8 +12,8 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
-  entries read or scanned: 86 at N, 86 at 8N
+  store calls: 178 at N, 178 at 8N
+  entries read or scanned: 87 at N, 87 at 8N
   store bytes scanned: 61203 at N, 61203 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
@@ -49,9 +49,10 @@ axis: records
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 312552 at N, 312552 at 8N
+    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324114 at 8N
     sent/: 5 at N, 5 at 8N; 10 at N, 10 at 8N; 10215 at N, 10215 at 8N
   verdict: flat
 
@@ -59,8 +60,8 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
-  entries read or scanned: 96 at N, 166 at 8N
+  store calls: 178 at N, 178 at 8N
+  entries read or scanned: 97 at N, 167 at 8N
   store bytes scanned: 69993 at N, 131525 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
@@ -96,9 +97,10 @@ axis: messages
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 312552 at N, 312552 at 8N
+    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324114 at 8N
     sent/: 5 at N, 5 at 8N; 20 at N, 90 at 8N; 19005 at N, 80535 at 8N
   verdict: known gap: the store work grows with unrelated history, in sent/
 
@@ -106,8 +108,8 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 176 at N, 176 at 8N
-  entries read or scanned: 110 at N, 278 at 8N
+  store calls: 178 at N, 178 at 8N
+  entries read or scanned: 111 at N, 279 at 8N
   store bytes scanned: 112421 at N, 471061 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
@@ -143,8 +145,9 @@ axis: journal
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 312552 at N, 312796 at 8N
+    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324366 at 8N
     sent/: 5 at N, 5 at 8N; 30 at N, 170 at 8N; 30645 at N, 173655 at 8N
   verdict: known gap: the store work grows with unrelated history, in p/paykit/j/, sent/

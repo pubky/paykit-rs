@@ -520,6 +520,16 @@ impl PaykitError {
         }
     }
 
+    /// This error of a step made before the call's own batch, without the batch it names, if
+    /// any: that one isn't the call's ([`PaykitError::kept_batch`]). It stays kept, and goes
+    /// by itself.
+    pub(crate) fn of_an_earlier_step(self) -> Self {
+        match self {
+            Self::Client(AppError::Kept { error, .. }) => Self::Client(*error),
+            other => other,
+        }
+    }
+
     /// The refusal, when a rule of Paykit refused the call.
     pub fn refusal(&self) -> Option<&Refusal> {
         match self {

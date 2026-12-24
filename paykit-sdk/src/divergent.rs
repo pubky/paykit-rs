@@ -29,7 +29,8 @@
 //!   divergent, so the payee gets the proof of a payment made.
 //! - **By hand only after the user's confirmation** ([`Pause::blocks_by_hand`]): paying a
 //!   request, paying to an endpoint of a paused list, single-use or reusable, and a user's
-//!   `done` ([`crate::Refusal::Divergent`]).
+//!   `done` ([`crate::Refusal::Divergent`]). So does the resume of an Allowance after a
+//!   provider loss, against its record and its ledger (Paykit spec 8.3).
 //! - **A credit only after a confirmation shown for a credit** ([`Pause::blocks_credit`],
 //!   Paykit spec 8.1 step 4): a payee app credits no proof while its record, or another
 //!   record of the same counterparty, was seen divergent and its user hasn't confirmed it
@@ -540,8 +541,9 @@ impl Pause {
         self.paused || self.divergent || self.writes_waiting
     }
 
-    /// A payment, acceptance or `done` by hand waits for the user's confirmation, and then
-    /// for the messages kept over the record to be written.
+    /// A payment, acceptance or `done` by hand, or the resume of an Allowance after a provider
+    /// loss, waits for the user's confirmation, and then for the messages kept over the record
+    /// to be written.
     pub(crate) fn blocks_by_hand(self) -> bool {
         self.paused || self.writes_waiting
     }
