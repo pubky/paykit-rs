@@ -1065,7 +1065,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         .await?;
     put_past_rules(&wallet, provider, |record| {
         match end {
-            End::None | End::Crossed => contract(record),
+            End::None | End::Crossed { .. } => contract(record),
             End::Unfunded => {
                 contract(record);
                 record["unfunded"] = json!(true);
@@ -1139,7 +1139,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let write = |read: &str, mine: &Value| {
         laptop.swap_write_record(Some(read.to_owned()), mine.to_string())
     };
-    let written = if matches!(end, End::Crossed) {
+    let written = if let End::Crossed { marked } = end {
         world.hold_back_next("POST", "/ops");
         let meanwhile = async {
             while world.held_back_now() < 1 {
@@ -1149,6 +1149,12 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
                 record["detail"] = json!("lockup_pending");
                 record["uploaded"] = json!(false);
                 record["funding_started"] = json!(false);
+                if marked {
+                    record["disputed"] = json!(true);
+                    record["uploaded"] = json!(true);
+                    record["final_at"] = json!("2026-12-18T11:00:00.000Z");
+                    record["paykit"] = json!({"attempt_id": null});
+                }
             })
             .await;
             world.let_go();
@@ -1410,8 +1416,11 @@ enum End {
     TimedOut,
     Refused,
     Compacted,
-    /// None, and another device's unmarked write drops the copies while the laptop's is on its way.
-    Crossed,
+    /// None, and another device's write drops the copies while the laptop's is on its way: one
+    /// that leaves them unmarked, or one that keeps an earlier mark and an end set after it.
+    Crossed {
+        marked: bool,
+    },
 }
 
 #[test]
@@ -1430,9 +1439,11 @@ fn test_swap_record_write_over_conflicting_copies_marks_it() {
 
 #[test]
 fn test_swap_record_write_marks_the_copies_that_another_one_dropped_meanwhile() {
-    run(Backend::Scripted, async |world: &World| {
-        conflicting_copies(world, End::Crossed).await
-    });
+    for marked in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            conflicting_copies(world, End::Crossed { marked }).await
+        });
+    }
 }
 
 #[test]

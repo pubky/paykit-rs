@@ -683,24 +683,23 @@ pub(crate) async fn write_record(
         && read
             .as_ref()
             .is_none_or(|read| read.compacted == mine.compacted);
-    let was_uploaded = mine.uploaded || read.as_ref().is_some_and(|read| read.uploaded);
     // One read before is final as it was: the host adds only what was seen since.
     if let Some(read) = read.as_ref().filter(|_| holds_compacted) {
+        let seen = match merged(Some(read), read, &mine) {
+            Ok(seen) => own_change(seen, &mine, read),
+            Err(SetOnceConflict(member)) => {
+                return Ok(SwapWrite::Conflict {
+                    member: member.into(),
+                })
+            }
+        };
         mine = SwapRecord {
-            observed: Observed {
-                funding_txid: mine
-                    .observed
-                    .funding_txid
-                    .or(read.observed.funding_txid.clone()),
-                claim_txid: mine
-                    .observed
-                    .claim_txid
-                    .or(read.observed.claim_txid.clone()),
-            },
-            preimage: mine.preimage.or(read.preimage.clone()),
+            observed: seen.observed,
+            preimage: seen.preimage,
             ..read.clone()
         };
     }
+    let was_uploaded = mine.uploaded || read.as_ref().is_some_and(|read| read.uploaded);
     // Rebuilt from another store, whose copies may have shown more (Section 9.2). A record
     // another device wrote meanwhile takes the mark too.
     let rebuilds = read.is_none();
@@ -732,12 +731,8 @@ pub(crate) async fn write_record(
         if funds && compacted {
             return Err(own_failure(SWAP_NOT_FUNDABLE));
         }
-        let conflicts = held.as_ref().is_some_and(may_lack);
-        let settles = !compacted
-            && stored.as_ref().is_some_and(|stored| {
-                rebuilds_disputed || conflicts || saw_copies && !disputed(stored)
-            });
-        saw_copies |= conflicts;
+        saw_copies |= held.as_ref().is_some_and(may_lack);
+        let settles = !compacted && stored.is_some() && (rebuilds_disputed || saw_copies);
         let over_upload = match &held {
             Some(held) => settles || !compacted && upload_current(app, held).await?,
             None => false,

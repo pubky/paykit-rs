@@ -2058,12 +2058,13 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
             }
         }
         // One read before only adds what was seen since, never another end.
+        compact["uploaded"] = json!(false);
         let stored = with(held.clone(), json!({"disputed": true}));
         buyer.put(|record| *record = stored).await?;
         let seen = json!({"observed": {"claim_txid": TXID}});
         let mine = with(
             with(compact.clone(), seen.clone()),
-            json!({"unfunded": true, "failed_back": true}),
+            json!({"unfunded": true, "failed_back": true, "uploaded": true}),
         );
         let written = buyer
             .wallet
@@ -2072,6 +2073,21 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
         assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
         let compact = with(compact, seen);
         assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        // Another preimage than the one it holds is a conflict.
+        let known = with(compact.clone(), json!({"preimage": "22".repeat(32)}));
+        let other = with(compact.clone(), json!({"preimage": "33".repeat(32)}));
+        let stored = with(held.clone(), json!({"disputed": true}));
+        buyer.put(|record| *record = stored).await?;
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(known.to_string()), other.to_string());
+        let written = written.await?;
+        assert!(
+            matches!(&written, SwapWrite::Conflict { member } if member == "preimage"),
+            "{written:?}"
+        );
+        let stored = compact.clone();
+        buyer.put(|record| *record = stored).await?;
         // The other way round it stays as it is, whatever the rebuilt record says.
         for mark in [json!({"disputed": true}), json!({"recovered": true})] {
             let mine = with(with(held.clone(), mark), json!({"user_resolved": true}));
