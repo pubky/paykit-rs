@@ -2113,8 +2113,8 @@ async fn test_acceptance_queued_once_the_call_is_made() {
 }
 
 /// Alice's wallet holding bob's one-time request, its payment's fence unable to read the
-/// request record: once `Paying` is journaled, the next record read, the fence's, can't
-/// reach the dispatch. With `failed_write_fails`, the next write, the one that would record
+/// deny list: the copy turns too old as `Paying` is journaled, and its next read, the
+/// fence's, can't reach the dispatch. With `failed_write_fails`, the next write, the one that would record
 /// the attempt failed, can't either. Returns the wallet, the request, the refusal and
 /// whether `Paying` was journaled before it.
 async fn fence_unread(
@@ -2126,10 +2126,12 @@ async fn fence_unread(
     let paying = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = Arc::clone(&paying);
     let dispatch = w.alice.dispatch().clone();
+    let clock = Arc::clone(&w.clock);
     store.on_paying(Box::new(move || {
         seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        clock.advance_ms(1);
         dispatch.fail_next(Fault::Unreachable {
-            path: "/records/".into(),
+            path: "/allow".into(),
             after: 0,
         });
         if failed_write_fails {
@@ -2147,6 +2149,8 @@ async fn fence_unread(
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS - 1);
     let refused = wallet
         .pay_request(&request, PayOptions::default())
         .await

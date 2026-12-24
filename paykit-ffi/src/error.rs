@@ -34,9 +34,11 @@ pub enum WalletError {
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
     /// another app or device: `identity.json` names it only by a random number. Show it as a
     /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
-    /// calls that by itself. `WalletHost::review_app`, `apps`, `revoke_app` and
-    /// `resume_app_approvals`, and `ReviewedApp::approve`, also answer it where this
-    /// installation holds no signer records for the identity.
+    /// calls that by itself. From `WalletHost::start_account_again` with a saved signer ID it
+    /// means the same, and the user starts the account again there instead.
+    /// `WalletHost::review_app`, `apps`, `revoke_app` and `resume_app_approvals`, and
+    /// `ReviewedApp::approve`, also answer it where this installation holds no signer records for
+    /// the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
     /// A newer version of the signer, in this app or another one, wrote this device's signer
@@ -312,14 +314,10 @@ pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_r
 /// A swap's record this build can't read, such as one a newer app wrote.
 pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
     (Category::NeedsUser, "swap_record_unreadable");
-/// Conflicting copies of a swap's record, where the one read, or the record a write would leave,
-/// shows the swap's end: no wait settles them.
-pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
-    (Category::NeedsUser, "swap_copies_conflict");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
     LABEL_TAKEN,
@@ -329,7 +327,6 @@ pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     SWAP_NOT_FUNDABLE,
     SWAP_RESOLVED,
     SWAP_RECORD_UNREADABLE,
-    SWAP_COPIES_CONFLICT,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.

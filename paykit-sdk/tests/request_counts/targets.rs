@@ -116,12 +116,11 @@ const WARM_PAY: Cost = Cost {
 /// What a warm payment costs today until money can move, and why.
 const WARM_PAY_GAP: KnownGap = KnownGap {
     measured: Cost {
-        requests: 6,
-        rounds: 6,
+        requests: 3,
+        rounds: 3,
     },
     reason: "the own `identity.json` read takes a round of its own instead of running beside \
-             the claim read, and the request record is read once before the `attempt` batch \
-             and twice after it (`GET records`)",
+             the claim read",
     tracking: Some(PAY_PATH_ISSUE),
 };
 
@@ -281,10 +280,10 @@ const PAY_REQUEST_FIRST_PAYEE: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 8,
-                rounds: 7,
+                requests: 5,
+                rounds: 4,
             },
-            reason: "beyond the warm payment's extra rounds, the seller's `identity.json` read \
+            reason: "beyond the warm payment's extra round, the seller's `identity.json` read \
                      and the seller's Dispatch's copy of it (`GET identity`) come before the \
                      `attempt`, one round after the other",
             tracking: None,
@@ -308,10 +307,10 @@ const PAY_REQUEST_STALE_PAYEE: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 9,
-                rounds: 8,
+                requests: 6,
+                rounds: 5,
             },
-            reason: "beyond the warm payment's extra rounds, the deny list read (`GET allow`) \
+            reason: "beyond the warm payment's extra round, the deny list read (`GET allow`) \
                      and the seller's `identity.json` reads from its Homeserver and its \
                      Dispatch each take a round of their own before the `attempt`",
             tracking: None,
@@ -477,10 +476,10 @@ const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 8,
-                rounds: 7,
+                requests: 5,
+                rounds: 4,
             },
-            reason: "beyond the warm payment's extra rounds, the seller's `identity.json` read \
+            reason: "beyond the warm payment's extra round, the seller's `identity.json` read \
                      and the seller's Dispatch's copy of it (`GET identity`) come before the \
                      `attempt`, one round after the other",
             tracking: None,
@@ -491,7 +490,7 @@ const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
 /// The warm payment's target ("Pay a request", Paykit spec 14), plus "read the deny list
 /// from the payer's Dispatch when its copy is missing or too old under Section 8.1" (Paykit
 /// spec 14, Payment checks), counted as a round of its own: 4 requests in 3 rounds. The extra
-/// calls beyond that are the warm payment's.
+/// round beyond that is the warm payment's.
 const PAY_REQUEST_STALE_LISTS: Row = Row {
     action: "pay_request_stale_lists",
     cite: "Paykit spec 14, Pay a request and Payment checks",
@@ -503,8 +502,8 @@ const PAY_REQUEST_STALE_LISTS: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 7,
-                rounds: 7,
+                requests: 4,
+                rounds: 4,
             },
             reason: WARM_PAY_GAP.reason,
             tracking: Some(PAY_PATH_ISSUE),
@@ -698,8 +697,9 @@ const PAY_UNDER_ALLOWANCE: Row = Row {
 };
 
 /// "Before handing off a Billing Period by hand or automatically, read the subscription
-/// and period records (Section 8.2). On a first handoff, read both before and after
-/// recording in the journal that payment is starting" (Paykit spec 14, Payment checks).
+/// and period records (Section 8.2)", each "once per handoff, freshly: for a first handoff,
+/// after the attempt's batch has succeeded [...] and before the app records in its journal
+/// that payment is starting" (Paykit spec 14, Payment checks).
 const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
     action: "pay_period_under_allowance",
     cite: "Paykit spec 14, Payment checks",
@@ -707,6 +707,22 @@ const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
         why: "the spec lists the reads before a Billing Period's handoff, with no ceiling in \
               requests or rounds",
     },
+};
+
+/// As [`PAY_PERIOD_UNDER_ALLOWANCE`], paid by hand: the subscription and period records are
+/// read (Paykit spec 14, Payment checks). The first payment also reads whether the period has
+/// a record yet.
+const PAY_FIRST_PERIOD_BY_HAND: Row = Row {
+    action: "pay_first_period_by_hand",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
+};
+
+/// As [`PAY_FIRST_PERIOD_BY_HAND`], for a period after one paid, whose claim is read too.
+const PAY_LATER_PERIOD_BY_HAND: Row = Row {
+    action: "pay_later_period_by_hand",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
 };
 
 /// "Background processing, such as the payer's follow-ups after paying, the payee's
@@ -866,6 +882,8 @@ pub const TARGETS: &[Row] = &[
     ACCEPT_ALLOWANCE,
     PAY_UNDER_ALLOWANCE,
     PAY_PERIOD_UNDER_ALLOWANCE,
+    PAY_FIRST_PERIOD_BY_HAND,
+    PAY_LATER_PERIOD_BY_HAND,
     PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,
     RESTORE_AND_RECONCILE,
     APPROVE_APP,

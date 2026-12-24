@@ -384,6 +384,16 @@ async fn may_be_paid(app: &Paykit, request: &RequestRef) -> Vec<PeriodRef> {
         .collect()
 }
 
+/// The periods `app` shows its user as ones it is paying itself.
+async fn being_paid_here(app: &Paykit, request: &RequestRef) -> Vec<PeriodRef> {
+    let view = app.request(request).await.unwrap();
+    view.periods
+        .into_iter()
+        .filter(|period| period.being_paid_here)
+        .map(|period| period.billing_period)
+        .collect()
+}
+
 /// The claims the last write of the request record is conditioned on.
 fn claims_of_the_last_put(w: &World, app: &Paykit, request: &RequestRef) -> Vec<[u8; 32]> {
     request_puts(w, app, request)
@@ -501,8 +511,8 @@ async fn test_subscription_cancelled_before_a_kept_attempt_is_sent_again_pays_no
 async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late_proof() {
     // January's payment is in flight at the method, made by the cancelling wallet or by the
     // phone: the cancellation goes and keeps the period listed, the wallet shows that it may
-    // still be paid, and nobody writes the attempt `failed`. Its proof then credits January,
-    // and the subscription stays cancelled.
+    // still be paid, as being paid here only where it makes the payment, and nobody writes the
+    // attempt `failed`. Its proof then credits January, and the subscription stays cancelled.
     for own in [true, false] {
         let mut s = subscribed().await;
         s.w.rail.next(Behaviour::Hang);
@@ -513,7 +523,9 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
             .unwrap()
             .attempt_id();
         s.wallet.receive(None).await.unwrap();
+        let paid_here = if own { vec![january()] } else { Vec::new() };
         assert_eq!(may_be_paid(&s.wallet, &s.request).await, [january()]);
+        assert_eq!(being_paid_here(&s.wallet, &s.request).await, paid_here);
 
         s.wallet.cancel_request(&s.request, None).await.unwrap();
         assert_eq!(
@@ -521,6 +533,7 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
             RequestStatus::Cancelled
         );
         assert_eq!(may_be_paid(&s.wallet, &s.request).await, [january()]);
+        assert_eq!(being_paid_here(&s.wallet, &s.request).await, paid_here);
         let record = request_record(&s.w, &s.wallet, &s.request).await;
         assert_eq!(record.attempted_periods, [january().start_secs()]);
         assert!(claims_of_the_last_put(&s.w, &s.wallet, &s.request).is_empty());
@@ -556,6 +569,7 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
         assert_eq!(view.status, RequestStatus::Cancelled);
         assert!(view.periods[0].paid && view.periods[0].credited);
         assert!(may_be_paid(&s.wallet, &s.request).await.is_empty());
+        assert!(being_paid_here(&s.wallet, &s.request).await.is_empty());
         let refused = by_user(&mut s.wallet, &s.request, february(), early())
             .await
             .unwrap_err();
@@ -609,10 +623,14 @@ async fn test_subscription_cancelled_proof_that_doesnt_verify_credits_nothing() 
 #[tokio::test]
 async fn test_subscription_cancelled_before_a_handoff_never_calls_the_method() {
     // The wallet's attempt is on the claim, and the phone cancels before the wallet calls the
-    // method: before its first check, and after it journaled the start of the payment. The
-    // phone writes no outcome for it; the wallet pays nothing and writes it `failed`.
-    for by in [By::Hand, By::Policy] {
-        for stage in ["attempted", "paying"] {
+    // method: before its first check, and by policy after it journaled the start of the
+    // payment too. The phone writes no outcome for it; the wallet pays nothing and writes it
+    // `failed`.
+    for (by, stages) in [
+        (By::Hand, &["attempted"][..]),
+        (By::Policy, &["attempted", "paying"]),
+    ] {
+        for &stage in stages {
             let mut s = subscribed().await;
             let (cancel, phone) = cancels(s.phone, s.request);
             s.stages.on_stage(stage, cancel);
@@ -645,6 +663,266 @@ async fn test_subscription_cancelled_before_a_handoff_never_calls_the_method() {
             assert!(may_be_paid(&s.wallet, &s.request).await.is_empty());
         }
     }
+}
+
+/// The key of the record of `request`, or of its period January, as alice's apps hold it.
+fn record_key(app: &Paykit, request: &RequestRef, of: Read) -> [u8; 32] {
+    let natural = match of {
+        Read::Subscription => request_natural(request),
+        Read::Period => period_natural(request, january()),
+    };
+    app.app().record_key(&natural_target(&natural)).unwrap()
+}
+
+/// The records read before a Billing Period's handoff (Paykit spec 14, "Payment checks").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    Subscription,
+    Period,
+}
+
+/// The reads of the record at `key` in the requests from line `from` on.
+fn reads_of(w: &World, from: usize, key: &[u8; 32]) -> usize {
+    let path = format!("/records/{}", pubky_dispatch_core::enc::b64(key));
+    w.router.log()[from..]
+        .iter()
+        .filter(|line| line.starts_with("GET") && line.contains(&path))
+        .count()
+}
+
+#[tokio::test]
+async fn test_subscription_cancelled_after_its_record_was_read_is_too_late_by_hand() {
+    // The wallet has read both records and journaled the start of the payment: the phone's
+    // cancellation goes, as an open attempt refuses none, and is too late for this payment,
+    // which reads nothing more (Paykit spec 8.2, "Ending"; 14, "Payment checks").
+    let mut s = subscribed().await;
+    let (cancel, phone) = cancels(s.phone, s.request);
+    s.stages.on_stage("paying", cancel);
+    let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+    let paid = paid.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(s.w.rail.pay_calls(&paid.attempt_id()), 1);
+    assert!(s.stages.fired());
+    assert_eq!(
+        status(&phone.try_recv().unwrap(), &s.request).await,
+        RequestStatus::Cancelled
+    );
+    s.wallet.receive(None).await.unwrap();
+    assert_eq!(
+        status(&s.wallet, &s.request).await,
+        RequestStatus::Cancelled
+    );
+    let next = by_user(&mut s.wallet, &s.request, february(), early()).await;
+    assert_eq!(refusal(&next.unwrap_err()), Refusal::Cancelled);
+}
+
+#[tokio::test]
+async fn test_subscription_period_by_hand_reads_each_record_once_before_it_starts_paying() {
+    let mut s = subscribed().await;
+    let [subscription, period] =
+        [Read::Subscription, Read::Period].map(|of| record_key(&s.wallet, &s.request, of));
+    let (marks, seen) = mpsc::channel();
+    let router = Arc::clone(&s.w.router);
+    let (stages, mark) = (Arc::clone(&s.stages), marks.clone());
+    s.stages.on_stage("attempted", move || {
+        mark.send(router.log().len()).unwrap();
+        stages.on_stage("paying", move || marks.send(router.log().len()).unwrap());
+    });
+    let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    let (attempted, paying) = (seen.try_recv().unwrap(), seen.try_recv().unwrap());
+    assert_eq!(all_pay_calls(&s.w), 1);
+    let between = &s.w.router.log()[attempted..paying];
+    assert_eq!(between.len(), 2, "{between:?}");
+    for key in [subscription, period] {
+        // Read once, there, and not again by the end of the payment.
+        assert_eq!(reads_of(&s.w, attempted, &key), 1);
+        assert_eq!(reads_of(&s.w, paying, &key), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_records_divergent_before_the_read_hold_a_period_by_hand() {
+    // Another view leaves the subscription's or the period's record divergent: before the
+    // wallet reads it, the payment is held; after, it is too late for this payment.
+    for of in [Read::Subscription, Read::Period] {
+        for stage in ["attempted", "paying"] {
+            let mut s = subscribed().await;
+            let key = record_key(&s.wallet, &s.request, of);
+            let (dispatch, app) = (s.w.alice.dispatch().clone(), s.wallet.app_id());
+            s.stages.on_stage(stage, move || {
+                dispatch.make_divergent(app, key, [7; 32]).unwrap();
+            });
+            let outcome = By::Hand
+                .pay(&mut s.wallet, &s.request, january())
+                .await
+                .unwrap();
+            assert!(s.stages.fired());
+            let calls = s.w.rail.pay_calls(&outcome.attempt_id());
+            if stage == "attempted" {
+                assert!(
+                    matches!(outcome, PayOutcome::Pending { .. }),
+                    "{of:?}: {outcome:?}"
+                );
+                assert_eq!(calls, 0, "{of:?}");
+            } else {
+                assert_eq!(calls, 1, "{of:?}: {outcome:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_records_as_read_judged_again_after_the_payment_starts() {
+    // After the journal write that starts the payment, the copies held are judged with no
+    // request: one that holds the user's cancellation, doesn't open or was found gone stops
+    // it, and the method isn't called.
+    for of in [Read::Subscription, Read::Period] {
+        for turns in ["cancelled", "unopened", "gone"] {
+            if of == Read::Period && turns == "cancelled" {
+                continue;
+            }
+            let mut s = subscribed().await;
+            let key = record_key(&s.wallet, &s.request, of);
+            let disk: Arc<dyn pubky_dispatch_client::store::StateStore> = s.stages.clone();
+            let app_id = s.wallet.app_id();
+            let (mut phone, request) = (s.phone, s.request);
+            s.stages.on_stage("paying", move || {
+                let cancelled = aside(move || async move {
+                    phone.receive(None).await.unwrap();
+                    phone.cancel_request(&request, None).await.unwrap();
+                    let key = record_key(&phone, &request, Read::Subscription);
+                    let held = phone.app().shared_record(&key).await.unwrap().unwrap();
+                    pubky_dispatch_core::enc::b64(held.content.value().unwrap())
+                });
+                crate::divergent::edit_held(&disk, &app_id, &key, |row| match turns {
+                    "cancelled" => row["content"] = serde_json::json!({ "Value": cancelled }),
+                    "unopened" => row["content"] = "DoesNotOpen".into(),
+                    _ => row["gone"] = true.into(),
+                });
+            });
+            let held = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+            assert!(s.stages.fired());
+            assert!(
+                matches!(held, Ok(PayOutcome::Pending { .. })),
+                "{of:?} {turns}: {held:?}"
+            );
+            assert_eq!(all_pay_calls(&s.w), 0, "{of:?} {turns}");
+        }
+    }
+}
+
+/// A read of `key` that fails: `/ops` too, when the attempt's end can't be written either.
+fn fail_read(s: &Subscribed, key: &[u8; 32], unavailable: bool, ops_too: bool) {
+    let dispatch = s.w.alice.dispatch().clone();
+    let path = format!("/records/{}", pubky_dispatch_core::enc::b64(key));
+    s.stages.on_stage("attempted", move || {
+        dispatch.fail_next(if unavailable {
+            Fault::Error {
+                path,
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            }
+        } else {
+            Fault::Unreachable { path, after: 0 }
+        });
+        if ops_too {
+            dispatch.fail_next(Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn test_subscription_record_unread_before_paying_fails_the_attempt_and_the_next_pays() {
+    // The read of the subscription's or the period's record fails, before the payment starts:
+    // the attempt is written failed, and the user's next try pays at once.
+    for of in [Read::Subscription, Read::Period] {
+        for unavailable in [false, true] {
+            let mut s = subscribed().await;
+            let key = record_key(&s.wallet, &s.request, of);
+            fail_read(&s, &key, unavailable, false);
+            let failed = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+            let failed = failed.unwrap_err();
+            assert!(
+                matches!(failed.refusal(), Some(Refusal::AttemptFailed(why))
+                    if matches!(**why, Refusal::DispatchUnavailable(_))),
+                "{of:?}, unavailable {unavailable}: {failed:?}"
+            );
+            assert_eq!(all_pay_calls(&s.w), 0);
+            assert_eq!(
+                outcome(&mut s.wallet, &s.request, january()).await,
+                Outcome::Failed,
+                "{of:?}, unavailable {unavailable}"
+            );
+            let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+            assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+            assert_eq!(all_pay_calls(&s.w), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_record_unread_and_the_failed_write_too_waits_for_a_resume() {
+    let mut s = subscribed().await;
+    let key = record_key(&s.wallet, &s.request, Read::Subscription);
+    fail_read(&s, &key, false, true);
+    let failed = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+    assert!(
+        matches!(
+            refusal(&failed.unwrap_err()),
+            Refusal::DispatchUnavailable(_)
+        ),
+        "the read's error"
+    );
+    let payment = s.wallet.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, Stage::Attempted);
+    let again = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+    assert_eq!(refusal(&again.unwrap_err()), Refusal::PaymentInProgress);
+    s.wallet.resume_payments().await.unwrap();
+    let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    assert_eq!(all_pay_calls(&s.w), 1);
+}
+
+#[tokio::test]
+async fn test_subscription_record_unread_leaves_a_staged_attempt_waiting() {
+    // The host's commit is made, and the read before the payment starts fails: the attempt
+    // waits, its commit kept, and is funded once the Dispatch answers.
+    let mut s = subscribed().await;
+    let key = record_key(&s.wallet, &s.request, Read::Subscription);
+    let dispatch = s.w.alice.dispatch().clone();
+    let failed = Box::pin(s.wallet.pay_period_staged(
+        &s.request,
+        &january(),
+        PayOptions::default(),
+        |_staged| async move {
+            dispatch.fail_next(Fault::Unreachable {
+                path: format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
+                after: 0,
+            });
+            CommitOutcome::Proceed
+        },
+    ))
+    .await
+    .outcome
+    .unwrap_err();
+    assert!(
+        matches!(refusal(&failed), Refusal::DispatchUnavailable(_)),
+        "{failed:?}"
+    );
+    assert_eq!(
+        outcome(&mut s.wallet, &s.request, january()).await,
+        Outcome::Open
+    );
+    let payment = s.wallet.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, Stage::Attempted);
+    assert_eq!(all_pay_calls(&s.w), 0);
+    let funded = s.wallet.fund_staged_attempt(payment.attempt_id).await;
+    assert!(matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+    assert_eq!(all_pay_calls(&s.w), 1);
 }
 
 /// `app` opens January's attempt and waits for its host's commit, its payment not started.

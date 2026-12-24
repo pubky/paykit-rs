@@ -56,6 +56,18 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
                 val restored = host.restoreOwnSigner(identity, signerId)
                 check(restored.signerId.contentEquals(signerId))
                 check(restored.cutOff.isEmpty() && !restored.recordsReplaced)
+                // The Dispatch serves the account, so there is nothing to start again.
+                check(wallet.accountLoss() == null)
+                val elsewhere = "http://not-https.example"
+                val lost = AccountLoss(elsewhere, 1uL, AccountLossReason.DATA_LOST)
+                for ((saved, loss) in listOf(signerId to lost, null to null)) {
+                    try {
+                        host.startAccountAgain(identity, saved, elsewhere, loss)
+                        error("an unusable origin was taken")
+                    } catch (refused: WalletException.InvalidInput) {
+                        check(refused.field == "dispatch origin")
+                    }
+                }
                 check(wallet.leaveDispatch(5_000uL) == LeaveOutcome.LEFT)
                 wallet.shutdown()
             }
