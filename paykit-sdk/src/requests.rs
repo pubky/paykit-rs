@@ -3087,7 +3087,7 @@ impl Paykit {
         if self.app.record_condition(&key).await? != own_write {
             return Ok(Fresh::Unreadable);
         }
-        self.request_as_read(target).await
+        Ok(self.request_in(target, &held))
     }
 
     /// The request record at `target` as the last read or write of it left the copy held, with
@@ -3100,17 +3100,26 @@ impl Paykit {
         let Some(held) = self.app.shared_record(&key).await? else {
             return Ok(Fresh::Missing);
         };
-        if held.flagged
-            || held.not_taken
-            || held.different_write_at_held_version
-            || self.record_gone(&key).await?
-        {
+        if self.record_gone(&key).await? {
             return Ok(Fresh::Unreadable);
         }
-        Ok(match self.read_activity(target, Some(&held)) {
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record `held` shows, unless it stands under a write the app refused or did
+    /// not take.
+    fn request_in(
+        &self,
+        target: &ActivityTarget,
+        held: &pubky_dispatch_client::app::SharedRecord,
+    ) -> Fresh {
+        if held.flagged || held.not_taken || held.different_write_at_held_version {
+            return Fresh::Unreadable;
+        }
+        match self.read_activity(target, Some(held)) {
             Some(record) => Fresh::Held(Box::new(record)),
             None => Fresh::Unreadable,
-        })
+        }
     }
 
     /// The refusal of an answer to a recurring request whose proposal expiry the highest

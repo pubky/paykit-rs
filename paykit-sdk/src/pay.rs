@@ -6757,7 +6757,7 @@ impl Paykit {
         })
     }
 
-    /// The refusal of a payment by hand whose attempt failed on a change of the one-time
+    /// The refusal of a payment whose attempt failed on a change of the one-time
     /// request at `target`, decided on the request record read again: what ended the request,
     /// or `changed` for one still payable, or that doesn't read. The copy held is then the
     /// Dispatch's, for the next try.
@@ -7327,8 +7327,10 @@ impl Paykit {
                     return Err(Refusal::DeadlinePassed.into());
                 }
                 // A one-time request was not read before the batch. It is read now: the refusal
-                // names what stopped it, and the next try judges the copy it leaves.
-                if on_record.is_some() {
+                // names what stopped it, and the next try judges the copy it leaves. A Billing
+                // Period's records are read for a handoff, after a batch that succeeded
+                // (Paykit spec 14, "Payment checks"); this one has none.
+                if on_record.is_some() && pays_one_time_request(&entry) {
                     return Err(on_heap(|| self.changed_request(&record, changed)).await?);
                 }
                 return Err(changed);
@@ -11086,9 +11088,15 @@ impl Paykit {
     ) -> Result<Option<FinalCheck>> {
         const HOLD: Option<FinalCheck> = Some(FinalCheck::Hold);
         let automatic = by == Initiator::Automatic;
-        // Before the reads, and after them: a newer view clears no divergence seen.
-        self.keep_divergence(entry).await?;
         let renewed = WaitClaim::renewed(kind);
+        let reads_records = automatic
+            || renewed.is_some()
+            || entry.billing_period.is_some()
+            || self.lost_a_provider();
+        // Before its records are read, and after: a newer view clears no divergence seen.
+        if reads_records {
+            self.keep_divergence(entry).await?;
+        }
         if let Some(claim) = &renewed {
             match on_heap(|| self.wait_ended(entry, claim)).await? {
                 Some(WaitStop::Ended(refusal)) => return Ok(Some(FinalCheck::Refused(refusal))),
@@ -11119,7 +11127,7 @@ impl Paykit {
                     }
                 }
             }
-            Some(request) if renewed.is_none() && (automatic || self.lost_a_provider()) => {
+            Some(request) if renewed.is_none() && reads_records => {
                 match on_heap(|| self.fresh_request(&request)).await {
                     Ok(Fresh::Held(_)) => {}
                     Ok(Fresh::Missing | Fresh::Unreadable) => return Ok(HOLD),
@@ -11132,7 +11140,9 @@ impl Paykit {
             }
             _ => {}
         }
-        self.keep_divergence(entry).await?;
+        if reads_records {
+            self.keep_divergence(entry).await?;
+        }
         if automatic {
             if pays_one_time_request(entry)
                 && !on_heap(|| self.read_floor_since(deny_list_at)).await?
@@ -14300,7 +14310,9 @@ mod judged_plan_tests {
     use paykit_lib::derive::natural_key;
     use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
     use paykit_lib::{Asset, Decimal, PaymentReference};
-    use pubky_dispatch_client::testing::START_MS;
+    use pubky_dispatch_client::clock::Clock;
+    use pubky_dispatch_client::testing::{Fault, START_MS};
+    use pubky_dispatch_core::http::ErrorCode;
 
     use super::*;
     use crate::periods::PeriodPayer;
@@ -14317,7 +14329,7 @@ mod judged_plan_tests {
         rail: Arc<FakeRail>,
         request: RequestRef,
         target: ActivityTarget,
-        _w: Dispatches,
+        w: Dispatches,
     }
 
     async fn requested(schedule: Option<Recurrence>) -> Requested {
@@ -14358,7 +14370,7 @@ mod judged_plan_tests {
             rail,
             request,
             target: ActivityTarget::payer(natural),
-            _w: w,
+            w,
         }
     }
 
@@ -14428,6 +14440,94 @@ mod judged_plan_tests {
             let attempts = r.attempts(january.start_secs()).await;
             assert_eq!(attempts, usize::from(listed));
         }
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_window_ended_by_service_time_after_the_reads_fails_the_attempt() {
+        // The judgment after `Paying` takes the highest service time verified by then: an
+        // answer verified since the reads shows the hour's automatic window ended, and the
+        // attempt is written `failed`, the method not called (Paykit spec 8.2). The device
+        // clock alone past that end shows nothing.
+        let rule = AnchoredRule::new(START_MS, 1, Unit::Hour).unwrap();
+        let schedule = Recurrence::new(rule, START_MS, None).unwrap();
+        let hour = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+        let mut r = Box::pin(requested(Some(schedule))).await;
+        r.wallet.accept_subscription(&r.request).await.unwrap();
+        r.w.clock.set_ms(hour.ends_at - 1_000);
+        // Its copy of the deny list is read, and its read before the handoff then fails: the
+        // attempt is held before `Paying`.
+        r.wallet.deny_list_now().await.unwrap();
+        r.w.alice.dispatch().fail_next(Fault::Error {
+            path: "/allow".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+        let price = crate::PeriodPrice::RequestedAmount;
+        let held = Box::pin(r.wallet.pay_period_automatically(&r.request, &hour, price)).await;
+        let held = held.outcome.unwrap();
+        assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+        let entry = r.wallet.journal_entry(&held.attempt_id()).await;
+        let mut entry = entry.unwrap().unwrap();
+        assert_eq!(entry.stage, Stage::Attempted);
+
+        let by = Initiator::Automatic;
+        let claim = r.wallet.app.read_claim(&entry.obligation).await.unwrap();
+        let carrier = entry.kept_carrier(&r.wallet.identity()).unwrap();
+        let view = claim.unwrap().view;
+        let payee = Box::pin(
+            r.wallet
+                .pay_gate(&mut entry, &carrier, &view, by, None, false),
+        );
+        let Ok(payee) = payee.await.unwrap() else {
+            panic!("the pay gate holds");
+        };
+        let now = r.w.clock.now_ms();
+        let kind = Handoff::First {
+            answered: Answered {
+                opened_at_ms: now,
+                wall_ms: now,
+                at: web_time::Instant::now(),
+            },
+            blocked_confirmed: false,
+            renewed: None,
+            confirmed_for: None,
+        };
+        let checked = Box::pin(
+            r.wallet
+                .final_payment_check(&mut entry, payee, by, None, kind),
+        );
+        let (check, payee) = checked.await.unwrap();
+        assert_eq!(check, FinalCheck::Pay);
+        r.wallet.set_stage(&mut entry, Stage::Paying).await.unwrap();
+
+        r.w.clock.set_ms(hour.ends_at + 1_000);
+        let fence = Box::pin(
+            r.wallet
+                .payment_fence(&entry, payee.clone(), by, None, kind),
+        );
+        assert_eq!(fence.await.unwrap(), FinalCheck::Pay);
+        r.wallet.deny_list_now().await.unwrap();
+        assert!(r.wallet.service_time() >= Some(hour.ends_at));
+        let fence = Box::pin(r.wallet.payment_fence(&entry, payee, by, None, kind));
+        let stopped = fence.await.unwrap();
+        assert!(
+            matches!(stopped, FinalCheck::Refused(Refusal::NotAutomatic(_))),
+            "{stopped:?}"
+        );
+        let staged_flags = (false, false, None, Vec::new());
+        let ended = Box::pin(
+            r.wallet
+                .stopped_before_the_call(entry, kind, stopped, staged_flags),
+        )
+        .await;
+        assert!(
+            matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(why)))
+                if matches!(**why, Refusal::NotAutomatic(_))),
+            "{ended:?}"
+        );
+        let payment = r.wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, Stage::Finished);
+        assert!(r.rail.all_pay_calls().is_empty());
     }
 
     #[tokio::test]
