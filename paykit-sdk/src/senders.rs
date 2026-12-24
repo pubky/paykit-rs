@@ -362,7 +362,71 @@ impl Paykit {
 
 #[cfg(test)]
 mod tests {
-    use super::{unreached, Delivery};
+    use super::{unreached, Delivery, SendStep};
+    use crate::requests::RequestDraft;
+    use crate::testkit::Dispatches;
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{
+        Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+        PaymentReference,
+    };
+    use pubky_dispatch_client::testing::{Seeds, TestIdentity};
+
+    /// A host whose tasks always end early leaves nothing behind for good: the next flush takes
+    /// all of it over, wherever each task ended.
+    #[tokio::test]
+    async fn test_senders_flush_takes_over_all_that_cut_off_sends_left() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
+        shop.send_apart();
+        let seeds = Seeds::default();
+        for contact in 0..12 {
+            let to = TestIdentity::new(&seeds, &format!("contact-{contact}")).public();
+            let endpoints = [(
+                PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+                PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+            )];
+            let draft = RequestDraft::new(
+                PaymentAmount {
+                    value: Decimal::new("1").unwrap(),
+                    asset: Asset::new("btc").unwrap(),
+                },
+                PaymentReference::new("order-1").unwrap(),
+                RequestDestination::Endpoints(endpoints.into()),
+            );
+            Box::pin(shop.send_request(to, draft)).await.unwrap();
+            let sending = shop.take_sendings().pop().unwrap();
+            match contact % 3 {
+                0 => drop(sending),
+                1 => drop(shop.send_step(sending).await.unwrap()),
+                _ => {
+                    let SendStep::Ask(ask) = shop.send_step(sending).await.unwrap() else {
+                        panic!("the contact is looked up first");
+                    };
+                    drop(ask.ask().await);
+                }
+            }
+        }
+        assert_eq!(shop.senders.noted.len(), 12);
+        Box::pin(shop.flush()).await.unwrap();
+        // What is noted now is this flush's own, for the host's next sends.
+        assert!(shop.senders.noted.values().all(|noted| noted.due));
+        while Box::pin(shop.flush()).await.unwrap() {}
+        for sending in shop.take_sendings() {
+            let mut next = Some(sending);
+            while let Some(sending) = next {
+                next = match shop.send_step(sending).await.unwrap() {
+                    SendStep::Ask(ask) => Some(ask.ask().await),
+                    SendStep::Again(sending) => Some(sending),
+                    SendStep::Done => None,
+                };
+            }
+        }
+        assert!(shop.senders.noted.is_empty());
+        let time = shop.senders.time;
+        assert!(time.observed.is_none() && !time.failed && shop.senders.told.is_none());
+    }
 
     #[test]
     fn test_senders_message_gone_without_an_answer_says_nothing_of_its_contact() {
