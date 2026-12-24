@@ -307,6 +307,40 @@ async fn test_journal_checks_resume_stops_at_a_bad_signature_of_a_payment_still_
 }
 
 #[tokio::test]
+async fn test_journal_checks_resume_stops_at_a_damaged_open_payment_before_it_works_on_any() {
+    // The last open entry the journal lists is damaged: the resume does nothing about the
+    // one before it either.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut open = Vec::new();
+    for request in requests(&w, &mut wallet, &mut shop, 2).await {
+        w.rail.next(Behaviour::Hang);
+        let pending = pay(&mut wallet, &request).await.unwrap();
+        assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+        w.rail.settle(&pending.attempt_id(), true);
+        open.push(pending.attempt_id());
+    }
+    let [first, last] = ends(&open);
+    let key = journal(&last);
+    let entry = held_json(&wallet, &key).await;
+    let asked = w.rail.lookups_asked(&first);
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_resume_stopped(&w, &mut wallet, at).await;
+        assert_eq!(w.rail.lookups_asked(&first), asked, "{at}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    for attempt in open {
+        assert!(
+            resumed.iter().any(|told| paid(told, attempt)),
+            "{resumed:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_journal_checks_resume_reads_a_failed_payment_in_full_before_asking_about_it() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
