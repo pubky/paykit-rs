@@ -346,6 +346,7 @@ pub async fn enrolled_wallet(
     let timer = Arc::new(TestTimer {
         clock: world.clock().clone(),
     });
+    paykit_sdk::send_before_return();
     let mut app = Box::pin(Paykit::join(
         world.app_env(storage),
         config,
@@ -384,17 +385,14 @@ pub async fn receive_message(wallet: &mut Paykit, msg_id: &str) {
 /// `app` reads the `identity.json` of `peer` now, so its next read of the feed judges their
 /// messages by it. A read that has to look them up first goes over the feed twice.
 pub async fn look_up(app: &mut Paykit, peer: [u8; 32]) {
-    let app = app.app_mut();
-    if let Some(ask) = app.recipient_lookup(&peer).await.unwrap() {
-        let _ = app.take_recipient(ask.ask().await).await.unwrap();
-    }
+    app.app_mut().identity_of(&peer, false).await.unwrap();
 }
 
 /// One turn of a host's loop: a receive, then flushes until each queued message had its try,
 /// which send the Private Payment Lists the receive queued. Returns the receive's summary.
 pub async fn receive_and_send(app: &mut Paykit) -> paykit_sdk::ReceiveSummary {
     let summary = app.receive(None).await.unwrap();
-    while app.flush().await.unwrap() {}
+    app.flush().await.unwrap();
     summary
 }
 
@@ -586,6 +584,7 @@ impl World {
         signer: &TestSigner,
         store: Arc<dyn StateStore>,
     ) -> pubky_dispatch_client::app::AppEnv {
+        paykit_sdk::send_before_return();
         signer.env_with(store, Arc::clone(&self.router) as Arc<dyn Transport>)
     }
 

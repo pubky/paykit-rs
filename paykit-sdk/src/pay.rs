@@ -9190,16 +9190,10 @@ impl Paykit {
     /// is resolved only from a history that survives a restore. A repeat on an idempotent
     /// method passes every check a first handoff does.
     ///
-    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. What
-    /// sends the acceptances and proofs of these payments depends on the host:
-    ///
-    /// - One that sends apart ([`Paykit::send_apart`]) sends them all right after the call, with
-    ///   [`Paykit::take_sendings`]. The call waits for no counterparty but the payee of an open
-    ///   payment it repeats, whose `identity.json` and endpoints are read again.
-    /// - For another host the call itself sends those of a payment it takes a step further, and
-    ///   waits for that payee too. The proof of a payment that is over once a batch kept from an
-    ///   earlier call is applied is only queued: the next [`Paykit::flush`] sends it. So such a
-    ///   host flushes after every resume.
+    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. The
+    /// acceptances and proofs of these payments go right after the call, with the steps the
+    /// host makes ([`Paykit::work_due`]). The call waits for no counterparty but the payee of an
+    /// open payment it repeats, whose `identity.json` and endpoints are read again.
     ///
     /// **Journal pruning** (Paykit spec 7.1, 7.2; Dispatch spec 6.3). After every payment's own
     /// work, a resume drops the `Finished` and `Abandoned` entries past their claim's window:
@@ -9383,19 +9377,17 @@ impl Paykit {
         let after = EntryFacts::of(&self.journal_with_facts().await?);
         let out = resume_outcomes(&before, &after, &turns);
         self.record_payment_outcomes(&out).await?;
-        // A payment that a kept batch ended never came to its own step, which sends the proof:
-        // it goes apart here, as the others do. For another host it stays queued for a flush.
-        if self.senders.apart {
-            for outcome in &out {
-                if let PayOutcome::Paid {
-                    proof_msg_id: Some(proof),
-                    ..
-                } = outcome
-                {
-                    self.send_later(proof).await?;
-                }
+        // A payment that a kept batch ended never came to its own step, which sends the proof.
+        for outcome in &out {
+            if let PayOutcome::Paid {
+                proof_msg_id: Some(proof),
+                ..
+            } = outcome
+            {
+                self.app.flush_message_apart(proof).await?;
             }
         }
+        on_heap(|| self.leave_to_the_sends()).await?;
         // A failure stands only while what it failed at is still to do: a step's while its
         // entry is open, an owed acceptance's while the entry still owes it, a recheck's
         // lookup while the recheck still asks. A later resume meets it again. One whose work

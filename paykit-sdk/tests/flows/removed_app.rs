@@ -9,7 +9,7 @@ use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
     RequestStatus,
 };
-use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
+use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -448,14 +448,7 @@ async fn test_removed_app_reads_nothing_for_the_calls_it_refuses() {
     assert_removed(wallet.counterparty_blocked_now(&bob).await);
     assert_removed(wallet.recovery_members().await);
     assert_removed(wallet.reconcile_allowance(&[7; 32]).await);
-    let flushed = wallet.flush_outbox_in_delivery().await.unwrap_err();
-    assert!(
-        matches!(
-            flushed,
-            PaykitError::Client(AppError::Refused(ClientRefusal::Gone))
-        ),
-        "{flushed:?}"
-    );
+    assert_removed(wallet.flush_outbox_in_delivery().await);
     assert_eq!(w.router.log().len(), sent);
     assert_eq!(w.homeserver.identity_reads(&w.alice_id()), read);
 }

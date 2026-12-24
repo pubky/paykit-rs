@@ -41,7 +41,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 /// Let `wallet` finish the sends of its calls, for the other side to read them.
 async fn finish_sends(wallet: &NativeWallet) -> Result<(), WalletError> {
-    while wallet.flush().await? {}
+    wallet.flush().await?;
     Ok(())
 }
 
@@ -179,6 +179,8 @@ fn run(backend: Backend) {
     let thread = std::thread::Builder::new()
         .stack_size(JOURNEY_STACK_BYTES)
         .spawn(move || {
+            // The other side's app, opened here. The wallets run on their own threads.
+            paykit_sdk::send_before_return();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

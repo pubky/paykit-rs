@@ -10,9 +10,9 @@ use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference,
 };
-use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
+use paykit_sdk::{AppScopes, Paykit, PaykitError, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::{AppEnv, HomeserverReader, HomeserverWriter},
     store::MemoryStore,
     testing::TestIdentity,
 };
@@ -981,12 +981,27 @@ async fn journey(world: &World) -> TestResult {
     assert_eq!(account.count(), 0);
     Box::pin(payment(world, root.path(), &env, reopened, &account, id)).await
 }
+
+/// The app of a wallet that a journey opens itself. It sends as every wallet does, not as the
+/// apps the journeys open beside the wallets ([`run`]).
+pub(super) async fn load_app(
+    host: &WalletHost,
+    env: AppEnv,
+    id: [u8; 16],
+) -> Result<Paykit, PaykitError> {
+    let mut app = host.load_app(env, id).await?;
+    app.send_apart();
+    Ok(app)
+}
+
 /// Run `journey` on a fresh `backend` world, on a thread of the journeys' stack budget
 /// ([`super::JOURNEY_STACK_BYTES`]).
 pub(super) fn run(backend: Backend, journey: impl AsyncFn(&World) -> TestResult + Send + 'static) {
     let thread = std::thread::Builder::new()
         .stack_size(super::JOURNEY_STACK_BYTES)
         .spawn(move || {
+            // The other side's app, opened here. The wallets run on their own threads.
+            paykit_sdk::send_before_return();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

@@ -1,0 +1,244 @@
+//! Sending apart from the calls of the wallet. A call only notes its messages: the host then
+//! makes the requests they need of other people's servers without the wallet, for each contact
+//! on its own ([`Paykit::work_due`], [`Paykit::peer_step`]). A contact that can't be reached
+//! holds up neither the wallet nor the messages to others (Dispatch spec 11).
+//!
+//! A contact whose own message waits to be judged by their newest `identity.json` is looked up
+//! the same way, so a read of the feed waits for no contact either (Dispatch spec 8.2).
+
+use std::collections::BTreeSet;
+
+use pubky_dispatch_client::app::{AppError, PeerAnswer, PeerAsk, PeerWork, ReceiveReport};
+
+use crate::error::Result;
+use crate::paykit::Paykit;
+use crate::send_holds::CarriedTime;
+use crate::state::key;
+
+/// What the sends go on with from one step to the next. In memory only: a load begins with
+/// none, what is queued then goes with the first flush, and the first read of the feed says
+/// whom to look up.
+#[derive(Debug, Default)]
+pub(crate) struct Sends {
+    /// The service time as the last call that noted a message, or the last step, knew it, so
+    /// the sends of a call read the lists no more often than the call would have.
+    time: CarriedTime,
+    /// The deny change told by the last step, with no read of the lists since.
+    told: Option<u64>,
+    /// Whether a call sends what it noted before it returns ([`send_before_return`]).
+    #[cfg(feature = "test-support")]
+    before_return: bool,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BEFORE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have every [`Paykit`] opened on this thread from now on send the messages of a call before
+/// the call returns, and look the senders up that a receive met, while it holds the wallet: for
+/// tests of what is sent rather than of how. [`Paykit::send_apart`] takes one of them out.
+/// Test builds only.
+#[cfg(feature = "test-support")]
+pub fn send_before_return() {
+    BEFORE_RETURN.set(true);
+}
+
+impl Sends {
+    pub(crate) fn new() -> Self {
+        Self {
+            #[cfg(feature = "test-support")]
+            before_return: BEFORE_RETURN.get(),
+            ..Self::default()
+        }
+    }
+
+    fn keep_time(&mut self, time: CarriedTime) {
+        self.time = CarriedTime {
+            observed: time.observed.or(self.time.observed),
+            ..time
+        };
+    }
+}
+
+impl Paykit {
+    /// The contacts whose servers are to be asked for something now: those a call left a
+    /// message to send to, and those whose own message waits for their newest `identity.json`.
+    /// It reads no store.
+    ///
+    /// The host calls it after every call on the wallet, [`Paykit::flush`] and
+    /// [`Paykit::receive`] included, also one that failed, and takes up each contact it lists
+    /// with [`Paykit::peer_step`], independent of the others. Otherwise the messages of its
+    /// calls stay in the outbox, a received message whose sender has to be looked up stays
+    /// unprocessed, and nothing tells the host. Once such a sender was looked up, the wait for
+    /// the feed ends (`App::feed_wait`), and the next receive processes the message.
+    ///
+    /// It lists no more contacts than may be asked at once
+    /// ([`PEERS_ASKED_AT_ONCE`](pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE)), so the host
+    /// calls it again once one of them is done.
+    #[must_use]
+    pub fn work_due(&self) -> Vec<PeerWork> {
+        self.app.work_due()
+    }
+
+    /// The messages of earlier calls whose try hasn't ended yet, for a host that waits for the
+    /// try of one or all of them. It reads no store.
+    #[must_use]
+    pub fn messages_to_send(&self) -> BTreeSet<String> {
+        self.app.messages_to_send()
+    }
+
+    /// One step of `work`: with no `answer`, what to ask the contact's server, and with the
+    /// answer to that, what to ask next. `None` when nothing is left to ask of them. A step
+    /// asks no contact itself. Each message is judged as it goes: one to a contact blocked since
+    /// stays queued (Paykit spec 8.1, "Messages already queued").
+    ///
+    /// Dropping what a step gave, as a task that is cancelled or panics does, loses no message:
+    /// the work is due again. An answer given to another loaded [`Paykit`], such as the same app
+    /// closed and loaded again meanwhile, changes nothing there.
+    ///
+    /// A Rust host gives each contact a task, which holds the wallet only for the steps:
+    ///
+    /// ```no_run
+    /// use paykit_sdk::Paykit;
+    /// use std::sync::Arc;
+    /// use tokio::sync::Mutex;
+    ///
+    /// // After every call on the wallet, and when one of these tasks ends.
+    /// async fn send(wallet: &Arc<Mutex<Paykit>>) {
+    ///     let due = wallet.lock().await.work_due();
+    ///     for work in due {
+    ///         let wallet = Arc::clone(wallet);
+    ///         tokio::spawn(async move {
+    ///             let mut answer = None;
+    ///             loop {
+    ///                 let step = wallet.lock().await.peer_step(&work, answer).await;
+    ///                 // On an error the messages stay queued for the next flush.
+    ///                 let Ok(Some(ask)) = step else { break };
+    ///                 // Without the wallet: a contact that can't be reached takes seconds.
+    ///                 answer = Some(ask.ask().await);
+    ///             }
+    ///         });
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// A refusal of the wallet as a whole, a store failure or an alarm. The messages stay
+    /// queued and go with the next flush. A failed try is no error.
+    pub async fn peer_step(
+        &mut self,
+        work: &PeerWork,
+        answer: Option<PeerAnswer>,
+    ) -> Result<Option<PeerAsk>> {
+        let step = Box::pin(self.peer_step_inner(work, answer)).await;
+        if step.is_err() {
+            // A wallet that can't go on would try the same over and over.
+            self.app.put_off(work);
+        }
+        self.forget_time_once_sent();
+        step
+    }
+
+    /// With nothing left to send, the time known is no later call's: that one observes its own
+    /// (Paykit spec 8.1).
+    fn forget_time_once_sent(&mut self) {
+        if self.app.messages_to_send().is_empty() {
+            self.sends.time = CarriedTime::default();
+            self.sends.told = None;
+        }
+    }
+
+    async fn peer_step_inner(
+        &mut self,
+        work: &PeerWork,
+        answer: Option<PeerAnswer>,
+    ) -> Result<Option<PeerAsk>> {
+        self.refresh_own()?;
+        self.require_first_read()?;
+        let _delivery = self.delivery_operation();
+        // The time goes on, aged by the device clock as within one call, unless a deny change
+        // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
+        // isn't made again for each contact, but once for each change told, and it says nothing
+        // any more after a later call, as a flush or a receive, read them.
+        let mut time = self.sends.time;
+        let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
+        if told.is_some() {
+            time.observed = None;
+        }
+        time.failed &= told == self.sends.told && self.lists_read_at().await?.is_none();
+        self.sends.told = told;
+        self.protocol.delivery.carry(time);
+        self.note_service_time().await?;
+        self.protocol.delivery.note_held_back(true);
+        let step = self.app.peer_step(work, answer).await;
+        let held_back = self.protocol.delivery.note_held_back(false);
+        let mut ask = step?;
+        // They may wait only for a service time, or for a fresh copy of the lists.
+        if !held_back.is_empty() && self.observe_for_delivery().await? {
+            for msg_id in &held_back {
+                self.app.flush_message_apart(msg_id).await?;
+            }
+            if ask.is_none() {
+                ask = self.app.peer_step(work, None).await?;
+            }
+        }
+        self.sends.keep_time(self.protocol.delivery.carried());
+        Ok(ask)
+    }
+
+    /// Read the feed. The senders whose messages wait for their newest `identity.json` are the
+    /// host's to look up ([`Paykit::work_due`]).
+    pub(crate) async fn read_feed(
+        &mut self,
+        wait: Option<u32>,
+    ) -> std::result::Result<ReceiveReport, AppError> {
+        #[cfg(feature = "test-support")]
+        if self.sends.before_return {
+            return self.app.receive_and_look_up(wait).await;
+        }
+        self.app.receive(wait).await
+    }
+
+    /// Leave the messages this call noted to the host's sends, with the service time it
+    /// observed.
+    pub(crate) async fn leave_to_the_sends(&mut self) -> Result<()> {
+        self.sends.keep_time(self.protocol.delivery.carried());
+        self.forget_time_once_sent();
+        #[cfg(feature = "test-support")]
+        if self.sends.before_return {
+            self.send_now().await?;
+        }
+        Ok(())
+    }
+
+    /// Send as a production build does, also after [`send_before_return`]: a call only notes
+    /// its messages. Test builds only.
+    #[cfg(feature = "test-support")]
+    pub fn send_apart(&mut self) {
+        self.sends.before_return = false;
+    }
+
+    /// Make every request there is, one after the other, with the wallet held: test builds
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Paykit::peer_step`].
+    #[cfg(feature = "test-support")]
+    pub fn send_now(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            while let Some(work) = self.work_due().first().cloned() {
+                let mut next = self.peer_step(&work, None).await?;
+                while let Some(ask) = next {
+                    let answer = ask.ask().await;
+                    next = self.peer_step(&work, Some(answer)).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}

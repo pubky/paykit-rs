@@ -1161,7 +1161,7 @@ impl Paykit {
                 request,
             });
         }
-        // The request is recorded and queued: a try to deliver it now that fails leaves it
+        // The request is recorded and queued: whatever keeps it from being sent now leaves it
         // queued for the next flush, and the call still reports it sent, so the caller
         // doesn't send a second request.
         Ok(SentRequest {
@@ -1171,10 +1171,10 @@ impl Paykit {
         })
     }
 
-    /// Where `msg_id`, recorded and queued, is once a try to deliver it now is made: a try
-    /// that fails leaves it queued for the next flush, and the call still reports it sent,
-    /// so the caller doesn't send a second message. So does a store that can't say now how
-    /// far it got: the message is queued, and [`Paykit::message_delivery`] says it later.
+    /// Have `msg_id`, recorded and queued, sent right after the call, and answer where it is
+    /// now. One that can't be sent now stays queued for the next flush, and the call still
+    /// reports it sent, so the caller doesn't send a second message. So does a store that can't
+    /// say now how far it got: [`Paykit::message_delivery`] says it later.
     pub(crate) async fn delivered(&mut self, msg_id: &str) -> MessageDelivery {
         let delivery = match self.send_message(msg_id).await {
             Ok(Some(delivery)) => Some(delivery),
@@ -4016,8 +4016,8 @@ impl Paykit {
         if held {
             return Ok((msg_id, None));
         }
-        // The answer is recorded and queued: it goes whatever a try to deliver it now gives,
-        // so no failure from here on is the call's error. A rejection's or cancellation's
+        // The answer is recorded and queued: whatever keeps it from being sent now, it goes
+        // later, so no failure from here on is the call's error. A rejection's or cancellation's
         // delivery is judged on a fresh copy of the deny list, which the time spent recording
         // it may have aged (Paykit spec 8.1, "Messages already queued"); without one it waits.
         let fresh = answer == Answer::Accept || self.refresh_lists_when_due().await.is_ok();

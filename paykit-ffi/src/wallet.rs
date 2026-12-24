@@ -60,7 +60,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        mut app: Paykit,
+        app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
         ownership: Option<Arc<crate::LeaseOwner>>,
@@ -73,7 +73,6 @@ impl NativeWallet {
         let closing = watch::Sender::new(false);
         let (senders, turns) = Senders::new(closing.subscribe());
         let work_senders = senders.clone();
-        app.send_apart();
         runtime::spawn(async move {
             let queues = (queue, turns);
             if let Some(ended) = work(app, flights, own, queues, work_senders, cut, ownership).await
@@ -147,22 +146,21 @@ impl NativeWallet {
         T: Sent + Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
+        let senders = self.senders.clone();
         let sent = self.with_wallet(|app| {
             Box::pin(async move {
                 let mut sent = call(app).await?;
-                let to = app.sending_to(sent.message().0);
-                Ok((sent, to))
+                let tried = senders.tried([sent.message().0.to_owned()].into());
+                Ok((sent, tried))
             })
         });
-        let (mut sent, to) = sent.await?;
-        if let Some(to) = to {
-            self.senders.finish(to).await;
-            let (msg_id, delivery) = sent.message();
-            // It is queued, whatever this read says: an error here would have the host send it
-            // twice.
-            if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
-                *delivery = now;
-            }
+        let (mut sent, tried) = sent.await?;
+        self.senders.wait_for(tried).await;
+        let (msg_id, delivery) = sent.message();
+        // It is queued, whatever this read says: an error here would have the host send it
+        // twice.
+        if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
+            *delivery = now;
         }
         Ok(sent)
     }
@@ -298,7 +296,7 @@ pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
 }
 
 /// `call` as a command of the worker, and its answer. The sends it leaves start before the
-/// answer goes, so a caller that waits for one finds it ([`Senders::finish`]).
+/// answer goes, so a caller that waits for one finds it ([`Senders::finish_all`]).
 pub(crate) fn job<T, F>(
     senders: Senders,
     call: F,
@@ -432,7 +430,7 @@ async fn serve(
     }
     loop {
         // What a settle left to send: a call's own sends have started.
-        senders.start(&mut app);
+        senders.start(&app);
         let settle_at = async move {
             match retry {
                 Some((at, _)) => tokio::time::sleep_until(at.into()).await,

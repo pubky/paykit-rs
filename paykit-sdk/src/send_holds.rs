@@ -17,7 +17,7 @@
 //! host told nothing ([`Paykit::end_cancelled`]; Paykit spec 8.1, "Cancelled before
 //! delivery").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
@@ -253,6 +253,9 @@ pub(crate) struct DeliveryClock {
     state: std::sync::Mutex<ClockState>,
     /// The last gap's deny list, while no change followed it ([`Paykit::take_learned_lists`]).
     gap: std::sync::Mutex<Option<Vec<[u8; 32]>>>,
+    /// The first deliveries the hook holds back, while a step of the sends notes them
+    /// ([`Paykit::peer_step`]).
+    held_back: std::sync::Mutex<Option<BTreeSet<String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -330,6 +333,25 @@ impl DeliveryClock {
         }
     }
 
+    /// Note from now on which first deliveries the hook holds back, or no more. Returns those
+    /// noted until now.
+    pub(crate) fn note_held_back(&self, notes: bool) -> BTreeSet<String> {
+        let held_back = self.held_back.lock();
+        let earlier = held_back
+            .ok()
+            .and_then(|mut held| std::mem::replace(&mut *held, notes.then(BTreeSet::new)));
+        earlier.unwrap_or_default()
+    }
+
+    /// The hook holds back the first delivery of the message `msg_id`.
+    pub(crate) fn held_back(&self, msg_id: &str) {
+        if let Ok(mut held_back) = self.held_back.lock() {
+            if let Some(noted) = held_back.as_mut() {
+                noted.insert(msg_id.to_owned());
+            }
+        }
+    }
+
     /// Keep what the client last told of the deny list: a gap's list, or `None`.
     pub(crate) fn learned(&self, gap: Option<&Vec<[u8; 32]>>) {
         if let Ok(mut kept) = self.gap.lock() {
@@ -355,7 +377,7 @@ impl DeliveryClock {
     }
 
     /// What the current operation knows of the service time, for the sends it leaves to later
-    /// ones ([`Paykit::send_step`]).
+    /// ones ([`Paykit::peer_step`]).
     pub(crate) fn carried(&self) -> CarriedTime {
         let observed = self.state.lock().ok().and_then(|state| {
             let (op, at_ms, then) = state.observed?;
@@ -802,9 +824,8 @@ impl Paykit {
         self.app.queued_messages(crate::protocol::BACKUP_NAME).await
     }
 
-    /// Try the queued message `msg_id` once, as `App::flush_message` does, inside a Paykit
-    /// delivery operation, which observes a service time first when a held message waits:
-    /// test builds only.
+    /// Try the queued message `msg_id` once, as a call that queues one does, before this
+    /// returns: test builds only.
     ///
     /// # Errors
     ///
@@ -817,21 +838,22 @@ impl Paykit {
         Option<pubky_dispatch_client::app::Delivery>,
         pubky_dispatch_client::app::AppError,
     > {
-        self.send_message(msg_id).await
+        self.send_message(msg_id).await?;
+        self.send_now().await.map_err(crate::outbound::as_client)?;
+        self.app.delivery(msg_id).await
     }
 
-    /// Try every queued message once, as `App::flush_outbox` does, inside a Paykit delivery
-    /// operation: test builds only.
+    /// Try every queued message once, as [`Paykit::flush`] has it done, but without the steps
+    /// before it and before this returns: test builds only.
     ///
     /// # Errors
     ///
     /// The client's errors, and Paykit's own from recording what a carried list owes before
     /// the flush.
     #[cfg(feature = "test-support")]
-    pub async fn flush_outbox_in_delivery(
-        &mut self,
-    ) -> crate::Result<pubky_dispatch_client::app::OutboxReport> {
-        self.send_outbox().await
+    pub async fn flush_outbox_in_delivery(&mut self) -> crate::Result<()> {
+        self.send_outbox().await?;
+        self.send_now().await
     }
 
     /// Keep the highest service time verified, which a response just brought, as the current
@@ -842,11 +864,11 @@ impl Paykit {
         }
     }
 
-    /// Make the current delivery operation observe a service time before a held message
-    /// can go, when it hasn't yet and one waits: one read of the lists, which a response
-    /// answers (Paykit spec 8.1). A read that fails observes nothing, and such messages
-    /// wait for the next operation; the operation tries no other.
-    pub(crate) async fn observe_for_delivery(&mut self) -> Result<()> {
+    /// Make the current delivery operation observe a service time for a message the hook held
+    /// back, when it hasn't yet: one read of the lists, which a response answers (Paykit spec
+    /// 8.1). Whether it did, so that such a message may go now. A read that fails observes
+    /// nothing, and such messages wait for the next operation; the operation tries no other.
+    pub(crate) async fn observe_for_delivery(&mut self) -> Result<bool> {
         // A time observed spares the read only while the copy of the lists is fresh: a due
         // copy is read before a governed send all the same (Paykit spec 8.1).
         let fresh = self
@@ -855,27 +877,10 @@ impl Paykit {
             .is_some_and(|at| receive::lists_read_is_fresh(at, self.now()));
         if (self.protocol.delivery.observed(self.now()).is_some() && fresh)
             || self.protocol.delivery.has_failed()
-        {
-            return Ok(());
-        }
-        let waiting = match self.app.queued_messages(crate::protocol::BACKUP_NAME).await {
-            // One the client holds waits for its release, which a read doesn't bring.
-            Ok(queued) => queued.iter().any(|queued| {
-                !queued.resend
-                    && !queued.may_send
-                    && !queued.held
-                    && !queued.restore_held
-                    && !queued.counterparty_held
-            }),
-            Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => return Err(error.into()),
-            // A listing the client can't give now observes nothing: what waits keeps waiting.
-            Err(_) => false,
-        };
-        if !waiting
             || self.certificate_refused().is_some()
             || !receive::reads_lists(self.app.cert().scopes())
         {
-            return Ok(());
+            return Ok(false);
         }
         // The lists read is the cheap authenticated read: its answer is observed whatever
         // becomes of the copy it carries, which a kept floor write leaves as it is.
@@ -915,9 +920,10 @@ impl Paykit {
             Err(_) => {
                 self.protocol.delivery.read_failed();
                 self.local_delete(key::LISTS_READ).await?;
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Take a deny change or gap the client told (`lt`), after the read of the feed that

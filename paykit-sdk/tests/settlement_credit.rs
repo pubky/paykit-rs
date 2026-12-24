@@ -48,6 +48,7 @@ async fn setup_identity(world: &World, name: &str, origin: &str) -> TestResult<S
 }
 
 async fn signer_on(world: &World, identity: &TestIdentity, origin: &str) -> TestResult<Signer> {
+    paykit_sdk::send_before_return();
     let mut env = world.signer_env(identity, Arc::new(MemoryStore::new()))?;
     env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
     let keyring = world.keyring(identity)?;
@@ -86,6 +87,7 @@ async fn join(
     let env = world.app_env(store);
     let rail = Arc::clone(rail);
     let wallet = tokio::spawn(Box::pin(async move {
+        paykit_sdk::send_before_return();
         let mut wallet =
             Paykit::join(env, Default::default(), join, rail, Arc::new(TestTimer)).await?;
         wallet.receive(None).await?;

@@ -6110,9 +6110,9 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
         wallet.resume_payments().await.unwrap();
         assert_eq!(stage(&wallet, &attempts[0]).await, Stage::Finished);
         if apart {
-            crate::senders::finish_all(&mut wallet).await;
+            wallet.send_now().await.unwrap();
         } else {
-            while wallet.flush().await.unwrap() {}
+            wallet.flush().await.unwrap();
         }
         let proof = wallet
             .payment_outcomes()
@@ -6243,7 +6243,7 @@ async fn flush_sends_what_waited(
     let asked = requests_with(&log, [w.bob.origin(), ""]);
     assert!(asked.is_empty(), "{log:?}");
     homeserver.silence(None);
-    while wallet.flush().await.unwrap() {}
+    wallet.flush().await.unwrap();
     assert_accepted(wallet, rejection).await;
     if let Some(paid) = paid {
         assert_eq!(stage(wallet, &paid).await, Stage::Finished);
@@ -6346,6 +6346,6 @@ async fn test_resume_sending_apart_waits_for_no_payee() {
     let asked = requests_with(&log, [w.carol.origin(), ""]);
     assert!(asked.is_empty(), "{log:?}");
     homeserver.silence(None);
-    crate::senders::finish_all(&mut wallet).await;
+    wallet.send_now().await.unwrap();
     assert_accepted(&wallet, proof).await;
 }

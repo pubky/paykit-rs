@@ -43,7 +43,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
                     check(shown.recipient.contentEquals(payer) && !shown.withdrawal)
                     seller.sendListAgain(refusal)
                     // The list is queued, and a flush sends it.
-                    while (seller.flush()) Unit
+                    seller.flush()
                     shown.msgId
                 }
             }

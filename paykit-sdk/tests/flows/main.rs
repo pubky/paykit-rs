@@ -79,7 +79,7 @@ mod restore_hold;
 mod resume;
 mod retained_receipts;
 mod routed_seams;
-mod senders;
+mod sends;
 mod single_use_lists;
 mod spam;
 mod status_after_restore;

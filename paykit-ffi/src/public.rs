@@ -289,28 +289,22 @@ impl NativeWallet {
             .await
     }
 
-    /// Try queued outbox messages again (Dispatch spec 11), such as the Private Payment Lists a
-    /// receive queued. In a wallet that runs `swap`, each
-    /// swap request waiting for its reply grant gets it first (`specs/swap/spec.md` Section
-    /// 4.4); one whose grant can't be written now, or that isn't delivered, waits for the next
-    /// flush, which checks it again. The messages and the swap requests have a time budget each,
-    /// 20 seconds, after which no further one is started; what is left goes at the next flush.
+    /// Try every queued outbox message again (Dispatch spec 11), such as the Private Payment
+    /// Lists a receive queued, each once. In a wallet that runs `swap`, each swap request
+    /// waiting for its reply grant gets it first (`specs/swap/spec.md` Section 4.4); one whose
+    /// grant can't be written now, or that isn't delivered, waits for the next flush, which
+    /// checks it again.
     ///
-    /// One call tries at most four of the messages. It returns true while messages are left that
-    /// this pass over the queue hasn't tried: call it again at once, letting other calls go in
-    /// between. A pass tries each message once, so calling while it is true ends after one pass,
-    /// also with messages still queued. The call that ends the pass sends the swap requests, the
-    /// least tried first. They don't count in what it returns: each such call tries them again,
-    /// so a loop that waited for them might never end.
+    /// A message that isn't delivered, as when its recipient can't be reached, is no error: it
+    /// stays queued, and [`NativeWallet::message_delivery`] says so.
     ///
-    /// The wallet looks a recipient up on its Homeserver before it sends, which takes seconds
-    /// for one that can't be reached. No other call and no message to another recipient waits
-    /// for that. Only this call does, before it returns false: every send of the wallet under
+    /// The wallet asks the recipients' servers, which takes long for one that doesn't answer.
+    /// No other call and no message to another recipient waits for that. Only this call does:
+    /// when it returns, every message queued before it was tried, every send of the wallet under
     /// way by then has ended, those of earlier calls such as a payment's proof included, and so
-    /// has every look-up a received message waits for. So call
-    /// it before the app goes to the background or shuts the wallet down. The sends go on for a
-    /// host that stops waiting.
-    pub async fn flush(&self) -> Result<bool, WalletError> {
+    /// has every look-up a received message waits for. So call it before the app goes to the
+    /// background or shuts the wallet down. The sends go on for a host that stops waiting.
+    pub async fn flush(&self) -> Result<(), WalletError> {
         let senders = self.senders.clone();
         let turn = self.with_wallet(move |app| {
             Box::pin(async move {
@@ -318,19 +312,17 @@ impl NativeWallet {
                 let swap = crate::swap_requests::ready_outbox(app).await?;
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
-                let more = app.flush().await?;
-                let swaps = if swap && !more {
+                app.flush().await?;
+                let swaps = if swap {
                     Some(senders.send_swap_requests(app).await?)
                 } else {
                     None
                 };
-                Ok((more, swaps))
+                Ok((senders.tried(app.messages_to_send()), swaps))
             })
         });
-        let (more, swaps) = turn.await?;
-        if more {
-            return Ok(true);
-        }
+        let (tried, swaps) = turn.await?;
+        self.senders.wait_for(tried).await;
         self.senders.finish_all().await;
         if let Some(swaps) = swaps {
             swaps.finish().await?;
@@ -338,7 +330,7 @@ impl NativeWallet {
         if *self.closing.borrow() {
             return Err(WalletError::Closed);
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Read the delivery retained for a message ID, or none if the client keeps no entry, including

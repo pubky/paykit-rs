@@ -753,7 +753,7 @@ async fn unrequested_sale(
         single_use: false,
     }];
     wallet.publish_list_to(peer.into(), list).await?;
-    while wallet.flush().await? {}
+    wallet.flush().await?;
     Box::pin(receive(&mut payer)).await?;
     Ok((wallet, payer))
 }
@@ -791,7 +791,7 @@ async fn withdrawn_then_shut_out(world: &World, blocked: bool) -> TestResult {
     } else {
         wallet.remove_reply(peer).await?;
     }
-    while wallet.flush().await? {}
+    wallet.flush().await?;
     Box::pin(receive(&mut payer)).await?;
     let payment = unrequested(world, "0.002")?;
     let refused = Box::pin(payer.pay_without_request(payment)).await.outcome;
