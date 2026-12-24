@@ -3,17 +3,18 @@
 
 use std::sync::Arc;
 
+use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceStatus, AppScopes, NotNowReason, PayOptions, PayOutcome, Paykit, PaykitError, Refusal,
-    RequestRef, RequestStatus,
+    AllowanceStatus, AppScopes, HeldForUserReason, NotNowReason, PayOptions, PayOutcome, Paykit,
+    PaykitError, Refusal, RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{AppEvent, ParkReason};
+use pubky_dispatch_client::app::{AppEvent, ParkReason, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
 use serde_json::{json, Value};
 
-use crate::allowance_executor::{first_grant_on, repeat_without_method_history};
+use crate::allowance_executor::{first_grant_on, repeat_without_method_history, terms};
 use crate::common::{day_window, draft, refuse_writes, request_from, FailingRecordReads, World};
 use crate::outcome_record::payer_record;
 use crate::period_payments::{by_policy, by_user, january, monthly, request_record};
@@ -191,11 +192,77 @@ impl Setup {
             .unwrap();
     }
 
+    /// Bob's shop ends [`Setup::allowance`].
     async fn end_allowance(&mut self) {
-        let accepted = self.shop.allowances().await.unwrap().entries.pop().unwrap();
+        let ended = self.wallet.allowance(&self.allowance).await.unwrap();
+        let entries = self.shop.allowances().await.unwrap().entries;
+        let accepted = entries
+            .iter()
+            .find(|entry| entry.allowance_id == ended.allowance_id)
+            .unwrap();
         Box::pin(self.shop.end_allowance(&accepted.record))
             .await
             .unwrap();
+    }
+
+    /// Another Allowance bob's shop accepted, granted to the wallet as the first is: the
+    /// wallet's record of it.
+    async fn second_allowance(&mut self) -> [u8; 32] {
+        let bob = self.w.bob_id();
+        let proposed = Box::pin(self.wallet.propose_executable_allowance(
+            bob,
+            terms(),
+            UserConfirmed::new(),
+        ))
+        .await
+        .unwrap();
+        Box::pin(self.shop.receive(None)).await.unwrap();
+        let entries = self.shop.allowances().await.unwrap().entries;
+        let offer = entries
+            .iter()
+            .find(|entry| entry.allowance_id == proposed.allowance_id)
+            .unwrap();
+        Box::pin(self.shop.accept_allowance(&offer.record))
+            .await
+            .unwrap();
+        self.receive().await;
+        Box::pin(self.wallet.resume_allowance_executor(&proposed.record))
+            .await
+            .unwrap();
+        self.receive().await;
+        let granted = self.wallet.allowance(&proposed.record).await.unwrap();
+        assert!(granted.consented);
+        assert_ne!(proposed.record, self.allowance);
+        proposed.record
+    }
+
+    /// Bob's shop sends a rejection of [`Setup::allowance`], which it had accepted.
+    async fn reject_allowance_late(&self) {
+        let app = self.wallet.app();
+        let held = app.shared_record(&self.allowance).await.unwrap().unwrap();
+        let value = held.content.value().unwrap();
+        let record = AllowanceRecord::read(value, &app.identity()).unwrap();
+        let body = json!({ "allowance_id": record.allowance_id.as_str() });
+        self.w.inject(
+            &self.w.bob,
+            "shop",
+            &self.w.alice,
+            &[self.wallet.app_id()],
+            "paykit.allowance_rejection",
+            vec![record.proposal.hash()],
+            body.as_object().cloned().unwrap(),
+        );
+    }
+
+    /// Carol's request to alice, which the wallet hasn't read; her identity.
+    async fn requested_by_carol(&mut self) -> [u8; 32] {
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut carol = Box::pin(self.w.join(&self.w.carol, "carol", scopes)).await;
+        let carol_id = self.w.carol_id();
+        self.wallet.app_mut().invite(&carol_id).await.unwrap();
+        let theirs = draft("1", self.w.clock.now_ms());
+        Box::pin(request_from(&mut carol, self.w.alice_id(), theirs)).await;
+        carol_id
     }
 
     async fn accept_under_allowance(&mut self, request: &RequestRef) -> paykit_sdk::Result<()> {
@@ -208,7 +275,16 @@ impl Setup {
     }
 
     async fn under_allowance(&mut self, request: &RequestRef) -> paykit_sdk::Result<PayOutcome> {
-        Box::pin(self.wallet.pay_under_allowance(request, &self.allowance))
+        let allowance = self.allowance;
+        self.under(&allowance, request).await
+    }
+
+    async fn under(
+        &mut self,
+        allowance: &[u8; 32],
+        request: &RequestRef,
+    ) -> paykit_sdk::Result<PayOutcome> {
+        Box::pin(self.wallet.pay_under_allowance(request, allowance))
             .await
             .outcome
     }
@@ -225,6 +301,15 @@ fn refused_unjudged(error: &PaykitError) -> bool {
         error.refusal(),
         Some(Refusal::NotNow(NotNowReason::ReadAgain(reason)))
             if reason.contains("waits to be judged")
+    )
+}
+
+/// Whether `error` is the refusal while an answer to the Allowance waits.
+fn refused_for_a_reply(error: &PaykitError) -> bool {
+    matches!(
+        error.refusal(),
+        Some(Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld(reason)))
+            if reason.contains("a reply to the Allowance waits")
     )
 }
 
@@ -390,12 +475,7 @@ async fn test_unjudged_message_of_another_contact_holds_nothing() {
     for pays in Pays::AUTOMATIC {
         let mut s = Setup::new().await;
         let (request, _) = pays.request(&mut s).await;
-        let scopes = AppScopes::new().request().build().unwrap();
-        let mut carol = Box::pin(s.w.join(&s.w.carol, "carol", scopes)).await;
-        let carol_id = s.w.carol_id();
-        s.wallet.app_mut().invite(&carol_id).await.unwrap();
-        let theirs = draft("1", s.w.clock.now_ms());
-        Box::pin(request_from(&mut carol, s.w.alice_id(), theirs)).await;
+        let carol_id = s.requested_by_carol().await;
         s.receive_unjudged().await;
         let app = s.wallet.app_mut();
         assert!(app.has_undecided_from(&carol_id).await.unwrap());
@@ -689,6 +769,93 @@ async fn test_unjudged_stored_message_that_doesnt_read_holds() {
     assert!(refused_unjudged(&error), "{error:?}");
     assert!(s.nothing_paid().await);
     let paid = Pays::RequestByHand.pay(&mut s, &by_hand).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_unjudged_stored_message_that_doesnt_read_holds_only_its_sender() {
+    // One of carol's holds no payment to bob under his Allowance; one of bob's holds each.
+    for pays in [Pays::RequestUnderAllowance, Pays::PeriodUnderAllowance] {
+        for of_bob in [false, true] {
+            let case = format!("{pays:?}, of bob: {of_bob}");
+            let mut s = Setup::new().await;
+            let (request, _) = pays.request(&mut s).await;
+            if of_bob {
+                let new = draft("3", s.w.clock.now_ms());
+                Box::pin(request_from(&mut s.shop, s.w.alice_id(), new)).await;
+            } else {
+                s.requested_by_carol().await;
+            }
+            s.store_unjudged().await;
+            let mut s = s
+                .reload_changed(|entry| {
+                    entry["reason"] = json!("Refused");
+                    entry["plaintext"] = json!(pubky_dispatch_core::enc::b64(b"no message"));
+                })
+                .await;
+            let stored = s.wallet.app_mut().parked_entries().await.unwrap();
+            assert!(!stored[0].readable, "{case}");
+            let outcome = pays.pay(&mut s, &request).await;
+            if of_bob {
+                let error = outcome.unwrap_err();
+                assert!(refused_unjudged(&error), "{case}: {error:?}");
+                assert!(s.nothing_paid().await, "{case}");
+            } else {
+                let paid = outcome.unwrap();
+                assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_stored_allowance_answer_holds_only_the_allowance_it_names() {
+    let mut s = Setup::new().await;
+    let other = s.second_allowance().await;
+    let (first, _) = s.one_time("1").await;
+    let (second, _) = s.one_time("2").await;
+    s.receive().await;
+    s.reject_allowance_late().await;
+    let named = s.allowance;
+    s.store_failing(&named).await;
+
+    let error = s.under(&named, &first).await.unwrap_err();
+    assert!(refused_for_a_reply(&error), "{error:?}");
+    assert!(s.nothing_paid().await);
+    let paid = s.under(&other, &first).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+    // One that fails its own checks doesn't tell which Allowance it names: it holds both.
+    let past_expiry = s.w.clock.now_ms() + 100 * 365 * 86_400_000;
+    let mut s = s
+        .reload_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
+        .await;
+    for allowance in [named, other] {
+        let error = s.under(&allowance, &second).await.unwrap_err();
+        assert!(refused_for_a_reply(&error), "{error:?}");
+    }
+    assert_eq!(s.w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_stored_allowance_end_holds_only_the_allowance_it_names() {
+    // The end is in the Allowance's record while the wallet's client still stores the message.
+    let mut s = Setup::new().await;
+    let other = s.second_allowance().await;
+    let (request, _) = s.one_time("1").await;
+    let (ended, _) = Stop::AllowanceEnd.send(&mut s).await;
+    s.store_failing(&ended).await;
+    let error = s.under(&other, &request).await.unwrap_err();
+    assert!(refused_unjudged(&error), "{error:?}");
+    let entry = s.stored_entry();
+    s.receive().await;
+    let mut s = s.reload_storing(Some(entry)).await;
+    assert_eq!(s.stored().await, [ParkReason::StoreRejected]);
+
+    let error = s.under(&ended, &request).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::AllowanceEnded));
+    assert!(s.nothing_paid().await);
+    let paid = s.under(&other, &request).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
 

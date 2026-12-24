@@ -25,7 +25,7 @@ use crate::marks::{DropMark, MarkFamily};
 use crate::pay::Handoff;
 use crate::records::KeptMessage;
 use crate::state::key;
-use crate::stored::BoundNote;
+use crate::stored::{parked_message, BoundNote};
 use crate::{AllowanceRole, AllowanceStatus, AllowanceView, Paykit, Refusal, Result};
 
 /// The original grant the atomic opening claim and ledger write were conditioned on.
@@ -1158,6 +1158,15 @@ impl Paykit {
         }
     }
 
+    /// Whether an answer to, or an end of, `peer`'s Allowance `id` that this app holds may still
+    /// change its record at `record`, or `peer` owes a re-send of replies dropped for their
+    /// bounds: nothing is paid under the Allowance until then (Paykit spec 8.3, "Executor").
+    /// One kept or stored that names another Allowance holds nothing here. For a `repeat`, only
+    /// an end or a rejection counts among the messages held.
+    ///
+    /// Every caller asks [`Paykit::unjudged_message`] first, which holds for a message of
+    /// `peer` whose sender couldn't be checked or that doesn't read (Paykit spec 8.1,
+    /// "Messages not judged yet").
     async fn executor_replies_pending(
         &mut self,
         record: &[u8; 32],
@@ -1191,15 +1200,24 @@ impl Paykit {
                 return Ok(true);
             }
         }
+        let own = self.identity();
         for info in self.app.parked_entries().await? {
+            // One of `peer`'s that doesn't read holds in `unjudged_message` already.
             if !info.readable {
-                return Ok(true);
+                continue;
             }
             let Some(parked) = self.app.parked_entry(info.stored_id).await? else {
                 continue;
             };
-            if parked.sender == *peer
-                && parked.message.as_ref().is_none_or(|m| {
+            if parked.sender != *peer {
+                continue;
+            }
+            let waits = match parked_message(&parked, &own) {
+                Some(message) => {
+                    named_allowance(message.body()) == Some(id) && holds(message.body().kind())
+                }
+                // Which Allowance it names can't be told: any may be the one.
+                None => parked.message.as_ref().is_none_or(|m| {
                     [
                         Kind::AllowanceProposal,
                         Kind::AllowanceAcceptance,
@@ -1208,8 +1226,9 @@ impl Paykit {
                     ]
                     .into_iter()
                     .any(|kind| m.kind == kind.as_str() && holds(kind))
-                })
-            {
+                }),
+            };
+            if waits {
                 return Ok(true);
             }
         }
