@@ -787,10 +787,10 @@ then answers:
   doubt, until the user decides it, when they choose to (`resolve_attempt`). A
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
   Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
-  still being made too). An unrequested
-  payment's is in the report. `Paykit::reconcile` lists the ones in doubt
-  again, after the end too. The finish decides, acknowledges or clears nothing
-  of them. A restore whose first read gave no verdict counts as not clean, and
+  still being made too, with `PeriodView::being_paid_here` where this app makes
+  it). An unrequested payment's is in the report. `Paykit::reconcile` lists the
+  ones in doubt again, after the end too. The finish decides, acknowledges or
+  clears nothing of them. A restore whose first read gave no verdict counts as not clean, and
   its re-send requests are queued, once. Reconcile mode ends once every protocol
   has ended its part: the finish never ends another protocol's part.
 - `Later`: only this app's own next receives are missing: the restore's first
@@ -1150,6 +1150,8 @@ either view list only the periods that already have a record, and the payer's al
 attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
 `PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
 by this wallet or another own one, and while its outcome isn't known.
+`PeriodView::being_paid_here` is set beside it while this wallet is paying the period itself:
+show a payment in progress then, not a doubt.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
@@ -1185,9 +1187,10 @@ and its proof counts, with the subscription still cancelled. One that this walle
 handed off yet is written `failed`, and `payment_outcomes` tells it.
 
 After the call, show each period whose `PeriodView::may_be_paid` is set as one that may
-still be paid. It is a status: ask the user nothing. It clears with the payment's outcome,
-so keep calling `receive` and `resume_payments` as before. A failed payment that another
-of the user's wallets made keeps it set here, since only that wallet's payment method can
+still be paid, or as being paid where `PeriodView::being_paid_here` is set too. It is a
+status: ask the user nothing. It clears with the payment's outcome, so keep calling
+`receive` and `resume_payments` as before. A failed payment that another of the user's
+wallets made keeps it set here, since only that wallet's payment method can
 tell that nothing was paid (Paykit spec 7.1).
 
 When the call fails and the error's `kept_batch()` names a batch, don't call it again: this
