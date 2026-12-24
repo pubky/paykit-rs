@@ -99,7 +99,7 @@ impl Paykit {
             Some(mark) => Some(self.own_change(&mark).await?),
             None => None,
         };
-        let lookup_answered = self.inspect_ready_lookup(&entry.payee, |_| ()).is_some();
+        let lookup_answered = self.kept_lookup_answered(&entry.payee);
         self.require_pay()?;
         self.transfer_holds(entry, peer, false)??;
         self.app.may_attempt(false).map_err(may_not_attempt)?;

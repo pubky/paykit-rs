@@ -43,17 +43,19 @@ use crate::timer::Timer;
 /// The payees' look-ups of one loaded [`Paykit`].
 #[derive(Default)]
 pub(crate) struct Payees {
-    /// The last Dispatch look-up of each payee whose answer wasn't taken yet: one that comes
-    /// before money moves is still used (Paykit spec 4).
-    pub(crate) running: BTreeMap<[u8; 32], Running>,
+    /// The Dispatch look-ups whose answers weren't taken yet, oldest first: one that comes
+    /// before money moves is still used (Paykit spec 4), also where a later look-up of the
+    /// same payee still runs. Each goes once its request ends.
+    running: Vec<Running>,
     /// The turn of a call under way, until the call is about to write.
     turn: Option<Turn>,
     /// Marks the look-ups that belong to this value.
     load: Arc<()>,
 }
 
-pub(crate) struct Running {
-    pub(crate) ask: PeerAsk,
+struct Running {
+    payee: [u8; 32],
+    ask: PeerAsk,
     /// Whether the host has it ([`Paykit::take_look_ups`]).
     given: bool,
 }
@@ -148,8 +150,8 @@ pub(crate) struct Asked {
     homeserver: Homeserver,
     /// Whether the Homeserver's answer was a copy.
     read: bool,
-    /// The documents, by hash, whose copy at the Dispatch the call waited for.
-    waited: Vec<[u8; 32]>,
+    /// How often this look-up waited for the payee's Dispatch.
+    waits: usize,
     /// The records this look-up asked for, once for each time.
     asked_records: Vec<Records>,
     records: Vec<RecordReads>,
@@ -172,7 +174,7 @@ impl Asked {
         match came {
             Came::Homeserver(answer) => self.homeserver = Homeserver::Came(answer),
             Came::Rest { waited, records } => {
-                self.waited.extend(waited);
+                self.waits += usize::from(waited);
                 self.asked_records
                     .extend(records.iter().map(|read| read.of));
                 self.records.extend(records);
@@ -196,7 +198,7 @@ impl Asked {
         self.repeated = true;
         self.read = false;
         self.homeserver = Homeserver::NotAsked;
-        self.waited.clear();
+        self.waits = 0;
         self.asked_records.clear();
     }
 
@@ -210,9 +212,9 @@ impl Asked {
 enum Asks {
     Homeserver(PeerAsk),
     Rest {
-        /// The copy at the Dispatch, for the document with this hash.
-        dispatch: Option<([u8; 32], PeerAsk)>,
-        /// How long to wait for it once the records have come, counted from the asking.
+        /// The copy at the Dispatch.
+        dispatch: Option<PeerAsk>,
+        /// How long to wait for it, unless the records take longer. `None`: until it answers.
         grace_ms: Option<u64>,
         records: Option<Box<RecordAsks>>,
     },
@@ -230,7 +232,7 @@ struct RecordAsks {
 enum Came {
     Homeserver(PeerAnswer),
     Rest {
-        waited: Option<[u8; 32]>,
+        waited: bool,
         records: Option<RecordReads>,
     },
 }
@@ -252,23 +254,29 @@ impl Asks {
                 let reads = Box::pin(join_all(asks.into_iter().map(PeerAsk::ask)));
                 // The Dispatch's copy runs beside the records, then on until the grace ends
                 // (Dispatch spec 4.3, "No added latency").
-                let (waited, reads) = match dispatch {
-                    None => (None, reads.await),
-                    Some((doc, ask)) => {
-                        let grace: BoxFuture<'static, ()> = match grace_ms {
-                            Some(ms) => timer.sleep(ms),
-                            None => Box::pin(std::future::pending()),
-                        };
-                        // Polled first: a record counts under the answer only if it was read
-                        // no earlier (`PublicRead::current`).
-                        let reads = match select(Box::pin(ask.ask()), reads).await {
-                            Either::Left((_, reads)) => reads.await,
-                            Either::Right((reads, answer)) => {
-                                select(answer, grace).await;
-                                reads
+                let waited = dispatch.is_some();
+                let reads = match dispatch {
+                    None => reads.await,
+                    Some(ask) => {
+                        // Polled first: the grace counts from the request, and a record counts
+                        // under the answer only if it was read no earlier
+                        // (`PublicRead::current`).
+                        let mut answer = Box::pin(ask.ask());
+                        if (&mut answer).now_or_never().is_some() {
+                            reads.await
+                        } else {
+                            let grace: BoxFuture<'static, ()> = match grace_ms {
+                                Some(ms) => timer.sleep(ms),
+                                None => Box::pin(std::future::pending()),
+                            };
+                            match select(answer, reads).await {
+                                Either::Left((_, reads)) => reads.await,
+                                Either::Right((reads, answer)) => {
+                                    select(answer, grace).await;
+                                    reads
+                                }
                             }
-                        };
-                        (Some(doc), reads)
+                        }
                     }
                 };
                 let records =
@@ -592,17 +600,25 @@ impl Paykit {
             }));
         };
         asked.read |= identity.homeserver == HomeserverCopy::Read;
-        let doc = identity.doc.hash();
         let mut dispatch = None;
+        let mut grace_ms = None;
         if let Some(ask) = lookup.ask {
             self.payees.keep(payee, &ask);
+            // The grace is the look-up's, whichever call began it: a user's call waits only
+            // for what is left of it (Dispatch spec 4.3, "No added latency").
+            if wanted.by == Initiator::User {
+                let ends = identity
+                    .dispatch_lookup_ms
+                    .saturating_add(IDENTITY_GRACE_MS);
+                grace_ms = Some(ends.saturating_sub(self.now()).min(IDENTITY_GRACE_MS));
+            }
             // A destination a verified message carries doesn't wait on the Dispatch: its answer
             // is taken only if it is there already (Paykit spec 7.2).
             let waits = wanted.need == Need::DispatchCopy
-                && !asked.waited.contains(&doc)
-                && asked.waited.len() < ASKS_PER_CALL;
+                && grace_ms != Some(0)
+                && asked.waits < ASKS_PER_CALL;
             if waits {
-                dispatch = Some((doc, ask));
+                dispatch = Some(ask);
             } else {
                 match self.take_kept_lookup(payee).await? {
                     Ok(answered) => identity = answered.unwrap_or(identity),
@@ -641,7 +657,7 @@ impl Paykit {
         }
         Ok(Ok(Next::Ask(Asks::Rest {
             dispatch,
-            grace_ms: (wanted.by == Initiator::User).then_some(IDENTITY_GRACE_MS),
+            grace_ms,
             records,
         })))
     }
@@ -668,7 +684,7 @@ impl Paykit {
     /// answer that comes after the call that asked counts for the next one, and may stop its
     /// payment, though nobody asks again (Paykit spec 4).
     pub fn take_look_ups(&mut self) -> Vec<PeerAsk> {
-        let running = self.payees.running.values_mut();
+        let running = self.payees.running.iter_mut();
         running
             .filter_map(|kept| {
                 let given = std::mem::replace(&mut kept.given, true);
@@ -687,16 +703,7 @@ impl Paykit {
         let Some(answer) = look_up.answered() else {
             return Ok(());
         };
-        if let Some(payee) = answer.dispatch().map(|answer| answer.identity()) {
-            if self
-                .payees
-                .running
-                .get(&payee)
-                .is_some_and(|r| r.ask == look_up)
-            {
-                self.payees.running.remove(&payee);
-            }
-        }
+        self.payees.running.retain(|kept| kept.ask != look_up);
         match self.app.continue_identity_lookup(answer).await {
             Ok(_) => Ok(()),
             // Refused for good, as an equivocation is: every later look-up of it is too.
@@ -704,59 +711,74 @@ impl Paykit {
         }
     }
 
-    /// The payee's Dispatch look-up kept from an earlier check, taken if its answer has come,
-    /// without waiting for one that hasn't (Paykit spec 4): the copy it gives, or `None`
-    /// when none was kept or it still runs, kept again. `Err` inside: the client refused
-    /// the answer, and nothing is paid on it.
+    /// The payee's Dispatch look-ups kept from earlier checks, each taken if its answer has
+    /// come, without waiting for one that hasn't (Paykit spec 4): the copy they leave, or
+    /// `None` when none was kept or all still run, kept again. `Err` inside: the client
+    /// refused an answer, and nothing is paid on it.
     pub(crate) async fn take_kept_lookup(
         &mut self,
         payee: &[u8; 32],
     ) -> Result<std::result::Result<Option<PeerIdentity>, Refusal>> {
-        let Some(answer) = self.kept_answer(payee) else {
-            return Ok(Ok(None));
-        };
-        self.payees.running.remove(payee);
-        match self.app.continue_identity_lookup(answer).await {
-            Ok(lookup) => Ok(Ok(lookup.identity)),
-            // An answer the client refuses to take is no answer to ignore: it may show
-            // the payee's identity.json equivocating, and then nothing is paid to it
-            // (Dispatch wire 3.3). It refuses as it does anywhere else.
-            Err(error) => {
-                let refusal = not_taken(&error);
-                crate::pay::unless_local_stop(error)?;
-                Ok(Err(refusal))
+        let taken = self.take_kept_answers(payee).await?;
+        Ok(taken.map(|(identity, _)| identity))
+    }
+
+    /// [`Paykit::take_kept_lookup`], with the answers taken.
+    pub(crate) async fn take_kept_answers(
+        &mut self,
+        payee: &[u8; 32],
+    ) -> Result<std::result::Result<(Option<PeerIdentity>, Vec<DispatchAnswer>), Refusal>> {
+        let (mut identity, mut answers) = (None, Vec::new());
+        for (ask, answer) in self.kept_answers(payee) {
+            self.payees.running.retain(|kept| kept.ask != ask);
+            answers.extend(answer.dispatch().cloned());
+            match self.app.continue_identity_lookup(answer).await {
+                Ok(lookup) => identity = lookup.identity,
+                // An answer the client refuses to take is no answer to ignore: it may show
+                // the payee's identity.json equivocating, and then nothing is paid to it
+                // (Dispatch wire 3.3). It refuses as it does anywhere else.
+                Err(error) => {
+                    let refusal = not_taken(&error);
+                    crate::pay::unless_local_stop(error)?;
+                    return Ok(Err(refusal));
+                }
             }
         }
+        Ok(Ok((identity, answers)))
     }
 
-    /// Inspect an arrived Dispatch answer without waiting or taking it. The owner still
-    /// finishes that exact answer through the client before acting on it (Paykit spec 7.2).
-    pub(crate) fn inspect_ready_lookup<T>(
-        &self,
-        payee: &[u8; 32],
-        inspect: impl FnOnce(&DispatchAnswer) -> T,
-    ) -> Option<T> {
-        self.kept_answer(payee)?.dispatch().map(inspect)
+    /// Whether the answer to a look-up kept for `payee` has come and wasn't taken yet: a
+    /// payment takes it before it acts (Paykit spec 7.2).
+    pub(crate) fn kept_lookup_answered(&self, payee: &[u8; 32]) -> bool {
+        !self.kept_answers(payee).is_empty()
     }
 
-    /// The answer of the look-up kept for `payee`, if it has come. Where the host makes the
-    /// request, it isn't touched here; otherwise it goes on by a look at it.
-    fn kept_answer(&self, payee: &[u8; 32]) -> Option<PeerAnswer> {
-        let ask = &self.payees.running.get(payee)?.ask;
-        if self.senders.apart {
-            ask.answered()
-        } else {
-            ask.clone().ask().now_or_never()
-        }
+    /// The answers that have come to the look-ups kept for `payee`. Where the host makes the
+    /// requests, they aren't touched here; otherwise each goes on by a look at it.
+    fn kept_answers(&self, payee: &[u8; 32]) -> Vec<(PeerAsk, PeerAnswer)> {
+        let kept = self.payees.running.iter();
+        kept.filter(|kept| kept.payee == *payee)
+            .filter_map(|kept| {
+                let answer = if self.senders.apart {
+                    kept.ask.answered()
+                } else {
+                    kept.ask.clone().ask().now_or_never()
+                };
+                answer.map(|answer| (kept.ask.clone(), answer))
+            })
+            .collect()
     }
 }
 
 impl Payees {
     /// Keep the look-up `ask` of `payee` until its answer is taken.
     fn keep(&mut self, payee: &[u8; 32], ask: &PeerAsk) {
-        if self.running.get(payee).is_none_or(|kept| kept.ask != *ask) {
-            let ask = ask.clone();
-            self.running.insert(*payee, Running { ask, given: false });
+        if self.running.iter().all(|kept| kept.ask != *ask) {
+            self.running.push(Running {
+                payee: *payee,
+                ask: ask.clone(),
+                given: false,
+            });
         }
     }
 }

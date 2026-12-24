@@ -52,9 +52,10 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchCopy, Initiator, KeptBatch,
-    KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchAnswer, DispatchCopy,
+    Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
+    RecordContent, Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -11671,28 +11672,25 @@ impl Paykit {
             if by == Initiator::Automatic && self.automatic_loss_held(entry).await? {
                 return Ok(FinalCheck::Hold);
             }
-            // Whether the Dispatch's answer confirms the document checked, and whether it learned
-            // anything at all: once finished, the answer carries the status of the newest
-            // lookup, which can hide a copy this one read, and a lookup that failed can still
-            // carry a copy or a freeze (Pubky Dispatch spec, Section 4.3).
-            let ready = self.inspect_ready_lookup(&entry.payee, |answer| {
-                (answer.confirms(&payee.doc), answer.learned_nothing())
-            });
-            let Some((confirmed_document, learned_nothing)) = ready else {
+            if !self.kept_lookup_answered(&entry.payee) {
                 // No await from these checks through to the call of the payment method.
                 return self.final_gates(entry, &payee, by, confirmed, kind);
-            };
+            }
             if !may_take_answer || entry.destination.source()? == DestinationSource::Public {
                 return Ok(FinalCheck::Hold);
             }
-            match self.take_kept_lookup(&entry.payee).await? {
-                Ok(Some(answer)) => match fence_news(
+            // Whether an answer confirms the document checked, and whether they learned
+            // anything at all: once finished, they carry the status of the newest lookup,
+            // which can hide a copy one of them read, and a lookup that failed can still
+            // carry a copy or a freeze (Pubky Dispatch spec, Section 4.3).
+            match self.take_kept_answers(&entry.payee).await? {
+                Ok((Some(answer), taken)) => match fence_news(
                     answer.doc.signed() == payee.doc.signed(),
                     payee.dispatch_copy,
                     Answer {
                         copy: answer.dispatch_copy,
-                        learned_nothing,
-                        confirmed: confirmed_document,
+                        learned_nothing: taken.iter().all(DispatchAnswer::learned_nothing),
+                        confirmed: taken.iter().any(|taken| taken.confirms(&payee.doc)),
                     },
                     by,
                 ) {
@@ -11703,7 +11701,7 @@ impl Paykit {
                     FenceNews::None => may_take_answer = false,
                     FenceNews::Holds => return Ok(FinalCheck::Hold),
                 },
-                Ok(None) => return Ok(FinalCheck::Hold),
+                Ok((None, _)) => return Ok(FinalCheck::Hold),
                 Err(refusal) => return Ok(FinalCheck::Refused(refusal)),
             }
         }

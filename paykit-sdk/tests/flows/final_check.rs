@@ -5913,6 +5913,8 @@ async fn test_final_check_shorter_deadline_read_before_the_attempt_governs_the_h
         .await
         .unwrap();
         payer.receive(None).await.unwrap();
+        // The deny list is due again at the receive below, bob's copy not yet.
+        w.clock.advance_ms(2_000);
         assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
         w.clock.advance_ms(10 * 60_000 - 2_000);
         if offline {
