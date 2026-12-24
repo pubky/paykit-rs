@@ -5,7 +5,7 @@ use crate::{
 };
 use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
+    AppError, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
@@ -221,7 +221,7 @@ impl NativeWallet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeaveOutcome {
     /// The app left: its keys and state on this device are deleted, and the Dispatch serves
-    /// it no more.
+    /// it no more. Only then has a backup kept for the App ID no more use.
     Left,
     /// Another copy of the app took over on another device and goes on under the App ID: only
     /// the keys and state on this device are deleted. A backup kept for the App ID is that
@@ -498,11 +498,12 @@ async fn serve(
                     left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 }
                 return Stopped::Left(match left {
+                    Ok(LeaveReport::Done) => LeaveOutcome::Left,
                     // Asked only now: a leave after a commit with an unknown outcome reads the
                     // store again, and may find a pause there that the wallet didn't hold.
                     Ok(_) if app.paused().is_some() => LeaveOutcome::TakenOver,
-                    Ok(_) => LeaveOutcome::Left,
-                    Err(_) => LeaveOutcome::Pending,
+                    // The leave ended on this device alone, or failed.
+                    Ok(_) | Err(_) => LeaveOutcome::Pending,
                 });
             }
             #[cfg(test)]
@@ -551,8 +552,8 @@ impl NativeWallet {
     /// Call it once, while the Homeserver session still works, since an app that publishes its
     /// record deletes it first. The leave takes its turn after the calls made before it. This
     /// answers within `limit_ms`, 5 seconds at most, whatever the wallet is doing. `Pending` is
-    /// the answer when the time runs out, the Dispatch couldn't be reached, or the leave failed
-    /// otherwise.
+    /// the answer when the time runs out, the Dispatch couldn't be reached or didn't take the
+    /// leave, or the leave failed otherwise.
     ///
     /// Whatever it answered, the wallet is closed and does nothing any more: it stopped every
     /// call, a [`NativeWallet::feed_wait`] and the leave included, and released its store.
@@ -566,10 +567,9 @@ impl NativeWallet {
     /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
     /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
     /// ID is the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
-    /// other device goes on (Dispatch spec 3.6). `Left` is also the answer under an expired
-    /// certificate, though the app wasn't taken off the list of the identity's apps then: it
-    /// stays there until the user removes it. A copy of it on another device can go on after a
-    /// renewal, so where there may be one the host keeps the backup.
+    /// other device goes on (Dispatch spec 3.6). Under an expired certificate the Dispatch takes
+    /// no leave, and a wallet restored from a backup asks for none before its first receive,
+    /// since it took nothing over yet: both answer `Pending`.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
