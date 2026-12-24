@@ -130,7 +130,7 @@ async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> Tes
     assert_eq!(wallet.paused().await?.is_some(), known);
 
     let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
-    assert_eq!(answer, LeaveOutcome::Left);
+    assert_eq!(answer, LeaveOutcome::TakenOver);
     wallet.shutdown().await?;
     assert!(left_for_good(host.load(app).await));
 

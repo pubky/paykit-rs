@@ -174,8 +174,12 @@ impl NativeWallet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeaveOutcome {
     /// The app left: its keys and state on this device are deleted, and the Dispatch serves
-    /// this copy no more. A copy that took over on another device goes on.
+    /// it no more.
     Left,
+    /// Another copy of the app took over on another device and goes on under the App ID: only
+    /// the keys and state on this device are deleted. A backup kept for the App ID is that
+    /// copy's now, so the host deletes none.
+    TakenOver,
     /// Not known to have left: the app may stay listed until the user removes it in the app
     /// that manages the identity.
     Pending,
@@ -390,14 +394,17 @@ async fn serve(
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());
+                let mut taken_over = app.paused().is_some();
                 let mut left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 // This leave found that another copy took over, and stopped before it told the
                 // Dispatch anything. A paused app's own leave only deletes what this device
                 // holds, so the sign-out ends here and the other copy stays.
                 if matches!(left, Err(AppError::Refused(Refusal::Paused))) {
+                    taken_over = true;
                     left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 }
                 return Stopped::Left(match left {
+                    Ok(_) if taken_over => LeaveOutcome::TakenOver,
                     Ok(_) => LeaveOutcome::Left,
                     Err(_) => LeaveOutcome::Pending,
                 });
@@ -458,8 +465,8 @@ impl NativeWallet {
     /// App ID is never approved again: signing in again is a new enrollment.
     ///
     /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
-    /// call is what finds it out, leaves on this device alone and answers `Left`: the App ID is
-    /// the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
+    /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
+    /// ID is the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
     /// other device goes on (Dispatch spec 3.6). `Left` is also the answer under an expired
     /// certificate: the Dispatch serves the app nothing already and takes no leave from it, so
     /// the app stays listed until the user removes it.
