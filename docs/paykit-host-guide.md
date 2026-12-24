@@ -1272,7 +1272,6 @@ Once a `receive` shows a record at `PayeeStatus::ProofReceived`, call `Paykit::c
 - `Refusal::MaybeCredited` (code `maybe_credited`) when the wallet can't tell whether the settlement is credited already.
 - `Refusal::DispatchUnavailable` (code `dispatch_unavailable`, `RetryLater`) while the settlement's bucket, or the record of a payment that another of your wallets credited, can't be read for now, as with the Dispatch out of reach. Nothing is credited, whatever the operator confirmed, and no notice is raised. Keep the order open and call again once the Dispatch answers: it says nothing of whether the payment is credited.
 - `Refusal::SettlementBucketFull` (code `settlement_bucket_full`) when the settlement's bucket can't take its mark.
-- `Refusal::CreditHistoryLost` (code `credit_history_lost`) when the record lost its credit history to a delete.
 - `Refusal::HeldForUser` with `RecordUnreadable` (code `record_unreadable`) while the record's current write wasn't accepted, or when another of your wallets credited the payment and its record shows no receipt.
 - `Refusal::PaymentTimeOutside` (code `payment_time_outside`) for a payment the method dates at a time the request doesn't allow.
 
@@ -1843,7 +1842,6 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::AllowanceEnded` | Show the stop and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
 | `Refusal::AllowanceConflicted` | Show the conflict and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
 | `Refusal::AllowanceConfirmationNeeded` | Automatic payment under the named Allowance waits for the user, after a missed item, or a restore until it is judged clean or the user confirms. The Allowance's `confirmation_needed` shows the same. Show the counterparty, terms and executor. In Rust, confirm with the refusal's `hold` or the displayed view's `hold`. A binding host gets only the `record` in the refusal. Read `allowance(record)` for the view to show, then pass that view's `hold` to `confirm_allowance_executor(hold, true)` once the user confirms. If that call answers `NotNow`, keep the confirmation with that `hold` and call it again later. If it answers `AllowanceConfirmationNeeded` again, a newer restore, missed item or provider loss has set another hold: show the Allowance again and ask the user again. An Allowance granted before a provider loss answers `HeldForUser` with `AllowanceNotResumedAfterRestore` instead. |
-| `Refusal::CreditHistoryLost` | Show that credit is held because the prior credit history is unavailable. |
 | `Refusal::AlreadyPaid` | Show the existing paid state. |
 | `Refusal::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the payment is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`) instead, and the request shows `RequestStatus::MayBePaid`. Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
 | `Refusal::MayBePaid` | Show the exact doubt. Carry it back only after the user confirms it and the SDK supplied a confirmable doubt. |
@@ -1946,7 +1944,6 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `cancelled` | `Refusal::Cancelled` | `Permanent` | Show that the request is cancelled. |
 | `allowance_ended` | `Refusal::AllowanceEnded` | `Permanent` | Show the Allowance's stop and close actions. |
 | `allowance_conflicted` | `Refusal::AllowanceConflicted` | `Permanent` | Show the conflict and the Allowance's close actions. |
-| `credit_history_lost` | `Refusal::CreditHistoryLost` | `Permanent` | Show that credit is held because the earlier credit history is lost. |
 | `already_paid` | `Refusal::AlreadyPaid` | `Permanent` | Show the paid state. |
 | `deadline_passed` | `Refusal::DeadlinePassed` | `Permanent` | Show the expired deadline. |
 | `payment_time_outside` | `Refusal::PaymentTimeOutside` | `Permanent` | Show the funds as received and the request as unpaid, to settle with the payer. |

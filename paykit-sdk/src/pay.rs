@@ -1551,7 +1551,6 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::AllowanceEnded
         | Refusal::AllowanceConflicted
         | Refusal::AllowanceConfirmationNeeded { .. }
-        | Refusal::CreditHistoryLost
         | Refusal::AlreadyPaid
         | Refusal::BeingHandledByOtherWallet
         | Refusal::MayBePaid { .. }

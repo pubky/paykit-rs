@@ -1338,8 +1338,7 @@ impl Paykit {
     /// rates it was paid by, unless the record holds its receipt already; the rail's errors.
     /// [`Paykit::confirm_payment`] runs these checks too, and refuses further as its own list
     /// says. This call also refuses with [`Refusal::SettlementBucketFull`] when the
-    /// settlement's bucket can't take its mark, [`Refusal::CreditHistoryLost`] when the
-    /// record lost its credit history to a delete, and [`Refusal::HeldForUser`] with
+    /// settlement's bucket can't take its mark, and [`Refusal::HeldForUser`] with
     /// [`crate::HeldForUserReason::RecordUnreadable`] while the record's current write wasn't
     /// accepted, or the settlement's mark names this occurrence and the record shows no
     /// receipt. It reads the settlement's bucket and can raise
@@ -1394,9 +1393,6 @@ impl Paykit {
         maybe_credited_confirmed: bool,
         unmarked_credit_confirmed: bool,
     ) -> Result<Option<Box<VerifiedCredit>>> {
-        if self.payee_deletion_held(record).await? {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let mut conditions = vec![self.app.record_condition(record).await?];
         // A record not open yet is opened by this credit, at version 0, from its earliest
         // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
@@ -1421,9 +1417,6 @@ impl Paykit {
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
-            if self.payee_deletion_held(&key).await? {
-                return Err(Refusal::CreditHistoryLost.into());
-            }
             conditions.push(self.app.record_condition(&key).await?);
         }
         let proof_stored = bound.proof.as_ref().ok_or(Refusal::NotFound)?;

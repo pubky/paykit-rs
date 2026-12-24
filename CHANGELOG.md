@@ -28,6 +28,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `RetryLater`) while the Dispatch can't be reached, and with
   `HeldForUserReason::RecordUnreadable` (`record_unreadable`) when the record is
   gone or shows no receipt.
+- Removed `Refusal::CreditHistoryLost`, with its code `credit_history_lost` and
+  `RefusalKind::CreditHistoryLost` in the bindings. Nothing in v0.2 has raised it
+  since payee records can no longer be deleted.
 - The version of Paykit's local state is 9. State or a backup of an earlier
   release candidate is refused.
 

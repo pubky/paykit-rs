@@ -2421,17 +2421,6 @@ impl Stored for crate::deletions::ReceiptsOf {
     }
 }
 
-impl sealed::Sealed for crate::deletions::CreditHold {}
-impl Stored for crate::deletions::CreditHold {
-    fn bind(&self, key: &str, _: &StateKey, _: &Binder<'_>) -> Result<()> {
-        if key == self.key() {
-            Ok(())
-        } else {
-            corrupt()
-        }
-    }
-}
-
 impl sealed::Sealed for crate::divergent::DivergentMark {}
 
 /// A divergent record's pause mark: of the record its key names, of one of Paykit's
@@ -2769,7 +2758,6 @@ pub(crate) mod key {
 
     pub(crate) const RETAINED_RECEIPTS: &str = "rc/";
     pub(crate) const KEPT_REQUESTS: &str = "rq/";
-    pub(crate) const CREDIT_HOLDS: &str = "ch/";
     pub(crate) const SETTLEMENT_NOTICES: &str = "nt/settlement/";
     pub(crate) const SETTLEMENT_MARKS: &str = "sm/";
     pub(crate) const SETTLEMENT_BUCKETS: &str = "sb/";
@@ -2801,9 +2789,6 @@ pub(crate) mod key {
     /// The receipts kept that `record` was credited with ([`crate::deletions::ReceiptsOf`]).
     pub(crate) fn receipts_of_record(record: &[u8; 32]) -> String {
         format!("rcr/{}", b64(record))
-    }
-    pub(crate) fn credit_hold(record: &[u8; 32]) -> String {
-        format!("{CREDIT_HOLDS}{}", b64(record))
     }
 
     pub(crate) const ASKS: &str = "ask/";
@@ -3520,8 +3505,6 @@ pub(crate) enum StateKey {
     ShortList(ShortList),
     /// A member of a short list.
     ShortListed(ShortList, [u8; 32]),
-    /// A credit restriction on a record from the previous installation.
-    CreditHold([u8; 32]),
     /// `j/<attempt ID>`: a journal entry.
     Journal(AttemptId),
     /// `jf/<attempt ID>`: what the payment method said of an attempt.
@@ -4004,7 +3987,6 @@ impl StateKey {
                             imported: text.starts_with("ir/"),
                         }
                     }
-                    "ch" => Self::CreditHold(b64_32(rest)?),
                     "j" | "jf" | "off" | "po" => {
                         let attempt = AttemptId::parse(rest).ok()?;
                         if attempt.to_text() != rest {

@@ -1243,12 +1243,7 @@ fn place_with(
     if held
         .as_ref()
         .is_some_and(|held| held.content == RecordContent::Deleted)
-        && {
-            let key = cx.record_key(&record_target)?;
-            cx.record_seen(&key)?.is_some()
-                || (target.side.side() == ActivitySide::Payee
-                    && crate::deletions::held_on_receive(cx, &key)?)
-        }
+        && cx.record_seen(&cx.record_key(&record_target)?)?.is_some()
     {
         return Ok(());
     }

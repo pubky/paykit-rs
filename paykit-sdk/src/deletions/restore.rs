@@ -1,8 +1,8 @@
-//! Reconcile positive receipt evidence and restrictions at an in-place restore.
+//! Reconcile positive receipt evidence at a restore.
 use std::collections::BTreeMap;
 
 use super::lookup::{index_restored, ReceiptsOf};
-use super::{CreditHold, KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
+use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
 use crate::error::{PaykitError, Result};
 use crate::short_list::ShortList;
 use crate::state::{self, key, Tx};
@@ -10,7 +10,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use pubky_dispatch_client::app::LocalWrite;
 
-/// Positive credit evidence and restrictions selected before the atomic restore.
+/// Positive credit evidence selected before the atomic restore.
 /// Imported notice assertions never strengthen the previous installation's facts.
 #[derive(Default)]
 pub(crate) struct RestoredReceipts {
@@ -19,7 +19,6 @@ pub(crate) struct RestoredReceipts {
     requests: BTreeMap<String, RequestEvidence>,
     /// What finds them ([`index_restored`]), built again rather than taken from either copy.
     found_by: BTreeMap<String, ReceiptsOf>,
-    holds: BTreeMap<String, CreditHold>,
 }
 
 impl RestoredReceipts {
@@ -38,10 +37,6 @@ impl RestoredReceipts {
             state::StateKey::KeptRequest(record) => {
                 let kept = state::restored::<KeptRequest>(key, value, binder)?;
                 self.request(record, kept.evidence);
-            }
-            state::StateKey::CreditHold(_) => {
-                let h = state::restored::<CreditHold>(key, value, binder)?;
-                self.holds.entry(h.key()).or_insert(h);
             }
             _ => return Err(PaykitError::corrupt()),
         }
@@ -119,9 +114,6 @@ impl RestoredReceipts {
         }
         for (key, row) in &self.found_by {
             tx.put(key, row)?;
-        }
-        for (key, hold) in &self.holds {
-            tx.put(key, hold)?;
         }
         Ok(tx.into_writes())
     }

@@ -2034,16 +2034,11 @@ impl Paykit {
                 if !creates {
                     return Ok(Placed::Not);
                 }
-                // Held deleted at an app that saw its messages, or a payee record whose delete
-                // holds its credit (`ch/`): the message is one for the record it saw, written
-                // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
-                // listed yet"; `receive::place`). The local writes the caller staged with it,
-                // a kept copy's drop among them, go all the same.
-                if content.is_some()
-                    && (self.app.record_seen(&key).await?.is_some()
-                        || (target.side.side() == paykit_lib::records::ActivitySide::Payee
-                            && self.payee_deletion_held(&key).await?))
-                {
+                // Held deleted at an app that saw its messages: the message is one for the
+                // record it saw, written nowhere, as the receive step decides it (Paykit spec
+                // 8.1, "Records not listed yet"; `receive::place`). The local writes the caller
+                // staged with it, a kept copy's drop among them, go all the same.
+                if content.is_some() && self.app.record_seen(&key).await?.is_some() {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }

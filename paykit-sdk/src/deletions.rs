@@ -1,5 +1,4 @@
-//! Retain a payee's verified receipts and their credit restriction (Paykit spec 6, "Verified
-//! receipts").
+//! Retain a payee's verified receipts (Paykit spec 6, "Verified receipts").
 
 mod lookup;
 mod restore;
@@ -180,23 +179,6 @@ fn signed_copy(
     Ok(activity)
 }
 
-/// A deletion restriction in current signed activity, without an observation of
-/// the deleting operation itself.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CreditHold {
-    #[serde(with = "serde_b64")]
-    pub(crate) record: [u8; 32],
-    #[serde(with = "serde_b64")]
-    marker: [u8; 32],
-}
-
-impl CreditHold {
-    pub(crate) fn key(&self) -> String {
-        key::credit_hold(&self.record)
-    }
-}
-
 /// What the verified receipts a payee app retained say of an occurrence's credit
 /// ([`Paykit::retained_credit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,13 +272,6 @@ fn usable(r: &pubky_dispatch_client::app::SharedRecord, label: Option<&Label>) -
         && r.policy == Collection::PayeeActivity.policy(label)
 }
 
-pub(crate) fn held_on_receive(
-    cx: &ReceiveContext<'_>,
-    record: &[u8; 32],
-) -> std::result::Result<bool, Fail> {
-    Ok(state::cx_get::<CreditHold>(cx, &key::credit_hold(record))?.is_some())
-}
-
 /// Durably retain a payee's signed receipt whenever a payee app issues or observes one in
 /// `paykit.payee_activity`, and the signed request of a recurring request (Paykit spec 6,
 /// "Verified receipts"; Paykit wire 5).
@@ -354,13 +329,6 @@ pub(crate) fn observe_receipt(
 }
 
 impl Paykit {
-    pub(crate) async fn payee_deletion_held(&self, record: &[u8; 32]) -> Result<bool> {
-        Ok(self
-            .local_get::<CreditHold>(&key::credit_hold(record))
-            .await?
-            .is_some())
-    }
-
     /// How the receipt of `activity`, a payee's record under `label`, binds: a Billing
     /// Period's to the signed request kept of its request record, or, while the app took
     /// none, to the one a noted request record holds (Paykit spec 8.1 step 4).

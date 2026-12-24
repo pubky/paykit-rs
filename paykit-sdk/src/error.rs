@@ -78,10 +78,6 @@ pub enum Refusal {
         /// The Allowance to confirm, with the hold in force when it was shown.
         hold: crate::AllowanceHold,
     },
-    /// A payee activity record lost credit history to a delete. A new receipt cannot
-    /// be issued for this occurrence, including by hand (Paykit spec 6).
-    #[error("Paykit spec 6: the payee record lost credit history to a delete")]
-    CreditHistoryLost,
     /// The obligation is paid: its claim is SETTLED, or its record holds the proof of a
     /// payment (Paykit spec 7.2).
     #[error("already paid")]

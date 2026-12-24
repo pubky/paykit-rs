@@ -952,11 +952,7 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
-    for prefix in [
-        key::RETAINED_RECEIPTS,
-        key::KEPT_REQUESTS,
-        key::CREDIT_HOLDS,
-    ] {
+    for prefix in [key::RETAINED_RECEIPTS, key::KEPT_REQUESTS] {
         let previous = restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's payee history cannot be read")?;
@@ -1972,9 +1968,7 @@ pub(crate) fn restore_paykit_layer(
                 settlement_marks.insert(key, value);
                 continue;
             }
-            family @ (StateKey::RetainedReceipt(..)
-            | StateKey::KeptRequest(_)
-            | StateKey::CreditHold(_)) => {
+            family @ (StateKey::RetainedReceipt(..) | StateKey::KeptRequest(_)) => {
                 history
                     .local(&key, &value, &family, &binder)
                     .map_err(|err| {
