@@ -26,7 +26,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   for a payment that another own app credited when its record can't be read:
   they refuse with `Refusal::DispatchUnavailable` (`dispatch_unavailable`,
   `RetryLater`) while the Dispatch can't be reached, and with
-  `Refusal::CreditHistoryLost` when the record is gone or shows no receipt.
+  `HeldForUserReason::RecordUnreadable` (`record_unreadable`) when the record is
+  gone or shows no receipt.
 - The version of Paykit's local state is 9. State or a backup of an earlier
   release candidate is refused.
 

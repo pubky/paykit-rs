@@ -374,12 +374,7 @@ impl Paykit {
 fn bucket_unread(reason: &KeptReason) -> Option<PaykitError> {
     match reason {
         KeptReason::Refused | KeptReason::Older(_) | KeptReason::NotFound => None,
-        _ => Some(crate::requests::read_failure(reason).unwrap_or_else(|| {
-            Refusal::DispatchUnavailable(
-                "its answer says nothing of the settlement's bucket now".into(),
-            )
-            .into()
-        })),
+        _ => Some(crate::requests::says_nothing_now(reason)),
     }
 }
 
