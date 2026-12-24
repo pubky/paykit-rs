@@ -4262,22 +4262,25 @@ impl Paykit {
         Ok((journal, loose))
     }
 
-    /// Every journal entry of `obligation`, each read with the facts laid over it
-    /// ([`JournalEntry::with_facts`]), reading `jf/` only for matching attempts.
+    /// Every journal entry of `obligation`, each read in full with the facts laid over it
+    /// ([`Paykit::journal_entry`]). The other entries are only read as far as it takes to know
+    /// that they pay another claim ([`state::ListedEntry`]), so a payment doesn't verify the
+    /// messages of every earlier one again. One that doesn't read, or whose claim key isn't
+    /// the one it pays, is still a corrupt store: it could be of this obligation.
     pub(crate) async fn journal_for_obligation(
         &self,
         obligation: &[u8; 32],
     ) -> Result<Vec<JournalEntry>> {
         let mut out = Vec::new();
-        for (_, stored) in self.local_scan::<state::StoredEntry>(key::JOURNAL).await? {
-            if &stored.obligation() != obligation {
+        for (_, listed) in self.local_scan::<state::ListedEntry>(key::JOURNAL).await? {
+            if listed.obligation() != obligation {
                 continue;
             }
-            let attempt = stored.attempt()?;
-            let facts = self
-                .local_get::<state::StoredFacts>(&key::attempt_facts(&attempt))
-                .await?;
-            out.push(stored.with_facts(facts.as_ref())?);
+            out.push(
+                self.journal_entry_on(listed.attempt(), obligation)
+                    .await?
+                    .ok_or_else(PaykitError::corrupt)?,
+            );
         }
         Ok(out)
     }

@@ -28,6 +28,7 @@ mod final_check;
 mod finish_reconcile;
 mod held_back;
 mod hold_confirmation;
+mod journal_checks;
 mod labels;
 mod list_delivery;
 mod list_offers;

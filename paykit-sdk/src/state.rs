@@ -2017,26 +2017,72 @@ impl sealed::Sealed for StoredEntry {}
 impl Stored for StoredEntry {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
         let entry = &self.0;
-        let StateKey::Journal(attempt) = family else {
-            return corrupt();
-        };
-        if let Some(under) = &entry.allowance {
-            if entry.user_started || entry.request_hash()?.is_none() || !under.valid() {
-                return corrupt();
-            }
-        }
-        if entry.attempt()? != *attempt {
-            return corrupt();
-        }
+        entry_names_key(entry, family, binder)?;
         let keys = binder.keys()?;
         let cert = binder.cert.ok_or_else(PaykitError::corrupt)?;
-        entry.check_restored(&binder.own, cert, |input| keys.blind(input))?;
-        if entry.request_hash()?.is_none()
-            && entry.natural_key != natural_key::payer_payment_record(&binder.own, attempt)
-        {
+        entry.check_restored(&binder.own, cert, |input| keys.blind(input))
+    }
+}
+
+/// What ties a journal entry to its key `family` beside its claim key: it is of the attempt
+/// the key names, and, for a payment without a request, its record is that attempt's.
+fn entry_names_key(entry: &JournalEntry, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+    let StateKey::Journal(attempt) = family else {
+        return corrupt();
+    };
+    let request = entry.request_hash()?;
+    if let Some(under) = &entry.allowance {
+        if entry.user_started || request.is_none() || !under.valid() {
             return corrupt();
         }
-        Ok(())
+    }
+    if entry.attempt()? != *attempt {
+        return corrupt();
+    }
+    if request.is_none()
+        && entry.natural_key != natural_key::payer_payment_record(&binder.own, attempt)
+    {
+        return corrupt();
+    }
+    Ok(())
+}
+
+/// Which payment a journal entry is of, to pick the entries a step is about without
+/// verifying the messages every payment of the wallet keeps: the entry reads, it is of the
+/// attempt its key names, and its claim key is the one its payee, request and Billing Period,
+/// or its attempt, blind to ([`JournalEntry::check_bound`], Paykit spec 7.2). The request, the
+/// destination's carrier and the acceptance it keeps are not verified, so it gives out only
+/// what those checks cover, never the entry: a payment is decided from an entry read in full
+/// ([`Paykit::journal_entry`]).
+pub(crate) struct ListedEntry {
+    attempt: AttemptId,
+    obligation: [u8; 32],
+}
+
+impl ListedEntry {
+    /// The attempt the entry's key names.
+    pub(crate) fn attempt(&self) -> &AttemptId {
+        &self.attempt
+    }
+
+    /// The claim the entry pays.
+    pub(crate) fn obligation(&self) -> &[u8; 32] {
+        &self.obligation
+    }
+}
+
+impl sealed::Sealed for ListedEntry {}
+
+impl BoundRead for ListedEntry {
+    fn read_at(_: &str, family: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let StoredEntry(entry) = StoredEntry::read_bytes(bytes, binder)?;
+        entry_names_key(&entry, family, binder)?;
+        let keys = binder.keys()?;
+        entry.check_bound(|input| keys.blind(input))?;
+        Ok(Self {
+            attempt: entry.attempt()?,
+            obligation: entry.obligation,
+        })
     }
 }
 
