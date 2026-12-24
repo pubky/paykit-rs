@@ -35,7 +35,7 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
 
 use crate::activity::{ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
@@ -592,11 +592,77 @@ impl Paykit {
         target: &ActivityTarget,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<Option<ActivityRecord>> {
+        self.read_period_activity(target, crossing_payee)
+            .await?
+            .map_err(|reason| match reason {
+                KeptReason::DispatchRefused { .. } => period_record_unread(),
+                reason => read_failure(&reason).unwrap_or_else(period_record_unread),
+            })
+    }
+
+    /// The parent's or period's record at `target` for the first handoff of a Billing Period
+    /// paid by hand (Paykit spec 8.2; 14, "Payment checks"): read from the Dispatch once,
+    /// before the journal shows the payment starting, and `after_paying` as that read left it,
+    /// with no request. `None` for a record that isn't there or can't be paid on.
+    ///
+    /// # Errors
+    ///
+    /// The read's failure, which shows nothing of the record; the store's.
+    pub(crate) async fn period_activity_by_hand(
+        &mut self,
+        target: &ActivityTarget,
+        crossing_payee: Option<[u8; 32]>,
+        after_paying: bool,
+    ) -> Result<Option<ActivityRecord>> {
+        let judged = if after_paying {
+            self.held_period_activity(target).await
+        } else {
+            match self.read_period_activity(target, crossing_payee).await {
+                Ok(Err(reason)) => {
+                    return Err(read_failure(&reason).unwrap_or_else(period_record_unread))
+                }
+                Ok(Ok(record)) => Ok(record),
+                Err(error) => Err(error),
+            }
+        };
+        match judged {
+            Err(PaykitError::Refused(_)) => Ok(None),
+            judged => judged,
+        }
+    }
+
+    /// The record at `target` as the app holds it, judged as one read now is. `None` for one
+    /// the app holds no copy of, or found gone.
+    async fn held_period_activity(
+        &self,
+        target: &ActivityTarget,
+    ) -> Result<Option<ActivityRecord>> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(None);
+        };
+        let gone = Condition::RecordVersion {
+            key,
+            version: RecordVersion::NONE,
+        };
+        if self.app.record_condition(&key).await? == gone {
+            return Ok(None);
+        }
+        self.checked_period_activity(target, &held).map(Some)
+    }
+
+    /// [`Paykit::current_period_activity`], with the reason of a read that shows nothing of
+    /// the record now.
+    async fn read_period_activity(
+        &mut self,
+        target: &ActivityTarget,
+        crossing_payee: Option<[u8; 32]>,
+    ) -> Result<std::result::Result<Option<ActivityRecord>, KeptReason>> {
         if let Some(held) = self.app.shared_record(&self.activity_key(target)?).await? {
             let record = self.checked_period_activity(target, &held)?;
             self.pause_of(&held).await?;
             if payment_ended(&record, crossing_payee) {
-                return Ok(Some(record));
+                return Ok(Ok(Some(record)));
             }
         }
         let read = Box::pin(self.app.read_record_fresh(&target.record_target())).await?;
@@ -610,19 +676,24 @@ impl Paykit {
             RecordRead::Kept {
                 reason: KeptReason::NotFound,
                 record: None,
-            } => return Ok(None),
+            } => return Ok(Ok(None)),
             RecordRead::Kept {
                 reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                 ..
-            } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
+            } => return Ok(Err(reason)),
             RecordRead::Kept {
                 record: Some(held), ..
             } if held.content == RecordContent::Deleted => {
                 return Err(payment_history_lost().into())
             }
+            RecordRead::Kept {
+                reason: reason @ KeptReason::DispatchRefused { .. },
+                ..
+            } => return Ok(Err(reason)),
             _ => return Err(period_record_unread()),
         };
-        self.checked_period_activity(target, &held).map(Some)
+        self.checked_period_activity(target, &held)
+            .map(|record| Ok(Some(record)))
     }
 
     /// A delete can hide the only paid proof after the claim expires (Paykit spec 6).
