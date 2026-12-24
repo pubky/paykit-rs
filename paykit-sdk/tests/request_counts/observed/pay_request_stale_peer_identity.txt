@@ -14,8 +14,8 @@ totals
   virtual time: 560 ms
   rounds: 7
   wire bytes: up 19822, down 7927
-  store calls: get 271, scan 28, commit 32, commit_if 0, acquire 0
-  store bytes: read 333485, scanned 16788, written 236438
+  store calls: get 271, scan 27, commit 32, commit_if 0, acquire 0
+  store bytes: read 333485, scanned 9247, written 236438
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
@@ -30,7 +30,7 @@ store bytes scanned by key family
   ocert/: 1706
   opq/: 0
   p/paykit/dw/: 0
-  p/paykit/j/: 15082
+  p/paykit/j/: 7541
   p/paykit/kc/: 0
 
 calls in order

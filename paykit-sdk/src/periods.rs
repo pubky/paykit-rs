@@ -1654,14 +1654,14 @@ impl Paykit {
         if unanswered {
             refuse_blocked_acceptance(blocked, request, &body, None)?;
         }
-        let restored = self.restored_attempts(&obligation).await?;
+        let earlier = self.earlier_attempts(&obligation).await?;
         let (claim, doubt_confirmed) = self
             .claim_reading(
                 &obligation,
                 &stored,
                 Some(period),
                 deadline,
-                restored,
+                earlier,
                 &options,
                 by,
                 reads,
