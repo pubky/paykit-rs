@@ -3,6 +3,7 @@ use super::{
     method::{Account, HELD_PAY_LIMIT},
     signer,
     storage::DeviceStore,
+    turns::{self, Noted},
 };
 use crate::{relay::Relays, *};
 use paykit_lib::{
@@ -72,7 +73,8 @@ pub(super) fn configured_host(
     host.rail = Arc::new(account.rail());
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
-    host.transport = env.transport;
+    host.transport = Noted::over(env.transport);
+    host.home = Noted::over(host.home);
     host.relays = Relays::Loopback;
     Arc::new(host)
 }
@@ -979,6 +981,7 @@ pub(super) fn run(backend: Backend, journey: impl AsyncFn(&World) -> TestResult 
                     let result = Box::pin(journey(&world)).await;
                     world.close().await.unwrap();
                     result.unwrap();
+                    turns::check();
                 }
             });
         })
