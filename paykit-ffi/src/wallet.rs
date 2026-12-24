@@ -9,6 +9,7 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -58,6 +59,9 @@ pub struct NativeWallet {
     pub(crate) transport: Arc<dyn Transport>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
+    /// When the newest record read of each swap provider's app was signed, by identity and App
+    /// ID, while the wallet is open: an older one served later isn't used (Dispatch spec 4.2).
+    pub(crate) swap_records_seen: std::sync::Mutex<HashMap<([u8; 32], [u8; 16]), u64>>,
 }
 
 impl NativeWallet {
@@ -94,6 +98,7 @@ impl NativeWallet {
             pace: Arc::default(),
             transport,
             relays,
+            swap_records_seen: Default::default(),
         }))
     }
 

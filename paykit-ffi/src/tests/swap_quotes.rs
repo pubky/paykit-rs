@@ -45,6 +45,8 @@ struct Answer {
     signer: Option<(AppKeys, AppCert)>,
     /// Its Homeserver goes down as it answers.
     then_away: bool,
+    /// How far its clock is ahead of the wallet's.
+    ahead_ms: i64,
     /// The HTTP response, whole, in place of a frame.
     raw: Option<Vec<u8>>,
 }
@@ -129,7 +131,9 @@ fn answered(
         .unwrap();
     let owner = rfq.message.from.identity;
     assert_eq!(rfq.message.body["amount_sat"], AMOUNT_SAT.to_string());
-    assert_eq!(rfq.message.body["respond_by"], json!(now_ms / 1000 + 30));
+    // Half a minute, and the clock tolerance.
+    assert_eq!(rfq.message.body["respond_by"], json!(now_ms / 1000 + 330));
+    let now_ms = now_ms.saturating_add_signed(answer.ahead_ms);
     if let Some(raw) = &answer.raw {
         return raw.clone();
     }
@@ -261,14 +265,15 @@ fn reverse() -> SwapQuoteRequest {
         from: "btc-lightning-bolt11".into(),
         to: "btc-regtest-p2wpkh".into(),
         amount_sat: AMOUNT_SAT,
+        unconfirmed_identity_confirmed: false,
     }
 }
 
 fn code(error: &WalletError) -> Option<&str> {
     match error {
-        WalletError::Permanent { failure } | WalletError::RetryLater { failure } => {
-            Some(&failure.code)
-        }
+        WalletError::Permanent { failure }
+        | WalletError::RetryLater { failure }
+        | WalletError::NeedsUser { failure } => Some(&failure.code),
         _ => None,
     }
 }
@@ -577,7 +582,7 @@ fn test_swap_quote_submarine_leaves_the_blocks_it_needs() {
         let request = SwapQuoteRequest {
             from: "btc-regtest-p2wpkh".into(),
             to: "btc-lightning-bolt11".into(),
-            amount_sat: AMOUNT_SAT,
+            ..reverse()
         };
         let quoting = |blocks: u64| Answer {
             quote: json!({"dir": "submarine", "from": request.from, "to": request.to,
@@ -601,7 +606,8 @@ fn test_swap_quote_submarine_leaves_the_blocks_it_needs() {
     });
 }
 
-/// With the provider's Dispatch away, the quote says that only its Homeserver vouches for it.
+/// With the provider's Dispatch away, it is asked only once the user confirms it, and the quote
+/// says that only its Homeserver vouches for it.
 /// With both away, an `identity.json` over 10 minutes old vouches for nobody.
 #[test]
 fn test_swap_quote_judges_only_on_a_fresh_identity() {
@@ -611,7 +617,14 @@ fn test_swap_quote_judges_only_on_a_fresh_identity() {
         let lookup = format!("/v1/{}/identity", provider.id());
         world.unreachable("GET", &lookup);
         assert!(!wallet.clone().swap_offers(provider.id()).await?.confirmed);
-        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "identity_unconfirmed");
+        assert_eq!(provider.times_asked(), 0);
+        let confirmed = SwapQuoteRequest {
+            unconfirmed_identity_confirmed: true,
+            ..reverse()
+        };
+        let answer = wallet.clone().swap_quote(provider.id(), confirmed).await?;
         let SwapQuoteAnswer::Quoted { quote } = answer else {
             return Err("refused".into());
         };
@@ -895,6 +908,110 @@ fn test_swap_quote_refuses_an_equivocating_provider_for_good() {
             assert_eq!(code, "swap_provider_equivocated");
         }
         assert_eq!(provider.times_asked(), 0);
+        Ok(())
+    });
+}
+
+/// A quote lasts from the time its provider signed it, by a clock within the tolerance of the
+/// wallet's.
+#[test]
+fn test_swap_quote_allows_for_the_providers_clock() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        let ahead = |ahead_ms| Answer {
+            ahead_ms,
+            ..Default::default()
+        };
+        for ahead_ms in [2_000, -2_000, 300_000] {
+            provider.answers(ahead(ahead_ms));
+            let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+            assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        }
+        provider.answers(ahead(300_001));
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_invalid");
+        Ok(())
+    });
+}
+
+/// An app whose record expires while the one before it is asked isn't asked any more.
+#[test]
+fn test_swap_quote_skips_a_record_that_expired_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let mut provider = Provider::start(world, owner).await?;
+        let (keys, cert) = unlisted(world, &provider)?;
+        list(world, &provider, &cert)?;
+        // The app listed first takes a minute and answers nothing.
+        let slow = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/swap/v1/quote", slow.local_addr()?);
+        provider.publish(world, &json!({"quote": {"https": url}}))?;
+        let clock = world.clock().clone();
+        std::thread::spawn(move || {
+            for stream in slow.incoming() {
+                let mut stream = stream.unwrap();
+                read_request(&mut stream).unwrap();
+                clock.advance_ms(60_000);
+                let _ = stream.write_all(&http("503 Service Unavailable", b""));
+            }
+        });
+        (provider.keys, provider.cert) = (keys, cert);
+        for (lasts_ms, expected) in [(60_000, 0), (600_000, 1)] {
+            let mut body = provider.body(world, &json!({}))?;
+            body.expires_at = Some(world.now_ms() + lasts_ms);
+            provider.put(world, body)?;
+            let answer = wallet.clone().swap_quote(provider.id(), reverse()).await;
+            assert_eq!(answer.is_ok(), expected == 1);
+            if let Err(error) = &answer {
+                assert_eq!(code(error), Some("swap_quote_unanswered"));
+            }
+            assert_eq!(provider.times_asked(), expected);
+        }
+        Ok(())
+    });
+}
+
+/// Discovery waits a short grace for the provider's Dispatch, and nobody is asked on what it
+/// didn't confirm by then.
+#[test]
+fn test_swap_offers_wait_a_short_grace_for_the_dispatch() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        world.hold_back("GET", &format!("/v1/{}/identity", provider.id()));
+        let offers = wallet.clone().swap_offers(provider.id()).await?;
+        assert_eq!(offers.offers.len(), 1);
+        assert!(!offers.confirmed);
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "identity_unconfirmed");
+        assert_eq!(provider.times_asked(), 0);
+        world.let_go();
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { quote } if quote.confirmed));
+        Ok(())
+    });
+}
+
+/// A record older than one the wallet read before isn't used: it may name an endpoint the
+/// provider withdrew.
+#[test]
+fn test_swap_quote_skips_a_record_older_than_one_seen() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        let older = provider.body(world, &json!({}))?;
+        world.advance_ms(1_000);
+        provider.publish(world, &json!({"edges": []}))?;
+        let offers = wallet.clone().swap_offers(provider.id()).await?;
+        assert_eq!(offers.offers.len(), 1);
+        provider.put(world, older)?;
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
+        assert_eq!(provider.times_asked(), 0);
+        world.advance_ms(1_000);
+        provider.publish(world, &json!({}))?;
+        wallet.clone().swap_quote(provider.id(), reverse()).await?;
         Ok(())
     });
 }
