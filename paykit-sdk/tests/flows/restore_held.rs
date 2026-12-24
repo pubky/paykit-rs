@@ -663,6 +663,71 @@ async fn carried_list(in_place: bool) {
     receive_message(&mut wallet, &fresh).await;
 }
 
+/// The fresh withdrawal can go while the rest of the feed keeps the carried list undecided. It
+/// doesn't take that list back: the list stays held, and the host is told once it is withdrawn
+/// (Paykit spec 7.2).
+#[tokio::test]
+async fn test_restore_held_list_is_told_after_its_withdrawal_went() {
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, store()).await;
+    let to = w.alice_id();
+    shop.app_mut().hold_queued(&to).await.unwrap();
+    shop.publish_list_to(to, publishing::offered("lno1first"))
+        .await
+        .unwrap();
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    let [original] = queued.as_slice() else {
+        panic!("expected the list alone: {queued:?}")
+    };
+    let original = original.msg_id.clone();
+    shop.app_mut().release_queued(&to).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let config = PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..Default::default()
+    });
+    let mut shop = Box::pin(Paykit::restore(
+        w.env(&w.bob, store()),
+        config,
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    read_restored_client(&mut shop).await;
+    for _ in 0..=FEED_PAGES_PER_READ {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[shop.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+
+    let read = shop.receive(None).await.unwrap();
+    assert!(read.report.more && read.records_unlisted.is_none());
+    assert_eq!(read.held_messages.still_held, Some(1));
+    assert!(held(&shop, &original).await);
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    assert_eq!(queued.len(), 2, "the list and its withdrawal: {queued:?}");
+
+    withdrawn(&mut shop).await;
+    assert!(!held(&shop, &original).await);
+    let next = shop.receive(None).await.unwrap();
+    let told = next.report.events.iter().filter(
+        |event| matches!(event, AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == original),
+    );
+    assert_eq!(told.count(), 1);
+}
+
 async fn sent_list(shop: &Paykit, to: &[u8; 32]) -> (String, PrivatePaymentList) {
     let sent = shop.app().sent_to(to, 0, u64::MAX).await.unwrap();
     let lists: Vec<_> = sent
