@@ -1124,7 +1124,7 @@ The identity's settlement marks (spec 6, Settlement marks), in at most 1,024 buc
 | `v` | int | yes | 1 |
 | `marks` | b64 | yes | the bucket's marks, 23 bytes each, concatenated in ascending byte order: the settlement's tag (12 bytes), the occurrence's kind (1 byte), the occurrence's tag (8 bytes) (1.5) and the day (2 bytes, below); at most 8,500 marks |
 
-**Kinds:** `1` a one-time request, `2` a Billing Period, `3` a payment without a request. A later version may add kinds, and every mark has the form above whatever its kind. A mark of any other kind, `0` included, is valid. An app keeps it byte for byte in every write and merge, and takes its settlement as credited to another occurrence, as any mark of one.
+**Kinds:** `1` a one-time request, `2` a Billing Period, `3` a payment without a request. A later version may add kinds, and every mark has the form above whatever its kind. A mark of any other kind, `0` included, is valid. An app keeps its bytes as they are and takes its settlement as credited to another occurrence, as any mark of one. The rules for two marks of one settlement and for a full bucket (Seen marks and Over capacity, below) are the same for it.
 
 **Day:** the number of whole days from 1 January 1970 UTC to the later of the payment's verified payment time and the highest service time the writer has verified at the credit, as an unsigned 16-bit integer, big-endian: `min(floor(t / 86,400,000), 65,535)` for `t` in Unix milliseconds. Readers check nothing about it, and it decides no credit in this version.
 
@@ -1285,12 +1285,12 @@ A finished activity record moves to a sealed history file at the user's Homeserv
 |---|---|---|
 | Payment Request, one-time | its `created_at` | the `deadline` of an attempt on it (4.5), if it carries one |
 | Payment Request, recurring | its `created_at` | `proposal_expires_at` plus 1 ms, if it has one |
-| Billing Period | the earlier of its `ends_at` and its deadline | the `deadline` of an attempt on it (4.5), if the request has a payment deadline |
+| Billing Period | the earlier of its `ends_at` and its deadline, if it has one | the `deadline` of an attempt on it (4.5), if the request has a payment deadline |
 | Private Payment List | its `created_at` | none |
 | Payment without a request | none | none |
 
 - A subject with a date is **old** exactly when `now >= date + 2,592,000,000`, `now` being the later of the device clock and the highest service time the app has verified (spec 6.1). A sum past 64 bits is never reached.
-- **A move's delete** carries the condition `server_time_in` with `start` = the latest of the date, the deadline and the service time of the record's last write, plus 2,592,600,000 ms, and `end` null (Dispatch wire 6.3). For the request record of an accepted recurring request that has an `ends_at` and is neither rejected nor cancelled, the end of its last Billing Period and that period's deadline count too. The number is 30 days and 10 minutes. So a subject whose deadline hasn't passed was never moved, and a payment or an acceptance of it by hand needs no look-up (spec 6.1, Not here).
+- **A move's delete** carries the condition `server_time_in` with `start` = the latest of the date and the deadline, where the subject has them, and the service time of the record's last write, plus 2,592,600,000 ms, and `end` null (Dispatch wire 6.3). For the request record of an accepted recurring request that has an `ends_at` and is neither rejected nor cancelled, the end of its last Billing Period and that period's deadline count too. For a Billing Period whose request record at the Dispatch holds a rejection or a cancellation, the service time of that record's last write counts too. The number is 30 days and 10 minutes. So a subject whose deadline hasn't passed was never moved, and a payment or an acceptance of it by hand needs no look-up, unless the app has read a delete of its record (spec 6.1, Not here).
 
 Vectors: `identifiers.json` `policies` holds the permanent policies and their hashes, a label's among them. `periods.json` `history_dates` gives dates of each kind and whether each subject is old, by either clock, at the limit, a millisecond before it and after it. The files' vectors are the Dispatch's.
 
