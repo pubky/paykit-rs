@@ -781,7 +781,8 @@ then answers:
   held from every automatic payment and repeat, and paid by hand only over its
   doubt, until the user decides it, when they choose to (`resolve_attempt`). A
   one-time request's row shows its doubt (`RequestStatus::MayBePaid`), and a
-  Billing Period's view its own (`PeriodView::may_be_paid`). An unrequested
+  Billing Period's view its own (`PeriodView::may_be_paid`, set for a payment
+  still being made too). An unrequested
   payment's is in the report. `Paykit::reconcile` lists the ones in doubt
   again, after the end too. The finish decides, acknowledges or clears nothing
   of them. A restore whose first read gave no verdict counts as not clean, and
@@ -1075,7 +1076,7 @@ read or believed: show no amount then, not zero. It is for display;
 | `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. |
 | `RequestStatus::Paid` | Show it as paid based on the settlement or held payment proof. |
 | `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
-| `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. |
+| `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. While it is absent, show that the subscription is being cancelled: the user's cancellation isn't recorded yet. |
 | `RequestStatus::Expired` | Show that the unpaid proposal expired. |
 | `RequestStatus::Held` | Show the current restore or missed-item hold and ask for confirmation. |
 | `RequestStatus::Unrecorded` | Show the received request while its record is still owed. Keep payment actions disabled. |
@@ -1142,6 +1143,8 @@ every time. `first` returns an error only when the first period is out of range,
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
 attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
+`may_be_paid` is set while a payment of the period is being made, by this wallet or
+another own one, and while its outcome isn't known.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
@@ -1166,6 +1169,34 @@ authorized quote through `PayOptions::with_rate_authorized`.
 The SDK checks the automatic payment window, the request and period records, and the
 usual payment restrictions again before handoff. A missed period remains available for
 `pay_period` when its other payment conditions hold.
+
+### Cancelling a subscription
+
+`cancel_request` ends a subscription the user pays, also while one of its Billing Periods
+is being paid or its payment's outcome isn't known (Paykit spec 8.2, "Ending"). No payment
+of a period starts after it, by hand, automatically or under an Allowance, from any of
+the user's wallets. A payment already handed to the payment method goes on to its outcome,
+and its proof counts, with the subscription still cancelled. One that this wallet had not
+handed off yet is written `failed`, and `payment_outcomes` tells it.
+
+After the call, show each period whose `PeriodView::may_be_paid` is set as one that may
+still be paid. It is a status: ask the user nothing. It clears with the payment's outcome,
+so keep calling `receive` and `resume_payments` as before. A failed payment that another
+of the user's wallets made keeps it set here, since only that wallet's payment method can
+tell that nothing was paid (Paykit spec 7.1).
+
+When the call fails and the error's `kept_batch()` names a batch, don't call it again: this
+wallet starts no payment of the subscription any more, and `receive` or `resume_payments`
+finishes the cancellation, with nothing to ask the user. The same holds when the app ends
+during the call, or the store can't tell whether it kept the cancellation: read the
+request again, and while it shows `RequestStatus::Cancelled`, the cancellation goes on by
+itself. After any other error the call changed nothing. Until it is recorded, the
+subscription shows `RequestStatus::Cancelled` with no `stopped_by`, and another of the
+user's wallets may still pay it. Show that state as being cancelled, not as done, until
+`stopped_by` is set. A `PaykitError::Conflict` means that the user's other wallets kept
+writing the request through 3 tries: nothing was cancelled, so call it again. When the
+user cancels again while the first cancellation still waits, the call finishes that one
+and answers `Refusal::Cancelled`, or names its batch again.
 
 ## Blocked counterparties
 
@@ -1231,7 +1262,7 @@ A swap that pays a Paykit payment is one attempt, opened before the commit and f
 3. When the contract comes, verify it with its lockup and hold invoice, and write it with `swapWriteRecord`. The write is refused (`FenceClosed`) past the quote's `valid_until`: don't fund. Write `recovered: false` with it; `true` is taken only for a contract recovered after a provider loss.
 4. `swapFundPayment`, for a submarine swap with the signed lockup not yet broadcast. It records that funding starts, before the funding deadline or not at all, and only then calls the payment method's `pay` with the attempt ID. `pay` pays the hold invoice, or broadcasts exactly that lockup, and answers pending until the swap completes. A record that pays an attempt takes its first funding evidence from this call only.
 
-`Unfunded` from either ending call means that no payment was started and none will be: the attempt ended, and a record with a contract holds `unfunded`. Its outcome is `Pending` until the attempt's end reaches the claim, which `resumePayments` finishes. After an error, look at the attempt in `payments`: one with `commitPending` still waits, so call again. One without it was handed off or ended: a repeat of either call tells an ended one, and is refused for one handed off, which `resumePayments` finishes. `swapFailPayment` ends an attempt that will not be funded, only on proof read from the Dispatch: no commit was made, the provider refused it, the quote expired with no contract, the funding deadline passed, or the swap's record was compacted long after its end. Until then it answers `RetryLater`, also while the record waits for its recovery after a provider loss. Both calls answer it too while the record holds conflicting copies, until a newer write to it settles them. Both calls answer that for an attempt that ended already too, while its commit may still land or its record awaits its recovery: keep its attempt ID and keep calling, so that a contract that comes back is recorded `unfunded`. While the record holds conflicting copies (`divergent` in `swapReadRecord`), an end that one copy shows proves nothing, since another may show a funding. Both calls answer `NeedsUser` with `swap_copies_conflict` instead where the copy read shows the swap unfunded, refused or compacted, and `swapWriteRecord` does where the record it would write shows that, since the write removes the other copies. Repeating the call changes nothing, and neither does `swapFailPayment` past the funding deadline: show the payment as unresolved. Two writes still settle the copies, and then call again: a contract recovered for a refused swap (`recovered: true`), and evidence that undoes a timeout, a transaction seen on chain or, for a submarine swap, the preimage. A timeout (`unfunded` with `timed_out`) in a copy without `uploaded` is no end: the calls answer `RetryLater`, and any `swapWriteRecord` settles the copies. These are no waits either: `dispatch_client_hold` from `swapOpenPayment`, `swapCommit` and `swapFundPayment`, while the wallet reconciles after a restore; `swap_quote_used` from the first two, for a quote that has a record already, which may be this wallet's own commit whose answer was lost, so read the record before anything else ("Wallet errors"); `swap_not_fundable` from `swapFundPayment`, for a record that can't be funded on any more, so end the attempt with `swapFailPayment` past the funding deadline; `swap_resolved` from `swapFailPayment`, for a swap with no contract that the user resolved, whose attempt stays open; and `swap_record_unreadable` from `swapFundPayment` and `swapFailPayment`, for a record a newer version of the app wrote or that is damaged (`swapRecords` isn't `complete` then): ask the user to update the app, and call again after that. After a restart, `payments` lists the attempts that still wait with `commitPending`; take each on with these two calls. An ended attempt has no `commitPending`: repeat `swapFailPayment` with each attempt ID you kept until it answers `Unfunded`.
+`Unfunded` from either ending call means that no payment was started and none will be: the attempt ended, and a record with a contract holds `unfunded`. Its outcome is `Pending` until the attempt's end reaches the claim, which `resumePayments` finishes. After an error, look at the attempt in `payments`: one with `commitPending` still waits, so call again. One without it was handed off or ended: a repeat of either call tells an ended one, and is refused for one handed off, which `resumePayments` finishes. `swapFailPayment` ends an attempt that will not be funded, only on proof read from the Dispatch: no commit was made, the provider refused it, the quote expired with no contract, the funding deadline passed, or the swap's record was compacted long after its end. Until then it answers `RetryLater`, also while the record waits for its recovery after a provider loss. Both calls answer it too while the record holds conflicting copies, until a newer write to it settles them. Both calls answer that for an attempt that ended already too, while its commit may still land or its record awaits its recovery: keep its attempt ID and keep calling, so that a contract that comes back is recorded `unfunded`. While the record holds conflicting copies (`divergent` in `swapReadRecord`), an end that one copy shows proves nothing, since another may show a funding. Both calls answer `NeedsUser` with `swap_copies_conflict` instead where the copy read shows the swap unfunded, refused or compacted, and `swapWriteRecord` does where the record it would write shows that, since the write removes the other copies. Repeating the call changes nothing, and neither does `swapFailPayment` past the funding deadline: show the payment as unresolved. Two writes still settle the copies, and then call again: a contract recovered for a refused swap (`recovered: true`), and evidence that undoes a timeout, a transaction seen on chain or, for a submarine swap, the preimage. A timeout (`unfunded` with `timed_out`) in a copy without `uploaded`, or without `final_at`, is no end: the calls answer `RetryLater`, and any `swapWriteRecord` settles the copies. A compacted copy is always an end, whatever its other members say, and neither write settles it. While a newer write only waits to be taken, the calls answer `RetryLater` whatever the copy shows. These are no waits either: `dispatch_client_hold` from `swapOpenPayment`, `swapCommit` and `swapFundPayment`, while the wallet reconciles after a restore; `swap_quote_used` from the first two, for a quote that has a record already, which may be this wallet's own commit whose answer was lost, so read the record before anything else ("Wallet errors"); `swap_not_fundable` from `swapFundPayment`, for a record that can't be funded on any more, so end the attempt with `swapFailPayment` past the funding deadline; `swap_resolved` from `swapFailPayment`, for a swap with no contract that the user resolved, whose attempt stays open; and `swap_record_unreadable` from `swapFundPayment` and `swapFailPayment`, for a record a newer version of the app wrote or that is damaged (`swapRecords` isn't `complete` then): ask the user to update the app, and call again after that. After a restart, `payments` lists the attempts that still wait with `commitPending`; take each on with these two calls. An ended attempt has no `commitPending`: repeat `swapFailPayment` with each attempt ID you kept until it answers `Unfunded`.
 
 Your payment method answers `payment` for a swap's attempt from the swap's record. It can't call the wallet from there, so keep the latest `swapReadRecord` of each swap that still runs, read again when a status arrives and after each of your writes, and pass it to `swapPaymentOutcome`, a plain function, with the attempt ID and what you know beside the record (`SwapFacts`: a preimage, how the lockup was spent with 6 confirmations, and the checks for a payment that failed back, a lockup that a conflicting transaction invalidated, or a swap the user resolved). Unset facts are always safe. Then answer:
 
@@ -1535,6 +1566,7 @@ In the copy left behind:
 
 - Any call can find it out: after a load the app looks before its first write or backup, which is then refused as below. The `receive` that finds it out reports `AppEvent::RegisteredElsewhere` (`AccountEvent.RegisteredElsewhere` in the wallet bindings), with the service's time of the registration where it is known. From then on `receive`, a payment, every send and every backup is refused with `AppRefusal::Paused` (code `paused`). Nothing is paid or sent. A payment already with the payment method goes on there; its outcome is recorded once this copy is taken back, and by the other copy when it reconciles.
 - `Paykit::paused` (`paused` in the bindings) tells it at any time, with no request. Ask it right after a load and after any call refused as `paused`, and show a status such as "Payments now run on your other phone". There is no question to answer, and no prompt.
+- An open swap goes on in the other copy, which reads the same records. This copy starts and funds none and broadcasts no first claim of a reverse swap. It starts no refund either; it only keeps bumping a claim or refund it already broadcast (`specs/swap/spec.md` Section 9.2).
 - What the wallet held stays readable, such as `requests` and `payments`, but no longer changes. A copy that paused before it had listed its shared records, as soon after a restore, may lack some of them: `requests`, `allowances`, `receipts` and `payee_activity` are then refused as `paused` too.
 
 The user can take this device back, when they choose to: offer it as an action beside the status, never as a prompt. The host then calls `Paykit::restore` (`WalletHost.restore`) with this app's ID and the app's newest backup, over the same store. A paused copy takes no backup, so the newest one is the other copy's: fetch it from the Homeserver first. The restore keeps what only this store holds, such as the proof of a payment not sent yet, and the other copy pauses in its turn. It then goes as any restore: `receive`, `finish_reconcile`, and the lists below.
@@ -1655,6 +1687,10 @@ On `app_removed`:
 4. **Read before offering a payment.** In the new wallet call `receive`, then `reconcile`, and `reconcile` again while it answers `records_unlisted`. Only then show a request as unpaid: before that, the wallet may not have read the payments of the removed app. A request the removed app paid shows `Paid`, and paying it is refused `already_paid`.
 
 A payment that was still open at the removal shows `MayBePaid` in the new wallet, also after a restart, and paying it is refused `may_be_paid_reconcile`. Show that it may already be paid and ask nothing: the wallet never pays it again by itself. Only if the user opens it and chooses to pay it by hand, show once the warning that it may already be paid. On the user's yes, call `resolveConfirmedAttempt` with `Unknown` for the attempt `reconcile` listed, pay, and pass the `may_be_paid` refusal this returns back in `confirmedRefusals`, with no second question. The payment is refused `already_paid` if the payment method knows the earlier one was paid.
+
+In a wallet that swaps, take the open swaps from `swapRecords()`, which still answers, and stop what would start one. Keep bumping a claim or refund already broadcast, which needs only the chain. Start neither from the removed wallet: it can no longer record a claim, and it may not learn that the provider already paid a submarine swap's invoice. The new wallet, which reads the same records, claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. Say so when offering "Connect again" with a swap open. If no claim of a reverse swap was ever broadcast, its Lightning payment fails back; once one was, the provider can keep that payment and refund itself after the timeout, so the claim has to confirm. A submarine refund has no deadline (`specs/swap/spec.md` Section 9.2).
+
+After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. `specs/swap/spec.md` Section 9.2 has the new wallet rebuild each record it lacks from there, but the bindings have no call for that yet. Don't copy one with `swapWriteRecord`: it would read as a swap nobody funded, and its payment as failed. Show such a swap as open.
 
 The payee may never get a proof of a payment that was open at the removal. A payee whose payment method watches a single-use endpoint still sees that payment by itself.
 
@@ -1857,7 +1893,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::PricedByRate` | Obtain authorization for this exact quote from the user or their bounded policy (Scheduling a Billing Period). |
 | `Refusal::IdentityUnavailable` | Refresh the required identity before retrying. |
 | `Refusal::IdentityUnconfirmed` | Ask for explicit confirmation before using a public destination without Dispatch confirmation. |
-| `Refusal::PaymentInProgress` | Wait for the existing attempt before rejecting or cancelling. |
+| `Refusal::PaymentInProgress` | Wait for the existing attempt before rejecting the request or cancelling a one-time one. A payment under way never refuses a subscription's cancellation. |
 | `Refusal::NotCurrent` | Refresh authority and reconcile the existing attempt under the current provider and certificate. |
 | `Refusal::AppRemoved` | The user removed this app in the signer app. Say so once and offer to connect again, as under "After the signer removed this app". |
 | `Refusal::NotNow` | Wait as its `NotNowReason` names, then call again: a later call, a read or the signer coming online clears it. |
@@ -1964,7 +2000,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `destination_changed` | `HeldForUserReason::DestinationChanged` | `NeedsUser` | A payment, of a request or without one, named the destination the user was shown (`request_destination_preview`, `period_destination_preview`, `contact_destination_preview`), and that can't be paid as shown any more: the payee replaced its list, a single-use endpoint was used, a list expired, the method would transfer another amount than the one shown, the method pays nothing the payee offers any more, or the name was never one the payee offered. No attempt, activity record or journal entry was made and nothing was paid. Preview again, show the destinations listed now and pay one only once the user approves it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
-| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |
+| `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. So does a Private Payment List that a removed app brought to the new service after a provider loss: the payee's next list ends it, or the user pays by hand. |
 | `held_for_user` | a `HeldForUserReason` the bindings don't know | `NeedsUser` | Show `reason()` to the user. |
 | `attempt_check` | `HeldForUserReason::AttemptCheck` | `NeedsUser` | Inside `attempt_failed`: a check before money moved failed and nothing was paid. A new payment is the user's decision once the check can pass, for a certificate expiring soon after the signer renews it. |
 | `reload_required` | `HeldForUserReason::ReloadRequired` | `NeedsUser` | The host reloads the wallet before editing its record. Show nothing. |

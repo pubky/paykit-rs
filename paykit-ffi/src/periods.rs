@@ -70,7 +70,7 @@ pub struct RecurringRequest {
     pub stop_reason: Option<String>,
     /// Who stopped the request or subscription, when it is `Rejected`, always by the payer,
     /// or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
-    /// otherwise.
+    /// otherwise, and while this app's own cancellation isn't recorded yet.
     pub stopped_by: Option<crate::StoppedBy>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,

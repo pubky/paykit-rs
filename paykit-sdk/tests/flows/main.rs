@@ -82,6 +82,7 @@ mod senders;
 mod single_use_lists;
 mod spam;
 mod stored;
+mod subscription_cancelled;
 mod unrequested;
 mod unrequested_claim;
 mod waiting_proofs;

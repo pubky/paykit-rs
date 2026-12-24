@@ -507,9 +507,11 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
     pays the provider's Lightning hold invoice; provider locks on-chain HTLC (`taproot_boltz` or
     `p2wsh`) within `fund_within_secs`; at `required_confirmations`, provider sends `swap.status`
     (`claimable: true`, `notify: true`); owner wakes and broadcasts the preimage claim paying the
-    Payee's exact on-chain output. While the Lightning payment is unsettled, claims stop at
-    `CLAIM_ABORT_MARGIN` (6 blocks before timeout); once settled on the owner's node, claims MUST
-    keep bumping — lowering the change output within the pre-reserved claim fee budget first, then
+    Payee's exact on-chain output. While the Lightning payment is unsettled, no first claim is
+    broadcast from `CLAIM_ABORT_MARGIN` (6 blocks before timeout), except as swap spec Section 6,
+    Abort, says, and none at all once the payment failed back (Failed back there); a claim already
+    broadcast, and any claim once the payment settled on the owner's node, MUST keep bumping —
+    lowering the change output within the pre-reserved claim fee budget first, then
     adding wallet coins via a CPFP child transaction if that budget is exhausted, never taking fees
     from the Payee's output — until either the claim or a provider refund confirms (`pubky-swap#142`
     Section 7.1), with `orphan_after` sized past the timeout to cover the bumping window (step 1
@@ -686,30 +688,45 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        record never holds it. A record holding `user_resolved: true` whose attempt the adapter
        has answered `Failed` keeps that answer when a contract is recovered later, unless the
        record shows evidence of payment (swap spec Section 6, Several devices).
+     - For a disputed record (swap spec Section 6, `disputed`) these answers come before every
+       other in this item and item 6: `Paid` on the evidence below; `Failed` once the provider's
+       refund of a reverse lockup, or a claim of it as item 6 says, has 6 confirmations, or once
+       it holds `user_resolved: true` and the wallet has accounted for earlier funding as below,
+       with a contract or without one; otherwise `Pending` with a contract, and
+       `Err(RailError::Unavailable)` without one. An attempt that no record names answers
+       `Unavailable` too while the copies of any record stand, and while any disputed record holds
+       no `paykit`, since a copy dropped or not uploaded may name it. The user ends the second by
+       marking that record as paying no Paykit request (swap spec Section 6, `paykit`). A `Failed`
+       already answered on `user_resolved: true` stays, as above.
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
        still confirm.
      - `Err(RailError::Unavailable)` whenever it can't read the record or the funding history
        now, and for every attempt it can't place while the owner's records are being uploaded
-       again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt from a
-       provider's listing (swap spec Section 9.3) names no Paykit attempt, final or not, since a
+       again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt after
+       that loss (swap spec Sections 9.2, 9.3), other than one written as it is because it shows
+       its end (Section 9.2 there), names no Paykit attempt, final or not, since a
        final one may be the swap that paid or refunded this attempt. The user ends that by
        marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). The
        same answer holds for an uploaded record with no contract past `valid_until` (swap spec
        Section 6, Several devices). The user resolves that from a payee receipt, or by confirming
        the swap never ran, which writes `user_resolved: true` into the record. A confirmation alone
-       is no evidence: the adapter answers `Failed` on it only while the record holds no contract,
-       and only after the wallet has accounted for earlier funding (Paykit spec 7.3), that is, the
+       is no evidence: the adapter answers `Failed` on it only while the record holds no contract
+       or is disputed, and only after the wallet has accounted for earlier funding
+       (Paykit spec 7.3), that is, the
        tip is past the latest timeout the quote allows, and: for a submarine swap, the commit's
        invoice has expired and the owner's on-chain history since the quote shows no spend,
        confirmed or unconfirmed, that it can't place; for a reverse swap, the owner's Lightning
-       history shows no payment of the commit's `payment_hash` at all, failed back or not, and
+       history shows no payment of the commit's `payment_hash` at all, failed back or not (where
+       the record holds a contract, one that failed back is no bar), and
        neither the chain nor the mempool shows an output paying `paykit.pay_to`'s exact address and
-       amount since the quote. A wallet missing either history can't account for it. After that
+       amount since the quote; and for either, where the record holds a contract, the wallet
+       shows that nothing was ever locked, as swap spec Section 6, Several devices, asks before
+       the word is written: no lockup means no claim that could still pay the payee. A wallet missing either history can't account for it. After that
        answer, a contract recovered later changes it only with evidence of payment, which this check
-       rules out (swap spec Section 6, Several devices). Until then it answers `Unavailable`. It
-       never answers
+       rules out (swap spec Section 6, Several devices). Until then it answers `Pending` on a
+       disputed record with a contract, as above, and `Unavailable` on any other. It never answers
        `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume keeps the entry
        for later and finishes the rest; a reconcile that asks about an attempt outside the journal
        stops with the error and runs again later.
@@ -748,11 +765,12 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      in `compacted` too) on a submarine swap, never the swap's fees. It answers `None`, so the
      Executor treats the history as incomplete, whenever it can't read `swap.swaps` in full or
      would answer `Unavailable` above for any swap's attempt (an upload in progress, an
-     unmarked rebuilt record, a funding history it can't read now). A swap that item 6 fails
+     unmarked rebuilt or disputed record, a funding history it can't read now). A swap that item 6 fails
      as "Nothing was funded" is not listed, as Paykit spec 8.3 says of a handoff that never
      happened: one with no funding started, or with `unfunded` set without `timed_out` (the
      funder stopped before the handoff, or the funding deadline passed). A swap with funding
-     started and `timed_out` set is listed, since its leg may have been handed off; a swap
+     started and `timed_out` set is listed, since its leg may have been handed off, and so is a
+     disputed one with a contract until the user's word fails it (item 5); a swap
      the adapter can't yet tell funded or not makes the answer `None`; and a swap's attempt is listed once, as the swap's handoff,
      never again under the method that funded it.
 
@@ -773,7 +791,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        `compacted` member.
   6. **Definitive failure (`#302`; swap spec Section 10):** the adapter answers `Failed`, or the
      SDK writes `failed`, only in these cases, each on evidence in the `swap.swaps` record or on
-     chain, so a restored wallet reads the same answer:
+     chain, so a restored wallet reads the same answer; on a disputed record, only as
+     item 5 says:
      - Nothing was funded:
        - the adapter failed the attempt on proof that no swap exists, or the quote expired with no
          contract in the record (item 2), outside uploads and `user_resolved` records (item 5);
@@ -793,9 +812,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          before revealing), outside any upload after a provider loss (item 5). From then on no app
          claims the lockup, so it can't pay the payee;
        - the provider's refund of a reverse lockup has 6 confirmations, read from the chain.
-       - a confirmed reverse claim of a record holding `user_resolved: true` has 6 confirmations
-         and no output paying `paykit.pay_to`'s exact address and amount (swap spec Section 6,
-         Several devices).
+       - a reverse claim of the swap's lockup has 6 confirmations and no output paying
+         `paykit.pay_to`'s exact address and amount (swap spec Section 6, Several devices).
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
        with `timed_out`
        under swap spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose

@@ -830,11 +830,16 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
         AppError::Dispatch(dispatch) => {
             let (category, code) = dispatch_client_category(dispatch);
             let (category, mut failure) = failure(category, &code);
-            if let ClientError::Dispatch { retry_after, .. }
-            | ClientError::UnknownCode { retry_after, .. }
-            | ClientError::BodyUnread { retry_after, .. } = dispatch
-            {
-                failure.retry_after_ms = retry_after.map(|s| s.saturating_mul(1000));
+            match dispatch {
+                // A refusal whose code the client doesn't know asks for no later try (Dispatch
+                // wire 7.6).
+                ClientError::UnknownCode { .. } if dispatch.retry().is_none() => {}
+                ClientError::Dispatch { retry_after, .. }
+                | ClientError::UnknownCode { retry_after, .. }
+                | ClientError::BodyUnread { retry_after, .. } => {
+                    failure.retry_after_ms = retry_after.map(|s| s.saturating_mul(1000));
+                }
+                _ => {}
             }
             if let ClientError::Dispatch {
                 code: pubky_dispatch_core::http::ErrorCode::QuotaExceeded,

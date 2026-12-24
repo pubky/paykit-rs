@@ -125,7 +125,10 @@ impl Paykit {
                 .len()
                 .div_ceil(pubky_dispatch_client::app::LISTING_PAGES_PER_READ as usize);
             for _ in 0..reads {
-                let summary = Box::pin(self.receive(None)).await?;
+                // A batch this read keeps isn't the call's own.
+                let summary = Box::pin(self.receive(None))
+                    .await
+                    .map_err(crate::error::PaykitError::of_an_earlier_step)?;
                 let more = summary.report.more && !summary.report.stopped;
                 // The receive took any summary kept before and holds it in this one.
                 self.remember_read(summary);
