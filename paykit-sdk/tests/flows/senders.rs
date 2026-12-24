@@ -396,6 +396,51 @@ async fn test_senders_turns_of_several_contacts_read_the_lists_once() {
     }
 }
 
+/// A deny change told after a read of the lists that failed has them read again, once however
+/// many contacts wait, also where that read fails too.
+#[tokio::test]
+async fn test_senders_deny_change_after_a_failed_read_has_the_lists_read_again() {
+    for fails_again in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        shop.send_apart();
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut other = w
+            .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
+            .await;
+        let to = wallet.identity();
+        for to in [to, nobody(&w, "one"), nobody(&w, "two")] {
+            queue(&w, &mut shop, to, "1").await;
+        }
+        w.clock.advance_ms(HOUR_MS);
+        let unanswered = || {
+            w.bob.dispatch().fail_next(Fault::Unanswered {
+                path: "/allow".into(),
+                after: 0,
+            });
+        };
+        unanswered();
+        let (mut open, from) = (shop.take_sendings(), w.router.log().len());
+        let first = open.iter().position(|next| next.to() != to).unwrap();
+        finish(&mut shop, open.remove(first)).await;
+        assert_eq!(asked(&w, from, "/allow"), 1);
+
+        other.block(&nobody(&w, "blocked")).await.unwrap();
+        shop.app_mut().receive(None).await.unwrap();
+        if fails_again {
+            unanswered();
+        }
+        let from = w.router.log().len();
+        for next in open {
+            finish(&mut shop, next).await;
+        }
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        let got = usize::from(!fails_again);
+        assert_eq!(received(&mut wallet).await.len(), got);
+    }
+}
+
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
 /// `identity.json` it has to read again.
 async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {

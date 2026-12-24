@@ -28,6 +28,8 @@ pub(crate) struct Senders {
     /// The service time as the last call that noted a message or tried one knew it, so the
     /// sends of a call read the lists no more often than the call would have.
     time: CarriedTime,
+    /// The deny change told by the last turn, with no read of the lists since.
+    told: Option<u64>,
 }
 
 /// What is to be sent to one contact.
@@ -246,11 +248,15 @@ impl Paykit {
         self.require_first_read()?;
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
-        // was told since: the lists are then read again (Paykit spec 8.1).
+        // was told: the lists are then read again (Paykit spec 8.1), once for each change where
+        // that read fails.
         let mut time = self.senders.time;
-        if self.local_get::<u64>(key::LISTS_TOLD).await?.is_some() {
+        let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
+        if told.is_some() {
             time.observed = None;
+            time.failed &= told == self.senders.told;
         }
+        self.senders.told = told;
         self.protocol.delivery.carry(time);
         self.note_service_time().await?;
         if let Some(copy) = sending.copy.take() {
