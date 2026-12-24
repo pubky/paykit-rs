@@ -52,9 +52,9 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchCopy, Initiator, KeptBatch,
-    KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
+    Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
+    RecordContent, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -2294,6 +2294,16 @@ impl Answered {
 /// entry back to `Attempted`: `commit_pending`, the blocked payee's confirmation, and the payee
 /// version the user's confirmation over an unconfirmed lookup was given for.
 type StagedFlags = (bool, bool, Option<String>, Vec<String>);
+
+/// The view of the claim `kept` that a judgement made without a read goes by, as the payment
+/// goes by the one the Dispatch shows it: none of a claim known to be gone, whose attempts are
+/// then in doubt ([`pubky_dispatch_client::app::App::claim_doubt`]) and no other wallet's to
+/// finish. A claim seen SETTLED stays paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3,
+/// 12.6).
+pub(crate) fn counted_view(kept: ClaimEvidence) -> Option<ClaimView> {
+    let settled = kept.view.status == ClaimStatus::Settled;
+    (settled || !kept.gone).then_some(kept.view)
+}
 
 /// The earlier attempts `doubt` names: those the payment method still reports pending, other
 /// own apps' failures and those the claim shows `unknown`, which may since read failed and
@@ -5049,8 +5059,8 @@ impl Paykit {
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
     /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says that this service held the claim SETTLED where the proof kept is still a lost
-    /// one's: the view kept names no service ([`Paykit::settled_before_a_loss`]).
+    /// it says, once a restore dropped the client's evidence, that this service held the claim
+    /// SETTLED where the proof kept is still a lost one's ([`Paykit::settled_before_a_loss`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -5117,32 +5127,25 @@ impl Paykit {
 
     /// Whether the SETTLED claim `kept` shows is known to come from a service lost since, so
     /// that a FREE view of it isn't a rollback by the service followed now, which never held
-    /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
-    /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
-    /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
-    /// which counts the proof's. A view or a mark without a proof names no service, so it may
-    /// be the followed one's, and its loss of the claim still raises the alarm.
+    /// it (Dispatch spec 10.1, 12.6): the service that showed the view is lost, and a proof of
+    /// its own shows the claim settled. Without a proof the loss of the claim raises the alarm.
+    ///
+    /// The obligation's `mark` can still know more than the client's evidence, which a restore
+    /// doesn't keep. After one the app may read the lost service again, before it follows the
+    /// loss, though it had seen the claim SETTLED at the next one: a FREE view there is that
+    /// one's rollback. So no sighting in the mark may be of the history the app follows now
+    /// ([`Paykit::history_start`]).
     async fn settled_before_a_loss(
         &self,
-        kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
+        kept: Option<&ClaimEvidence>,
         mark: crate::state::SettledObligation,
     ) -> Result<bool> {
-        let Some(kept) = kept else {
+        if !kept.is_some_and(|kept| kept.view_lost && kept.settled_proof.is_some()) {
             return Ok(false);
-        };
-        let Some(proof) = kept
-            .settled_proof
-            .as_ref()
-            .and_then(|proof| pubky_dispatch_core::chain::TransitionProof::peek(proof).ok())
-        else {
-            return Ok(false);
-        };
-        let shown = ClaimView::from_value(&proof.body().state).ok();
-        Ok(shown.as_ref() == Some(&kept.view)
-            && self
-                .history_start()
-                .await?
-                .is_some_and(|start| mark.settled_at_generation.is_some_and(|seen| seen < start)))
+        }
+        let start = self.history_start().await?;
+        let seen = mark.settled_at_generation;
+        Ok(start.is_some_and(|start| seen.is_some_and(|seen| seen < start)))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
@@ -5735,8 +5738,9 @@ impl Paykit {
 
     /// The claim as this app keeps it, for a preview, read from nothing else (Paykit spec 8.1,
     /// "Showing the destination"): refused as paid when a settled mark or a SETTLED view is
-    /// kept, as in progress while a kept view shows an open attempt. A payment reads the
-    /// claim itself and asks the method about earlier attempts ([`Paykit::payable_claim`]).
+    /// kept, as in progress while a kept view that counts ([`counted_view`]) shows an open
+    /// attempt. A payment reads the claim itself and asks the method about earlier attempts
+    /// ([`Paykit::payable_claim`]).
     pub(crate) async fn claim_as_kept(&self, obligation: &[u8; 32]) -> Result<Option<ClaimView>> {
         let settled = self
             .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
@@ -5744,11 +5748,31 @@ impl Paykit {
         if settled.is_some() {
             return Err(Refusal::AlreadyPaid.into());
         }
-        let Some(evidence) = self.app.claim_evidence(obligation).await? else {
-            return Ok(None);
-        };
-        self.refuse_claim(&evidence.view)?;
-        Ok(Some(evidence.view))
+        let kept = self.app.claim_evidence(obligation).await?;
+        let view = kept.and_then(counted_view);
+        if let Some(view) = &view {
+            self.refuse_claim(view)?;
+        }
+        Ok(view)
+    }
+
+    /// Whether an open attempt of `view`, ATTEMPTING, is orphaned: it may be paid, and stays
+    /// open until it is reconciled (Paykit spec 7.1, 7.3; Dispatch wire 6.8, "Orphaned"). By
+    /// the view's flag, which alone carries that a claim was rebuilt from an upload, or as the
+    /// Dispatch would flag it now: its owner is listed as removed in the app's copy of
+    /// `identity.json`, or its orphan age has passed on the highest service time verified. The
+    /// flag is of when the claim was last read, so neither a later removal nor the passing age
+    /// shows in it. An owner that copy doesn't list yet may have just joined, and its attempt
+    /// is still live.
+    pub(crate) fn orphaned_attempt(&self, view: &ClaimView) -> bool {
+        let doc = self.app.own_identity();
+        view.attempts.iter().any(|a| {
+            let age_ms = a.orphan_after.saturating_mul(1000);
+            a.outcome == Outcome::Open
+                && (a.orphaned
+                    || doc.lists_removed(&a.owner)
+                    || self.reached(Some(a.opened_at.saturating_add(age_ms))))
+        })
     }
 
     fn refuse_claim(&self, view: &ClaimView) -> Result<()> {
@@ -5757,25 +5781,17 @@ impl Paykit {
             ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
                 Err(Refusal::PaymentInProgress.into())
             }
-            // Another own app's attempt, open and orphaned in the view the Dispatch just
-            // rendered, stays open until reconciled (Paykit spec 7.1, 7.3; Dispatch wire 6.8).
-            // No doubt is given: no confirmation passes it, as the Dispatch takes a new
+            // Another own app's orphaned attempt stays open until reconciled (Paykit spec 7.1,
+            // 7.3). No doubt is given: no confirmation passes it, as the Dispatch takes a new
             // attempt only on a FREE claim (Dispatch spec 10.2 row 1), so the user resolves
             // the orphan through reconcile first.
-            ClaimStatus::Attempting
-                if view
-                    .attempts
-                    .iter()
-                    .any(|a| a.outcome == Outcome::Open && a.orphaned) =>
-            {
-                Err(Refusal::MayBePaid {
-                    reason: "Paykit spec 7.3: another own app's attempt is orphaned and is \
-                             reconciled first"
-                        .into(),
-                    doubt: None,
-                }
-                .into())
+            ClaimStatus::Attempting if self.orphaned_attempt(view) => Err(Refusal::MayBePaid {
+                reason: "Paykit spec 7.3: another own app's attempt is orphaned and is \
+                         reconciled first"
+                    .into(),
+                doubt: None,
             }
+            .into()),
             ClaimStatus::Attempting => Err(Refusal::BeingHandledByOtherWallet.into()),
             ClaimStatus::Free => Ok(()),
         }

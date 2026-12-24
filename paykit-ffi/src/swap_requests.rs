@@ -11,12 +11,12 @@ use crate::swap::{
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, ClaimLookup, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery,
-    QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease,
-    SharedRecord, DEFAULT_CALL_BUDGET_MS,
+    AppError, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery, QueuedMessage,
+    RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
+    DEFAULT_CALL_BUDGET_MS,
 };
 use pubky_dispatch_core::admission::PeerReason;
-use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
+use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
@@ -733,7 +733,10 @@ enum Claim {
     Done,
 }
 
-/// The swap's claim, read now.
+/// The swap's claim, read now, with what the wallet keeps of the claims before it: a service
+/// may have deleted one and another app started it anew, or a provider loss may have taken it
+/// (Dispatch spec 12.6). A spend seen confirmed stays one, and an earlier attempt that may have
+/// broadcast one still may have.
 async fn claim_now(
     app: &mut Paykit,
     provider: &[u8; 32],
@@ -741,27 +744,25 @@ async fn claim_now(
 ) -> Result<Claim, WalletError> {
     let quote = uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
     let key = app.app().blind(&collection::claim_input(provider, &quote));
-    let view = match app.app_mut().read_claim_with_evidence(&key).await? {
-        ClaimLookup::Found { read, .. } => read.view,
-        // Deleted since it finished: what the wallet kept of it still shows how.
-        ClaimLookup::DeletedAfterFinish(evidence) => evidence.view,
-        _ => return Ok(Claim::Quiet),
+    let read = app.app_mut().read_claim(&key).await?;
+    let Some(kept) = app.app().claim_evidence(&key).await? else {
+        return Ok(Claim::Quiet);
     };
-    let open = |outcome: &Outcome| matches!(outcome, Outcome::Open | Outcome::Unknown);
+    let doubt = app.app().claim_doubt(&key).await?.unwrap_or_default();
+    let unresolved = |view: &ClaimView| {
+        let open = |a: &AttemptView| matches!(a.outcome, Outcome::Open | Outcome::Unknown);
+        view.attempts.iter().any(open)
+    };
     // An entry a removed app wrote once it was distrusted proves neither an end nor a failure
     // (Dispatch spec 12.2 step 3).
-    let distrusted = app
-        .app()
-        .claim_doubt(&key)
-        .await?
-        .is_some_and(|doubt| doubt.after_distrust);
-    Ok(if distrusted {
+    Ok(if doubt.after_distrust {
         Claim::MaybeSpent
-    } else if view.status == ClaimStatus::Settled {
+    } else if kept.view.status == ClaimStatus::Settled {
+        // The wallet keeps this view, whatever a claim started anew shows.
         Claim::Done
-    } else if view.divergent
-        || view.next_possibly_duplicate
-        || view.attempts.iter().any(|a| open(&a.outcome))
+    } else if doubt.doubtful()
+        || unresolved(&kept.view)
+        || read.is_some_and(|read| unresolved(&read.view))
     {
         Claim::MaybeSpent
     } else {
