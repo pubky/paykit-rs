@@ -174,8 +174,8 @@ async fn leave_spares_the_copy_that_took_over(world: &World, takeover: Takeover)
     Ok(())
 }
 
-/// The Dispatch takes no leave under an expired certificate, and serves the app nothing: the
-/// sign-out ends on this device, and the app stays listed until the user removes it.
+/// The Dispatch takes no leave under an expired certificate: the sign-out ends on this device,
+/// and the app stays listed until the user removes it.
 async fn leave_ends_with_an_expired_certificate(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -186,9 +186,32 @@ async fn leave_ends_with_an_expired_certificate(world: &World) -> TestResult {
         .await?;
     world.advance_ms(expires_at.saturating_sub(world.now_ms()) + 1_000);
     let answer = wallet.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
-    assert_eq!(answer, LeaveOutcome::Left);
+    assert_eq!(answer, LeaveOutcome::Pending);
     wallet.shutdown().await?;
     assert!(left_for_good(host.load(app).await));
+    Ok(())
+}
+
+/// A wallet restored on another device signs out before its first receive: it took nothing
+/// over, so the wallet the backup came from goes on, and stays listed.
+async fn leave_of_a_restored_wallet_spares_the_one_in_use(world: &World) -> TestResult {
+    let (root, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
+    let (_host, wallet, app, mut signer) = wallet.await?;
+    let app_id: [u8; 16] = app.clone().try_into().unwrap();
+    wallet.receive().await?;
+    let backup = wallet.backup().await?;
+    let account = Arc::new(Account::open(other.path(), world.clock().clone()));
+    let copy = super::wallet::host(world, other.path(), account)
+        .restore(app, backup)
+        .await?;
+    let answer = copy.clone().leave_dispatch(WHOLE_LIMIT_MS).await?;
+    assert_eq!(answer, LeaveOutcome::Pending);
+    signer.run_due().await?;
+    assert_eq!(standing(&signer, app_id), Some(AppStanding::Listed));
+    assert!(!wallet.receive().await?.stopped);
+    assert_eq!(wallet.paused().await?, None);
     Ok(())
 }
 
@@ -464,6 +487,13 @@ fn test_leave_that_finds_a_copy_took_over_spares_it() {
 fn test_leave_with_an_expired_certificate_ends_on_this_device() {
     run(Backend::Scripted, leave_ends_with_an_expired_certificate);
     run(Backend::Service, leave_ends_with_an_expired_certificate);
+}
+
+#[test]
+fn test_leave_of_a_restored_wallet_before_its_first_receive_spares_the_one_in_use() {
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, leave_of_a_restored_wallet_spares_the_one_in_use);
+    }
 }
 
 #[test]

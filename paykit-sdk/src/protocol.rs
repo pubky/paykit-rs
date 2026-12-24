@@ -3495,9 +3495,9 @@ impl Protocol for PaykitProtocol {
 
     /// Whether a newer write goes back on what the app saw (Paykit wire 5.3, 5.4): drops or
     /// replaces a message in a role seen, or changes the Allowance seen; for a
-    /// `payment_lists` record, holds an older list or drops a single-use endpoint marked
-    /// used; for the `block_floor` record, lowers the floor. A value that doesn't read is
-    /// refused too. A delete isn't such a write. A write built on the
+    /// `payment_lists` record, holds an older list or drops a mark of a used single-use
+    /// endpoint of the same list; for the `block_floor` record, lowers the floor. A value that
+    /// doesn't read is refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
     /// The version is judged by the mark of what the app saw. The client refuses every
@@ -3633,8 +3633,8 @@ impl PaykitProtocol {
                         "Paykit wire 5.4: a payment_lists record that doesn't read".into(),
                     );
                 };
-                // Wire 5.4 "Seen lists": a later list of a greater version, or the same list,
-                // and never a single-use mark dropped, at any version.
+                // Wire 5.4 "Seen lists": a later list of a greater version, or the same list
+                // with every single-use mark of it seen.
                 held.check_later_write(&later).err().map(|e| e.to_string())
             }
             Collection::BlockFloor => {

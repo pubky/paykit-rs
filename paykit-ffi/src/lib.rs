@@ -53,6 +53,7 @@ mod store;
 mod swap;
 mod swap_outcome;
 mod swap_payment;
+mod swap_quotes;
 mod swap_requests;
 mod wallet;
 pub use account_loss::*;
@@ -107,6 +108,7 @@ pub use store::*;
 pub use swap::*;
 pub use swap_outcome::*;
 pub use swap_payment::*;
+pub use swap_quotes::*;
 pub use wallet::*;
 uniffi::setup_scaffolding!();
 #[cfg(test)]
