@@ -831,6 +831,13 @@ impl std::fmt::Debug for PayeeActivity {
     }
 }
 
+/// Whether the cancellation `message` can be a payee's, which stops a payment of this identity:
+/// it names no label, and its app sells. Any other is a payer's, of a request this identity
+/// sent (Paykit spec 3.3, 3.4).
+pub(crate) fn payee_cancels(message: &StoredMessage) -> bool {
+    message.body().label().is_none() && paykit_lib::scopes::acts_as_payee(message.cert().scopes())
+}
+
 /// Whether `stop`, a payee's cancellation kept as the stop for the payer's request record that
 /// `record` reads as, stops that request (Paykit spec 3.4, 8.1): the one rule of every reader
 /// of a kept stop, the attempts, the request's view, the period details' window and the later
