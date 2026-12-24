@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- New in the bindings: `swap_offers` reads what a swap provider offers, and `swap_quote` asks
+  it for a quote over HTTPS and returns only one that passes the checks (swap spec Sections 3
+  to 5). Nothing that existed changes.
+- `swap_fail_payment` answers `swap_resolved` also for a `disputed` reverse swap whose record
+  shows its lockup, since the provider may have been paid.
+
 ## [0.2.0-rc8] - 2026-12-24
 
 Eighth published build of Paykit v0.2, for integration work. It is not the launch build.
