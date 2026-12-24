@@ -605,10 +605,7 @@ async fn test_senders_message_tried_since_it_was_noted_is_not_tried_again() {
         if asked_again {
             let queued = wallet.app().queued_messages("paykit").await.unwrap();
             let [refused] = queued.try_into().unwrap();
-            wallet
-                .flush_message_in_delivery(&refused.msg_id)
-                .await
-                .unwrap();
+            wallet.retry_delivery(&refused.msg_id).await.unwrap();
         }
         finish(&mut wallet, ask.ask().await).await;
         assert_eq!(asked(&w, from, "/inbox"), 2 + usize::from(asked_again));
@@ -664,6 +661,156 @@ async fn test_senders_refused_messages_cost_a_flush_nothing() {
     }
 }
 
+/// A request the passes leave out, refused as not admitted for more than their first minutes,
+/// is tried at once by `retry_delivery`, and arrives once the payer added the shop. A flush
+/// beside a try that goes apart doesn't make a second one.
+#[tokio::test]
+async fn test_retry_delivery_sends_a_request_the_passes_leave_out() {
+    for apart in [false, true] {
+        let w = World::new();
+        let mut wallet = uninviting_wallet(&w).await;
+        let mut shop = contacts_shop(&w, store()).await;
+        if apart {
+            shop.send_apart();
+        }
+        let asked_at = draft("1", w.clock.now_ms());
+        let sent = shop.send_request(w.alice_id(), asked_at).await.unwrap();
+        let id = sent.msg_id;
+        finish_all(&mut shop).await;
+        w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+        let from = w.router.log().len();
+        shop.flush().await.unwrap();
+        finish_all(&mut shop).await;
+        assert_eq!(asked(&w, from, ALICE_ORIGIN), 0);
+
+        // Not admitted yet: one request to the payer's Dispatch, also when asked for twice
+        // before a try that goes apart.
+        for _ in 0..1 + usize::from(apart) {
+            let answer = shop.retry_delivery(&id).await.unwrap();
+            assert!(
+                matches!(answer, Some(MessageDelivery::WaitingForAdmission { .. })),
+                "{answer:?}"
+            );
+        }
+        finish_all(&mut shop).await;
+        assert_eq!(asked(&w, from, ALICE_ORIGIN), 1);
+
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let from = w.router.log().len();
+        shop.flush().await.unwrap();
+        finish_all(&mut shop).await;
+        assert_eq!(asked(&w, from, ALICE_ORIGIN), 0);
+        let answer = shop.retry_delivery(&id).await.unwrap();
+        if apart {
+            assert!(
+                matches!(answer, Some(MessageDelivery::WaitingForAdmission { .. })),
+                "{answer:?}"
+            );
+            assert_eq!(shop.sending_to(&id), Some(w.alice_id()));
+            assert!(!shop.flush().await.unwrap());
+            assert_eq!(asked(&w, from, ALICE_ORIGIN), 0);
+            finish_all(&mut shop).await;
+        } else {
+            assert!(
+                matches!(answer, Some(MessageDelivery::Accepted { .. })),
+                "{answer:?}"
+            );
+        }
+        shop.flush().await.unwrap();
+        finish_all(&mut shop).await;
+        assert_eq!(asked(&w, from, "/inbox"), 1);
+        assert_eq!(received(&mut wallet).await, std::slice::from_ref(&id));
+
+        // Accepted already: it answers so, and nothing is asked of anyone.
+        let from = w.router.log().len();
+        let answer = shop.retry_delivery(&id).await.unwrap();
+        assert!(
+            matches!(answer, Some(MessageDelivery::Accepted { .. })),
+            "{answer:?}"
+        );
+        assert!(shop.take_sendings().is_empty());
+        assert_eq!(w.router.log()[from..], [""; 0]);
+    }
+}
+
+/// A message refused for good answers as failed and sends nothing, and one the client keeps
+/// nothing of answers nothing.
+#[tokio::test]
+async fn test_retry_delivery_sends_nothing_of_a_failed_or_unknown_message() {
+    for apart in [false, true] {
+        let w = World::new();
+        let _wallet = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::PermissionMissing,
+            current: serde_json::Value::Null,
+        });
+        let asked_at = draft("1", w.clock.now_ms());
+        let sent = shop.send_request(w.alice_id(), asked_at).await.unwrap();
+        if apart {
+            shop.send_apart();
+        }
+        let from = w.router.log().len();
+        let answer = shop.retry_delivery(&sent.msg_id).await.unwrap();
+        assert!(
+            matches!(answer, Some(MessageDelivery::Failed { .. })),
+            "{answer:?}"
+        );
+        let unknown = "A".repeat(sent.msg_id.len());
+        assert_eq!(shop.retry_delivery(&unknown).await.unwrap(), None);
+        assert!(shop.take_sendings().is_empty());
+        assert_eq!(w.router.log()[from..], [""; 0]);
+    }
+}
+
+/// A block recorded since the message was queued, by this app or by another own app, keeps it
+/// from going, and so does the host's own hold of it (Paykit spec 8.1, "Messages already
+/// queued").
+#[tokio::test]
+async fn test_retry_delivery_leaves_a_blocked_or_held_message_queued() {
+    #[derive(Clone, Copy, Debug)]
+    enum By {
+        Block,
+        OtherAppsBlock,
+        Hold,
+    }
+    for by in [By::Block, By::OtherAppsBlock, By::Hold] {
+        for apart in [false, true] {
+            let w = World::new();
+            let mut wallet = uninviting_wallet(&w).await;
+            let mut shop = contacts_shop(&w, store()).await;
+            let scopes = AppScopes::new().manage_contacts().build().unwrap();
+            let mut other = w
+                .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
+                .await;
+            if apart {
+                shop.send_apart();
+            }
+            let asked_at = draft("1", w.clock.now_ms());
+            let sent = shop.send_request(w.alice_id(), asked_at).await.unwrap();
+            let id = sent.msg_id;
+            finish_all(&mut shop).await;
+            w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+            wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+            match by {
+                By::Block => shop.block(&w.alice_id()).await.unwrap(),
+                By::OtherAppsBlock => other.block(&w.alice_id()).await.unwrap(),
+                By::Hold => assert!(shop.app_mut().hold_message("paykit", &id).await.unwrap()),
+            }
+            let from = w.router.log().len();
+            let answer = shop.retry_delivery(&id).await.unwrap();
+            finish_all(&mut shop).await;
+            assert!(
+                matches!(answer, Some(MessageDelivery::WaitingForAdmission { .. })),
+                "{by:?} {answer:?}"
+            );
+            assert_eq!(asked(&w, from, ALICE_ORIGIN), 0, "{by:?} {apart}");
+            assert!(received(&mut wallet).await.is_empty());
+        }
+    }
+}
+
 /// A single send reads the lists only if its own message waits for them, whatever else is
 /// queued. The payee's cancellation doesn't.
 #[tokio::test]
@@ -687,7 +834,7 @@ async fn test_senders_single_send_reads_the_lists_for_its_own_message_only() {
     w.clock.advance_ms(HOUR_MS);
     let from = w.router.log().len();
     for (msg_id, reads) in [(cancellation, 0), (waiting.unwrap().msg_id, 1)] {
-        shop.flush_message_in_delivery(&msg_id).await.unwrap();
+        shop.retry_delivery(&msg_id).await.unwrap();
         assert_eq!(asked(&w, from, "/allow"), reads);
         assert_eq!(asked(&w, from, "/inbox"), 1);
     }

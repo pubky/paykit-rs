@@ -90,12 +90,33 @@
 - **Related terms**: Message ID, Delivery
 
 ### Paykit collection
-- **Definition**: One of Paykit's collections of shared records, each with a fixed policy: `payer_activity`, `payee_activity`, `payment_lists`, `allowances` and `allowance_ledgers` (Paykit spec 6, Paykit wire 5).
+- **Definition**: One of Paykit's collections of shared records, each with a fixed policy, such as `payer_activity`, `payee_activity`, `payment_lists`, `payer_history`, `allowances` and `allowance_ledgers` (Paykit spec 6, Paykit wire 5).
 - **Related terms**: Collection, Policy, Activity record
 
 ### Activity record
 - **Definition**: A shared record in `payer_activity` or `payee_activity` holding the messages that make up one request's, Billing Period's or payment's state, one per role (Paykit spec 6, Paykit wire 5.3).
-- **Related terms**: Paykit collection, Stored message, Payment Request
+- **Related terms**: Paykit collection, Stored message, Payment Request, Moved record
+
+### History record
+- **Definition**: The permanent shared record in `payer_history` or `payee_history` that names the current index of one history's files at the Homeserver: the payer's, the payee's, or one label's (Paykit spec 6.1, Paykit wire 5.11, Dispatch spec 10.4).
+- **NOT**: Evidence that something was paid, or the account's history at a service.
+- **Related terms**: Moved record, History file
+
+### History file
+- **Definition**: A sealed file at the user's Homeserver that holds moved records and never changes (Paykit spec 6.1, Dispatch wire 3.14).
+- **Synonyms to AVOID**: archive, backup
+- **Related terms**: History record, Moved record
+
+### Moved record
+- **Definition**: A finished activity record that is in a history file and deleted at the Dispatch (Paykit spec 6.1).
+- **NOT**: An archived record, which its user hid and which stays where it is.
+- **Synonyms to AVOID**: pruned record
+- **Related terms**: Activity record, History file
+
+### Old subject
+- **Definition**: A Payment Request, Private Payment List or Billing Period at least 30 days past its date, so that its record may have been moved (Paykit spec 6.1, Paykit wire 5.11).
+- **NOT**: An expired one.
+- **Related terms**: Moved record
 
 ### Stored message
 - **Definition**: A message kept, with its exact bytes, inside a Paykit shared record value, so own apps can check it themselves (Paykit wire 5.2).
