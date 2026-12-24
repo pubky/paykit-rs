@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::history::{from_the_start, CreditByHand};
+use crate::history::CreditByHand;
 use crate::pay::{counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
@@ -3048,13 +3048,14 @@ impl Paykit {
             }
         }
         // The record of a recurring request that may have been moved puts each of its periods in
-        // doubt ([`Paykit::payment_may_be_moved`]); an old one-time request opened again over the
+        // doubt ([`Paykit::record_may_be_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
         let may_be_moved = self
             .record_may_be_moved(
                 stored,
                 None,
-                from_the_start(held, record.manual_only),
+                held,
+                Some(record.manual_only),
                 Initiator::User,
             )
             .await?;
@@ -3078,12 +3079,16 @@ impl Paykit {
             );
             if status.is_none() {
                 let held = self.app.shared_record(&period.record).await?;
-                let here = manual_only
-                    .get(&period.record)
-                    .is_some_and(|manual_only| from_the_start(held.as_ref(), *manual_only));
+                let marked = manual_only.get(&period.record).copied();
                 period.may_be_paid = may_be_moved
                     || self
-                        .record_may_be_moved(stored, Some(named), here, Initiator::User)
+                        .record_may_be_moved(
+                            stored,
+                            Some(named),
+                            held.as_ref(),
+                            marked,
+                            Initiator::User,
+                        )
                         .await?;
             }
         }

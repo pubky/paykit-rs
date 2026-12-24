@@ -1394,8 +1394,18 @@ impl Paykit {
 
     /// [`Paykit::pause_of`] for the record at `record`: a mark alone for one not held.
     pub(crate) async fn pause_at(&mut self, record: &[u8; 32]) -> Result<Pause> {
-        match self.app.shared_record(record).await? {
-            Some(held) => self.pause_of(&held).await,
+        let held = self.app.shared_record(record).await?;
+        self.pause_held(record, held.as_ref()).await
+    }
+
+    /// [`Paykit::pause_at`], with what the client holds at `record` as `held`.
+    pub(crate) async fn pause_held(
+        &mut self,
+        record: &[u8; 32],
+        held: Option<&SharedRecord>,
+    ) -> Result<Pause> {
+        match held {
+            Some(held) => self.pause_of(held).await,
             None => {
                 let marked = self.marked(record, None).await?;
                 self.pause_with(record, &marked, None).await

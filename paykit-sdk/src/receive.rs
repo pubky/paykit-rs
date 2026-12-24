@@ -264,8 +264,8 @@ pub(crate) fn effect(
             // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
             // not yet accepted"): never a write over a record the app holds.
             let opens = !holds_activity(held.as_ref());
-            let held = held.and_then(activity_value);
-            if held.is_some() || admits_new_state(cx, &sender, &scopes, stored)? {
+            let here = activity_bytes(held.as_ref()).is_some();
+            if here || admits_new_state(cx, &sender, &scopes, stored)? {
                 let record_key = cx.record_key(&target.record_target())?;
                 if opens && !crate::open_requests::step_admits(cx, stored, &record_key)? {
                     return Ok(());
@@ -276,9 +276,16 @@ pub(crate) fn effect(
                 // record isn't here and may have been moved (Paykit spec 6.1, "Not here").
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
-                if held.is_none()
+                if !here
                     && (one_time && came_back_from_block(cx, &sender, stored, continuity)?
-                        || step_may_be_moved(cx, &target.record_target(), stored, seq, None)?)
+                        || step_may_be_moved(
+                            cx,
+                            &target.record_target(),
+                            held.as_ref(),
+                            stored,
+                            seq,
+                            None,
+                        )?)
                 {
                     place_manual_only(
                         cx,
@@ -307,7 +314,7 @@ pub(crate) fn effect(
                     // then against the floor this app holds, the higher of the floor when it
                     // opened and the floor that write wrote (Paykit wire 5.6, Rewriting the
                     // floor).
-                    if held.is_none() && one_time {
+                    if !here && one_time {
                         keep_local(cx, local(&key::floor_opened(&record_key), &true)?);
                     }
                 }
@@ -944,6 +951,13 @@ fn activity_value(held: SharedRecord) -> Option<Vec<u8>> {
     }
 }
 
+/// [`activity_value`] of a record that stays held.
+fn activity_bytes(held: Option<&SharedRecord>) -> Option<&[u8]> {
+    held.filter(|held| !held.different_write_at_held_version)?
+        .content
+        .value()
+}
+
 /// Hold the entry while the record at `target` holds a value not open only for want of its
 /// scope key (Dispatch spec 3.5), as the client holds one whose write it can't seal yet: such
 /// a value opens once the key comes, so it is neither absent nor a value that doesn't read,
@@ -996,14 +1010,6 @@ fn bound_activity(
         &key,
         |t| cx.record_key(t).ok(),
     ))
-}
-
-/// Whether what the app holds at `target` is a copy it keeps over a delete: a message that
-/// updates it is kept, and nothing written, since the record's file may hold more than the
-/// copy (Paykit spec 6.1, "Joining").
-fn kept_over_a_delete(cx: &ReceiveContext<'_>, target: &ActivityTarget) -> Result<bool, Fail> {
-    let held = cx.record(&target.record_target())?;
-    Ok(held.is_some_and(|held| held.deleted))
 }
 
 /// Whether the app's copy holds the record at `target` ([`holds_record`]).
@@ -1775,15 +1781,16 @@ fn period_details_effect(
             }
         }
     }
-    let period = match held_value(cx, &target)? {
-        _ if kept_over_a_delete(cx, &target)? => {
+    let held = cx.record(&target.record_target())?;
+    let period = match activity_bytes(held.as_ref()) {
+        _ if held.as_ref().is_some_and(|held| held.deleted) => {
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
-        None if held_request(cx, &target)? => {
+        None if holds_activity(held.as_ref()) => {
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
         None => None,
-        Some(value) => match bound_activity(cx, &target, &value)? {
+        Some(value) => match bound_activity(cx, &target, value)? {
             Some(period) => Some(period),
             None => return keep_until_placed(cx, stored, position, scopes, &request_target),
         },
@@ -1817,6 +1824,7 @@ fn period_details_effect(
         && step_may_be_moved(
             cx,
             &target.record_target(),
+            held.as_ref(),
             stored,
             seq,
             record.request.as_ref(),
@@ -1943,15 +1951,23 @@ fn payer_reply(
                     crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
             }
-            if disputed || kept_over_a_delete(cx, &target)? {
+            // A copy over a delete takes nothing, since the record's file may hold more than the
+            // copy (Paykit spec 6.1, "Joining"): of the request here, of its period below.
+            let of_the_request = target == request_target;
+            if disputed || of_the_request && held.as_ref().is_some_and(|held| held.deleted) {
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
             }
-            if target != request_target {
+            if !of_the_request {
                 // From the counterparty, a proof the period record can't take now updates
                 // activity the app holds: kept outside the spam rule ([`keep_reply`]).
-                let held = match held_or_unlisted(cx, &target, RecordSide::Payee)? {
-                    None if held_request(cx, &target)? => {
+                let kept = intake_activity(cx, &target, RecordSide::Payee)?;
+                let held = match activity_bytes(kept.as_ref()) {
+                    _ if kept.as_ref().is_some_and(|kept| kept.deleted) => {
+                        keep_reply(cx, &request_target, stored, position)?;
+                        return Ok(true);
+                    }
+                    None if holds_activity(kept.as_ref()) => {
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
                     }
@@ -1960,6 +1976,7 @@ fn payer_reply(
                     None if step_may_be_moved(
                         cx,
                         &target.record_target(),
+                        kept.as_ref(),
                         stored,
                         position.seq,
                         bound.request.as_ref(),
@@ -1969,7 +1986,7 @@ fn payer_reply(
                         return Ok(true);
                     }
                     None => None,
-                    Some(value) => match bound_activity(cx, &target, &value)? {
+                    Some(value) => match bound_activity(cx, &target, value)? {
                         Some(period) => Some(period),
                         None => {
                             keep_reply(cx, &request_target, stored, position)?;
@@ -2034,7 +2051,7 @@ fn payer_reply(
             let target =
                 ActivityTarget::payment_received(&proof.payment_endpoint_identifier, settlement);
             // A proof no held record matches is new state, which the spam rule gates.
-            let held = held_or_unlisted(cx, &target, RecordSide::Payee)?;
+            let held = intake_activity(cx, &target, RecordSide::Payee)?;
             // A record held whose value doesn't open, read or bind can't show its
             // counterparty, and its key, the endpoint and the settlement, doesn't bind the
             // proof's sender: the proof is new state, under the spam rule first, and one
@@ -2044,7 +2061,7 @@ fn payer_reply(
             // payer held; one dropped as never processed shows nothing (Paykit spec 9). It is
             // judged when the proof is taken: a kept proof evicted later for room leaves the
             // evidence, which was genuine.
-            if held_request(cx, &target)? && held_bound(cx, &target)?.is_none() {
+            if holds_activity(held.as_ref()) && held_bound(cx, &target)?.is_none() {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
                     crate::publish::answers::note_proof(cx, stored, proof)?;
@@ -2059,7 +2076,8 @@ fn payer_reply(
             // record only once it may (Paykit spec 8.4, "Opened once verified";
             // `Paykit::open_waiting_proofs`). So is one for a copy over a delete, which nothing
             // is written into (Paykit spec 6.1, "Joining").
-            let evidence = if held.is_some() && !kept_over_a_delete(cx, &target)? {
+            let here = held.filter(|held| !held.deleted);
+            let evidence = if activity_bytes(here.as_ref()).is_some() {
                 place(cx, &target, sender, role, stored, position, recovery_from)?;
                 sender_admitted(cx, &sender, scopes)? == Some(true)
             } else if admits_new_state(cx, &sender, scopes, stored)? {

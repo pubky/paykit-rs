@@ -143,12 +143,12 @@ pub(crate) fn read_deleted(held: &SharedRecord) -> bool {
     held.deleted || held.content == RecordContent::Deleted
 }
 
-/// Whether the payer's record the app holds as `held`, with or without `manual_only`, was there
-/// from the start ([`Paykit::record_may_be_moved`]). Not so with the mark, nor under a write at
-/// the Dispatch that the app doesn't take: that may be the delete of the moved record, for which
-/// the app has no date, certificate or key yet (Dispatch spec 8.2).
-pub(crate) fn from_the_start(held: Option<&SharedRecord>, manual_only: bool) -> bool {
-    !manual_only && held.is_some_and(|held| !held.not_taken)
+/// Whether the payer's record the app holds as `held` was there from the start
+/// ([`Paykit::record_may_be_moved`]). Not so with `manual_only`, `None` for a record that doesn't
+/// read, nor under a write at the Dispatch that the app doesn't take: that may be the delete of
+/// the moved record, for which the app has no date, certificate or key yet (Dispatch spec 8.2).
+fn from_the_start(held: Option<&SharedRecord>, manual_only: Option<bool>) -> bool {
+    manual_only == Some(false) && held.is_some_and(|held| !held.not_taken)
 }
 
 /// The history record that speaks for the record at `target`, under the same label, with the
@@ -170,9 +170,10 @@ fn history_of(own: &[u8; 32], target: &RecordTarget) -> Option<(RecordTarget, Re
 pub(crate) fn step_absent(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
+    held: Option<&SharedRecord>,
     date_ms: u64,
 ) -> std::result::Result<Absent, Fail> {
-    let deleted = cx.record(target)?.as_ref().is_some_and(read_deleted);
+    let deleted = held.is_some_and(read_deleted);
     let old = old(date_ms, 0, cx.highest_service_time());
     let history = match history_of(&cx.identity(), target) {
         Some((record, side)) if old => {
@@ -183,13 +184,14 @@ pub(crate) fn step_absent(
     Ok(Absent::of(deleted, history, old))
 }
 
-/// Whether the record `stored` goes into at `target`, which the app doesn't hold, may have
-/// been moved ([`step_absent`]); `request` is the request a message naming a Billing Period is
-/// about. Not over the place of a request or period details, the entry at `seq`, that
-/// [`never_moved`].
+/// Whether the record `stored` goes into at `target`, which isn't at the Dispatch, may have
+/// been moved ([`step_absent`]): `held` is what the client keeps of it, and `request` the request
+/// a message naming a Billing Period is about. Not over the place of a request or period details,
+/// the entry at `seq`, that [`never_moved`].
 pub(crate) fn step_may_be_moved(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
+    held: Option<&SharedRecord>,
     stored: &StoredMessage,
     seq: u64,
     request: Option<&StoredMessage>,
@@ -199,7 +201,7 @@ pub(crate) fn step_may_be_moved(
     let Some(date) = date else {
         return Ok(false);
     };
-    Ok(match step_absent(cx, target, date)? {
+    Ok(match step_absent(cx, target, held, date)? {
         Absent::New => false,
         Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
         Absent::Deleted => true,
@@ -242,12 +244,16 @@ fn subject_date(stored: &StoredMessage, request: Option<&StoredMessage>) -> Resu
 
 impl Paykit {
     /// What the record at `target`, which isn't at the Dispatch, says, its subject dated
-    /// `date_ms` (Paykit spec 6.1, "Not here"). A history record counts whatever it holds, one
-    /// the app can't read too, and so does a copy of the side's records that may lack it.
-    pub(crate) async fn absent(&self, target: &RecordTarget, date_ms: u64) -> Result<Absent> {
-        let key = self.app.record_key(target)?;
-        let held = self.app.shared_record(&key).await?;
-        let deleted = held.as_ref().is_some_and(read_deleted);
+    /// `date_ms`, with what the client keeps of it as `held` (Paykit spec 6.1, "Not here"). A
+    /// history record counts whatever it holds, one the app can't read too, and so does a copy of
+    /// the side's records that may lack it.
+    pub(crate) async fn absent(
+        &self,
+        target: &RecordTarget,
+        held: Option<&SharedRecord>,
+        date_ms: u64,
+    ) -> Result<Absent> {
+        let deleted = held.is_some_and(read_deleted);
         let old = old(date_ms, self.now(), self.service_time());
         let history = match history_of(&self.identity(), target) {
             // Its delete may be the write the app doesn't take ([`from_the_start`]).
@@ -261,8 +267,8 @@ impl Paykit {
         Ok(Absent::of(deleted, history, old))
     }
 
-    /// Whether the payee's record at `target` of a Billing Period dated `date_ms`, which isn't
-    /// at the Dispatch, may have been moved, so that no details of the period are sent.
+    /// Whether the payee's record at `target` of a Billing Period dated `date_ms`, of which the
+    /// client keeps nothing, may have been moved, so that no details of the period are sent.
     /// [`Paykit::absent`], and after a provider loss also an old period from before the end of
     /// its window: the history record that would say so may be lost with the service (Paykit
     /// spec 6.1, "Histories"). Everywhere else the loss itself leaves such a payment or credit
@@ -272,16 +278,19 @@ impl Paykit {
         target: &RecordTarget,
         date_ms: u64,
     ) -> Result<bool> {
-        Ok(self.absent(target, date_ms).await?.may_be_moved()
+        Ok(self.absent(target, None, date_ms).await?.may_be_moved()
             || old(date_ms, self.now(), self.service_time())
                 && self.dated_before_a_loss(date_ms).await?)
     }
 
     /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
     /// been moved, for a payment `by`: a payment, a rejection or a cancellation may be in it
-    /// (Paykit spec 6.1, "Not here"). `from_the_start`: [`from_the_start`] of the record.
+    /// (Paykit spec 6.1, "Not here"). `held` is what the client keeps of the record, and
+    /// `manual_only` its mark, `None` for a record that doesn't read.
     ///
-    /// Such a record was there from the start. One with the mark may have been opened over the
+    /// Not so for a record that was there from the start. A recurring request decides for its
+    /// Billing Periods, whatever their own records, dates and deadlines: a record of it that was
+    /// moved may hold a cancellation. One with the mark may have been opened over the
     /// place of a moved one, as the record of an old request sent again is, or written back by
     /// an app that couldn't tell what was moved, also with an acceptance (Paykit spec 6.1, "Here
     /// counts"). A payment by hand sets the mark too, so an occurrence one left unpaid counts as
@@ -291,10 +300,11 @@ impl Paykit {
         &self,
         request: &StoredMessage,
         period: Option<PeriodRef>,
-        from_the_start: bool,
+        held: Option<&SharedRecord>,
+        manual_only: Option<bool>,
         by: Initiator,
     ) -> Result<bool> {
-        if from_the_start {
+        if from_the_start(held, manual_only) {
             return Ok(false);
         }
         let Body::PaymentRequest(body) = request.body() else {
@@ -305,41 +315,13 @@ impl Paykit {
             .map(|period| body.named_period(&period))
             .transpose()?;
         let target = occurrence_target(request, period);
-        let absent = self.absent(&target.record_target(), date).await?;
+        let absent = self.absent(&target.record_target(), held, date).await?;
         let deadline = match named {
             None if body.is_recurring() => body.acceptance_end(),
             named => body.attempt_deadline(named.as_ref())?,
         };
         let kept = kept_by_deadline(deadline, self.now(), self.service_time());
         Ok(absent.doubtful(by, kept))
-    }
-
-    /// [`Paykit::record_may_be_moved`] for a payment `by` of the one-time `request`, or of its
-    /// Billing Period `period`: the check a payment makes before it is planned, which judges
-    /// what the app holds, with no request.
-    ///
-    /// A recurring request decides for its Billing Periods, whatever their own records, dates
-    /// and deadlines: a record of it that was moved may hold a cancellation.
-    pub(crate) async fn payment_may_be_moved(
-        &self,
-        request: &StoredMessage,
-        period: Option<PeriodRef>,
-        by: Initiator,
-    ) -> Result<bool> {
-        for record in period.map(|_| None).into_iter().chain([period]) {
-            let target = occurrence_target(request, record);
-            let held = self.app.shared_record(&self.activity_key(&target)?).await?;
-            let read = self.read_activity(&target, held.as_ref());
-            let from_the_start =
-                read.is_some_and(|read| from_the_start(held.as_ref(), read.manual_only));
-            if self
-                .record_may_be_moved(request, record, from_the_start, by)
-                .await?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
@@ -484,7 +466,14 @@ impl Paykit {
         request: Option<&StoredMessage>,
     ) -> Result<bool> {
         Ok(match subject_date(stored, request)? {
-            Some(date) => self.absent(target, date).await?.may_be_moved(),
+            Some(date) => {
+                let held = self
+                    .app
+                    .shared_record(&self.app.record_key(target)?)
+                    .await?;
+                let absent = self.absent(target, held.as_ref(), date).await?;
+                absent.may_be_moved()
+            }
             None => false,
         })
     }
@@ -617,12 +606,15 @@ mod tests {
         let target = ActivityTarget::payer(request).record_target();
         let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
         assert!(!wallet.side_unlisted(RecordSide::Payer).await.unwrap());
-        assert_eq!(wallet.absent(&target, old).await.unwrap(), Absent::New);
+        assert_eq!(
+            wallet.absent(&target, None, old).await.unwrap(),
+            Absent::New
+        );
         let mut tx = Tx::default();
         tx.put(key::RECORDS_UNLISTED, &true).unwrap();
         wallet.local_commit(tx).await.unwrap();
         for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
-            assert_eq!(wallet.absent(&target, date).await.unwrap(), absent);
+            assert_eq!(wallet.absent(&target, None, date).await.unwrap(), absent);
         }
     }
 

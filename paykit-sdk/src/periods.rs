@@ -1592,20 +1592,39 @@ impl Paykit {
         // Past the payment deadline by the clocks the last check before the handoff takes
         // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
         let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
+        // What the client holds of both, for the pauses and for a moved record: that of the
+        // request decides for the period too.
+        let records = [
+            (record_key, self.app.shared_record(&record_key).await?),
+            (
+                period_record_key,
+                self.app.shared_record(&period_record_key).await?,
+            ),
+        ];
+        let [(_, parent), (_, own)] = &records;
+        let own_mark = held_period.as_ref().map(|held| held.manual_only);
+        let may_be_moved = self
+            .record_may_be_moved(&stored, None, parent.as_ref(), Some(record.manual_only), by)
+            .await?
+            || self
+                .record_may_be_moved(&stored, Some(period), own.as_ref(), own_mark, by)
+                .await?;
         if automatic {
             if let Some(refusal) = self.unjudged_message(&request.payee).await? {
                 return Err(refusal.into());
             }
-            for key in [record_key, period_record_key] {
-                if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {
-                    return Err(self.divergent_refusal(key).await?);
+            for (key, held) in &records {
+                let pause = Box::pin(self.pause_held(key, held.as_ref())).await?;
+                if pause.blocks_automatic() {
+                    return Err(self.divergent_refusal(*key).await?);
                 }
             }
         } else {
-            // Both are read also past a deadline: what is seen divergent now stays paused.
+            // Both are judged also past a deadline: what is seen divergent now stays paused.
             let mut paused = false;
-            for key in [record_key, period_record_key] {
-                paused |= Box::pin(self.pause_at(&key)).await?.blocks_by_hand();
+            for (key, held) in &records {
+                let pause = Box::pin(self.pause_held(key, held.as_ref())).await?;
+                paused |= pause.blocks_by_hand();
             }
             if paused && !late && !self.deadline_passed(deadline) {
                 Box::pin(self.refuse_unpayable_request(
@@ -1661,6 +1680,7 @@ impl Paykit {
                 &obligation,
                 &stored,
                 Some(period),
+                may_be_moved,
                 deadline,
                 earlier,
                 &options,

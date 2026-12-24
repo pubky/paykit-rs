@@ -565,7 +565,9 @@ pub(crate) fn continuous_history_for_list_in_cx(
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-    let absent = crate::history::step_absent(cx, &target, list.message().created_at_ms)?;
+    let held = cx.record(&target)?;
+    let created_at = list.message().created_at_ms;
+    let absent = crate::history::step_absent(cx, &target, held.as_ref(), created_at)?;
     if cx.chain_gap() || absent == Absent::MayBeMoved {
         return Ok(false);
     }
@@ -768,7 +770,13 @@ impl Paykit {
             return Ok(false);
         }
         let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-        let absent = self.absent(&target, list.message().created_at_ms).await?;
+        let held = self
+            .app
+            .shared_record(&self.app.record_key(&target)?)
+            .await?;
+        let absent = self
+            .absent(&target, held.as_ref(), list.message().created_at_ms)
+            .await?;
         if absent == Absent::MayBeMoved {
             return Ok(false);
         }

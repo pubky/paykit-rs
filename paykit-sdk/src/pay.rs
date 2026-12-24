@@ -3256,6 +3256,7 @@ impl Paykit {
         obligation: &[u8; 32],
         request: &StoredMessage,
         period: Option<PeriodRef>,
+        may_be_moved: bool,
         deadline: Option<u64>,
         earlier: EarlierAttempts,
         options: &PayOptions,
@@ -3264,7 +3265,16 @@ impl Paykit {
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         if reads == Reads::Writing {
             return self
-                .payable_claim(obligation, request, period, deadline, earlier, options, by)
+                .payable_claim(
+                    obligation,
+                    request,
+                    period,
+                    may_be_moved,
+                    deadline,
+                    earlier,
+                    options,
+                    by,
+                )
                 .await;
         }
         let view = self.claim_as_kept(obligation).await?;
@@ -3273,6 +3283,7 @@ impl Paykit {
                 obligation,
                 request,
                 period,
+                may_be_moved,
                 deadline,
                 view.as_ref(),
                 earlier,
@@ -3370,7 +3381,12 @@ impl Paykit {
         // (Paykit spec 7.2 step 1). Judged once: the device clock can go back, and a request
         // that skips the pause for its deadline is refused for it.
         let late = self.payment_deadline_passed(body.payment_deadline_ms(), self.now());
-        if on_heap(|| self.pause_at(&record_key))
+        // What the client holds as `judged` names it, for the pause and for a moved record.
+        let held = self.app.shared_record(&record_key).await?;
+        let may_be_moved = self
+            .record_may_be_moved(&stored, None, held.as_ref(), Some(record.manual_only), by)
+            .await?;
+        if on_heap(|| self.pause_held(&record_key, held.as_ref()))
             .await?
             .blocks_by_hand()
             && !late
@@ -3397,6 +3413,7 @@ impl Paykit {
                 &obligation,
                 &stored,
                 None,
+                may_be_moved,
                 deadline,
                 earlier,
                 &options,
@@ -5179,6 +5196,7 @@ impl Paykit {
         obligation: &[u8; 32],
         request: &StoredMessage,
         period: Option<PeriodRef>,
+        may_be_moved: bool,
         deadline: Option<u64>,
         earlier: EarlierAttempts,
         options: &PayOptions,
@@ -5261,6 +5279,7 @@ impl Paykit {
                 obligation,
                 request,
                 period,
+                may_be_moved,
                 deadline,
                 view.as_ref(),
                 earlier,
@@ -5293,6 +5312,7 @@ impl Paykit {
         obligation: &[u8; 32],
         request: &StoredMessage,
         period: Option<PeriodRef>,
+        may_be_moved: bool,
         deadline: Option<u64>,
         view: Option<&ClaimView>,
         earlier: EarlierAttempts,
@@ -5347,8 +5367,7 @@ impl Paykit {
         // Its record may have been moved to the Homeserver with the payment in it, and the
         // claim, judged above, can't tell any more (Paykit spec 6.1, "Not here"). Past its
         // deadline it isn't paid at all, so there is no doubt to ask the user about.
-        let may_be_moved = !self.deadline_passed(deadline)
-            && self.payment_may_be_moved(request, period, by).await?;
+        let may_be_moved = may_be_moved && !self.deadline_passed(deadline);
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.map(|v| v.step),
