@@ -5,7 +5,7 @@ use crate::{
     Amount, NativeWallet, PaymentOutcome, PaymentRefusal, Receipt, RequestConversion, RequestId,
     WalletError,
 };
-use paykit_sdk::{PayOptions, PaymentMode, Refusal, UserConfirmed};
+use paykit_sdk::{HistoryWork, PayOptions, PaymentMode, Refusal, UserConfirmed};
 use std::sync::Arc;
 
 /// The one-time requests the payer holds, and how many payer records the wallet leaves out,
@@ -602,7 +602,7 @@ impl NativeWallet {
         let options = options.for_preview()?;
         let request = id.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.once_looked_up(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {
@@ -623,7 +623,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let options = options.try_into()?;
         let rail = self.rail();
-        self.pay_with_wallet(move |app| {
+        self.pay_by_hand(HistoryWork::before(request, None), move |app| {
             Box::pin(async move {
                 // Before anything is journaled, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

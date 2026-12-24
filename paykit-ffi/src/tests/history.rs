@@ -1,0 +1,286 @@
+//! Records of finished payments at the user's Homeserver, read by the host's calls (Paykit spec
+//! 6.1).
+
+use super::method::Account;
+use super::wallet::{configured_shop_seller, enrolled_payer, host_at, receive, run, Home};
+use crate::runtime::HOST_CALL_LIMIT;
+use crate::{
+    HomeserverError, NativeWallet, PaymentDecision, PaymentOptions, PaymentResult, RefusalKind,
+    RequestId, WalletError, WalletHomeserver,
+};
+use paykit_lib::collections::Collection;
+use paykit_lib::derive::natural_key;
+use paykit_lib::history::MOVED_AFTER_MS;
+use paykit_lib::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference,
+};
+use paykit_sdk::{Paykit, RequestDestination, RequestDraft};
+use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
+use pubky_dispatch_core::history::HistoryPointer;
+use pubky_dispatch_harness::{Backend, World};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// A Homeserver that counts what it is asked of the history folders, and can leave it
+/// unanswered.
+struct Watched {
+    files: Home,
+    asked: AtomicUsize,
+    held: AtomicBool,
+}
+
+impl Watched {
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn hold(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+    }
+
+    async fn passes(&self, path: &str) {
+        if path.contains("/history/") {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.held.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WalletHomeserver for Watched {
+    async fn get(&self, id: Vec<u8>, path: String) -> Result<Option<Vec<u8>>, HomeserverError> {
+        self.passes(&path).await;
+        self.files.get(id, path).await
+    }
+    async fn put(&self, id: Vec<u8>, path: String, bytes: Vec<u8>) -> Result<(), HomeserverError> {
+        self.files.put(id, path, bytes).await
+    }
+    async fn delete(&self, id: Vec<u8>, path: String) -> Result<(), HomeserverError> {
+        self.files.delete(id, path).await
+    }
+    async fn list(&self, id: Vec<u8>, folder: String) -> Result<Vec<String>, HomeserverError> {
+        self.passes(&folder).await;
+        self.files.list(id, folder).await
+    }
+    async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        self.files.session_is_current(id).await
+    }
+}
+
+/// A wallet with a request more than 30 days old, on a Homeserver that is watched.
+struct Old {
+    home: Arc<Watched>,
+    account: Arc<Account>,
+    wallet: Arc<NativeWallet>,
+    request: RequestId,
+    _root: tempfile::TempDir,
+}
+
+async fn old_request(world: &World) -> TestResult<Old> {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let enrolled = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (_, first, app_id, _signer) = enrolled;
+    first.shutdown().await?;
+    let home = Arc::new(Watched {
+        files: Home(world.files().clone()),
+        asked: AtomicUsize::new(0),
+        held: AtomicBool::new(false),
+    });
+    let host = host_at(world, root.path(), account.clone(), None, home.clone());
+    let wallet = host.load(app_id).await?;
+    let (_, mut seller) =
+        Box::pin(configured_shop_seller(world, &host, Default::default())).await?;
+    let invitation = wallet
+        .lend(async |app| -> TestResult<_> {
+            Box::pin(receive(app)).await?;
+            let until = world.now_ms() + 3_600_000;
+            Ok(app.app_mut().register_invite_code(until, 1).await?)
+        })
+        .await??;
+    let buyer = world.identity("buyer")?.public();
+    Box::pin(receive(&mut seller)).await?;
+    seller.app_mut().allow_connect(&buyer).await?;
+    let endpoint = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;
+    let amount = PaymentAmount {
+        asset: Asset::new("btc")?,
+        value: Decimal::new("7")?,
+    };
+    let to = BTreeMap::from([(endpoint, PaymentEndpointPayload::new("lnbc1invoice")?)]);
+    let draft = RequestDraft::new(
+        amount,
+        PaymentReference::new("order-1")?,
+        RequestDestination::Endpoints(to),
+    )
+    .with_invite_code(invitation.code);
+    let sent = Box::pin(seller.send_request(buyer, draft)).await?;
+    let request = sent.request.ok_or("no request was sent")?;
+    reads(&wallet).await?;
+    world.advance_ms(MOVED_AFTER_MS + 1);
+    reads(&wallet).await?;
+    Ok(Old {
+        home,
+        account,
+        wallet,
+        request: request.into(),
+        _root: root,
+    })
+}
+
+/// `wallet` reads all that waits for it.
+async fn reads(wallet: &NativeWallet) -> TestResult {
+    wallet
+        .lend(async |app| Box::pin(receive(app)).await)
+        .await?
+}
+
+/// Another own app moved records: the history record names an index that isn't at the Homeserver,
+/// so nobody can tell of any old request whether it was paid.
+async fn records_moved(wallet: &NativeWallet) -> TestResult {
+    wallet
+        .lend(async |app: &mut Paykit| -> TestResult {
+            let history = Collection::PayerHistory;
+            let target = RecordTarget::new(
+                DispatchCollection::new(history.name(), history.policy(None)),
+                &natural_key::history(&app.identity()),
+            );
+            let value = HistoryPointer::new([7; 32]).to_json()?;
+            let entry = app.app_mut().record_op(&target, Some(&value), Vec::new());
+            let batch = OpBatch::new().entry(entry.await?);
+            app.app_mut().submit_batch(batch).await?;
+            Ok(())
+        })
+        .await??;
+    reads(wallet).await
+}
+
+/// `payment` waits for its user, who hasn't seen yet that the request may already be paid.
+fn may_be_paid(payment: PaymentResult) -> bool {
+    let PaymentDecision::Error { error } = payment.decision else {
+        return false;
+    };
+    let WalletError::Permanent { failure } = error else {
+        return false;
+    };
+    let refusal = failure.refusal.as_ref().map(|refusal| refusal.kind());
+    matches!(refusal, Some(RefusalKind::MayBePaid { .. }))
+}
+
+/// While no record was ever moved, the idle call and a payment by hand ask the Homeserver
+/// nothing. Once one was, the idle call reads what there is to read, a part each time, until
+/// nothing is left.
+async fn asks_only_where_records_moved(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    assert!(!old.wallet.update_history().await?);
+    old.wallet
+        .request_destination_preview(old.request.clone(), PaymentOptions::default())
+        .await?;
+    assert_eq!(old.home.asked(), 0);
+
+    records_moved(&old.wallet).await?;
+    let mut calls = 0;
+    while old.wallet.update_history().await? {
+        calls += 1;
+    }
+    assert!(calls > 0 && old.home.asked() > 0);
+    let asked = old.home.asked();
+    let paid = old
+        .wallet
+        .pay_request(old.request.clone(), PaymentOptions::default());
+    assert!(may_be_paid(Box::pin(paid).await?));
+    assert_eq!(old.home.asked(), asked, "the index is known to be lost");
+    assert_eq!(old.account.count(), 0);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+/// While the Homeserver doesn't answer, the wallet goes on with its other calls, and a cut off
+/// idle call leaves its work to the next one.
+async fn idle_call_is_cut_off(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet).await?;
+    old.home.hold(true);
+    {
+        let mut reading = Box::pin(old.wallet.update_history());
+        while old.home.asked() == 0 {
+            tokio::select! {
+                _ = &mut reading => return Err("the idle call ended without an answer".into()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = &mut reading => return Err("the idle call ended without an answer".into()),
+            read = reads(&old.wallet) => read?,
+        }
+    }
+    old.home.hold(false);
+    let asked = old.home.asked();
+    assert!(old.wallet.update_history().await?);
+    assert!(old.home.asked() > asked);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+/// Before the user's payment the wallet reads the index itself, without being held by it, and no
+/// longer than the limit of one call into the host. Untold, the user sees that the request may be
+/// paid.
+async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet).await?;
+    old.home.hold(true);
+    let pay = || {
+        old.wallet
+            .pay_request(old.request.clone(), PaymentOptions::default())
+    };
+    let from = Instant::now();
+    let mut paying = Box::pin(pay());
+    while old.home.asked() == 0 {
+        tokio::select! {
+            _ = &mut paying => return Err("the payment was judged without the index".into()),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = &mut paying => return Err("the payment held the wallet".into()),
+        read = reads(&old.wallet) => read?,
+    }
+    assert!(may_be_paid(paying.await?));
+    let took = from.elapsed();
+    assert!(
+        took >= HOST_CALL_LIMIT && took < HOST_CALL_LIMIT * 2,
+        "{took:?}"
+    );
+
+    old.home.hold(false);
+    let asked = old.home.asked();
+    assert!(may_be_paid(Box::pin(pay()).await?));
+    assert!(old.home.asked() > asked);
+    assert_eq!(old.account.count(), 0);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_asks_the_homeserver_only_where_records_moved_on_scripted() {
+    run(Backend::Scripted, asks_only_where_records_moved);
+}
+#[test]
+fn test_history_asks_the_homeserver_only_where_records_moved_on_postgresql() {
+    run(Backend::Service, asks_only_where_records_moved);
+}
+#[test]
+fn test_history_idle_call_cut_off_leaves_the_wallet_free_and_its_work_to_the_next() {
+    run(Backend::Scripted, idle_call_is_cut_off);
+}
+#[test]
+fn test_history_payment_by_hand_reads_the_index_within_one_limit() {
+    run(Backend::Scripted, payment_by_hand_waits_no_longer);
+}

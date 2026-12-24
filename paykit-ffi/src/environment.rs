@@ -3,7 +3,7 @@ use crate::{
     PaymentMethod, WalletConfig, WalletError, WalletStore,
 };
 use paykit_sdk::{PaykitConfig, PaymentEndpointIdentifier, Timer};
-use pubky_dispatch_client::app::{HomeserverReader, HomeserverWriter};
+use pubky_dispatch_client::app::{HistoryHomeserver, HomeserverReader, HomeserverWriter};
 use pubky_dispatch_client::clock::{Clock, SystemClock};
 
 use crate::runtime::{host_call, HOST_CALL_LIMIT};
@@ -84,6 +84,17 @@ pub trait WalletHomeserver: Send + Sync {
     ) -> Result<(), HomeserverError>;
     /// Remove the file through the named identity's authenticated session.
     async fn delete(&self, identity: Vec<u8>, path: String) -> Result<(), HomeserverError>;
+    /// The names of all files directly in `folder`, a path that ends with `/`: the last part of
+    /// each file's path, from every page of the listing, read through `identity`'s
+    /// authenticated session. A folder that isn't there is an empty list. An authentication or
+    /// authorization refusal must return [`HomeserverError::Refused`], never an empty list: the
+    /// wallet would take it that no payment was ever moved (Paykit spec 6.1).
+    async fn list(&self, identity: Vec<u8>, folder: String)
+        -> Result<Vec<String>, HomeserverError>;
+    /// Whether the session is at the Homeserver that `identity` names now, looked up past every
+    /// cache of the Pubky client: a session goes on answering at a Homeserver the user has left.
+    /// An error when it can't be told now.
+    async fn session_is_current(&self, identity: Vec<u8>) -> Result<bool, HomeserverError>;
 }
 struct Home(Arc<dyn WalletHomeserver>);
 
@@ -131,6 +142,14 @@ async fn write(
         .await
         .ok_or(TransportError::Timeout)??)
 }
+/// Read with `call`, waiting at most [`HOST_CALL_LIMIT`] for its answer.
+async fn read<T: Send + 'static>(
+    call: impl Future<Output = Result<T, HomeserverError>> + Send + 'static,
+) -> Result<T, TransportError> {
+    Ok(host_call(Instant::now() + HOST_CALL_LIMIT, call)
+        .await
+        .ok_or(TransportError::Timeout)??)
+}
 impl HomeserverReader for Home {
     fn get(
         &self,
@@ -138,12 +157,7 @@ impl HomeserverReader for Home {
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let home = self.0.clone();
-        Box::pin(async move {
-            let call = async move { home.get(identity.to_vec(), path).await };
-            Ok(host_call(Instant::now() + HOST_CALL_LIMIT, call)
-                .await
-                .ok_or(TransportError::Timeout)??)
-        })
+        Box::pin(read(async move { home.get(identity.to_vec(), path).await }))
     }
 }
 impl HomeserverWriter for Home {
@@ -171,6 +185,24 @@ impl HomeserverWriter for Home {
         }))
     }
 }
+impl HistoryHomeserver for Home {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        let home = self.0.clone();
+        Box::pin(read(
+            async move { home.list(identity.to_vec(), folder).await },
+        ))
+    }
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        let home = self.0.clone();
+        Box::pin(read(async move {
+            home.session_is_current(identity.to_vec()).await
+        }))
+    }
+}
 pub(crate) struct RuntimeTimer;
 impl Timer for RuntimeTimer {
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
@@ -185,6 +217,7 @@ pub struct WalletHost {
     pub(crate) transport: Arc<dyn Transport>,
     pub(crate) home: Arc<dyn HomeserverReader>,
     pub(crate) writer: Arc<dyn HomeserverWriter>,
+    pub(crate) history: Arc<dyn HistoryHomeserver>,
     pub(crate) store: Arc<dyn WalletStore>,
     pub(crate) rail: Arc<HostRail>,
     pub(crate) timer: Arc<dyn Timer>,
@@ -212,15 +245,16 @@ impl WalletHost {
             .map(PaykitConfig::try_from)
             .transpose()?
             .unwrap_or_default();
-        let home = Arc::new(Home(homeserver));
         let transport = HttpTransport::new(HttpConfig::default())
             .map_err(|_| WalletError::invalid("HTTPS transport configuration"))?;
+        let home = Arc::new(Home(homeserver));
         Ok(Arc::new(Self {
             config,
             clock: Arc::new(SystemClock),
             transport: Arc::new(transport),
             home: home.clone(),
-            writer: home,
+            writer: home.clone(),
+            history: home,
             store,
             rail: Arc::new(HostRail::new(method, declaration, endpoints)),
             timer: Arc::new(RuntimeTimer),

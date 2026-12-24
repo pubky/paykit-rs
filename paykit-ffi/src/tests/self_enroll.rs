@@ -14,7 +14,7 @@ use crate::{
     WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
     error::ClientError,
     store::MemoryStore,
     testing::TestIdentity,
@@ -475,6 +475,18 @@ impl WalletHomeserver for SessionCheckedHome {
 
     async fn delete(&self, id: Vec<u8>, path: String) -> Result<(), HomeserverError> {
         HomeserverWriter::delete(self.files.as_ref(), id.try_into().unwrap(), path)
+            .await
+            .map_err(|_| HomeserverError::Unavailable)
+    }
+
+    async fn list(&self, id: Vec<u8>, folder: String) -> Result<Vec<String>, HomeserverError> {
+        HistoryHomeserver::list(self.files.as_ref(), id.try_into().unwrap(), folder)
+            .await
+            .map_err(|_| HomeserverError::Unavailable)
+    }
+
+    async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        HistoryHomeserver::is_current(self.files.as_ref(), id.try_into().unwrap())
             .await
             .map_err(|_| HomeserverError::Unavailable)
     }

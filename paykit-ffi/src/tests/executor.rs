@@ -648,7 +648,13 @@ fn test_allowance_payment_then_a_slow_restore_is_clean() {
 async fn scopes(world: &World) -> TestResult {
     let mut p = Box::pin(Parties::open(world)).await?;
     let other = Box::pin(p.other_payer(world)).await?;
-    let wallet = NativeWallet::opened(other, p.payer.rail(), world.transport(), None)?;
+    let wallet = NativeWallet::opened(
+        other,
+        p.payer.rail(),
+        world.transport(),
+        p.payer.home.clone(),
+        None,
+    )?;
     let record = Box::pin(p.accept()).await?;
     let request = Box::pin(p.checkout("1")).await?;
     receive(&wallet).await?;

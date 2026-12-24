@@ -115,6 +115,8 @@ internal open class ReceiptReader : WalletHomeserver, PaymentMethod {
     override suspend fun get(identity: ByteArray, path: String): ByteArray? = null
     override suspend fun put(identity: ByteArray, path: String, bytes: ByteArray) = error("unexpected public write")
     override suspend fun delete(identity: ByteArray, path: String) = error("unexpected public delete")
+    override suspend fun list(identity: ByteArray, folder: String): List<String> = emptyList()
+    override suspend fun sessionIsCurrent(identity: ByteArray) = true
     override fun selectEndpoints(candidates: List<EndpointCandidate>, requestedAmount: Amount?): SelectedEndpoints {
         val (unavailable, usable) = candidates.partition { it.identifier == "btc-lightning-bolt12" }
         return SelectedEndpoints(usable.asReversed().map { it.id }, unavailable.map {

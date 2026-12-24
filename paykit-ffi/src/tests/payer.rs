@@ -618,6 +618,7 @@ async fn pay_without_request(world: &World) -> TestResult {
         transport,
         home: host.home.clone(),
         writer: host.writer.clone(),
+        history: host.history.clone(),
         store: host.store.clone(),
         rail,
         timer: host.timer.clone(),

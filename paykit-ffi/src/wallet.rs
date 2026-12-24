@@ -2,9 +2,9 @@ use crate::flights::{AppId, Flights, Wake};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
-use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
+use paykit_sdk::{AppEnv, HistoryWork, Paykit, PaykitError, PaykitProtocol, PaymentView, Stage};
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
+    AppError, HistoryHomeserver, LeaveMode, Protocol, ProtocolSet, Refusal, UserConfirmed,
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
@@ -48,6 +48,10 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<dyn Transport>,
+    /// The Homeserver of that host.
+    pub(crate) home: Arc<dyn HistoryHomeserver>,
+    /// What [`NativeWallet::update_history`] goes on with.
+    pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
 }
 
 impl NativeWallet {
@@ -55,6 +59,7 @@ impl NativeWallet {
         app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
+        home: Arc<dyn HistoryHomeserver>,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
@@ -74,6 +79,8 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            home,
+            history: std::sync::Mutex::default(),
         }))
     }
 
@@ -104,13 +111,22 @@ impl NativeWallet {
             + Send
             + 'static,
     {
-        match self.with_wallet(call).await {
-            Err(error) if error.is_app_removed() => Ok(PaymentResult {
-                decision: PaymentDecision::Error { error },
-                public_failures: Vec::new(),
-            }),
-            told => told,
-        }
+        removed_as_answer(self.with_wallet(call).await)
+    }
+
+    /// [`Self::pay_with_wallet`] for a payment the user starts, once `work` read what the history
+    /// files hold of it ([`Self::once_looked_up`]).
+    pub(crate) async fn pay_by_hand<F>(
+        &self,
+        work: HistoryWork,
+        call: F,
+    ) -> Result<PaymentResult, WalletError>
+    where
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Send
+            + 'static,
+    {
+        removed_as_answer(self.once_looked_up(work, call).await)
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
@@ -167,6 +183,19 @@ impl NativeWallet {
         let result = call(&mut app).await;
         give_back.send(app).map_err(|_| WalletError::Closed)?;
         Ok(result)
+    }
+}
+
+/// The result of a payment, the refusal of a removed app among its answers.
+fn removed_as_answer(
+    told: Result<PaymentResult, WalletError>,
+) -> Result<PaymentResult, WalletError> {
+    match told {
+        Err(error) if error.is_app_removed() => Ok(PaymentResult {
+            decision: PaymentDecision::Error { error },
+            public_failures: Vec::new(),
+        }),
+        told => told,
     }
 }
 
@@ -519,9 +548,13 @@ impl WalletHost {
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let (env, owner) = self.session_env(id).await?;
         match open(env).await {
-            Ok(app) => {
-                NativeWallet::opened(app, self.rail.clone(), self.transport.clone(), Some(owner))
-            }
+            Ok(app) => NativeWallet::opened(
+                app,
+                self.rail.clone(),
+                self.transport.clone(),
+                self.history.clone(),
+                Some(owner),
+            ),
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.

@@ -4,7 +4,7 @@ use crate::*;
 use paykit_lib::AttemptId;
 use paykit_sdk::{Rail, RailError};
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
     testing::TestHomeserver,
     transport::TransportError,
 };
@@ -93,6 +93,12 @@ impl WalletHomeserver for Stalled {
         std::future::pending().await
     }
     async fn delete(&self, _: Vec<u8>, _: String) -> Result<(), HomeserverError> {
+        std::future::pending().await
+    }
+    async fn list(&self, _: Vec<u8>, _: String) -> Result<Vec<String>, HomeserverError> {
+        std::future::pending().await
+    }
+    async fn session_is_current(&self, _: Vec<u8>) -> Result<bool, HomeserverError> {
         std::future::pending().await
     }
 }
@@ -267,6 +273,12 @@ impl WalletHomeserver for Slow {
     async fn delete(&self, id: Vec<u8>, path: String) -> Result<(), HomeserverError> {
         self.gate.pass().await;
         answered(HomeserverWriter::delete(self.files.as_ref(), id.try_into().unwrap(), path).await)
+    }
+    async fn list(&self, id: Vec<u8>, folder: String) -> Result<Vec<String>, HomeserverError> {
+        answered(self.files.list(id.try_into().unwrap(), folder).await)
+    }
+    async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        answered(self.files.is_current(id.try_into().unwrap()).await)
     }
 }
 

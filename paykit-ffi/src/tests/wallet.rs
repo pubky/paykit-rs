@@ -10,7 +10,7 @@ use paykit_lib::{
 };
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
-    app::{HomeserverReader, HomeserverWriter},
+    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
     store::MemoryStore,
     testing::TestIdentity,
 };
@@ -24,7 +24,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 mod notice;
 
-struct Home(Arc<pubky_dispatch_client::testing::TestHomeserver>);
+pub(super) struct Home(pub(super) Arc<pubky_dispatch_client::testing::TestHomeserver>);
 #[async_trait::async_trait]
 impl WalletHomeserver for Home {
     async fn get(&self, id: Vec<u8>, p: String) -> Result<Option<Vec<u8>>, HomeserverError> {
@@ -42,6 +42,16 @@ impl WalletHomeserver for Home {
             .await
             .map_err(|_| HomeserverError::Unavailable)
     }
+    async fn list(&self, id: Vec<u8>, folder: String) -> Result<Vec<String>, HomeserverError> {
+        HistoryHomeserver::list(self.0.as_ref(), id.try_into().unwrap(), folder)
+            .await
+            .map_err(|_| HomeserverError::Unavailable)
+    }
+    async fn session_is_current(&self, id: Vec<u8>) -> Result<bool, HomeserverError> {
+        HistoryHomeserver::is_current(self.0.as_ref(), id.try_into().unwrap())
+            .await
+            .map_err(|_| HomeserverError::Unavailable)
+    }
 }
 /// A wallet host on `root`, paying through `account`, on `world`'s service.
 pub(super) fn host(world: &World, root: &Path, account: Arc<Account>) -> Arc<WalletHost> {
@@ -54,9 +64,21 @@ pub(super) fn configured_host(
     account: Arc<Account>,
     config: Option<WalletConfig>,
 ) -> Arc<WalletHost> {
+    let home = Arc::new(Home(world.files().clone()));
+    host_at(world, root, account, config, home)
+}
+
+/// [`configured_host`] with `home` for its Homeserver.
+pub(super) fn host_at(
+    world: &World,
+    root: &Path,
+    account: Arc<Account>,
+    config: Option<WalletConfig>,
+    home: Arc<dyn WalletHomeserver>,
+) -> Arc<WalletHost> {
     let host = WalletHost::new(
         Arc::new(DeviceStore::open(root)),
-        Arc::new(Home(world.files().clone())),
+        home,
         account.clone(),
         Account::declaration(true),
         vec![EndpointSupport {
@@ -690,6 +712,7 @@ async fn later_checkout(
         transport: host.transport.clone(),
         home: host.home.clone(),
         writer: host.writer.clone(),
+        history: host.history.clone(),
         store: host.store.clone(),
         rail: Arc::new(account.rail_without_history()),
         timer: host.timer.clone(),

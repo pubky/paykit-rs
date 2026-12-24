@@ -27,6 +27,7 @@ mod fixture_service;
 #[path = "../tests/hosts/signer.rs"]
 mod fixture_signer;
 mod flights;
+mod history;
 mod link_approval;
 mod lists;
 mod method;
