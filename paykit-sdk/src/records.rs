@@ -476,6 +476,16 @@ impl Paykit {
         usable_activity(self.app.shared_record(key).await?)
     }
 
+    /// Whether the Dispatch held no record at `key` when the app last read it: the copy the
+    /// app may still hold is then of a record gone since.
+    pub(crate) async fn record_gone(&self, key: &[u8; 32]) -> Result<bool> {
+        let gone = Condition::RecordVersion {
+            key: *key,
+            version: RecordVersion::NONE,
+        };
+        Ok(self.app.record_condition(key).await? == gone)
+    }
+
     /// The activity record the app holds at `target`, bound to its key (Paykit wire 5.3);
     /// `None` when it holds none, or one that doesn't bind.
     pub(crate) async fn held_activity(
