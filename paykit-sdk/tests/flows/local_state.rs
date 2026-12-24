@@ -1240,7 +1240,7 @@ async fn test_local_state_notice_handle_of_another_entry_forgets_nothing() {
 }
 
 /// A list of bob's shop at `version`, kept as a held list is.
-fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
+pub(crate) fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
     kept(kept_message(
         w,
         "shop",

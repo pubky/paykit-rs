@@ -5,20 +5,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
+use paykit_lib::bodies::RequestDestination;
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, PaykitConfig,
-    PaymentMode, Refusal, RequestRef,
+    AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit,
+    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use tokio::sync::Semaphore;
 
-use crate::common::{draft, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS};
-use crate::final_check::{equivocate, paid_once, publish_newer, shop_removed};
+use crate::common::{
+    draft, list_version, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
+};
+use crate::final_check::{
+    change_shop_on_the_dispatch_only, equivocate, paid_once, publish_newer, shop_removed,
+};
+use crate::local_state::{lists_of, put, shop_list_at};
+use crate::period_payments::{february, monthly, subscribed_to};
 use crate::public::{one_endpoint, public_to_bob, publish};
 
 /// Bob's Homeserver and Dispatch as alice's wallet reaches them, noting what they are asked
@@ -35,6 +44,8 @@ struct Servers {
     dispatch_fails: AtomicBool,
     /// Each request to bob takes a permit before it is answered.
     gate: Semaphore,
+    /// Each request to bob's Dispatch takes a permit of this one too.
+    dispatch_gate: Semaphore,
 }
 
 impl Servers {
@@ -104,6 +115,9 @@ impl Transport for Dispatches {
             if request.origin == BOB_ORIGIN {
                 if request.method == "GET" {
                     servers.answers("dispatch".into()).await;
+                    if let Ok(permit) = servers.dispatch_gate.acquire().await {
+                        permit.forget();
+                    }
                 }
                 fails = &servers.dispatch_fails;
             } else {
@@ -137,6 +151,28 @@ impl Payer {
 
     /// One whose host leaves them to the calls.
     async fn holding_the_wallet() -> Self {
+        Self::of_request(async |w, shop, wallet| {
+            let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+            wallet.receive(None).await.unwrap();
+            request
+        })
+        .await
+    }
+
+    /// One subscribed to a monthly request of the shop, once its second Billing Period began.
+    async fn subscribed() -> Self {
+        let p = Self::of_request(async |w, shop, wallet| {
+            subscribed_to(w, shop, wallet, monthly()).await.0
+        })
+        .await;
+        p.w.clock.set_ms(february().starts_at);
+        p
+    }
+
+    /// One with the request `sent` by the shop. Its calls make the requests themselves.
+    async fn of_request(
+        sent: impl AsyncFnOnce(&World, &mut Paykit, &mut Paykit) -> RequestRef,
+    ) -> Self {
         let w = Arc::new(World::new());
         let store = store();
         let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
@@ -145,8 +181,7 @@ impl Payer {
         let now = w.clock.now_ms();
         let tips = one_endpoint("btc-lightning-bolt12", "lno1tips");
         publish(&w, tips, Some(now + 24 * HOUR_MS));
-        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
-        wallet.receive(None).await.unwrap();
+        let request = sent(&w, &mut shop, &mut wallet).await;
         let app_id = wallet.app_id();
         drop(wallet);
         w.clock.advance_ms(DOC_CACHE_MS);
@@ -159,6 +194,7 @@ impl Payer {
             homeserver_fails: AtomicBool::new(false),
             dispatch_fails: AtomicBool::new(false),
             gate: Semaphore::new(Semaphore::MAX_PERMITS),
+            dispatch_gate: Semaphore::new(Semaphore::MAX_PERMITS),
         });
         let wallet = load(&w, &servers, &store, app_id).await;
         Self {
@@ -210,6 +246,22 @@ impl Payer {
     /// What the first turn of the payment of the request asks for.
     async fn first_ask(&mut self) -> PayeeAsk {
         asking(self.turn(PayeeLookUp::default()).await)
+    }
+
+    /// The request's destination shown, which doesn't wait for bob's Dispatch.
+    async fn previewed(&mut self) {
+        let request = self.request;
+        let mut look_up = PayeeLookUp::default();
+        loop {
+            let showing = self.wallet.payee_turn(look_up, move |app| {
+                let options = PayOptions::default();
+                Box::pin(async move { app.request_destination_preview(&request, options).await })
+            });
+            look_up = match showing.await {
+                PayeeTurn::Ask(ask) => ask.ask().await,
+                PayeeTurn::Done(shown) => return drop(shown.unwrap()),
+            };
+        }
     }
 
     async fn unpaid(&mut self) {
@@ -346,7 +398,7 @@ async fn test_payee_turns_late_answer_stops_the_next_payment() {
     let mut p = Payer::new().await;
     let look_up = p.first_ask().await.ask().await;
     // Bob's Dispatch has a newer document, without his shop, which his Homeserver doesn't.
-    crate::final_check::change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
+    change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
     let shown = {
         let request = p.request;
         let options = PayOptions::default();
@@ -495,4 +547,234 @@ async fn test_payee_turns_make_the_requests_of_one_call() {
         });
         assert_eq!(turns.await, one.await, "a public endpoint, aged {aged}");
     }
+}
+
+/// What the wallet asks for in the turns of `call`, with a copy of bob's `identity.json` just
+/// read or one more than 10 minutes old, and what the call came to. What the wallet holds of its
+/// own is as old either way. `held` is a list of bob's kept for its record at the last moment.
+async fn requests_in_turns(
+    mut p: Payer,
+    aged: bool,
+    held: Option<serde_json::Value>,
+    call: impl for<'a> Fn(&'a mut Paykit) -> BoxFuture<'a, PayResult>,
+) -> (Vec<String>, PayResult) {
+    let bob = p.w.bob_id();
+    p.wallet.receive(None).await.unwrap();
+    p.wallet.app_mut().identity_of(&bob, true).await.unwrap();
+    p.w.clock.advance_ms(DOC_CACHE_MS);
+    if !aged {
+        p.wallet.app_mut().identity_of(&bob, true).await.unwrap();
+    }
+    p.wallet.receive(None).await.unwrap();
+    if let Some(list) = held {
+        let app_id = p.w.bob.identity().app_keys("shop").app_id_bytes();
+        let record = p.wallet.app().record_key(&lists_of(&p.w, &app_id)).unwrap();
+        put(&mut p.wallet, &format!("lh/{}", b64(&record)), &list).await;
+    }
+    p.servers.sent();
+    let mut look_up = PayeeLookUp::default();
+    let told = loop {
+        look_up = match p.wallet.payee_turn(look_up, &call).await {
+            PayeeTurn::Ask(ask) => ask.ask().await,
+            PayeeTurn::Done(told) => break told,
+        };
+    };
+    (p.servers.sent(), told)
+}
+
+/// The requests to the wallet's own servers among `sent`.
+fn own(sent: &[String]) -> Vec<&String> {
+    let to_bob = |sent: &&String| !sent.starts_with("bob") && !sent.starts_with(BOB_ORIGIN);
+    sent.iter().filter(to_bob).collect()
+}
+
+/// A Billing Period whose record the wallet doesn't hold yet: a turn that stops for bob leaves
+/// that record to the turn that pays, so it is read once.
+#[tokio::test]
+async fn test_payee_turns_period_reads_its_record_once() {
+    for by_hand in [true, false] {
+        let mut sent = Vec::new();
+        for aged in [false, true] {
+            let p = Payer::subscribed().await;
+            let (w, request, period) = (Arc::clone(&p.w), p.request, february());
+            let (asked, paid) = requests_in_turns(p, aged, None, |app| {
+                Box::pin(async move {
+                    if by_hand {
+                        let options = PayOptions::default();
+                        app.pay_period(&request, &period, options).await
+                    } else {
+                        let price = PeriodPrice::RequestedAmount;
+                        app.pay_period_automatically(&request, &period, price).await
+                    }
+                })
+            })
+            .await;
+            paid_once(&w, &paid.outcome);
+            sent.push(asked);
+        }
+        assert_eq!(own(&sent[1]), own(&sent[0]), "by hand {by_hand}");
+        let read = sent[1].iter().any(|sent| sent == "bob read identity.json");
+        assert!(read, "by hand {by_hand}");
+    }
+}
+
+/// A list the wallet holds for a record of bob's it can't read: the choice of a list judges it
+/// against his `identity.json`, so that is looked up before the call's own requests.
+#[tokio::test]
+async fn test_payee_turns_held_list_is_looked_up_ahead() {
+    let mut sent = Vec::new();
+    for aged in [false, true] {
+        let p = Payer::of_request(async |w, shop, wallet| {
+            let mut draft = draft("1", w.clock.now_ms());
+            draft.destination = RequestDestination::Any;
+            let request = request_from(shop, w.alice_id(), draft).await;
+            wallet.receive(None).await.unwrap();
+            request
+        })
+        .await;
+        let list = shop_list_at(&p.w, list_version(1, 1));
+        let request = p.request;
+        let (asked, refused) = requests_in_turns(p, aged, Some(list), |app| {
+            Box::pin(async move { app.pay_request(&request, PayOptions::default()).await })
+        })
+        .await;
+        let refused = refused.outcome.unwrap_err();
+        let waits = matches!(refused.refusal(), Some(Refusal::WaitingForList { .. }));
+        assert!(waits, "{refused:?}");
+        sent.push(asked);
+    }
+    assert_eq!(own(&sent[1]), own(&sent[0]));
+    assert!(sent[1].iter().any(|sent| sent == "bob read identity.json"));
+}
+
+/// The user pays bob's public endpoint over a copy his silent Dispatch doesn't confirm. The
+/// grace is the look-up's: once it passed between the turns, the paying turn doesn't wait.
+#[tokio::test]
+async fn test_payee_turns_grace_is_waited_once() {
+    let mut p = Payer::new().await;
+    let permits = p.servers.dispatch_gate.available_permits();
+    p.servers.dispatch_gate.forget_permits(permits);
+    let look_up = asking(p.public_turn(PayeeLookUp::default()).await)
+        .ask()
+        .await;
+    let ask = asking(p.public_turn(look_up).await);
+    let began = p.w.clock.now_ms();
+    let look_up = ask.ask().await;
+    let waited = p.w.clock.now_ms();
+    assert_eq!(waited, began + IDENTITY_GRACE_MS);
+    let paid = done(p.public_turn(look_up).await);
+    paid_once(&p.w, &paid);
+    assert_eq!(p.w.clock.now_ms(), waited);
+}
+
+/// As above, and the Dispatch answers after the grace, before the paying turn, that the shop is
+/// removed: nothing is paid.
+#[tokio::test]
+async fn test_payee_turns_answer_after_the_grace_stops_the_payment() {
+    let mut p = Payer::new().await;
+    let permits = p.servers.dispatch_gate.available_permits();
+    p.servers.dispatch_gate.forget_permits(permits);
+    let mut look_up = PayeeLookUp::default();
+    for _ in 0..2 {
+        look_up = asking(p.public_turn(look_up).await).ask().await;
+    }
+    change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
+    p.servers.dispatch_gate.add_permits(permits);
+    for late in p.wallet.take_look_ups() {
+        let _ = late.ask().await;
+    }
+    let mut turn = p.public_turn(look_up).await;
+    // The records are read again under the newer document.
+    if let PayeeTurn::Ask(ask) = turn {
+        let look_up = ask.ask().await;
+        turn = p.public_turn(look_up).await;
+    }
+    assert!(done(turn).is_err());
+    p.unpaid().await;
+}
+
+/// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under
+/// a newer document, or 10 minutes after the earlier. The answer removes the shop, and nothing
+/// is paid to it, whether the host makes the requests or the calls do.
+#[tokio::test]
+async fn test_payee_turns_earlier_look_up_counts_beside_a_later_one() {
+    for (apart, newer) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut p = if apart {
+            Payer::new().await
+        } else {
+            Payer::holding_the_wallet().await
+        };
+        let permits = p.servers.dispatch_gate.available_permits();
+        p.servers.dispatch_gate.forget_permits(permits);
+        p.previewed().await;
+        let earlier = p.wallet.take_look_ups().remove(0);
+        if newer {
+            publish_newer(&p.w, |body| body.record_max_age = Some(30 * 86_400));
+        }
+        change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
+        p.w.clock.advance_ms(DOC_CACHE_MS);
+        p.previewed().await;
+        assert_eq!(p.wallet.take_look_ups().len(), 1);
+        // The earlier one alone gets its answer.
+        p.servers.dispatch_gate.add_permits(1);
+        if apart {
+            let _ = earlier.ask().await;
+        }
+        let mut turn = p.turn(PayeeLookUp::default()).await;
+        while let PayeeTurn::Ask(ask) = turn {
+            let look_up = ask.ask().await;
+            turn = p.turn(look_up).await;
+        }
+        let refused = done(turn).unwrap_err();
+        assert!(
+            matches!(
+                refused.refusal(),
+                Some(Refusal::Destination(_) | Refusal::IdentityUnavailable(_))
+            ),
+            "apart {apart}, newer {newer}: {refused:?}"
+        );
+        p.unpaid().await;
+    }
+}
+
+/// The attempt of a payment of bob's request the method still works on, made by one call.
+async fn pending_attempt(p: &mut Payer) -> AttemptId {
+    p.w.rail.next(Behaviour::Hang);
+    let options = PayOptions::default();
+    match p.wallet.pay_request(&p.request, options).await.outcome {
+        Ok(PayOutcome::Pending { attempt_id, .. }) => attempt_id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Between the turns of a payment, the wallet learns that an earlier attempt of the same
+/// request was paid. The turn that goes on reads that itself (Paykit spec 7.1).
+#[tokio::test]
+async fn test_payee_turns_earlier_attempt_paid_between_them_is_not_paid_again() {
+    let mut p = Payer::new().await;
+    let earlier = pending_attempt(&mut p).await;
+    p.w.clock.advance_ms(DOC_CACHE_MS);
+    let look_up = p.first_ask().await.ask().await;
+    p.w.rail.settle(&earlier, true);
+    let resumed = p.wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(&resumed[..], [PayOutcome::Paid { attempt_id, .. }] if *attempt_id == earlier),
+        "{resumed:?}"
+    );
+    let refused = done(p.turn(look_up).await).unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::AlreadyPaid));
+    assert_eq!(p.w.rail.all_pay_calls().len(), 1);
+}
+
+/// Between the turns of a payment, another payment of the same request opens its attempt: the
+/// turn that goes on opens none (Paykit spec 7.1).
+#[tokio::test]
+async fn test_payee_turns_attempt_opened_between_them_is_the_only_one() {
+    let mut p = Payer::new().await;
+    let look_up = p.first_ask().await.ask().await;
+    let other = pending_attempt(&mut p).await;
+    let refused = done(p.turn(look_up).await).unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::PaymentInProgress));
+    assert_eq!(p.w.rail.all_pay_calls().len(), 1);
+    assert_eq!(p.w.rail.pay_calls(&other), 1);
 }
