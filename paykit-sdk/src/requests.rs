@@ -2556,8 +2556,8 @@ impl Paykit {
     /// decides, whatever became of the batch: a request still running is cancelled again,
     /// with nothing told to the user. One that fails now stays for the next run. Only a
     /// request found cancelled or rejected ends it, and until then it refuses every new
-    /// attempt ([`Paykit::kept_stop`]).
-    async fn finish_cancellations(&mut self) -> Result<()> {
+    /// attempt ([`Paykit::kept_stop`]). With `only`, that request's alone.
+    async fn finish_cancellations(&mut self, only: Option<&RequestRef>) -> Result<()> {
         for (_, own) in self
             .local_scan::<OwnCancellation>(key::OWN_CANCELLATIONS)
             .await?
@@ -2566,6 +2566,9 @@ impl Paykit {
                 payee: own.payee,
                 request_hash: own.request_hash,
             };
+            if only.is_some_and(|only| *only != request) {
+                continue;
+            }
             let target = request.record();
             let record_key = self.activity_key(&target)?;
             if self.cancellation_batch(&record_key).await?.is_some()
@@ -2632,7 +2635,7 @@ impl Paykit {
     /// may be one, waiting for a write that failed or for a listing, and written without
     /// the stop the request would be payable.
     pub(crate) async fn place_kept_cancellations(&mut self) -> Result<()> {
-        self.finish_cancellations().await?;
+        self.finish_cancellations(None).await?;
         let mut placed = std::collections::BTreeSet::new();
         let own = self.identity();
         for (rest, kept) in self
@@ -3507,10 +3510,10 @@ impl Paykit {
     /// batch went, since the user asked to cancel, and when the store fails and can't tell
     /// whether it kept the batch: the request's view then shows which. After any other error
     /// the call changed nothing: an earlier call's cancellation still to be finished stays so.
-    /// A call made while the batch of an earlier one waits receives first, which sends that
-    /// batch and, if it is refused, makes the cancellation again with the earlier call's
-    /// reason: this call then answers [`Refusal::Cancelled`], or, while the batch still waits,
-    /// the error that names it.
+    /// A call made while the batch of an earlier one waits sends that batch first and, if it is
+    /// refused, makes the cancellation again with the earlier call's reason; it takes no
+    /// message that waits. This call then answers [`Refusal::Cancelled`], or, while the batch
+    /// still waits, the error that names it.
     ///
     /// # Errors
     ///
@@ -3534,28 +3537,35 @@ impl Paykit {
     }
 
     /// Before a cancellation of `request`: while the client keeps the batch of an earlier
-    /// call's, a receive sends it, and [`Paykit::finish_cancellations`] judges what became of
-    /// it, so no second batch is made beside it. Whatever else the receive meets isn't the
-    /// call's error: the request record decides.
+    /// call's, the batches kept go again, and one refused is judged on the request record read
+    /// again ([`Paykit::finish_cancellations`]), so no second batch is made beside it. It asks
+    /// the own Dispatch only, but for the delivery of a cancellation made again to its payee.
+    /// Whatever else it meets isn't the call's error: the request record decides.
     ///
     /// # Errors
     ///
     /// The error of a kept batch ([`PaykitError::kept_batch`]) while one still waits, the
-    /// earlier cancellation as it was; a store failure.
+    /// earlier cancellation as it was; as [`Paykit::records_known`]; a store failure.
     async fn finish_earlier_cancellation(&mut self, request: &RequestRef) -> Result<()> {
-        let record_key = self.activity_key(&request.record())?;
+        let target = request.record();
+        let record_key = self.activity_key(&target)?;
         if self.cancellation_batch(&record_key).await?.is_none() {
             return Ok(());
         }
-        // A receive also checks the senders of what it reads, so it can wait for the servers of
-        // people who have nothing to do with this cancellation.
-        let error = match on_heap(|| self.receive(None)).await {
-            Ok(summary) => {
-                self.remember_read(summary);
-                None
+        let mut met = on_heap(|| self.send_kept_batches()).await;
+        if self.cancellation_batch(&record_key).await?.is_none() {
+            // Applied, it took the user's cancellation with it.
+            let at = key::own_cancellation(&record_key);
+            if self.local_holds(&at).await? {
+                self.refresh_own()?;
+                self.records_known().await?;
+                // The copy held is the one the batch was refused over. Should this read fail,
+                // the next batch is refused over it too, or kept.
+                let _ = on_heap(|| self.fresh_request(&target)).await;
+                met = self.finish_cancellations(Some(request)).await;
             }
-            Err(error) => Some(error.of_an_earlier_step()),
-        };
+        }
+        let error = met.err().map(PaykitError::of_an_earlier_step);
         let Some(batch_id) = self.cancellation_batch(&record_key).await? else {
             return Ok(());
         };
