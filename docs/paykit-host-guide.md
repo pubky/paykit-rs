@@ -1918,12 +1918,10 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 
 Each candidate says where the endpoint comes from (`source`) and what the payment is for (`paid_for`), so the method can leave out an endpoint it doesn't pay for that. A Bitcoin wallet leaves out a `Public` one for a `Request` or a `BillingPeriod`: anyone may pay a public address or invoice, so the payee credits no request for it (`specs/bitcoin-payment-proofs.md`, "What a payer's app doesn't pay").
 
-| `source` | The endpoint is |
-|---|---|
-| `Request` | The Payment Request's own |
-| `PeriodDetails` | In the period details of the Billing Period paid |
-| `PrivatePaymentList` | In a Private Payment List the contact sent |
-| `Public` | One the contact publishes for anyone, in an app record |
+- `Request`: the Payment Request's own endpoint.
+- `PeriodDetails`: from the period details of the Billing Period paid.
+- `PrivatePaymentList`: from a Private Payment List the contact sent.
+- `Public`: one the contact publishes for anyone, in an app record.
 
 Leave out what can't be paid any more, also after a payment to it failed. The wallet offers a failed payment's list again ("Single-use endpoints"), so an expired invoice kept in `payable` fails at every try. Once the method takes none of that list's endpoints, the list counts as used up, and the payee is asked for a newer one.
 
