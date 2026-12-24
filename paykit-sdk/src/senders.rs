@@ -28,6 +28,8 @@ pub(crate) struct Senders {
     /// The service time as the last call that noted a message or tried one knew it, so the
     /// sends of a call read the lists no more often than the call would have.
     time: CarriedTime,
+    /// The deny change told by the last turn, with no read of the lists since.
+    told: Option<u64>,
 }
 
 /// What is to be sent to one contact.
@@ -35,6 +37,9 @@ pub(crate) struct Senders {
 struct Noted {
     /// Each message with the tries it had when it was noted, in the order noted.
     messages: Vec<(String, u64)>,
+    /// Whether one was noted since the contact's last [`Sending`] was given out, so one that
+    /// is dropped, as by a host whose lookup always panics, isn't given again for the same.
+    due: bool,
     /// The mark of the contact's [`Sending`]: dead once that is dropped.
     open: Weak<()>,
 }
@@ -45,7 +50,9 @@ impl Senders {
             self.unreached.insert(owed.to);
         }
         self.keep_time(time);
-        let messages = &mut self.noted.entry(owed.to).or_default().messages;
+        let noted = self.noted.entry(owed.to).or_default();
+        noted.due = true;
+        let messages = &mut noted.messages;
         match messages.iter_mut().find(|(id, _)| *id == owed.msg_id) {
             // Asked for again since: it is tried again too.
             Some((_, tries)) => *tries = owed.tries,
@@ -60,6 +67,16 @@ impl Senders {
         };
     }
 
+    /// Forget what was noted for the contacts that `ended` takes, and with the last contact
+    /// what its sends went on with.
+    fn forget(&mut self, ended: impl Fn(&[u8; 32], &Noted) -> bool) {
+        self.noted.retain(|to, noted| !ended(to, noted));
+        if self.noted.is_empty() {
+            self.time = CarriedTime::default();
+            self.told = None;
+        }
+    }
+
     /// Whether this value gave out `sending`, and waits for it.
     fn owns(&self, sending: &Sending) -> bool {
         let noted = self.noted.get(&sending.to);
@@ -70,9 +87,9 @@ impl Senders {
 /// The messages to one contact that the host sends now ([`Paykit::take_sendings`]), one at a
 /// time per contact. What a call notes for the contact meanwhile goes with it.
 ///
-/// Dropping it, as a task that is cancelled or panics does, sends nothing more and frees the
-/// contact's place: its messages stay queued and go with the next [`Paykit::flush`], or with
-/// the contact's next `Sending`, which the next [`Paykit::take_sendings`] gives.
+/// Dropping it, as a task that is cancelled or panics does, sends nothing more. Its messages stay
+/// queued, and go with the contact's next `Sending`, which the next message to the contact or
+/// the next [`Paykit::flush`] brings.
 ///
 /// It belongs to the loaded [`Paykit`] that gave it out. To another, such as the same app
 /// closed and loaded again while the contact's Homeserver was asked, it means nothing:
@@ -134,6 +151,17 @@ impl SendAsk {
     }
 }
 
+/// Whether the try of a message couldn't reach its contact, by the delivery still `owed`, if it
+/// is, and where the message is now. `None` for one that is gone without an answer, as past its
+/// time: that says nothing of the contact.
+fn unreached(owed: Option<bool>, now: Option<&Delivery>) -> Option<bool> {
+    let answered = matches!(
+        now,
+        Some(Delivery::Accepted { .. } | Delivery::Failed { .. })
+    );
+    owed.or(answered.then_some(false))
+}
+
 impl Paykit {
     /// Send apart from now on, for as long as this value is loaded: no call tries the messages
     /// it queues any more, and [`Paykit::flush`] asks no contact's Homeserver. An answer that
@@ -149,19 +177,20 @@ impl Paykit {
         self.senders.apart = true;
     }
 
-    /// The contacts that have messages to send and no [`Sending`] yet. It reads no store, so a
-    /// host calls it after every call on the wallet ([`Paykit::send_apart`]). A call that
-    /// failed may have noted messages too.
+    /// The contacts that got messages to send since their last [`Sending`] and have none now. It
+    /// reads no store, so a host calls it after every call on the wallet
+    /// ([`Paykit::send_apart`]). A call that failed may have noted messages too.
     pub fn take_sendings(&mut self) -> Vec<Sending> {
         let Senders {
             noted, unreached, ..
         } = &mut self.senders;
         let free = noted
             .iter_mut()
-            .filter(|(_, noted)| noted.open.strong_count() == 0);
+            .filter(|(_, noted)| noted.due && noted.open.strong_count() == 0);
         free.map(|(to, noted)| {
             let open = Arc::new(());
             noted.open = Arc::downgrade(&open);
+            noted.due = false;
             Sending {
                 to: *to,
                 unreached: unreached.contains(to),
@@ -226,10 +255,7 @@ impl Paykit {
         let to = sending.to;
         let step = Box::pin(self.send_step_inner(sending)).await;
         if !matches!(step, Ok(SendStep::Ask(_) | SendStep::Again(_))) {
-            self.senders.noted.remove(&to);
-            if self.senders.noted.is_empty() {
-                self.senders.time = CarriedTime::default();
-            }
+            self.senders.forget(|contact, _| *contact == to);
         }
         step
     }
@@ -240,11 +266,16 @@ impl Paykit {
         self.require_first_read()?;
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
-        // was told since: the lists are then read again (Paykit spec 8.1).
+        // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
+        // isn't made again for each contact, but once for each change told, and it says nothing
+        // any more after a later call, as a flush or a receive, read them.
         let mut time = self.senders.time;
-        if self.local_get::<u64>(key::LISTS_TOLD).await?.is_some() {
+        let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
+        if told.is_some() {
             time.observed = None;
         }
+        time.failed &= told == self.senders.told && self.lists_read_at().await?.is_none();
+        self.senders.told = told;
         self.protocol.delivery.carry(time);
         self.note_service_time().await?;
         if let Some(copy) = sending.copy.take() {
@@ -252,27 +283,32 @@ impl Paykit {
         }
         let mut left = self.still_to_try(&to).await?;
         self.senders.keep_time(self.protocol.delivery.carried());
-        let mut step = SendStep::Done;
-        if !left.is_empty() {
-            if let Some(lookup) = self.app.recipient_lookup(&to).await? {
-                step = SendStep::Ask(SendAsk { sending, lookup });
-            } else {
-                let later = left.split_off(left.len().min(OUTBOX_TRIES_PER_FLUSH));
-                for (msg_id, _) in left {
-                    Box::pin(self.app.flush_message(&msg_id)).await?;
-                    let owed = self.app.outbox_delivery(&msg_id).await?;
-                    if owed.is_some_and(|owed| owed.unreached) {
-                        self.senders.unreached.insert(to);
-                    } else {
-                        self.senders.unreached.remove(&to);
-                    }
-                }
-                left = later;
-                if !left.is_empty() {
-                    step = SendStep::Again(sending);
-                }
+        let mut tried = 0;
+        let step = loop {
+            let Some((msg_id, _)) = left.get(tried) else {
+                break SendStep::Done;
+            };
+            if tried == OUTBOX_TRIES_PER_FLUSH {
+                break SendStep::Again(sending);
             }
-        }
+            // Before each: the copy held of the contact can end during the try before.
+            if let Some(lookup) = self.app.recipient_lookup(&to).await? {
+                break SendStep::Ask(SendAsk { sending, lookup });
+            }
+            let delivery = Box::pin(self.app.flush_message(msg_id)).await?;
+            let owed = self.app.outbox_delivery(msg_id).await?;
+            match unreached(owed.map(|owed| owed.unreached), delivery.as_ref()) {
+                Some(true) => {
+                    self.senders.unreached.insert(to);
+                }
+                Some(false) => {
+                    self.senders.unreached.remove(&to);
+                }
+                None => {}
+            }
+            tried += 1;
+        };
+        left.drain(..tried);
         if let Some(noted) = self.senders.noted.get_mut(&to) {
             noted.messages = left;
         }
@@ -298,8 +334,11 @@ impl Paykit {
         Ok(left)
     }
 
-    /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart.
-    pub(crate) fn sending_apart_to(&self) -> BTreeSet<[u8; 32]> {
+    /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart. A contact whose
+    /// [`Sending`] was dropped is the flush's again.
+    pub(crate) fn sending_apart_to(&mut self) -> BTreeSet<[u8; 32]> {
+        let dropped = |noted: &Noted| !noted.due && noted.open.strong_count() == 0;
+        self.senders.forget(|_, noted| dropped(noted));
         self.senders.noted.keys().copied().collect()
     }
 
@@ -318,5 +357,90 @@ impl Paykit {
             self.note_to_send(owed);
         }
         self.app.delivery(msg_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unreached, Delivery, SendStep};
+    use crate::requests::RequestDraft;
+    use crate::testkit::Dispatches;
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{
+        Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+        PaymentReference,
+    };
+    use pubky_dispatch_client::testing::{Seeds, TestIdentity};
+
+    /// A host whose tasks always end early leaves nothing behind for good: the next flush takes
+    /// all of it over, wherever each task ended.
+    #[tokio::test]
+    async fn test_senders_flush_takes_over_all_that_cut_off_sends_left() {
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
+        shop.send_apart();
+        let seeds = Seeds::default();
+        for contact in 0..12 {
+            let to = TestIdentity::new(&seeds, &format!("contact-{contact}")).public();
+            let endpoints = [(
+                PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+                PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+            )];
+            let draft = RequestDraft::new(
+                PaymentAmount {
+                    value: Decimal::new("1").unwrap(),
+                    asset: Asset::new("btc").unwrap(),
+                },
+                PaymentReference::new("order-1").unwrap(),
+                RequestDestination::Endpoints(endpoints.into()),
+            );
+            Box::pin(shop.send_request(to, draft)).await.unwrap();
+            let sending = shop.take_sendings().pop().unwrap();
+            match contact % 3 {
+                0 => drop(sending),
+                1 => drop(shop.send_step(sending).await.unwrap()),
+                _ => {
+                    let SendStep::Ask(ask) = shop.send_step(sending).await.unwrap() else {
+                        panic!("the contact is looked up first");
+                    };
+                    drop(ask.ask().await);
+                }
+            }
+        }
+        assert_eq!(shop.senders.noted.len(), 12);
+        Box::pin(shop.flush()).await.unwrap();
+        // What is noted now is this flush's own, for the host's next sends.
+        assert!(shop.senders.noted.values().all(|noted| noted.due));
+        while Box::pin(shop.flush()).await.unwrap() {}
+        for sending in shop.take_sendings() {
+            let mut next = Some(sending);
+            while let Some(sending) = next {
+                next = match shop.send_step(sending).await.unwrap() {
+                    SendStep::Ask(ask) => Some(ask.ask().await),
+                    SendStep::Again(sending) => Some(sending),
+                    SendStep::Done => None,
+                };
+            }
+        }
+        assert!(shop.senders.noted.is_empty());
+        let time = shop.senders.time;
+        assert!(time.observed.is_none() && !time.failed && shop.senders.told.is_none());
+    }
+
+    #[test]
+    fn test_senders_message_gone_without_an_answer_says_nothing_of_its_contact() {
+        assert_eq!(unreached(None, None), None);
+        let accepted = Delivery::Accepted { accepted_at_ms: 1 };
+        let refused = Delivery::Failed {
+            reason: String::new(),
+            failed_at_ms: 1,
+        };
+        for answer in [accepted, refused] {
+            assert_eq!(unreached(None, Some(&answer)), Some(false));
+            // A re-send still owed decides, whatever became of the first delivery.
+            assert_eq!(unreached(Some(true), Some(&answer)), Some(true));
+        }
+        assert_eq!(unreached(Some(false), None), Some(false));
     }
 }

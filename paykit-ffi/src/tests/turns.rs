@@ -17,6 +17,8 @@ use std::{
 /// What a turn still asks for, by how it begins, each with the work that makes it. An entry
 /// goes once that work is done between two turns, as a recipient's look-up is
 /// (`crate::senders`). None is added: a new request to another identity is made there too.
+/// While the payee's look-up is listed, a recipient's in a turn isn't told apart from it;
+/// [`super::lookups`] tests that there is none.
 const STILL_ASKED: &[(&str, &str)] = &[
     ("POST inbox", "the append of a message"),
     ("GET directory", "the append of a message"),

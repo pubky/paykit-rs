@@ -326,7 +326,7 @@ impl PendingRequest {
             },
         )
         .map_err(|_| WalletError::ApprovalRefused)?;
-        paykit_lib::scopes::check_certificate(&approved.cert)
+        paykit_lib::scopes::check_scopes(approved.cert.scopes())
             .map_err(|_| WalletError::ApprovalRefused)?;
         swap_protocol::client::check_certificate(&approved.cert)
             .map_err(|_| WalletError::ApprovalRefused)?;
@@ -341,8 +341,9 @@ impl PendingRequest {
 }
 
 /// Whether a wallet takes a certificate granting `granted` with `permissions` for a request
-/// that asked for `requested`, and whether it then runs `swap`; `None` refuses it. Each
-/// protocol's own check leaves the other's scopes alone, so the wallet checks the set:
+/// that asked for `requested`, and whether it then runs `swap`; `None` refuses it. An
+/// approval is checked strictly, as a certificate is made (Paykit spec 3.2). Each protocol's
+/// own check leaves the other's scopes alone, so the wallet checks the set:
 ///
 /// - at least one Paykit scope, since a wallet is a Paykit App (Paykit spec 3.3);
 /// - no scope of a protocol the wallet doesn't run;
@@ -350,8 +351,8 @@ impl PendingRequest {
 ///   provides swaps (`specs/swap/spec.md` Section 2);
 /// - `swap` when the request asked for it: the signer issues the scopes requested, and a user
 ///   may decline only Homeserver paths (Dispatch wire 3.9);
-/// - with `swap`, `permissions` exactly what Paykit's scopes and `swap` need, in the
-///   Dispatch's order (Dispatch wire 3.1, Several protocols).
+/// - `permissions` exactly what Paykit's scopes, and `swap` with it, need, in the Dispatch's
+///   order (Dispatch wire 3.1, Several protocols).
 pub(crate) fn wallet_certificate(
     requested: &[String],
     granted: &[String],
@@ -376,17 +377,12 @@ pub(crate) fn wallet_certificate(
     if !swap && requested.iter().any(|scope| is_own_root(scope)) {
         return None;
     }
-    if swap {
-        let paykit = paykit_lib::scopes::permissions_for(granted);
-        let needed: Vec<Permission> = Permission::ALL
-            .into_iter()
-            .filter(|p| paykit.contains(p) || SwapScope::Swap.permissions().contains(p))
-            .collect();
-        if permissions != needed.as_slice() {
-            return None;
-        }
-    }
-    Some(swap)
+    let paykit = paykit_lib::scopes::permissions_for(granted);
+    let needed: Vec<Permission> = Permission::ALL
+        .into_iter()
+        .filter(|p| paykit.contains(p) || (swap && SwapScope::Swap.permissions().contains(p)))
+        .collect();
+    (permissions == needed.as_slice()).then_some(swap)
 }
 
 #[uniffi::export]
@@ -580,5 +576,17 @@ mod wallet_certificate_tests {
         assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &more), None);
         let fewer: Vec<Permission> = swap.permissions[1..].to_vec();
         assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &fewer), None);
+        // The same without `swap`.
+        let mut more = paykit.permissions.clone();
+        more.push(Permission::ListsManage);
+        more.sort_by_key(|p| Permission::ALL.iter().position(|q| q == p));
+        more.dedup();
+        assert_ne!(more, paykit.permissions);
+        for other in [&more[..], &paykit.permissions[1..]] {
+            assert_eq!(
+                wallet_certificate(&paykit.scopes, &paykit.scopes, other),
+                None
+            );
+        }
     }
 }

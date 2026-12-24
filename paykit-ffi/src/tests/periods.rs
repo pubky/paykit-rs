@@ -274,7 +274,7 @@ impl Wallets {
             .ok_or_else(|| "missing payee activity".into())
     }
 
-    async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
+    pub(super) async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
         let mut requests = self.payer.recurring_requests().await?.entries;
         assert_eq!(requests.len(), 1);
         let view = requests.pop().ok_or("missing payer request")?;
@@ -477,11 +477,33 @@ async fn manual_period(world: &World) -> TestResult {
         "needs_user",
         "destination_changed",
     )?;
-    let attempt = paid(
-        payer
-            .pay_period(id.clone(), period.clone(), named("7"))
-            .await?,
-    )?;
+    // The method takes its time: the period shows that this wallet is paying it.
+    let slow = |slow: bool| {
+        w.account.throw_after_charge.store(slow, Ordering::SeqCst);
+        w.account.lookup_pending.store(slow, Ordering::SeqCst);
+    };
+    slow(true);
+    let result = payer
+        .pay_period(id.clone(), period.clone(), named("7"))
+        .await?;
+    let PaymentOutcome::Pending { attempt_id, .. } = decision(result)? else {
+        return Err("expected a payment in progress".into());
+    };
+    let paying = w.request(&id).await?;
+    let [view] = paying.periods.as_slice() else {
+        return Err("expected one period being paid".into());
+    };
+    assert!(view.being_paid_here && view.may_be_paid && !view.paid);
+    slow(false);
+    let resumed = payer.resume_payments().await?;
+    let [PaymentOutcome::Paid {
+        attempt_id: attempt,
+        proof_message_id: Some(_),
+    }] = resumed.as_slice()
+    else {
+        return Err("expected the period paid".into());
+    };
+    assert_eq!(*attempt, attempt_id);
     let sale = w.sale(&id).await?;
     let [occurrence] = sale.periods.as_slice() else {
         return Err("expected one payee period".into());
@@ -503,9 +525,10 @@ async fn manual_period(world: &World) -> TestResult {
         return Err("missing paid period".into());
     };
     assert!(view.paid && view.credited);
+    assert!(!view.may_be_paid && !view.being_paid_here);
     let held = view.receipt.as_ref().ok_or("missing payer receipt")?;
     assert_eq!(held.message_id, receipt);
-    assert_eq!(held.attempt_id, attempt);
+    assert_eq!(held.attempt_id, attempt_id);
     assert_eq!(held.request_hash.as_ref(), Some(&id.request_hash));
     assert_eq!(
         held.period.as_ref().map(|p| (p.starts_at, p.ends_at)),
@@ -1369,7 +1392,85 @@ async fn payer_left_out(world: &World) -> TestResult {
     let recurring = w.payer.recurring_requests().await?;
     assert_eq!((one_time.entries.len(), one_time.left_out), (1, 1));
     assert_eq!((recurring.entries.len(), recurring.left_out), (0, 1));
+    not_found(w.payer.recurring_request(damaged.into()).await)?;
     w.close().await
+}
+
+fn not_found<T>(result: Result<T, WalletError>) -> TestResult {
+    refusal(result, "permanent", "not_found").map(|_| ())
+}
+
+async fn one_request_read(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let one_time = w.send_request("btc", false).await?;
+    let stopped = w.send_request("btc", false).await?;
+    let recurring = w.send_request("btc", true).await?;
+    w.payer.accept_subscription(recurring.clone(), None).await?;
+    let sale = w.sale(&stopped).await?.record;
+    w.seller
+        .cancel_sent_request(sale.into(), Some("sold out".into()))
+        .await?;
+    receive(&w.payer).await?;
+
+    // Each is the entry its list gives.
+    let listed = w.payer.requests().await?.entries;
+    assert_eq!(listed.len(), 2);
+    for entry in listed {
+        let view = w.payer.request(entry.id.clone()).await?;
+        assert_eq!(view.id.payee, entry.id.payee);
+        assert_eq!(view.id.request_hash, entry.id.request_hash);
+        assert_eq!(view.record, entry.record);
+        assert_eq!(view.payment_reference, entry.payment_reference);
+        assert_eq!(view.stop_reason, entry.stop_reason);
+        assert_eq!(view.stopped_by, entry.stopped_by);
+    }
+    let view = w.payer.request(one_time.clone()).await?;
+    assert!(matches!(view.status, crate::OneTimeRequestStatus::Open));
+    let view = w.payer.request(stopped).await?;
+    assert!(matches!(
+        view.status,
+        crate::OneTimeRequestStatus::Cancelled
+    ));
+    assert_eq!(view.stop_reason.as_deref(), Some("sold out"));
+    let entry = w.request(&recurring).await?;
+    let view = w.payer.recurring_request(recurring.clone()).await?;
+    assert!(matches!(view.status, RecurringRequestStatus::Subscribed));
+    assert_eq!(view.id.request_hash, recurring.request_hash);
+    assert_eq!(view.record, entry.record);
+    assert_eq!(
+        view.acceptance_created_at_ms,
+        entry.acceptance_created_at_ms
+    );
+    assert_eq!(view.recurrence, entry.recurrence);
+
+    // The other kind and an unknown request aren't found; a malformed ID is the host's error.
+    not_found(w.payer.request(recurring.clone()).await)?;
+    not_found(w.payer.recurring_request(one_time.clone()).await)?;
+    let unknown = RequestId {
+        request_hash: vec![7; 32],
+        ..one_time.clone()
+    };
+    not_found(w.payer.request(unknown.clone()).await)?;
+    not_found(w.payer.recurring_request(unknown).await)?;
+    let short = RequestId {
+        request_hash: vec![7; 31],
+        ..one_time
+    };
+    assert!(matches!(
+        w.payer.request(short.clone()).await,
+        Err(WalletError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        w.payer.recurring_request(short).await,
+        Err(WalletError::InvalidInput { .. })
+    ));
+    w.close().await
+}
+
+#[test]
+fn test_requests_one_reads_as_its_list_entry_or_not_found() {
+    run(Backend::Scripted, one_request_read);
+    run(Backend::Service, one_request_read);
 }
 
 #[test]

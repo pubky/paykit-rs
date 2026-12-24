@@ -1457,6 +1457,7 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
     let shown = wallet.request(&request).await.unwrap().periods;
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert!(shown[0].may_be_paid && !shown[0].paid, "{shown:?}");
+    assert!(shown[0].being_paid_here, "{shown:?}");
     let after = wallet.backup().await.unwrap();
     drop(wallet);
     case.lose(&w, &[attempt]);
@@ -1472,6 +1473,7 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
         shown[0].may_be_paid && !shown[0].paid,
         "{case:?}: {shown:?}"
     );
+    assert!(!shown[0].being_paid_here, "{case:?}: {shown:?}");
 
     app.resume_payments().await.unwrap();
     for refused in [
@@ -1618,7 +1620,7 @@ async fn restored_period_is_shown(paid_by_phone: bool) {
     assert!(reported(&report, attempt), "{report:?}");
     let listed = app.requests().await.unwrap();
     assert_eq!(listed.len(), 1);
-    for view in [&listed[0], &app.request(&request).await.unwrap()] {
+    for view in [&listed[0], &crate::common::as_listed(&app, &request).await] {
         let [period] = view.periods.as_slice() else {
             panic!("{paid_by_phone}: {:?}", view.periods);
         };
@@ -1627,6 +1629,7 @@ async fn restored_period_is_shown(paid_by_phone: bool) {
             period.may_be_paid && !period.paid,
             "{paid_by_phone}: {period:?}"
         );
+        assert!(!period.being_paid_here, "{paid_by_phone}: {period:?}");
     }
 
     let obligation = period_obligation(&app, january()).await;

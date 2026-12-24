@@ -287,6 +287,21 @@ async function stepApproveApp(): Promise<string> {
       !restored.recordsReplaced,
     'the restore changed a signer that signs already'
   );
+  check(
+    (await wallet.accountLoss()) === undefined,
+    'a served account was answered as lost'
+  );
+  // The Dispatch serves the account and this device signs already, so nothing starts again.
+  const kept = await host.startAccountAgain(
+    identity,
+    undefined,
+    owned.dispatchOrigin(),
+    undefined
+  );
+  check(
+    sameBytes(kept.signerId, own.signerId) && kept.cutOff.length === 0,
+    'a served account was started again'
+  );
   const left = await wallet.leaveDispatch(5_000n);
   check(left === LeaveOutcome.Left, 'the wallet did not leave');
   await wallet.shutdown();

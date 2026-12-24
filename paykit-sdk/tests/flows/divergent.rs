@@ -42,14 +42,14 @@ pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32
     store.commit(batch).unwrap();
 }
 
-/// Change the row the client of `app` keeps of `record` on `store`.
-fn edit_held(
+/// Change the row the client of the app `app_id` keeps of `record` on `store`.
+pub(crate) fn edit_held(
     store: &Arc<dyn StateStore>,
-    app: &Paykit,
+    app_id: &[u8; 16],
     record: &[u8; 32],
     edit: impl FnOnce(&mut serde_json::Value),
 ) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let key = format!("rec/{}", pubky_dispatch_core::enc::b64(record)).into_bytes();
     let held = store.get(&ns, &key).unwrap().expect("the record is held");
     let mut row: serde_json::Value = serde_json::from_slice(&held).unwrap();
@@ -163,7 +163,7 @@ async fn test_divergent_request_paid_by_hand_only_after_confirmation() {
     set_divergent(&base, &wallet, &record, true);
 
     // Shown divergent: the payee may have cancelled it.
-    let view = wallet.request(&request).await.unwrap();
+    let view = crate::common::as_listed(&wallet, &request).await;
     assert_eq!(view.status, RequestStatus::Divergent);
     assert!(view.divergent);
     let refused = wallet
@@ -776,7 +776,7 @@ async fn test_divergent_credit_held_by_another_payers_record_only_while_it_doesn
         let paid = sale(&shop, &first).await.record;
         let other = sale(&shop, &carols).await.record;
         set_divergent(&base, &shop, &other, true);
-        edit_held(&base, &shop, &other, |row| match held {
+        edit_held(&base, &shop.app_id(), &other, |row| match held {
             Held::Reads => {}
             Held::DifferentWrite => {
                 let mut applied = row["applied"].clone();
@@ -1348,7 +1348,7 @@ async fn test_divergent_held_request_shows_held_and_divergent() {
     let record = restored.request(&request).await.unwrap().record;
     set_divergent(&restored_store, &restored, &record, true);
     // Held after the restore, and divergent: both show, the hold as the status.
-    let view = restored.request(&request).await.unwrap();
+    let view = crate::common::as_listed(&restored, &request).await;
     assert_eq!(view.status, RequestStatus::Held);
     assert!(view.divergent);
     restored

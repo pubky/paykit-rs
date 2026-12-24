@@ -119,7 +119,7 @@ pub(crate) enum Placed {
 ///   keeps that batch ([`Paykit::held_write_kept`]);
 /// - otherwise nothing of the write is held, and it was not written now ([`Placed::Not`]),
 ///   counted toward the message's 30 days as any write not made: the Dispatch answered it with
-///   its error code, or it waited behind a batch the client keeps from an earlier call
+///   an error code, one the client doesn't know included, or it waited behind a batch the client keeps from an earlier call
 ///   (`AppError::Ahead`), which sent nothing of it and whose answer is that earlier batch's;
 /// - not sent now for want of a key (the client's bare `NotNow`): waiting.
 ///
@@ -142,7 +142,7 @@ pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<P
     let held = matches!(error, AppError::Kept { .. });
     let ahead = matches!(error, AppError::Ahead { .. });
     let bare_not_now = matches!(error, AppError::Refused(ClientRefusal::NotNow(_)));
-    let answered = error.code().is_some();
+    let answered = error.code_text().is_some();
     let error = PaykitError::from(error);
     if crate::pay::stops_resume(&error) {
         return Err(error);
@@ -2030,22 +2030,9 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None | Some(RecordContent::Deleted) => {
+            None => {
                 if !creates {
                     return Ok(Placed::Not);
-                }
-                // Held deleted at an app that saw its messages, or a payee record whose delete
-                // holds its credit (`ch/`): the message is one for the record it saw, written
-                // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
-                // listed yet"; `receive::place`). The local writes the caller staged with it,
-                // a kept copy's drop among them, go all the same.
-                if content.is_some()
-                    && (self.app.record_seen(&key).await?.is_some()
-                        || (target.side.side() == paykit_lib::records::ActivitySide::Payee
-                            && self.payee_deletion_held(&key).await?))
-                {
-                    self.local_commit(locals).await?;
-                    return Ok(Placed::Done);
                 }
                 // A request that would open its payer's record is judged by the limit on
                 // requests not yet accepted, at its own times, once any kept batch of it is
@@ -2084,7 +2071,9 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            // A delete is never taken, so it never reads as a record never written (Paykit spec
+            // 6, "A delete is never taken").
+            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);
@@ -2564,6 +2553,7 @@ pub(crate) mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             ))
         };
@@ -2609,6 +2599,7 @@ pub(crate) mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             });
             let held = AppError::Kept {
                 batch_id: [7; 16],
@@ -2642,6 +2633,39 @@ pub(crate) mod tests {
                 assert!(
                     !bare_counted,
                     "{code:?} goes past the upkeep but counts here"
+                );
+            }
+        }
+    }
+
+    /// The later write's rule over an answer with a code the client doesn't know (Dispatch wire
+    /// 7.6): the write waits while the client holds its batch, and is never given up. One like
+    /// `503` is returned, as the own Dispatch not answering.
+    #[test]
+    fn test_stored_later_write_unknown_code_waits_while_the_batch_is_held() {
+        for status in [400, 403, 404, 409, 429, 408, 425, 500, 503] {
+            let bare = AppError::Dispatch(pubky_dispatch_client::error::ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: None,
+            });
+            let held = AppError::Kept {
+                batch_id: [7; 16],
+                error: Box::new(bare.clone()),
+            };
+            if matches!(status, 408 | 425 | 500..) {
+                assert!(submitted::<()>(Err(bare)).is_err(), "{status} bare");
+                assert!(submitted::<()>(Err(held)).is_err(), "{status} held");
+            } else {
+                assert_eq!(
+                    submitted::<()>(Err(bare)).unwrap(),
+                    Placed::Not,
+                    "{status} bare"
+                );
+                assert_eq!(
+                    submitted::<()>(Err(held)).unwrap(),
+                    Placed::Waits,
+                    "{status} held"
                 );
             }
         }

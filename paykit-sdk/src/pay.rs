@@ -611,7 +611,7 @@ pub struct PaymentDoubt {
     /// An entry by an app the own `identity.json` lists as removed, after its
     /// `distrust_from`.
     pub after_distrust: bool,
-    /// The pinned deadline is earlier than the app's own.
+    /// The pinned deadline is earlier than the app's own, or the app computes none.
     pub early_pin: bool,
     /// The provider loss, when the obligation was payable before it and its claim at the new
     /// service isn't SETTLED: another own app, or this one, may have paid it at the old
@@ -1622,14 +1622,16 @@ fn judged_at_resume(error: &PaykitError) -> bool {
 ///   replaces;
 /// - a Dispatch answer whose Retry column (Dispatch spec 6.4) lets the same request pass as it
 ///   is, after `Retry-After`, with a new timestamp or after a fresh read;
+/// - a Dispatch answer with a code the pinned client doesn't know, where its status asks for a
+///   later try (Dispatch wire 7.6);
 /// - a write behind batches the client keeps.
 ///
 /// A failure inside a kept or ahead batch (`Kept`, `Ahead`) is judged as the same failure
 /// bare: the client keeps a batch after failures that need the host too.
 ///
 /// No wait: a Dispatch answer that needs a key bundle, a new signature or seal, the sender's
-/// `identity.json`, another service or a freed quota first, or none passes; an answer that
-/// doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
+/// `identity.json`, another service or a freed quota first, or none passes; one with an unknown
+/// code under any other status; an answer that doesn't verify otherwise, or that doesn't read; a head or proof that doesn't verify,
 /// which the client handles as a rollback; a refused origin, an answer too large, a request
 /// that can't be built; a body over its cap, no pinned
 /// key, a client usage error; data that doesn't verify or read; a display read the host owes
@@ -1655,6 +1657,7 @@ pub(crate) fn client_waits(error: &AppError) -> bool {
                 code.retry(),
                 Retry::Yes | Retry::AfterRetryAfter | Retry::WithNewTimestamp | Retry::AfterReread
             ),
+            C::UnknownCode { .. } => dispatch.retry().is_some(),
             C::BadServiceSignature { status } => *status >= 500,
             // Before the body was read only a `429` passes by itself: a `413` or a `404` comes
             // again for the same bytes.
@@ -2085,6 +2088,7 @@ pub(crate) fn kept_read_stop(
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         },
     ));
     stops_resume(&error).then_some(error)
@@ -2317,6 +2321,35 @@ pub(crate) enum Handoff {
         /// the read's own time included, whatever the device clock was set to meanwhile.
         read_at: (u64, web_time::Instant),
     },
+}
+
+/// What ended the one-time request `record` holds, if anything did: its payment, a rejection
+/// or a cancellation (Paykit spec 8.1).
+fn request_ended(record: &ActivityRecord) -> Option<Refusal> {
+    if record.shows_paid() {
+        Some(Refusal::AlreadyPaid)
+    } else if rejected(record) {
+        Some(Refusal::Rejected)
+    } else {
+        cancelled(record).then_some(Refusal::Cancelled)
+    }
+}
+
+/// Whether `entry` pays a one-time request its user started by hand, under no Allowance.
+fn by_hand_one_time(entry: &JournalEntry) -> bool {
+    entry.user_started
+        && entry.allowance.is_none()
+        && entry.request_hash.is_some()
+        && entry.billing_period.is_none()
+}
+
+/// Whether a handoff of `entry` is the first of a Billing Period paid by hand that ends no
+/// wait: its records are read once, before the journal shows the payment starting
+/// ([`Paykit::period_activity_by_hand`]).
+fn reads_period_by_hand(entry: &JournalEntry, by: Initiator, kind: Handoff) -> bool {
+    by == Initiator::User
+        && entry.billing_period.is_some()
+        && matches!(kind, Handoff::First { renewed: None, .. })
 }
 
 /// What [`Paykit::final_payment_check`] decided.
@@ -4910,8 +4943,8 @@ impl Paykit {
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
     /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says that this service held the claim SETTLED where the evidence is still a lost
-    /// one's: the client keeps the view with more steps ([`Paykit::settled_before_a_loss`]).
+    /// it says that this service held the claim SETTLED where the proof kept is still a lost
+    /// one's: the view kept names no service ([`Paykit::settled_before_a_loss`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -4981,10 +5014,8 @@ impl Paykit {
     /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
     /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
     /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
-    /// which counts the proof's: the client keeps the lost service's proof also once the
-    /// followed one showed the claim SETTLED at a lower step. A view or a mark without a proof
-    /// names no service, so it may be the followed one's, and its loss of the claim still
-    /// raises the alarm.
+    /// which counts the proof's. A view or a mark without a proof names no service, so it may
+    /// be the followed one's, and its loss of the claim still raises the alarm.
     async fn settled_before_a_loss(
         &self,
         kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
@@ -5374,11 +5405,11 @@ impl Paykit {
         // stubs of them, is gone or was started anew by a provider loss: judged as the claim's
         // `failed` ones are. A payment the choice of a list found running
         // ([`Paykit::payable_after_failure`]) is so the doubt the next payment shows to
-        // confirm, whether or not the recheck still asks. They are as `earlier` read them, and
-        // so is what is kept beside each: this call holds the handle, through which alone the
-        // journal and its facts are written, and since that read it has only read the claim and
-        // the method's history, whose answers, a running payment's doubt included, are kept
-        // beside the attempts the claim lists, passed over here.
+        // confirm, whether or not the recheck still asks. The entries are as `earlier` read
+        // them: this call holds the handle, through which alone the journal is written, and
+        // since that read it has kept the method's answers only beside attempts the claim
+        // lists, passed over here. Whether a payment was seen made or running
+        // ([`Paykit::paid_seen`], [`Paykit::seen_running`]) is read afresh for each.
         for earlier in earlier {
             let id = earlier.attempt()?;
             if earlier.stage != Stage::Finished
@@ -6750,12 +6781,26 @@ impl Paykit {
         otherwise: Option<PaykitError>,
     ) -> Result<PaykitError> {
         Ok(match self.fresh_request(target).await? {
-            Fresh::Held(fresh) if fresh.shows_paid() => Refusal::AlreadyPaid.into(),
-            Fresh::Held(fresh) if rejected(&fresh) => Refusal::Rejected.into(),
-            Fresh::Held(fresh) if cancelled(&fresh) => Refusal::Cancelled.into(),
-            Fresh::Held(_) => Refusal::DeadlinePassed.into(),
+            Fresh::Held(fresh) => request_ended(&fresh)
+                .unwrap_or(Refusal::DeadlinePassed)
+                .into(),
             Fresh::Missing => otherwise.unwrap_or_else(|| Refusal::NotFound.into()),
             Fresh::Unreadable => otherwise.unwrap_or_else(unreadable_request),
+        })
+    }
+
+    /// The refusal of a payment by hand whose attempt failed on a change of the one-time
+    /// request at `target`, decided on the request record read again: what ended the request,
+    /// or `changed` for one still payable, or that doesn't read. The copy held is then the
+    /// Dispatch's, for the next try.
+    async fn changed_request(
+        &mut self,
+        target: &ActivityTarget,
+        changed: PaykitError,
+    ) -> Result<PaykitError> {
+        Ok(match self.fresh_request(target).await? {
+            Fresh::Held(fresh) => request_ended(&fresh).map_or(changed, Into::into),
+            Fresh::Missing | Fresh::Unreadable => changed,
         })
     }
 
@@ -7184,8 +7229,18 @@ impl Paykit {
         };
         if let Some(original) = &mut create {
             if on_record.is_some() {
-                let (fresh, _) = on_heap(|| self.fresh_request_stamped(&record)).await?;
-                if !matches!(fresh, crate::requests::Fresh::Held(ref value) if value.to_json()? == original.to_json()?)
+                // By hand the attempt's condition on the version judged stands for a read (Paykit
+                // spec 7.2 step 1; 14, "Payment checks"), but only where the value held is that
+                // version's.
+                let by_hand = allowance.is_none() && self.pays_on_the_held_request(&entry);
+                let mut current = Fresh::Unreadable;
+                if by_hand {
+                    current = self.request_as_held(&record).await?;
+                }
+                if !matches!(current, Fresh::Held(_)) {
+                    current = on_heap(|| self.fresh_request(&record)).await?;
+                }
+                if !matches!(current, Fresh::Held(ref value) if value.to_json()? == original.to_json()?)
                 {
                     return Err(PaykitError::Conflict(
                         "the request changed while planning its payment".into(),
@@ -7303,6 +7358,11 @@ impl Paykit {
                         return Err(on_heap(|| self.past_deadline(&record, Some(changed))).await?);
                     }
                     return Err(Refusal::DeadlinePassed.into());
+                }
+                // A one-time request paid by hand was not read before the batch. It is read now:
+                // the refusal names what stopped it, and the next try judges the copy it leaves.
+                if on_record.is_some() && by_hand_one_time(&entry) {
+                    return Err(on_heap(|| self.changed_request(&record, changed)).await?);
                 }
                 return Err(changed);
             }
@@ -7870,8 +7930,9 @@ impl Paykit {
                 activity::read(Some(value), &self.identity(), ActivitySide::Payer)
                     .is_some_and(|record| record.response.is_none())
             }
-            Some(RecordContent::Unreadable(_)) => false,
-            None | Some(RecordContent::Deleted) => true,
+            // A delete is never taken: it says nothing of the record (Paykit spec 6).
+            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => false,
+            None => true,
         })
     }
 
@@ -8140,21 +8201,31 @@ impl Paykit {
             // Nothing is submitted unless the final payment check passes. Held, the attempt
             // stays open for a resume to decide: a first handoff is still `Attempted` then,
             // known unsubmitted, and the resume writes it `failed`.
-            let (check, judged) =
-                on_heap(|| self.final_payment_check(&mut entry, payee, by, confirmed, kind))
-                    .await?;
+            let checked =
+                on_heap(|| self.final_payment_check(&mut entry, payee, by, confirmed, kind)).await;
+            // Remember any staged commit marker so a stop or a transient error before
+            // `rail.pay` can restore it when rolling back to `Attempted`.
+            let staged_flags = (
+                entry.commit_pending,
+                entry.staged_blocked_confirmed,
+                entry.staged_unconfirmed_identity.clone(),
+                entry.staged_doubt_confirmed.clone(),
+            );
+            let (check, judged) = match checked {
+                Ok(checked) => checked,
+                // By hand, a Billing Period's records are read before `Paying` alone: a read
+                // that fails ends the attempt as one at the fence does, so the user may pay
+                // again at once.
+                Err(error) if reads_period_by_hand(&entry, by, kind) => {
+                    return on_heap(|| self.unread_at_the_fence(entry, kind, error, staged_flags))
+                        .await
+                }
+                Err(error) => return Err(error),
+            };
             let claim = match check {
                 FinalCheck::Pay => {
                     // Starting to pay is journaled just before the payment begins (Paykit spec
                     // 7.2): from here on it may be paid. A repeat's entry is `Paying` already.
-                    // Remember any staged commit marker so a fence stop or transient error
-                    // before `rail.pay` can restore it when rolling back to `Attempted`.
-                    let staged_flags = (
-                        entry.commit_pending,
-                        entry.staged_blocked_confirmed,
-                        entry.staged_unconfirmed_identity.clone(),
-                        entry.staged_doubt_confirmed.clone(),
-                    );
                     if matches!(kind, Handoff::First { .. }) {
                         self.set_stage(&mut entry, Stage::Paying).await?;
                     }
@@ -8378,7 +8449,9 @@ impl Paykit {
     }
 
     /// A handoff whose fence failed, before the payment method's call: a read of the Dispatch,
-    /// the store or the client failed, so nothing shows whether the payment may go now. The
+    /// the store or the client failed, so nothing shows whether the payment may go now. So is
+    /// the final payment check of a Billing Period paid by hand, before `Paying`, whose reads
+    /// of the subscription and period records no fence makes again. The
     /// failure is the caller's to see, never a pending payment. A repeat's entry stays
     /// `Paying`, as the handoff before it may have paid, and the error is returned.
     ///
@@ -9281,12 +9354,16 @@ impl Paykit {
     /// is resolved only from a history that survives a restore. A repeat on an idempotent
     /// method passes every check a first handoff does.
     ///
-    /// **Messages.** For a host that sends apart ([`Paykit::send_apart`]), the acceptances and
-    /// proofs of these payments go after the call. So it waits for no counterparty but the payee
-    /// of an open payment it repeats, whose `identity.json` and endpoints are read again.
-    /// Without that it also waits for the payee it sends a proof to, and the proof of a payment
-    /// that a batch kept from an earlier call ended goes with the next [`Paykit::flush`]. Other
-    /// queued messages wait for a flush.
+    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. What
+    /// sends the acceptances and proofs of these payments depends on the host:
+    ///
+    /// - One that sends apart ([`Paykit::send_apart`]) sends them all right after the call, with
+    ///   [`Paykit::take_sendings`]. The call waits for no counterparty but the payee of an open
+    ///   payment it repeats, whose `identity.json` and endpoints are read again.
+    /// - For another host the call itself sends those of a payment it takes a step further, and
+    ///   waits for that payee too. The proof of a payment that is over once a batch kept from an
+    ///   earlier call is applied is only queued: the next [`Paykit::flush`] sends it. So such a
+    ///   host flushes after every resume.
     ///
     /// **Journal pruning** (Paykit spec 7.1, 7.2; Dispatch spec 6.3). After every payment's own
     /// work, a resume drops the `Finished` and `Abandoned` entries past their claim's window:
@@ -10962,7 +11039,9 @@ impl Paykit {
     /// handoff's call follows the journal write of `Paying`; after it, and for a repeat
     /// after this check, an automatic payment makes the check of 0 again
     /// ([`Paykit::automatic_handoff_held`]), and the fence ([`Paykit::payment_fence`]) runs
-    /// 1 to 6 again, with no await after them before the call. Anything but
+    /// 1 to 6 again, with no await after them before the call. A Billing Period paid by hand
+    /// has its subscription and period records read before `Paying`, and judged again after it
+    /// as read ([`Paykit::period_activity_by_hand`]). Anything but
     /// [`FinalCheck::Pay`]: nothing is paid. A first handoff held only because the payee's
     /// copy for a destination a verified message carries passed its 10 minutes during the
     /// pay ([`FinalCheck::AgedCopy`]) runs the pay gate, which reads the copy again, and
@@ -11032,6 +11111,16 @@ impl Paykit {
         Ok((check, payee))
     }
 
+    /// Whether `entry`'s payment goes on the request record as this app holds it, without
+    /// reading it from the Dispatch: a one-time request its user pays by hand, for which the
+    /// deny list alone is read, when its copy is too old (Paykit spec 14, "Payment checks").
+    /// Not once the identity has lost a provider: an upload can then conflict with the
+    /// record and leave its version as it is, so only a read shows it divergent (Paykit
+    /// spec 6, Divergent records; Dispatch spec 12.6).
+    fn pays_on_the_held_request(&self, entry: &JournalEntry) -> bool {
+        by_hand_one_time(entry) && self.app.own_identity().body().recovery_from.is_none()
+    }
+
     /// Judge every handoff's local pauses and the shared deny list by its initiator's
     /// rules (Paykit spec 6, 8.1). User consent authorizes only the selected first handoff.
     /// `None` lets it go; [`FinalCheck::Hold`] holds it; [`FinalCheck::Refused`] stops a
@@ -11080,10 +11169,21 @@ impl Paykit {
             let parent =
                 ActivityTarget::payer(entry.request_record()?.ok_or_else(PaykitError::corrupt)?);
             let period = ActivityTarget::payer(entry.natural_key.clone());
+            // By hand, a first handoff reads each once, before its `Paying`: a write another own
+            // app makes after that is too late for this payment (Paykit spec 14, "Payment
+            // checks"). A read that fails is the caller's error.
+            let by_hand = reads_period_by_hand(entry, by, kind);
+            let after_paying = entry.stage == Stage::Paying;
             for (target, crossing) in [(&parent, crossing_payee), (&period, None)] {
-                match on_heap(|| self.current_period_activity(target, crossing)).await {
+                let judged = if by_hand {
+                    on_heap(|| self.period_activity_by_hand(target, crossing, after_paying)).await
+                } else {
+                    on_heap(|| self.current_period_activity(target, crossing)).await
+                };
+                match judged {
                     Ok(Some(record)) if !payment_ended(&record, crossing) => {}
-                    Ok(_) | Err(PaykitError::Refused(_)) => return Ok(HOLD),
+                    Err(PaykitError::Refused(_)) if !by_hand => return Ok(HOLD),
+                    Ok(_) => return Ok(HOLD),
                     Err(error) => return Err(error),
                 }
             }
@@ -11112,8 +11212,19 @@ impl Paykit {
         // cancelled by anyone but the payee whose stop crosses a first handoff.
         if entry.billing_period.is_none() && entry.request_hash.is_some() && !renewed {
             let target = ActivityTarget::payer(entry.natural_key.clone());
-            let crossing = matches!(kind, Handoff::First { .. }).then_some(entry.payee);
-            match on_heap(|| self.fresh_request(&target)).await? {
+            let first = matches!(kind, Handoff::First { .. });
+            let crossing = first.then_some(entry.payee);
+            // The first handoff judges the copy held, with no read (Paykit spec 14, "Payment
+            // checks"): the attempt's batch, conditioned on the record's version, has just
+            // shown it current, and a write another own app makes after that is too late for
+            // this payment. A cancellation or a rejection this app takes meanwhile is in the
+            // copy.
+            let record = if first && self.pays_on_the_held_request(entry) {
+                self.request_as_held(&target).await?
+            } else {
+                on_heap(|| self.fresh_request(&target)).await?
+            };
+            match record {
                 Fresh::Held(record) if !payment_ended(&record, crossing) => {}
                 _ => return Ok(HOLD),
             }
@@ -11693,8 +11804,8 @@ impl Paykit {
     ) -> Result<FinalCheck> {
         let mut may_take_answer = matches!(kind, Handoff::First { .. });
         loop {
-            // A check that fails here, a payment by hand's fresh reads or the store, is the
-            // caller's error, not a hold ([`Paykit::unread_at_the_fence`]). An automatic
+            // A check that fails here, a payment by hand's read of the deny list or the store, is
+            // the caller's error, not a hold ([`Paykit::unread_at_the_fence`]). An automatic
             // payment's checks take a read that fails as a hold themselves.
             if let Some(stop) = self.handoff_held(entry, by, kind).await? {
                 return Ok(stop);
@@ -12217,8 +12328,9 @@ impl Paykit {
 
 /// Whether `error` says the own Dispatch doesn't answer now: the request or its answer was
 /// lost, the Dispatch answered `503` (`unavailable`, or `staged` while its account is set
-/// up), or an answer with a `5xx` status came without the service's signature, as from a
-/// proxy in front of it; or the account may have been erased, and the app's wait before it
+/// up) or with a code the pinned client doesn't know under a status that asks for a later try
+/// but a `429` (Dispatch wire 7.6), or an answer with a `5xx` status came without the service's
+/// signature, as from a proxy in front of it; or the account may have been erased, and the app's wait before it
 /// takes it as gone goes on (Dispatch spec 12.7).
 pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
     match error.unkept() {
@@ -12227,6 +12339,9 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
         AppError::Dispatch(pubky_dispatch_client::error::ClientError::BadServiceSignature {
             status,
         }) => *status >= 500,
+        AppError::Dispatch(
+            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { status, .. },
+        ) => *status != 429 && answer.retry().is_some(),
         other => matches!(
             other.code(),
             Some(ErrorCode::Unavailable | ErrorCode::Staged)
@@ -13275,6 +13390,7 @@ mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             }))
         };
         use pubky_dispatch_core::http::ErrorCode as E;
@@ -13302,7 +13418,20 @@ mod tests {
             }))
         };
         let transport = |error| PaykitError::Client(AppError::Transport(error));
+        // A code the client doesn't know, read by its status (Dispatch wire 7.6).
+        let unknown_code = |status| {
+            PaykitError::Client(AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: None,
+            }))
+        };
         for waits in [
+            unknown_code(408),
+            unknown_code(425),
+            unknown_code(429),
+            unknown_code(500),
+            unknown_code(503),
             answer(E::Conflict),
             answer(E::Unavailable),
             answer(E::RateLimited),
@@ -13361,6 +13490,10 @@ mod tests {
             answer(E::PermissionMissing),
             answer(E::NotFound),
             answer(E::QuotaExceeded),
+            unknown_code(400),
+            unknown_code(403),
+            unknown_code(404),
+            unknown_code(409),
             unsigned(404),
             answer(E::Moved),
             PaykitError::Client(AppError::Dispatch(ClientError::InvalidResponse(
@@ -13377,6 +13510,7 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 })),
             }),
             transport(TransportError::FirstSendUnavailable),
@@ -13787,6 +13921,37 @@ mod tests {
         assert!(dispatch_unavailable(&AppError::Dispatch(
             ClientError::BadServiceSignature { status: 503 }
         )));
+    }
+
+    #[test]
+    fn test_dispatch_unavailable_for_an_unknown_code_by_its_status() {
+        // As `503 unavailable` where the status asks for a later try, but a `429`, a limit as
+        // `rate_limited` is; a refusal otherwise (Dispatch wire 7.6).
+        for (status, unavailable) in [
+            (400, false),
+            (403, false),
+            (404, false),
+            (409, false),
+            (429, false),
+            (408, true),
+            (425, true),
+            (500, true),
+            (503, true),
+        ] {
+            for retry_after in [None, Some(1)] {
+                let bare = AppError::Dispatch(ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after,
+                });
+                assert_eq!(dispatch_unavailable(&bare), unavailable, "{status}");
+                let kept = AppError::Kept {
+                    batch_id: [1; 16],
+                    error: Box::new(bare),
+                };
+                assert_eq!(dispatch_unavailable(&kept), unavailable, "{status} kept");
+            }
+        }
     }
 
     #[test]

@@ -166,7 +166,7 @@ pub(crate) fn check_before_effect(
     // No Paykit effect under an own certificate Paykit refuses, such as a renewal's the
     // Dispatch took (Paykit wire 3.1): the entry is held, never consumed, and tried again at
     // later reads, once a certificate that passes replaces it.
-    if paykit_lib::scopes::check_certificate(cx.cert()).is_err() {
+    if paykit_lib::scopes::check_own_certificate(cx.cert()).is_err() {
         return Err(Fail::wait_for("Paykit certificate refused"));
     }
     let pay = cx
@@ -1233,25 +1233,8 @@ fn place_with(
 ) -> Result<(), Fail> {
     let seq = position.seq;
     wait_for_key(cx, target)?;
-    // A record the copy holds deleted, at an app that saw its messages: what it saw stays
-    // seen (Dispatch spec 8.2), so a message that may open it is one for the record it saw,
-    // taken with nothing written: a request sent again changes nothing, and a proof of a
-    // settlement it saw credited isn't credited again (Paykit spec 8.1, "Records not listed
-    // yet"). Only an app holding no seen state of it opens it again.
     let record_target = target.record_target();
     let held = cx.record(&record_target)?;
-    if held
-        .as_ref()
-        .is_some_and(|held| held.content == RecordContent::Deleted)
-        && {
-            let key = cx.record_key(&record_target)?;
-            cx.record_seen(&key)?.is_some()
-                || (target.side.side() == ActivitySide::Payee
-                    && crate::deletions::held_on_receive(cx, &key)?)
-        }
-    {
-        return Ok(());
-    }
     // A held live activity record that disappeared from the service with no delete and no
     // covering provider loss must not be rebuilt at `{0, 0}` from the stale local copy
     // (Paykit spec 6, "A record that disappears").
@@ -1265,7 +1248,10 @@ fn place_with(
         }
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
-    if read.is_none() && holds_record(held.as_ref().map(|held| &held.content)) {
+    // Whatever is held that doesn't read may have held this message or its answer: nothing is
+    // opened over it, a delete included, which never reads as never written (Paykit spec 6,
+    // "A delete is never taken").
+    if read.is_none() && held.is_some() {
         return hold_until_it_reads(cx, stored);
     }
     // A record that reads names its counterparty: a message about it from anyone else is
@@ -2467,8 +2453,11 @@ pub(crate) enum ClaimReadAfter {
 
 /// What `error`, a failed read of a receipt's claim at a stored receipt's later write, comes
 /// to, by the rule of the first read ([`claim_read_refused_for_good`]): a Dispatch that doesn't
-/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error.
+/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error. A
+/// refusal with a code the client doesn't know says nothing of the claim (Dispatch wire 7.6),
+/// so it is never one for good: the claim is read again.
 pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> ClaimReadAfter {
+    use pubky_dispatch_client::{app::AppError, error::ClientError};
     if crate::pay::dispatch_unavailable(error)
         || crate::pay::stops_resume(&crate::error::PaykitError::Client(error.clone()))
     {
@@ -2482,7 +2471,10 @@ pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> 
                 ClaimReadAfter::ReadAgain
             }
         }
-        None => ClaimReadAfter::Error,
+        None => match error.unkept() {
+            AppError::Dispatch(ClientError::UnknownCode { .. }) => ClaimReadAfter::ReadAgain,
+            _ => ClaimReadAfter::Error,
+        },
     }
 }
 
@@ -5704,9 +5696,30 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             );
             assert_eq!(super::claim_read_after(&answer), later, "{code:?}");
+        }
+        // A code the client doesn't know says nothing of the claim (Dispatch wire 7.6): never
+        // refused for good, whatever its status. One like `503` is no answer now.
+        for (status, later) in [
+            (400, After::ReadAgain),
+            (403, After::ReadAgain),
+            (404, After::ReadAgain),
+            (409, After::ReadAgain),
+            (429, After::ReadAgain),
+            (408, After::Error),
+            (503, After::Error),
+        ] {
+            let answer = pubky_dispatch_client::app::AppError::Dispatch(
+                pubky_dispatch_client::error::ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after: None,
+                },
+            );
+            assert_eq!(super::claim_read_after(&answer), later, "{status}");
         }
         // A failure that isn't the Dispatch's answer decides nothing.
         assert_eq!(

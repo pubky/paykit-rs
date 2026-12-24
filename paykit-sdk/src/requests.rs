@@ -369,6 +369,9 @@ impl MessageDelivery {
                 (Some(since_ms), Some(UndeliverableReason::NotCurrent)) => {
                     Self::CertificateNotCurrent { since_ms, tries }
                 }
+                // A refusal with a code the client doesn't know (`UnknownCode`) names no wait:
+                // the message stays queued for a time, `last_error` naming the code and its
+                // status (Dispatch wire 7.6).
                 _ => Self::Queued { tries, last_error },
             },
             Delivery::Accepted { accepted_at_ms, .. } => Self::Accepted { accepted_at_ms },
@@ -2765,7 +2768,8 @@ impl Paykit {
         })
     }
 
-    /// One request, as [`Paykit::requests`] shows it.
+    /// One request, as [`Paykit::requests`] shows it. A one-time request is read without the
+    /// payer's other request records; a recurring one reads them all to find its periods.
     ///
     /// # Errors
     ///
@@ -2790,11 +2794,17 @@ impl Paykit {
                 .find(|view| view.request == *request)
                 .ok_or_else(|| Refusal::NotFound.into());
         };
-        let periods = self
-            .periods_of(Collection::PayerActivity)
-            .await?
-            .remove(&key)
-            .unwrap_or_default();
+        // Only a recurring request has Billing Periods (Paykit wire 4.4): a one-time request is
+        // shown without reading the payer's other records. A period record's key is a hash of
+        // its request and start, so a recurring request's are found only among all of them.
+        let periods = if request_of(&record).is_some_and(|(_, body)| body.is_recurring()) {
+            self.periods_of(Collection::PayerActivity)
+                .await?
+                .remove(&key)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.request_view(
             key,
             &record,
@@ -2856,6 +2866,7 @@ impl Paykit {
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
+            period.being_paid_here = status == Some(RequestStatus::BeingPaidHere);
             // An open attempt may still pay the period too, whichever own app made it.
             period.may_be_paid = matches!(
                 status,
@@ -3065,12 +3076,35 @@ impl Paykit {
         };
         let stamp = WriteStamp::of(&record);
         Ok(match record.content {
-            RecordContent::Deleted => (Fresh::Missing, None),
             RecordContent::Value(_) => match self.held_activity(target).await? {
                 Some(record) => (Fresh::Held(Box::new(record)), Some(stamp)),
                 None => (Fresh::Unreadable, None),
             },
             _ => (Fresh::Unreadable, None),
+        })
+    }
+
+    /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
+    /// payment by hand ([`Paykit::pays_on_the_held_request`]). [`Fresh::Held`] only while the
+    /// value held is that of the write the app last saw the Dispatch hold, so a condition on
+    /// the record names the value's own write: over a write the app refused or did not take,
+    /// a record it found gone, or a write taken from an upload, the value held shows nothing
+    /// of the request now, and is [`Fresh::Unreadable`].
+    pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        let own_write = Condition::RecordVersion {
+            key,
+            version: held.version,
+        };
+        if self.app.record_condition(&key).await? != own_write {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(match self.read_activity(target, Some(&held)) {
+            Some(record) => Fresh::Held(Box::new(record)),
+            None => Fresh::Unreadable,
         })
     }
 
@@ -4042,7 +4076,8 @@ enum OtherCredit {
     CantTell,
 }
 
-/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]).
+/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
+/// app holds it ([`Paykit::request_as_held`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),
@@ -4082,6 +4117,7 @@ pub(crate) fn read_failure(reason: &KeptReason) -> Option<PaykitError> {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             },
         ))),
         _ => None,
@@ -4302,6 +4338,18 @@ mod tests {
         );
         assert_eq!(
             MessageDelivery::of(queued(None, None)),
+            MessageDelivery::Queued {
+                tries: 2,
+                last_error: Some("403".into())
+            }
+        );
+    }
+
+    #[test]
+    fn test_message_delivery_refused_with_an_unknown_code_stays_queued() {
+        // The last failure's text names the code and its status (Dispatch wire 7.6).
+        assert_eq!(
+            MessageDelivery::of(queued(Some(7), Some(UndeliverableReason::UnknownCode))),
             MessageDelivery::Queued {
                 tries: 2,
                 last_error: Some("403".into())

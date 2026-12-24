@@ -1298,7 +1298,7 @@ async fn test_finish_reconcile_store_failure_is_an_error() {
     let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
     let mut app = restore_on(&w, &backup, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
     crate::common::finish_listing(&mut app).await;
-    faulty.fail_scan(b"out/", 0);
+    faulty.fail_scan(b"p/paykit/j/", 0);
     assert!(app.finish_reconcile().await.is_err());
     assert!(app.app().reconcile_mode());
     done(finish_after_receives(&mut app).await);
