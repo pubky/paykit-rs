@@ -338,8 +338,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [163, 163],
-        entries: [79, 107],
+        store_calls: [115, 115],
+        entries: [55, 83],
         families: &["p/paykit/j/"],
         reason: "an ordinary one-time payment reads the whole payment journal \
                  (`p/paykit/j/`), again for this app's earlier attempts of the obligation \
