@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::pay::{BlockedPayment, WriteStamp};
+use crate::pay::{counted_view, BlockedPayment};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
@@ -2565,7 +2565,7 @@ impl Paykit {
     /// not recorded yet ([`Paykit::own_cancellation_kept`]): read by every path that makes a
     /// new attempt on the request, so a stop not yet placed in the record still refuses it,
     /// and before a repeat. A Billing Period's automatic handoff reads the two apart
-    /// ([`Paykit::automatic_period_condition`]): only the payee's may cross a first one.
+    /// ([`Paykit::automatic_period_withheld`]): only the payee's may cross a first one.
     pub(crate) async fn kept_stop(&self, target: &ActivityTarget) -> Result<bool> {
         Ok(self.own_cancellation_kept(target).await?
             || self.kept_stop_message(target).await?.is_some())
@@ -2914,7 +2914,8 @@ impl Paykit {
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
             let obligation = self.obligation(&payee, &hash, named.start_secs());
-            let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
+            let kept = self.app.claim_evidence(&obligation).await?;
+            let view = kept.and_then(counted_view);
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
@@ -3049,7 +3050,7 @@ impl Paykit {
     }
 
     /// Whether the highest service time verified is at or past `deadline`.
-    fn reached(&self, deadline: Option<u64>) -> bool {
+    pub(crate) fn reached(&self, deadline: Option<u64>) -> bool {
         deadline.is_some_and(|deadline| self.service_time().is_some_and(|t| deadline <= t))
     }
 
@@ -3106,50 +3107,32 @@ impl Paykit {
     /// now, or whose answer says nothing of the record now, the Dispatch's refusal for one it
     /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
-        Ok(self.fresh_request_stamped(target).await?.0)
-    }
-
-    /// [`Paykit::fresh_request`], with the stamp of the write the read shows current
-    /// ([`WriteStamp`]) when it is [`Fresh::Held`], for a check that reads the record again
-    /// and fails closed when the write changed ([`Paykit::automatic_handoff_held`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Paykit::fresh_request`].
-    pub(crate) async fn fresh_request_stamped(
-        &mut self,
-        target: &ActivityTarget,
-    ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(&reason)?, None)),
+            RecordRead::Kept { reason, .. } => return fresh_kept(&reason),
             // A read a later client names: nothing shows the Dispatch's write held now.
-            _ => return Ok((Fresh::Unreadable, None)),
+            _ => return Ok(Fresh::Unreadable),
         };
-        let stamp = WriteStamp::of(&record);
         Ok(match record.content {
             RecordContent::Value(_) => match self.held_activity(target).await? {
-                Some(record) => (Fresh::Held(Box::new(record)), Some(stamp)),
-                None => (Fresh::Unreadable, None),
+                Some(record) => Fresh::Held(Box::new(record)),
+                None => Fresh::Unreadable,
             },
-            _ => (Fresh::Unreadable, None),
+            _ => Fresh::Unreadable,
         })
     }
 
     /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
-    /// payment by hand ([`Paykit::pays_on_the_held_request`]). [`Fresh::Held`] only while the
-    /// value held is that of the write the app last saw the Dispatch hold, so a condition on
-    /// the record names the value's own write: over a write the app refused or did not take,
-    /// a record it found gone, or a write taken from an upload, the value held shows nothing
-    /// of the request now, and is [`Fresh::Unreadable`].
+    /// payment's plan. [`Fresh::Held`] only while the value held is that of the write the app
+    /// last saw the Dispatch hold, so a condition on the record names the value's own write:
+    /// over a write the app refused or did not take, a record it found gone, or a write taken
+    /// from an upload, the value held shows nothing of the request now, and is
+    /// [`Fresh::Unreadable`].
     pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
         let key = self.activity_key(target)?;
         let Some(held) = self.app.shared_record(&key).await? else {
             return Ok(Fresh::Missing);
         };
-        if held.flagged || held.not_taken || held.different_write_at_held_version {
-            return Ok(Fresh::Unreadable);
-        }
         let own_write = Condition::RecordVersion {
             key,
             version: held.version,
@@ -3157,10 +3140,39 @@ impl Paykit {
         if self.app.record_condition(&key).await? != own_write {
             return Ok(Fresh::Unreadable);
         }
-        Ok(match self.read_activity(target, Some(&held)) {
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record at `target` as the last read or write of it left the copy held, with
+    /// no read of the Dispatch, for the judgment of a handoff ([`Paykit::judge_handoff`]). As
+    /// [`Paykit::request_as_held`], but a write taken from an upload counts, which only a read
+    /// shows current. Never [`Fresh::Held`] over a write the app refused or did not take, a
+    /// record it found gone, or a delete.
+    pub(crate) async fn request_as_read(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        if self.record_gone(&key).await? {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(self.request_in(target, &held))
+    }
+
+    /// The request record `held` shows, unless it stands under a write the app refused or did
+    /// not take.
+    fn request_in(
+        &self,
+        target: &ActivityTarget,
+        held: &pubky_dispatch_client::app::SharedRecord,
+    ) -> Fresh {
+        if held.flagged || held.not_taken || held.different_write_at_held_version {
+            return Fresh::Unreadable;
+        }
+        match self.read_activity(target, Some(held)) {
             Some(record) => Fresh::Held(Box::new(record)),
             None => Fresh::Unreadable,
-        })
+        }
     }
 
     /// The refusal of an answer to a recurring request whose proposal expiry the highest
@@ -3311,11 +3323,8 @@ impl Paykit {
             return Ok(self.recurring_status(record, request));
         }
         let obligation = self.obligation(payee, hash, 0);
-        let view = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|evidence| evidence.view);
+        let kept = self.app.claim_evidence(&obligation).await?;
+        let view = kept.and_then(counted_view);
         // A payment made counts, a cancellation it crossed included (Paykit spec 8.1).
         if view
             .as_ref()
@@ -3347,10 +3356,10 @@ impl Paykit {
         Ok(RequestStatus::Open)
     }
 
-    /// What the claim of `obligation`, as `view` shows it, and what this app keeps of its own
-    /// payments and of a provider loss say of its payment: made, being made, or maybe made.
-    /// `None` when nothing does. `request` is the payer's stored request, `period` its Billing
-    /// Period, if any.
+    /// What the claim of `obligation`, as `view` ([`counted_view`]) shows it, and what this app
+    /// keeps of its own payments, of the claims before it and of a provider loss say of its
+    /// payment: made, being made, or maybe made. `None` when nothing does. `request` is the
+    /// payer's stored request, `period` its Billing Period, if any.
     async fn payment_status(
         &self,
         obligation: &[u8; 32],
@@ -3381,31 +3390,8 @@ impl Paykit {
                         return Ok(Some(RequestStatus::BeingPaidHere));
                     }
                     // Another own app's attempt stays open once orphaned, until it is
-                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
-                    // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
-                    // the kept view shows orphaned, whose owner the app's copy of
-                    // `identity.json` lists as removed, or whose orphan age has passed on the
-                    // highest service time verified, which the Dispatch has reached too. The
-                    // three clauses mirror the orphan rule of Dispatch spec 10.2 and Dispatch
-                    // wire 6.8 ("Orphaned"): owner not current, `now >= opened_at +
-                    // orphan_after`, or rebuilt from an upload, which only the view's flag
-                    // carries. The Dispatch's `Attempt::orphaned` encodes that rule, but on
-                    // the service's `Attempt` and a known `now`; the app holds an
-                    // `AttemptView` and may have verified no service time yet. The kept view
-                    // is rendered when the claim was last read, so neither a later removal nor
-                    // the passing age shows in its flag. An owner that copy doesn't list yet
-                    // may have just joined, and its attempt is still live.
-                    let doc = self.app.own_identity();
-                    let orphaned = view.attempts.iter().any(|a| {
-                        a.outcome == Outcome::Open
-                            && (a.orphaned
-                                || doc.lists_removed(&a.owner)
-                                || self.reached(Some(
-                                    a.opened_at
-                                        .saturating_add(a.orphan_after.saturating_mul(1000)),
-                                )))
-                    });
-                    return Ok(Some(if orphaned {
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3).
+                    return Ok(Some(if self.orphaned_attempt(view) {
                         RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
@@ -3415,20 +3401,33 @@ impl Paykit {
                     // Another own app's `failed` attempt holds as the payment would (Paykit
                     // spec 7.1, 8.3): only its maker answers for it.
                     let me = self.app_id();
-                    let doubtful = self
-                        .app
-                        .claim_doubt(obligation)
-                        .await?
-                        .is_some_and(|d| d.doubtful())
-                        || view.attempts.iter().any(|a| {
-                            a.outcome == Outcome::Unknown
-                                || a.outcome == Outcome::Failed && a.owner != me
-                        });
+                    let doubtful = view.attempts.iter().any(|a| {
+                        a.outcome == Outcome::Unknown
+                            || a.outcome == Outcome::Failed && a.owner != me
+                    });
                     if doubtful {
                         return Ok(Some(RequestStatus::MayBePaid));
                     }
                 }
             }
+        }
+        // What the kept claims leave in doubt, one that is gone included: a payment asks the
+        // user about it (Paykit spec 7.1, 7.3; Dispatch spec 12.6). An attempt of a payment
+        // this app still has under way is no doubt: a new one is refused as in progress.
+        let doubt = self.app.claim_doubt(obligation).await?.unwrap_or_default();
+        if doubt.doubtful() {
+            let under_way = self.own_payments(reads).await?.open.iter().any(|entry| {
+                &entry.obligation == obligation
+                    && !entry.restored
+                    && entry
+                        .attempt()
+                        .is_ok_and(|id| doubt.orphaned.contains(&id.to_bytes()))
+            });
+            return Ok(Some(if under_way {
+                RequestStatus::BeingPaidHere
+            } else {
+                RequestStatus::MayBePaid
+            }));
         }
         // A restored attempt no claim shows open, as once its claim is gone, may have been paid
         // all the same (Paykit spec 7.2, 8.4).
@@ -4147,7 +4146,7 @@ enum OtherCredit {
 }
 
 /// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
-/// app holds it ([`Paykit::request_as_held`]).
+/// app holds it ([`Paykit::request_as_held`], [`Paykit::request_as_read`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),
@@ -4156,6 +4155,16 @@ pub(crate) enum Fresh {
     /// It doesn't read, isn't bound to its key, or holds another request; or the Dispatch's
     /// write was refused, or is no newer than the one held, so nothing read now shows it.
     Unreadable,
+}
+
+impl Fresh {
+    /// The record, when it is there and reads.
+    pub(crate) fn held(self) -> Option<ActivityRecord> {
+        match self {
+            Self::Held(record) => Some(*record),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
 }
 
 /// What a read that kept the earlier copy says of the request record now

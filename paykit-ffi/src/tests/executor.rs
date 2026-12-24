@@ -25,7 +25,11 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use pubky_dispatch_signer::{CertChange, Signer};
-use std::{collections::BTreeMap, error::Error, sync::atomic::Ordering, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    sync::{atomic::Ordering, Arc, Mutex},
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -486,6 +490,52 @@ async fn stopped_after_paying(world: &World) -> TestResult {
 fn test_allowance_payment_made_while_the_wallet_stops_is_never_an_error() {
     run(Backend::Scripted, stopped_after_paying);
     run(Backend::Service, stopped_after_paying);
+}
+
+/// The user blocks the shop while an automatic payment reads the deny list. The payment reads,
+/// judges and calls the method in one turn of the wallet, so the block is taken up only once
+/// the method was called, and never between the two.
+async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept()).await?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let blocking = Arc::new(Mutex::new(None));
+    let (wallet, shop) = (p.payer.clone(), p.shop.identity());
+    let (runtime, started) = (tokio::runtime::Handle::current(), blocking.clone());
+    world.distort(move |request, _| {
+        if request.method == "GET" && request.url().contains("/allow") {
+            started.lock().unwrap().get_or_insert_with(|| {
+                let wallet = wallet.clone();
+                runtime.spawn(async move { wallet.block(shop.into()).await })
+            });
+        }
+    });
+    p.account.park.store(true, Ordering::SeqCst);
+    let payer = p.payer.clone();
+    let mut paying = Box::pin(payer.pay_under_allowance(request, record, None));
+    let account = p.account.clone();
+    tokio::select! {
+        biased;
+        _ = account.entered.notified() => {},
+        _ = &mut paying => return Err("payment did not reach the parked method".into()),
+    }
+    let block = blocking.lock().unwrap().take();
+    let block: tokio::task::JoinHandle<_> = block.ok_or("the deny list was not read")?;
+    assert!(!block.is_finished());
+    p.account.park.store(false, Ordering::SeqCst);
+    p.account.finish.notify_one();
+    let told = decision(paying.await?)?;
+    assert!(matches!(told, PaymentOutcome::Paid { .. }));
+    block.await??;
+    assert_eq!(p.payer.blocked_counterparties().await?, [shop.to_vec()]);
+    assert_eq!(p.account.count(), 1);
+    p.payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_automatic_payment_and_a_block_meanwhile_take_turns() {
+    run(Backend::Scripted, block_waits_for_the_payments_turn);
 }
 
 async fn confirmation(world: &World) -> TestResult {
