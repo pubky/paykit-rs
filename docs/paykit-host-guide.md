@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/d9e7870889db74706776dce1aa6ead9a7ba4b13f/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/b129688a5fd8515971aa1cfcff8a955f7dbf2a8a/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1285,7 +1285,7 @@ A received message is checked against its sender's `identity.json`, and the wall
 
 A Rust host, such as a shop's server, makes these requests itself. After every call on the wallet it asks whose servers there is something to ask (`Paykit::work_due`) and gives each contact a task of its own, which holds the wallet only between its requests (`Paykit::peer_step`, whose documentation has the loop). Without them nothing is sent and no sender is looked up: `Paykit::flush` and the calls that send only note their messages. `Paykit::messages_to_send` tells which of them still wait for their try, and `Paykit::message_delivery` what became of one.
 
-A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
+A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. For the first 5 minutes after the first such refusal every pass tries it, since people who add each other do it within minutes. After that a pass tries it once after each start of the app, and otherwise once an hour. It goes with the next pass, whatever the time, once that contact writes or its inbox accepts another message. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
 
 ### Paying with a swap
 

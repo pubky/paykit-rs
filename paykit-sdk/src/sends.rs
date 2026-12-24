@@ -179,14 +179,13 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
         // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
-        // isn't made again for each contact, but once for each change told, and it says nothing
-        // any more after a later call, as a flush or a receive, read them.
+        // isn't made again for each contact, but once for each change told.
         let mut time = self.sends.time;
         let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
         if told.is_some() {
             time.observed = None;
         }
-        time.failed &= told == self.sends.told && self.lists_read_at().await?.is_none();
+        time.failed &= told == self.sends.told;
         self.sends.told = told;
         self.protocol.delivery.carry(time);
         self.note_service_time().await?;

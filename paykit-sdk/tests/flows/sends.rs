@@ -2,6 +2,7 @@
 //! `Paykit::peer_step`): each contact's messages go in steps of their own, and only the
 //! contact's own servers hold them up (Dispatch spec 11).
 
+use crate::cancelled_request::uninviting_wallet;
 use crate::common::{
     draft, over_hold, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN, HOUR_MS,
 };
@@ -10,7 +11,7 @@ use paykit_sdk::{
     AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PeerAnswer, PeerAsk, PeerWork,
     RequestRef, ResendSelection,
 };
-use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
@@ -165,8 +166,8 @@ async fn test_sends_lookups_that_fail_at_once_end() {
         assert_eq!(steps, 2 * contacts.len());
         for queued in shop.app().queued_messages("paykit").await.unwrap() {
             assert_eq!(w.homeserver.identity_reads(&queued.to), pass);
+            // The second try finds the contact still out of reach, so it isn't counted.
             let tried = shop.app().outbox_delivery(&queued.msg_id).await.unwrap();
-            // A try that finds them still out of reach isn't counted.
             assert_eq!(tried.map(|tried| tried.tries), Some(1));
         }
         shop.flush().await.unwrap();
@@ -702,4 +703,59 @@ async fn test_sends_sender_of_a_received_message_is_looked_up_apart() {
     assert!(again.unreached());
     finish(&mut wallet, &again, None).await;
     assert_eq!(received(&mut wallet).await, [sent]);
+}
+
+/// Twenty requests to a contact that hasn't added the shop yet: once their first minutes are
+/// over, a flush makes no request and writes nothing for them, whoever sends.
+#[tokio::test]
+async fn test_sends_refused_messages_cost_a_flush_nothing() {
+    for apart in [false, true] {
+        let w = World::new();
+        let _wallet = uninviting_wallet(&w).await;
+        let written = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let mut shop = contacts_shop(&w, written.clone()).await;
+        shop.send_apart(apart);
+        for n in 1..=20 {
+            let asked = draft(&n.to_string(), w.clock.now_ms());
+            shop.send_request(w.alice_id(), asked).await.unwrap();
+        }
+        shop.send_now().await.unwrap();
+        assert_eq!(shop.queued_in_delivery().await.unwrap().len(), 20);
+        w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+        shop.flush().await.unwrap();
+        let (from, commits) = (w.router.log().len(), written.commits());
+        shop.flush().await.unwrap();
+        assert!(shop.work_due().is_empty() && shop.messages_to_send().is_empty());
+        assert_eq!(w.router.log()[from..], [""; 0]);
+        assert_eq!(written.commits(), commits);
+    }
+}
+
+/// A single send reads the lists only if its own message waits for them, whatever else is
+/// queued. The payee's cancellation doesn't.
+#[tokio::test]
+async fn test_sends_single_send_reads_the_lists_for_its_own_message_only() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w, store()).await;
+    let now = w.clock.now_ms();
+    let sent = shop.send_request(w.alice_id(), draft("1", now)).await;
+    assert!(matches!(
+        sent.unwrap().delivery,
+        MessageDelivery::Accepted { .. }
+    ));
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let waiting = shop.send_request(nobody(&w, "one"), draft("2", now)).await;
+    w.alice.dispatch().fail_next(Fault::Unanswered {
+        path: "/inbox".into(),
+        after: 0,
+    });
+    let cancellation = shop.cancel_sent_request(&record, None).await.unwrap();
+    w.clock.advance_ms(HOUR_MS);
+    let from = w.router.log().len();
+    for (msg_id, reads) in [(cancellation, 0), (waiting.unwrap().msg_id, 1)] {
+        shop.flush_message_in_delivery(&msg_id).await.unwrap();
+        assert_eq!(asked(&w, from, "/allow"), reads);
+        assert_eq!(asked(&w, from, "/inbox"), 1);
+    }
 }

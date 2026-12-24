@@ -22,7 +22,7 @@ use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
     ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
-    SharedRecord, StoreFailure,
+    SharedRecord, StoreFailure, DOC_CACHE_MS,
 };
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::Seeds;
@@ -613,7 +613,7 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
         ..Default::default()
     };
     let (wallet, owner) = wallet_with(world, "granter", scopes, true).await?;
-    // Its Dispatch answers, and no app there takes the wallet's messages.
+    // Its Dispatch refuses the wallet, so each try is counted.
     signer::serving(world, "provider").await?;
     let provider = world.identity("provider")?.public();
     let first = record_for(&wallet, provider, owner, world.now_ms(), QID).await?;
@@ -2885,8 +2885,39 @@ fn test_swap_flush_goes_on_past_a_request_that_made_no_try() {
     });
 }
 
-/// The wallet `buyer`, with a status request to each of `providers`, who have no app that takes
-/// it, queued on a store that `fault` makes fail, and the requests' message IDs.
+/// A provider that still can't be reached costs a flush one try, whose request then isn't
+/// counted as tried again: its other request of the kind waits.
+#[test]
+fn test_swap_flush_tries_a_provider_out_of_reach_once() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let _desk = provider_desk(world, owner, Arc::new(SwapProtocol::new())).await?;
+        let provider = pubky_id(&world.identity("provider")?.public());
+        for quote in [QID, QID2] {
+            wallet
+                .swap_request_status(provider.clone(), quote.into())
+                .await?;
+        }
+        // Its Homeserver is down, so the wallet goes on with the copy it holds.
+        world.unreachable("POST", "/inbox");
+        wallet.flush().await?;
+        world.files().set_down(true);
+        for _ in 0..3 {
+            world.advance_ms(DOC_CACHE_MS);
+            world.unreachable("POST", "/inbox");
+            wallet.flush().await?;
+            assert_eq!(swap_queue(&wallet).await?.1.len(), 2);
+        }
+        world.files().set_down(false);
+        wallet.flush().await?;
+        assert!(swap_queue(&wallet).await?.1.is_empty());
+        Ok(())
+    });
+}
+
+/// The wallet `buyer`, with a status request to each of `providers` queued on a store that
+/// `fault` makes fail, and the requests' message IDs. The providers' Dispatches refuse the
+/// wallet, so each try is counted.
 async fn asking_on_a_failing_store(
     world: &World,
     root: &std::path::Path,

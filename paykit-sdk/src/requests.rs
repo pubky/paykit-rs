@@ -303,7 +303,8 @@ pub enum MessageDelivery {
     },
     /// In the outbox, to be tried again.
     Queued {
-        /// How many times it was tried.
+        /// How many times it was tried. A try that finds the recipient still out of reach may
+        /// not count.
         tries: u64,
         /// The last failure, without content.
         last_error: Option<String>,
