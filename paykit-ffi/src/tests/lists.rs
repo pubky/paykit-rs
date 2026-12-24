@@ -499,7 +499,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
             body,
         ))
         .await?;
-    payer.flush_message_in_delivery(&id).await?;
+    payer.retry_delivery(&id).await?;
     while seller.receive_and_look_up().await?.more {}
     let waiting = seller.lists_waiting_for_endpoints().await?;
     assert_eq!(

@@ -359,7 +359,8 @@ impl NativeWallet {
 
     /// Confirm a held Private Payment List over an absent or disappeared `payment_lists` key
     /// after showing the user that an earlier list from this publisher may have been used up
-    /// or withdrawn across missing history (Paykit spec 6, "Missing history").
+    /// or withdrawn across missing history (Paykit spec 6, "Missing history"). From a list from
+    /// before a provider loss only a reusable endpoint is paid, by hand.
     pub async fn confirm_held_list(&self, held: HeldList) -> Result<(), WalletError> {
         let payee = fixed(held.payee, "payee")?;
         let app_id = fixed(held.app_id, "app_id")?;

@@ -16,6 +16,7 @@ use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use pubky_dispatch_core::http::ErrorCode;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -731,6 +732,128 @@ async fn test_sends_refused_messages_cost_a_flush_nothing() {
     }
 }
 
+/// A request the passes leave out, refused as not admitted for more than their first minutes,
+/// is tried at once by `retry_delivery`, and arrives once the payer added the shop. The call
+/// only notes the message, as one that sends does, and a flush before its try makes no second
+/// one.
+#[tokio::test]
+async fn test_retry_delivery_sends_a_request_the_passes_leave_out() {
+    let w = World::new();
+    let (mut shop, mut wallet, id) = left_out(&w).await;
+    let from = w.router.log().len();
+    shop.flush().await.unwrap();
+    assert!(shop.messages_to_send().is_empty() && shop.work_due().is_empty());
+
+    // Not admitted yet: one request to the payer's Dispatch, also when asked for twice before
+    // the try.
+    for _ in 0..2 {
+        assert_unadmitted(shop.retry_delivery(&id).await.unwrap());
+        assert!(shop.messages_to_send().contains(&id));
+    }
+    assert_eq!(w.router.log()[from..], [""; 0]);
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, ALICE_ORIGIN), 1);
+
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let from = w.router.log().len();
+    shop.flush().await.unwrap();
+    assert!(shop.messages_to_send().is_empty());
+    assert_unadmitted(shop.retry_delivery(&id).await.unwrap());
+    shop.flush().await.unwrap();
+    assert_eq!(asked(&w, from, ALICE_ORIGIN), 0);
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert_eq!(received(&mut wallet).await, std::slice::from_ref(&id));
+
+    // Accepted already: it answers so, and nothing is asked of anyone.
+    let from = w.router.log().len();
+    let answer = shop.retry_delivery(&id).await.unwrap();
+    assert!(
+        matches!(answer, Some(MessageDelivery::Accepted { .. })),
+        "{answer:?}"
+    );
+    assert!(shop.messages_to_send().is_empty());
+    assert_eq!(w.router.log()[from..], [""; 0]);
+}
+
+/// Bob's shop, which sends apart, alice's wallet, which doesn't admit it yet, and a request
+/// between them, refused so long ago that the passes leave it out.
+async fn left_out(w: &World) -> (Paykit, Paykit, String) {
+    let wallet = uninviting_wallet(w).await;
+    let mut shop = contacts_shop(w, store()).await;
+    shop.send_apart(true);
+    let id = queue(w, &mut shop, w.alice_id(), "1").await;
+    shop.send_now().await.unwrap();
+    w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    (shop, wallet, id)
+}
+
+#[track_caller]
+fn assert_unadmitted(answer: Option<MessageDelivery>) {
+    assert!(
+        matches!(answer, Some(MessageDelivery::WaitingForAdmission { .. })),
+        "{answer:?}"
+    );
+}
+
+/// A message refused for good answers as failed and sends nothing, and one the client keeps
+/// nothing of answers nothing.
+#[tokio::test]
+async fn test_retry_delivery_sends_nothing_of_a_failed_or_unknown_message() {
+    let w = World::new();
+    let (mut shop, wallet) = apart(&w).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    let id = queue(&w, &mut shop, wallet.identity(), "1").await;
+    shop.send_now().await.unwrap();
+    let from = w.router.log().len();
+    let answer = shop.retry_delivery(&id).await.unwrap();
+    assert!(
+        matches!(answer, Some(MessageDelivery::Failed { .. })),
+        "{answer:?}"
+    );
+    let unknown = "A".repeat(id.len());
+    assert_eq!(shop.retry_delivery(&unknown).await.unwrap(), None);
+    assert!(shop.messages_to_send().is_empty() && shop.work_due().is_empty());
+    assert_eq!(w.router.log()[from..], [""; 0]);
+}
+
+/// A block recorded since the message was queued, by this app or by another own app, keeps it
+/// from going, and so does the host's own hold of it (Paykit spec 8.1, "Messages already
+/// queued").
+#[tokio::test]
+async fn test_retry_delivery_leaves_a_blocked_or_held_message_queued() {
+    #[derive(Clone, Copy, Debug)]
+    enum By {
+        Block,
+        OtherAppsBlock,
+        Hold,
+    }
+    for by in [By::Block, By::OtherAppsBlock, By::Hold] {
+        let w = World::new();
+        let (mut shop, mut wallet, id) = left_out(&w).await;
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut other = w
+            .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
+            .await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        match by {
+            By::Block => shop.block(&w.alice_id()).await.unwrap(),
+            By::OtherAppsBlock => other.block(&w.alice_id()).await.unwrap(),
+            By::Hold => assert!(shop.app_mut().hold_message("paykit", &id).await.unwrap()),
+        }
+        let from = w.router.log().len();
+        shop.retry_delivery(&id).await.unwrap();
+        shop.send_now().await.unwrap();
+        assert_unadmitted(shop.message_delivery(&id).await.unwrap());
+        assert_eq!(asked(&w, from, ALICE_ORIGIN), 0, "{by:?}");
+        assert!(received(&mut wallet).await.is_empty());
+    }
+}
+
 /// A single send reads the lists only if its own message waits for them, whatever else is
 /// queued. The payee's cancellation doesn't.
 #[tokio::test]
@@ -754,7 +877,7 @@ async fn test_sends_single_send_reads_the_lists_for_its_own_message_only() {
     w.clock.advance_ms(HOUR_MS);
     let from = w.router.log().len();
     for (msg_id, reads) in [(cancellation, 0), (waiting.unwrap().msg_id, 1)] {
-        shop.flush_message_in_delivery(&msg_id).await.unwrap();
+        shop.retry_delivery(&msg_id).await.unwrap();
         assert_eq!(asked(&w, from, "/allow"), reads);
         assert_eq!(asked(&w, from, "/inbox"), 1);
     }

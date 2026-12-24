@@ -153,8 +153,9 @@ pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
 pub use publish::{ListCall, UnknownListDelivery};
 pub use rail::{
-    CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
-    RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,
+    CandidateId, EndpointSelection, EndpointSource, PaidFor, PaymentEndpointCandidate, Rail,
+    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
+    UndecidedCandidate,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
@@ -185,7 +186,9 @@ mod tests {
     };
     use serde_json::{json, Map, Value};
 
-    use crate::rail::{CandidateId, EndpointSelection, PaymentEndpointCandidate, ProofCheck};
+    use crate::rail::{
+        CandidateId, EndpointSelection, EndpointSource, PaymentEndpointCandidate, ProofCheck,
+    };
     use crate::*;
 
     /// A string no `Debug` of payment data may show.
@@ -266,7 +269,13 @@ mod tests {
             ),
             format!(
                 "{:?}",
-                PaymentEndpointCandidate::new(CandidateId::new(0), id(), payload())
+                PaymentEndpointCandidate::new(
+                    CandidateId::new(0),
+                    id(),
+                    payload(),
+                    EndpointSource::Request,
+                    PaidFor::Request
+                )
             ),
             format!(
                 "{:?}",

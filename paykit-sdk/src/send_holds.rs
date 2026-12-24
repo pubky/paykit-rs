@@ -824,25 +824,6 @@ impl Paykit {
         self.app.queued_messages(crate::protocol::BACKUP_NAME).await
     }
 
-    /// Try the queued message `msg_id` once, as a call that queues one does, before this
-    /// returns: test builds only.
-    ///
-    /// # Errors
-    ///
-    /// The client's errors.
-    #[cfg(feature = "test-support")]
-    pub async fn flush_message_in_delivery(
-        &mut self,
-        msg_id: &str,
-    ) -> std::result::Result<
-        Option<pubky_dispatch_client::app::Delivery>,
-        pubky_dispatch_client::app::AppError,
-    > {
-        self.send_message(msg_id).await?;
-        self.send_now().await.map_err(crate::outbound::as_client)?;
-        self.app.delivery(msg_id).await
-    }
-
     /// Try every queued message once, as [`Paykit::flush`] has it done, but without the steps
     /// before it and before this returns: test builds only.
     ///
