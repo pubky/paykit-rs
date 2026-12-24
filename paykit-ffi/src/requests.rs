@@ -93,11 +93,14 @@ pub enum OneTimeRequestStatus {
     BeingHandledByOtherWallet,
     /// An attempt has an unknown outcome or is orphaned, or one another of the user's apps
     /// made was recorded failed, or a restore left an open attempt of this app's in doubt,
-    /// or the payer's one-time request lost its payment history to deletion. The wallet
-    /// offers no confirmation to pay a deletion-marked request (Paykit spec 6, 7.1, 7.2,
-    /// 8.3).
+    /// or one of this app's failed though the payment method had shown it running, unless the
+    /// method's history settled that since, or the payer's one-time request lost its payment
+    /// history to deletion. The wallet offers no confirmation to pay a deletion-marked request
+    /// (Paykit spec 6, 7.1, 7.2, 8.3).
     MayBePaid,
-    /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
+    /// SETTLED, now or as this app saw it before; or the record holds the proof of a payment,
+    /// or this app keeps that it made the payment, as after a restore (Paykit spec 7.1):
+    /// "Paid" only then.
     Paid,
     /// Rejected by this identity.
     Rejected,

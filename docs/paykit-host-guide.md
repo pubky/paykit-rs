@@ -1073,8 +1073,8 @@ read or believed: show no amount then, not zero. It is for display;
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
 | `RequestStatus::BeingPaidHere` | Show the current payment attempt. |
 | `RequestStatus::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the request shows `RequestStatus::MayBePaid` instead, and paying is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`). Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
-| `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. |
-| `RequestStatus::Paid` | Show it as paid based on the settlement or held payment proof. |
+| `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. It includes the wallet's own payment that failed after the payment method had shown it running, until the method's history shows it failed: `Open` from then on, after a restore too. |
+| `RequestStatus::Paid` | Show it as paid, based on the settlement, the held payment proof, or the wallet's own record of the payment, which a restore brings back before the claim is read again. |
 | `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
 | `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. While it is absent, show that the subscription is being cancelled: the user's cancellation isn't recorded yet. |
 | `RequestStatus::Expired` | Show that the unpaid proposal expired. |
@@ -1142,9 +1142,9 @@ so no message can name any of its periods: `periods` then returns an error, as d
 every time. `first` returns an error only when the first period is out of range, and `last`
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
-attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
-`may_be_paid` is set while a payment of the period is being made, by this wallet or
-another own one, and while its outcome isn't known.
+attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
+`PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
+by this wallet or another own one, and while its outcome isn't known.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.

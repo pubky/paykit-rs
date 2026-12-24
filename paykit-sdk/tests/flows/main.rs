@@ -81,6 +81,8 @@ mod routed_seams;
 mod senders;
 mod single_use_lists;
 mod spam;
+mod status_after_restore;
+mod steps_before_a_restore;
 mod stored;
 mod subscription_cancelled;
 mod unrequested;
