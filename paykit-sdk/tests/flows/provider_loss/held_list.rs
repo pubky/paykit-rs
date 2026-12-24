@@ -1,19 +1,28 @@
 //! Paying from a Private Payment List held since before a provider loss: its record's
 //! current write at the new service was taken from a recovery upload, which a version alone
 //! doesn't name (Paykit spec 8.4; Dispatch wire 6.2, 6.3). A list whose record the service no
-//! longer holds is never paid from, after a loss or without one (Paykit spec 6).
+//! longer holds is never paid from, after a loss or without one (Paykit spec 6). One whose
+//! record an app removed since brought to the new service is paid by hand only (Dispatch spec
+//! 12.2).
 
-use paykit_lib::bodies::RequestDestination;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use paykit_lib::allowances::AllowanceTerms;
+use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList, RequestDestination};
+use paykit_lib::PaymentEndpointPayload;
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestRef, UnrequestedPayment,
+    AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitError, RailDeclaration,
+    Refusal, RequestRef, UnrequestedPayment,
 };
-use pubky_dispatch_client::app::OpBatch;
+use pubky_dispatch_client::app::{OpBatch, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_core::ops::Condition;
-use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+use pubky_dispatch_core::records::{RemovedApp, CLOCK_TOLERANCE_MS};
 
-use super::{declare_loss, doubt_of, executions, follow_loss, held_after_loss};
+use super::{declare_loss, doubt_of, executions, follow_generation, follow_loss, held_after_loss};
 use crate::common::{btc, draft, endpoint, list_version, request_from, World, HOUR_MS};
 use crate::unrequested::{list_record, stored_list, used_entries};
 
@@ -106,6 +115,13 @@ async fn never_paid_from(
 
 fn conflicts(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
     matches!(paid, Err(PaykitError::Conflict(_)))
+}
+
+fn held_from_automatic(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
+    matches!(
+        paid.as_ref().err().and_then(PaykitError::refusal),
+        Some(Refusal::HeldForUser(HeldForUserReason::HeldFromAutomatic))
+    )
 }
 
 #[tokio::test]
@@ -293,4 +309,232 @@ async fn test_provider_loss_list_under_a_refused_write_from_an_upload_is_not_pai
         assert!(conflicts(&refused), "{id}: {refused:?}");
     }
     assert_eq!(executions(&w), 0);
+}
+
+/// Alice's signer removes `app` at `service`, the new one.
+fn remove(w: &World, service: &ScriptedDispatch, app: [u8; 16]) {
+    let now = w.clock.now_ms();
+    service.revoke(app).unwrap();
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.apps.retain(|listed| listed.app_id != app);
+            body.removed.push(RemovedApp {
+                app_id: app,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    service.deliver_identity(&doc).unwrap();
+}
+
+/// Bob's list as only the phone received it before a provider loss, brought to the new
+/// service by the phone: nothing there dates that write.
+struct FromThePhone {
+    wallet: Paykit,
+    /// The new service.
+    service: Arc<ScriptedDispatch>,
+    /// Bob's request, received past the loss's window ([`asked_after`]).
+    request: RequestRef,
+    /// The Allowance at bob the wallet executes, accepted after the loss, for one endpoint.
+    allowance: [u8; 32],
+}
+
+/// The list from the phone at the new service, and an Allowance for its endpoint `id`. With
+/// `removed`, alice's signer removed the phone before the wallet read the record: the wallet
+/// holds it as doubtful (Dispatch spec 10.3 check 2, 12.2 step 3).
+async fn list_from_the_phone(w: &World, id: &str, removed: bool) -> FromThePhone {
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut phone = w.wallet("phone").await;
+    let scopes = AppScopes::new().allowance().request().build().unwrap();
+    let mut shop = w.join(&w.bob, "shop", scopes).await;
+    w.list_to_alice(&mut shop, &[phone.app_id()], list_version(1, 1))
+        .await;
+    phone.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let service = declare_loss(w);
+    follow_loss(&mut phone).await;
+    if removed {
+        remove(w, &service, phone.app_id());
+    }
+    let uncertain_until_ms = follow_loss(&mut wallet).await;
+    let request = asked_after(w, &mut shop, &mut wallet, uncertain_until_ms).await;
+
+    let terms = AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+        "per_payment_amount": null, "active_from": null, "expires_at": null,
+        "allowed_payment_endpoint_identifiers": [id]
+    }))
+    .unwrap();
+    let proposed = wallet
+        .propose_executable_allowance(w.bob_id(), terms, UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
+    shop.accept_allowance(&offer.record).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet
+        .resume_allowance_executor(&proposed.record)
+        .await
+        .unwrap();
+    assert_eq!(doubtful(w, &wallet).await, removed);
+    FromThePhone {
+        wallet,
+        service,
+        request,
+        allowance: proposed.record,
+    }
+}
+
+impl FromThePhone {
+    /// The wallet pays the request under the Allowance.
+    async fn pays_automatically(&mut self) -> paykit_sdk::Result<PayOutcome> {
+        self.wallet
+            .pay_under_allowance(&self.request, &self.allowance)
+            .await
+            .outcome
+    }
+}
+
+/// Bob's shop sends `app` its next list at `service`, which replaces the phone's write.
+async fn next_list(w: &World, service: &ScriptedDispatch, app: &mut Paykit) {
+    let offered = |payload: &str, single_use| ListEndpoint {
+        payload: PaymentEndpointPayload::new(payload).unwrap(),
+        single_use,
+    };
+    let body = PrivatePaymentList {
+        version: list_version(1, 2),
+        payment_endpoints: BTreeMap::from([
+            (endpoint(SINGLE_USE), offered("bc1qnext", true)),
+            (endpoint(REUSABLE), offered("lno1next", false)),
+        ]),
+        expires_at: w.clock.now_ms() + 24 * HOUR_MS,
+    }
+    .to_body()
+    .unwrap();
+    let kind = "paykit.private_payment_list";
+    let list = w.sign_as(&w.bob, "shop", &w.alice, kind, Vec::new(), body);
+    let keys = w.bob.identity().app_keys("shop");
+    let cert = w.bob.dispatch().app(&keys.app_id_bytes()).cert.unwrap();
+    service
+        .send_plaintext(w.bob_id(), &cert, &list, &[app.app_id()])
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert!(!doubtful(w, app).await);
+}
+
+/// Whether `app` holds the list's record as doubtful; nothing else pauses it.
+async fn doubtful(w: &World, app: &Paykit) -> bool {
+    let key = app.app().record_key(&list_record(app, w).await.0).unwrap();
+    let held = app.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        !held.divergent && !held.flagged && !held.not_taken,
+        "{held:?}"
+    );
+    held.doubtful
+}
+
+fn paid(outcome: &paykit_sdk::Result<PayOutcome>) -> bool {
+    matches!(outcome, Ok(PayOutcome::Paid { .. }))
+}
+
+#[tokio::test]
+async fn test_provider_loss_list_from_a_removed_app_is_paid_by_hand_only() {
+    for id in [SINGLE_USE, REUSABLE] {
+        let w = World::new();
+        let mut s = Box::pin(list_from_the_phone(&w, id, true)).await;
+        for _ in 0..2 {
+            let refused = Box::pin(s.pays_automatically()).await;
+            assert!(held_from_automatic(&refused), "{id}: {refused:?}");
+        }
+        assert!(w.rail.all_pay_calls().is_empty());
+        assert!(s.wallet.payments().await.unwrap().is_empty());
+
+        // The user pays the same request by hand, at the same endpoint of the same list.
+        assert!(doubtful(&w, &s.wallet).await);
+        let by_hand = pays_request(&mut s.wallet, &s.request, id, false).await;
+        assert!(paid(&by_hand), "{id}: {by_hand:?}");
+        assert_eq!(executions(&w), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_list_from_an_app_still_listed_is_paid_automatically() {
+    for id in [SINGLE_USE, REUSABLE] {
+        let w = World::new();
+        let mut s = Box::pin(list_from_the_phone(&w, id, false)).await;
+        let automatic = Box::pin(s.pays_automatically()).await;
+        assert!(paid(&automatic), "{id}: {automatic:?}");
+        assert_eq!(executions(&w), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_new_list_over_one_from_a_removed_app_is_paid_automatically() {
+    for id in [SINGLE_USE, REUSABLE] {
+        let w = World::new();
+        let mut s = Box::pin(list_from_the_phone(&w, id, true)).await;
+        let refused = Box::pin(s.pays_automatically()).await;
+        assert!(held_from_automatic(&refused), "{id}: {refused:?}");
+        next_list(&w, &s.service, &mut s.wallet).await;
+        let automatic = Box::pin(s.pays_automatically()).await;
+        assert!(paid(&automatic), "{id}: {automatic:?}");
+        assert_eq!(executions(&w), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_automatic_handoff_waits_once_its_list_is_from_a_removed_app() {
+    // The wallet makes its attempt from the list it brought to the new service. Then the
+    // phone brings a later write of that record, and is removed before the wallet reads it.
+    // The handoff isn't repeated for an automatic payment until a new list came, and is for
+    // one the user started.
+    for by_hand in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let mut shop = w.shop().await;
+        let apps = [wallet.app_id(), phone.app_id()];
+        w.list_to_alice(&mut shop, &apps, list_version(1, 1)).await;
+        wallet.receive(None).await.unwrap();
+        phone.receive(None).await.unwrap();
+        let by_phone = pays(&w, &mut phone, SINGLE_USE).await;
+        assert!(paid(&by_phone), "{by_phone:?}");
+        w.clock.advance_ms(60_000);
+        let service = declare_loss(&w);
+        let uncertain_until_ms = follow_loss(&mut wallet).await;
+        let request = asked_after(&w, &mut shop, &mut wallet, uncertain_until_ms).await;
+        w.rail.next(Behaviour::Hang);
+        let begun = pays_request(&mut wallet, &request, REUSABLE, !by_hand).await;
+        let Ok(PayOutcome::Pending { attempt_id, .. }) = begun else {
+            panic!("{by_hand}: {begun:?}");
+        };
+        // A method that repeats a handoff and can't say what became of it.
+        w.rail.set_declaration(
+            RailDeclaration::new(
+                paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+                paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+            )
+            .with_idempotent(true),
+        );
+        assert!(!doubtful(&w, &wallet).await);
+        follow_generation(&mut phone).await;
+        remove(&w, &service, phone.app_id());
+        wallet.app_mut().refresh_identity().await.unwrap();
+        let target = list_record(&wallet, &w).await.0;
+        wallet.app_mut().read_record_fresh(&target).await.unwrap();
+        assert!(doubtful(&w, &wallet).await);
+
+        wallet.resume_payments().await.unwrap();
+        let calls = if by_hand { 2 } else { 1 };
+        assert_eq!(w.rail.pay_calls(&attempt_id), calls, "{by_hand}");
+        if !by_hand {
+            next_list(&w, &service, &mut wallet).await;
+            wallet.resume_payments().await.unwrap();
+            assert_eq!(w.rail.pay_calls(&attempt_id), 2);
+        }
+    }
 }

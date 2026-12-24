@@ -163,7 +163,7 @@ async fn test_divergent_request_paid_by_hand_only_after_confirmation() {
     set_divergent(&base, &wallet, &record, true);
 
     // Shown divergent: the payee may have cancelled it.
-    let view = wallet.request(&request).await.unwrap();
+    let view = crate::common::as_listed(&wallet, &request).await;
     assert_eq!(view.status, RequestStatus::Divergent);
     assert!(view.divergent);
     let refused = wallet
@@ -1348,7 +1348,7 @@ async fn test_divergent_held_request_shows_held_and_divergent() {
     let record = restored.request(&request).await.unwrap().record;
     set_divergent(&restored_store, &restored, &record, true);
     // Held after the restore, and divergent: both show, the hold as the status.
-    let view = restored.request(&request).await.unwrap();
+    let view = crate::common::as_listed(&restored, &request).await;
     assert_eq!(view.status, RequestStatus::Held);
     assert!(view.divergent);
     restored

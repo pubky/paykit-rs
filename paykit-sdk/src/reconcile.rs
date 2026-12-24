@@ -960,8 +960,8 @@ impl Paykit {
     ///
     /// A Billing Period's `done` is also conditioned on its request record, which the payer's
     /// own cancellation writes while the attempt is open (Paykit spec 8.2, "Ending"). When a
-    /// record changed meanwhile and the claim didn't, both records are read and it is tried
-    /// again, 3 times in all.
+    /// record changed meanwhile, both records are read and it is tried again, 3 times in all,
+    /// as long as the claim is at the step the first try read.
     ///
     /// `unknown` and `failed` move no money toward the payee and need no record update. Neither
     /// is taken for an own attempt whose payment the method reported made, and `failed` is
@@ -976,8 +976,9 @@ impl Paykit {
     /// [`Refusal::AlreadyPaid`] for
     /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
     /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
-    /// `done` whose record can't be updated, with nothing written; the Dispatch's refusal, such
-    /// as `409 conflict`, for a resolution its rows don't allow now.
+    /// `done` whose record can't be updated, with nothing written; [`PaykitError::Conflict`]
+    /// when the claim changed between two tries of a `done`, with nothing written; the
+    /// Dispatch's refusal, such as `409 conflict`, for a resolution its rows don't allow now.
     pub async fn resolve_attempt(
         &mut self,
         obligation: &[u8; 32],
@@ -988,15 +989,18 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         let mut tries = 0;
+        let mut step = None;
         loop {
             tries += 1;
             // The call's future goes on the heap, as `receive`'s does: it nests deep.
-            let resolved =
-                on_heap(|| self.resolve_attempt_inner(obligation, attempt, resolution, _confirmed))
-                    .await;
+            let resolved = on_heap(|| {
+                self.resolve_attempt_inner(obligation, attempt, resolution, &mut step, _confirmed)
+            })
+            .await;
             match resolved {
                 // The user's word is on the attempt as shown: over a claim that changed since,
-                // it isn't tried again.
+                // it isn't tried again. A conflict on a record says nothing of the claim, which
+                // the next try compares.
                 Err(PaykitError::Client(error))
                     if resolution == Resolution::Done
                         && tries < DONE_TRIES
@@ -1040,11 +1044,15 @@ impl Paykit {
         Ok(true)
     }
 
+    /// One try of [`Paykit::resolve_attempt`]. `first_step` is the claim's step as the first
+    /// try read it, set by that one: `Some(None)` when there was no claim. A later try that
+    /// reads another ends in a conflict before it does anything else.
     async fn resolve_attempt_inner(
         &mut self,
         obligation: &[u8; 32],
         attempt: AttemptId,
         resolution: Resolution,
+        first_step: &mut Option<Option<u64>>,
         _confirmed: UserConfirmed,
     ) -> Result<()> {
         self.refresh_own()?;
@@ -1058,6 +1066,10 @@ impl Paykit {
         // attempt on another claim, is a corrupt store, and nothing is written.
         let mut entry = self.journal_entry_on(&attempt, obligation).await?;
         let read = self.app.read_claim(obligation).await?;
+        let step = read.as_ref().map(|read| read.view.step);
+        if *first_step.get_or_insert(step) != step {
+            return Err(PaykitError::Conflict("the claim changed meanwhile".into()));
+        }
         let (basis, op) = match read
             .as_ref()
             .and_then(|read| Some((&read.view, read.view.attempt(&attempt.to_bytes())?)))
