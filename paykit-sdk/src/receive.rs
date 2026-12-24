@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, Role};
+use crate::history::step_may_be_moved;
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::marks::{count_dropped, MarkFamily};
@@ -271,12 +272,13 @@ pub(crate) fn effect(
                 }
                 let ops = cx.len();
                 // A one-time request that came back after a block opens its record held for
-                // the user's confirmation (`manual_only`).
+                // the user's confirmation (`manual_only`), and so does any request whose
+                // record isn't here and may have been moved (Paykit spec 6.1, "Not here").
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if held.is_none()
-                    && one_time
-                    && came_back_from_block(cx, &sender, stored, continuity)?
+                    && (one_time && came_back_from_block(cx, &sender, stored, continuity)?
+                        || step_may_be_moved(cx, &target.record_target(), stored, None)?)
                 {
                     place_manual_only(
                         cx,
@@ -1084,7 +1086,7 @@ pub(crate) fn hold_while_unlisted(cx: &ReceiveContext<'_>, side: RecordSide) -> 
 }
 
 /// Whether the app's copy of `side`'s records may lack records ([`hold_while_unlisted`]).
-fn side_may_lack(cx: &ReceiveContext<'_>, side: RecordSide) -> Result<bool, Fail> {
+pub(crate) fn side_may_lack(cx: &ReceiveContext<'_>, side: RecordSide) -> Result<bool, Fail> {
     let marked = state::cx_get::<bool>(cx, key::RECORDS_UNLISTED)?.is_some()
         || state::cx_get::<bool>(cx, key::MISSED_UNLISTED)?.is_some();
     let listed = match state::cx_get::<SignedDoc>(cx, key::LISTED_CERT)? {
@@ -1809,9 +1811,13 @@ fn period_details_effect(
             return Err(Fail::wait_for("service time unknown"));
         }
     }
+    // Over the place of a period record that may have been moved, the period is paid only by
+    // hand (Paykit spec 6.1, "Not here").
+    let manual_only = period.is_none()
+        && step_may_be_moved(cx, &target.record_target(), stored, record.request.as_ref())?;
     // The period record is of the request record's side, whose hold was judged above, and
-    // `place` holds the entry while its value waits for its key.
-    place(
+    // `place_with` holds the entry while its value waits for its key.
+    place_with(
         cx,
         &target,
         sender,
@@ -1819,6 +1825,7 @@ fn period_details_effect(
         stored,
         position,
         recovery_from,
+        manual_only,
     )
 }
 
@@ -1939,6 +1946,18 @@ fn payer_reply(
                 // activity the app holds: kept outside the spam rule ([`keep_reply`]).
                 let held = match held_or_unlisted(cx, &target, RecordSide::Payee)? {
                     None if held_request(cx, &target)? => {
+                        keep_reply(cx, &request_target, stored, position)?;
+                        return Ok(true);
+                    }
+                    // The period may have been credited under a record that was moved: the
+                    // proof is kept, and never opens another (Paykit spec 6.1, "Not here").
+                    None if step_may_be_moved(
+                        cx,
+                        &target.record_target(),
+                        stored,
+                        bound.request.as_ref(),
+                    )? =>
+                    {
                         keep_reply(cx, &request_target, stored, position)?;
                         return Ok(true);
                     }

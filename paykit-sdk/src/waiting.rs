@@ -928,10 +928,11 @@ impl Paykit {
         }
     }
 
-    /// Why `one` waits, or that it may open its record now, judged anew; `None` when the
-    /// method rules its sender out ([`Paykit::method_says`]), so the app keeps nothing of it
-    /// (Paykit spec 8.4, "Who paid"). That is decided first, whatever else holds the opening:
-    /// left for later, such a proof would stay kept for as long as another's opening is
+    /// Why `one` waits, or that it may open its record now, judged anew; `None` when its
+    /// payment was credited under a record that was moved ([`Paykit::credited_then_moved`]), or
+    /// when the method rules its sender out ([`Paykit::method_says`]), so the app keeps nothing
+    /// of it (Paykit spec 8.4, "Who paid"). That is decided first, whatever else holds the
+    /// opening: left for later, such a proof would stay kept for as long as another's opening is
     /// pending, its sender is blocked or its record doesn't read, and be told as given up at
     /// its 30 days. On `None` it is ended at once, whichever call learns the answer
     /// ([`Paykit::keep_nothing_of`]): left until the next receive, a kept copy could take a
@@ -949,7 +950,18 @@ impl Paykit {
         if self.held_write_kept(&one.stored).await? {
             return Ok(Some(ProofWait::OpeningPending));
         }
-        let Some(wait) = self.method_says(one).await? else {
+        // Credited already, under a record that was moved since: one more proof of the payment
+        // changes nothing, and nothing is kept of it (Paykit spec 6.1, "Not here").
+        let credited = !one.held
+            && self
+                .credited_then_moved(one.settlement.as_bytes(), &one.target)
+                .await?;
+        let says = if credited {
+            None
+        } else {
+            self.method_says(one).await?
+        };
+        let Some(wait) = says else {
             if let Some(at) = one.kept_key.as_deref().or(one.note_key.as_deref()) {
                 self.keep_nothing_of(at, &one.stored).await?;
             }

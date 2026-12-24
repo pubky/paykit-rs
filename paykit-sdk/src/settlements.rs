@@ -2,7 +2,7 @@
 //! (Paykit spec 6 and 8.1 step 4, Paykit wire 5.7).
 
 use paykit_lib::collections::Collection;
-use paykit_lib::derive::{occurrence_tag, settlement_bucket, settlement_tag};
+use paykit_lib::derive::{mark_settlement_tag, occurrence_tag, settlement_bucket, settlement_tag};
 use paykit_lib::records::{
     CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SeenMarks, SettlementBucket,
 };
@@ -87,6 +87,28 @@ impl Paykit {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a mark this app has seen credits the settlement `id` to the payment without a
+    /// request at `activity`, read from its own copy (Paykit wire 5.7, Reading).
+    pub(crate) async fn marked_as_credited(
+        &self,
+        id: &[u8],
+        activity: &ActivityTarget,
+    ) -> Result<bool> {
+        let naming = self.app.naming_key();
+        let tag = settlement_tag(naming, id);
+        let number = settlement_bucket(&tag);
+        let key = self
+            .app
+            .record_key(&crate::settlement_marks::target(number))?;
+        let occurrence = occurrence_tag(naming, &activity.natural_key);
+        let seen = self.known_marks(number, &key).await?;
+        Ok(seen.marks().iter().any(|mark| {
+            mark.settlement == mark_settlement_tag(&tag)
+                && mark.kind == OccurrenceKind::PaymentWithoutRequest
+                && mark.occurrence == occurrence
+        }))
     }
 
     pub(crate) async fn settlement_credit(

@@ -3440,6 +3440,9 @@ impl Protocol for PaykitProtocol {
                     "Paykit wire 5.3: an activity record that belongs at another key"
                 }
                 Collection::BlockFloor => "Paykit wire 5.6: a block floor at another key",
+                Collection::PayerHistory | Collection::PayeeHistory => {
+                    "Paykit wire 5.11: a history record at another key"
+                }
                 _ => "Paykit wire 5.4: a record that belongs at another key",
             }
             .into())

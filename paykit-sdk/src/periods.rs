@@ -23,8 +23,9 @@ use std::future::Future;
 use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails, RequestDestination};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::history::billing_period_date;
 use paykit_lib::kinds::Kind;
-use paykit_lib::periods::{BillingPeriod, PeriodRef};
+use paykit_lib::periods::{automatic_window_end, BillingPeriod, PeriodRef};
 use paykit_lib::records::{
     ActivityRecord, ActivitySide, RecordBinding, StoredMessage, MAX_ATTEMPTED_PERIODS,
     MAX_PERIOD_DETAILS,
@@ -538,6 +539,15 @@ pub(crate) fn period_key(payee: &[u8; 32], request_hash: &[u8; 32], period: &Per
     natural_key::period_record(payee, request_hash, period.start_secs())
 }
 
+/// The refusal of period details for an old Billing Period whose record isn't here and may
+/// have been moved: it may show the period paid (Paykit spec 6.1, "Not here").
+fn period_record_moved() -> PaykitError {
+    Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+        "Paykit spec 6.1: the period's record may have been moved",
+    ))
+    .into()
+}
+
 /// The refusal of a write over a period record held as a value the app can't read: never
 /// written over, it waits to be rewritten or recovered (Paykit spec 8.1; Paykit wire 5.3).
 fn period_record_unread() -> PaykitError {
@@ -882,7 +892,14 @@ impl Paykit {
                 return Err(period_record_unread());
             }
             let held = match held.map(|held| held.content) {
-                None => None,
+                None => {
+                    let date = billing_period_date(request, &details.billing_period)?;
+                    let absent = self.absent(&into.record_target(), date).await?;
+                    if absent.may_be_moved() {
+                        return Err(period_record_moved());
+                    }
+                    None
+                }
                 Some(RecordContent::Deleted) => return Err(payment_history_lost().into()),
                 Some(content) if crate::hold::awaits_key(&content) => {
                     return Err(crate::hold::value_awaits_key());
@@ -1069,7 +1086,7 @@ pub(crate) fn automatic_window_ended(
     deadline: Option<u64>,
     time: Option<u64>,
 ) -> bool {
-    time.is_none_or(|now| now >= deadline.unwrap_or(period.ends_at).min(period.ends_at))
+    time.is_none_or(|now| now >= automatic_window_end(period, deadline))
 }
 
 /// The physical write checked by an app paying under its policy, and whether it held

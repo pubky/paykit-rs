@@ -524,17 +524,19 @@ pub(crate) struct FloorVerdict {
 /// complete listing, and either no provider loss or a known `LossBoundary` covering the
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
-/// `list` is past. Note: a clean backup restore without a chain gap or provider loss still
-/// has continuous history (`Paykit spec 6, "First creation"`), so we check `cx.chain_gap()`
-/// rather than `cx.reconcile_mode()`. An alarm needs no check: the client runs no step while
-/// one stands, and the read that ends one goes on with the feed (Dispatch spec 10.1, "What
-/// ends an alarm").
+/// `list` is past; and that the list's record can't have been moved
+/// ([`crate::history::step_may_be_moved`]; Paykit spec 6.1, "Not here"). Note: a clean backup
+/// restore without a chain gap or provider loss still has continuous history (`Paykit spec 6,
+/// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
+/// needs no check: the client runs no step while one stands, and the read that ends one goes on
+/// with the feed (Dispatch spec 10.1, "What ends an alarm").
 pub(crate) fn continuous_history_for_list_in_cx(
     cx: &ReceiveContext<'_>,
     continuity: Continuity,
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
-    if cx.chain_gap() {
+    let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
+    if cx.chain_gap() || crate::history::step_may_be_moved(cx, &target, list, None)? {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -723,7 +725,8 @@ impl Paykit {
     /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
     /// and either no provider loss or `list`'s inbox acceptance is at or after
     /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
-    /// plus the clock tolerance.
+    /// plus the clock tolerance; and that the list's record can't have been moved
+    /// ([`Paykit::may_be_moved`]; Paykit spec 6.1, "Not here").
     pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
         if self.app.alarm().is_some() || self.chain_gap() {
             return Ok(false);
@@ -731,6 +734,10 @@ impl Paykit {
         if self.side_unlisted(crate::hold::RecordSide::Payer).await?
             || self.app.listing_owed().await?
         {
+            return Ok(false);
+        }
+        let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
+        if self.may_be_moved(&target, list, None).await? {
             return Ok(false);
         }
         match self.loss_state().await? {

@@ -30,8 +30,8 @@ use paykit_lib::{
     AttemptId, Body, Label, PaymentAmount, PaymentEndpointIdentifier, PaymentReference,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, Delivery, FeedPosition, KeptBatchStatus, KeptReason, OpBatch,
-    OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
+    claim_conflict, AppError, Delivery, FeedPosition, Initiator, KeptBatchStatus, KeptReason,
+    OpBatch, OutgoingMessage, RecordContent, RecordRead, UndeliverableReason,
 };
 use pubky_dispatch_client::error::{ClientError, StoreError};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
@@ -1558,7 +1558,7 @@ impl Paykit {
                     request_ref,
                     proof.billing_period,
                     request.conversion.as_ref(),
-                    pubky_dispatch_client::app::Initiator::User,
+                    Initiator::User,
                 );
                 if let (Some(Conversion::PerPeriod), Some((stored, _))) =
                     (request.conversion.as_ref(), named_details)
@@ -2804,8 +2804,13 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut paid_under = std::collections::HashMap::new();
+        // The periods whose record was there from the start ([`Paykit::occurrence_may_be_moved`]).
+        let mut from_the_start = std::collections::HashSet::new();
         for (key, period) in &periods {
             paid_under.insert(*key, self.paid_under(period)?);
+            if !period.manual_only {
+                from_the_start.insert(*key);
+            }
         }
         let mut periods = crate::periods::period_views(periods, record);
         for period in &mut periods {
@@ -2847,6 +2852,12 @@ impl Paykit {
                         | RequestStatus::BeingHandledByOtherWallet
                 )
             );
+            if status.is_none() {
+                let here = from_the_start.contains(&period.record);
+                period.may_be_paid = self
+                    .occurrence_may_be_moved(stored, Some(named), here, Initiator::User)
+                    .await?;
+            }
         }
         periods.retain(|p| {
             p.paid || p.may_be_paid || recorded.contains(&p.billing_period.start_secs())
@@ -3229,6 +3240,16 @@ impl Paykit {
             .await?
         {
             return Ok(status);
+        }
+        // An old request opened again over the place of a record that may have been moved, with
+        // no claim left to tell (Paykit spec 6.1, "Not here").
+        if let Some(stored) = request_message {
+            if self
+                .occurrence_may_be_moved(stored, None, !record.manual_only, Initiator::User)
+                .await?
+            {
+                return Ok(RequestStatus::MayBePaid);
+            }
         }
         // Expired once the deadline is at or before the highest service time verified (Paykit
         // spec 7.1): a one-time request's attempt deadline.

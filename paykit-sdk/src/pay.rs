@@ -626,8 +626,11 @@ pub struct PaymentDoubt {
     /// History continuity or the provider-loss boundary is unverified (for example, an app
     /// that joined after a provider loss without a local `LossBoundary`, or an active
     /// unverified chain gap): another own app may have paid the obligation before the gap or
-    /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). No automatic payment runs;
-    /// a user can still confirm paying by hand over this doubt.
+    /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). Or the occurrence is old, its
+    /// record isn't here, records of finished payments were moved to the user's Homeserver,
+    /// maybe this one's among them, and the service no longer has to hold its claim (Paykit
+    /// spec 6.1, "Not here"). No automatic
+    /// payment runs; a user can still confirm paying by hand over this doubt.
     pub unverified_history: bool,
 }
 
@@ -5130,6 +5133,9 @@ impl Paykit {
             crate::loss::LossDoubt::Boundary(boundary) => (Some(boundary), false),
             crate::loss::LossDoubt::Unverified { real } => (real, true),
         };
+        // Its record may have been moved to the Homeserver with the payment in it, and the
+        // claim, judged above, can't tell any more (Paykit spec 6.1, "Not here").
+        let may_be_moved = self.payment_may_be_moved(request, period, by).await?;
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.map(|v| v.step),
@@ -5144,7 +5150,7 @@ impl Paykit {
             after_distrust: kept.after_distrust,
             early_pin: kept.early_pin,
             before_loss,
-            unverified_history,
+            unverified_history: unverified_history || may_be_moved,
         };
         // No automatic payment of a doubtful claim, whatever the options carry: only a user
         // pays over a doubt (Paykit spec 7.1, No automatic payment of doubtful claims).
@@ -5158,6 +5164,8 @@ impl Paykit {
                 crate::loss::LOSS_DOUBT
             } else if unverified_history {
                 "Paykit spec 7.3: continuity or provider loss boundary is unverified"
+            } else if may_be_moved {
+                "Paykit spec 6.1: the record of an earlier payment may have been moved"
             } else if !doubt.pending_at_method.is_empty() {
                 "Paykit spec 7.1: a failed attempt's payment-method history remains doubtful"
             } else if !doubt.other_app_failed.is_empty() {

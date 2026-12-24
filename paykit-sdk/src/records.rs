@@ -1084,6 +1084,10 @@ pub(crate) fn value_target(
         // Bound whatever the value: one that doesn't read at another key is refused by its
         // binding too.
         Collection::BlockFloor => return Some(Ok(crate::floor::floor_target(own))),
+        // One history record per side and label, bound the same way (Paykit wire 5.11).
+        Collection::PayerHistory | Collection::PayeeHistory => {
+            return Some(Ok(crate::history::history_target(own, collection, label)));
+        }
         _ => return None,
     };
     Some(natural.map(|natural| RecordTarget::new(collection, &natural)))

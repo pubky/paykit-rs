@@ -510,7 +510,8 @@ impl Paykit {
                 divergent: false,
                 receipt: None,
                 allowance: None,
-                manual_only: self.came_back_from_block(&stored).await?,
+                manual_only: self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(&target, &stored).await?,
                 periods: Vec::new(),
             });
         }
@@ -1125,6 +1126,16 @@ impl Paykit {
         if into != *target {
             let period = self.held_activity(&into).await?;
             if crate::receive::awaits_named_details(period.as_ref(), into.side.side(), stored) {
+                return Ok(PeriodPlace::AwaitsWrite);
+            }
+            // The period may have been credited under a record that was moved: its proof waits,
+            // and never opens another (Paykit spec 6.1, "Not here").
+            if period.is_none()
+                && into.side.side() == paykit_lib::records::ActivitySide::Payee
+                && self
+                    .may_be_moved(&into.record_target(), stored, record.request.as_ref())
+                    .await?
+            {
                 return Ok(PeriodPlace::AwaitsWrite);
             }
         }
@@ -2337,9 +2348,17 @@ impl Paykit {
         if let Some((peer, at)) = peer {
             tx.put(&peer, &at)?;
         }
-        // A one-time request that came back after the user's block opens its record paid only
-        // by hand, as at its first read (`receive.rs`).
-        let manual_only = role == Role::Request && self.came_back_from_block(&stored).await?;
+        // A one-time request that came back after the user's block, and a request or period
+        // details whose record may have been moved, open their record paid only by hand, as at
+        // their first read (`receive.rs`).
+        let manual_only = match role {
+            Role::Request => {
+                self.came_back_from_block(&stored).await?
+                    || self.opens_over_a_move(target, &stored).await?
+            }
+            Role::PeriodDetails => self.opens_over_a_move(target, &stored).await?,
+            _ => false,
+        };
         let Some(entry) = self
             .placed_write_with(
                 target,
