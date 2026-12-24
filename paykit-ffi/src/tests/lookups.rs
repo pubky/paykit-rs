@@ -698,7 +698,10 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
 
     // The payment waits for that lookup too, and asks for none of its own.
     let tries = tries_to(world, payee);
-    let paying = tokio::spawn(pay(wallet.clone(), request));
+    let mut paying = Box::pin(pay(wallet.clone(), request));
+    // In line now, so it has its turn before the one that takes the lookup's answer.
+    assert!(!ended(&mut paying).await);
+    let paying = tokio::spawn(paying);
     // It holds the wallet meanwhile.
     let free = || tokio::time::timeout(Duration::from_millis(200), wallet.payments());
     while free().await.is_ok() {}
