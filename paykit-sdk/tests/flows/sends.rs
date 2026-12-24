@@ -281,6 +281,43 @@ async fn test_sends_unread_own_entry_leaves_the_message_queued() {
     assert_eq!(received(&mut wallet).await, [sent]);
 }
 
+/// A flush also sends the cursor move the reads deferred, for the app may stop reading then
+/// (Dispatch spec 8.2): at once with nothing to send, otherwise after the last message. With
+/// none deferred it makes no request.
+#[tokio::test]
+async fn test_sends_flush_moves_the_cursor_once_nothing_is_left_to_send() {
+    let w = World::new();
+    let (mut shop, _wallet) = apart(&w).await;
+    let moves = |from: usize| asked(&w, from, &format!("POST {BOB_ORIGIN}"));
+    for with_message in [false, true] {
+        let contact = nobody(&w, if with_message { "one" } else { "two" });
+        let sent = if with_message {
+            Some(queue(&w, &mut shop, contact, "1").await)
+        } else {
+            None
+        };
+        shop.app_mut().flush_cursor().await.unwrap();
+        shop.app_mut().allow_connect(&contact).await.unwrap();
+        let from = w.router.log().len();
+        shop.receive(None).await.unwrap();
+        assert_eq!(moves(from), 0, "a read defers the move");
+        shop.flush().await.unwrap();
+        assert_eq!(moves(from), usize::from(!with_message));
+        if sent.is_some() {
+            let (work, ask) = asking(&mut shop).await;
+            assert_eq!(moves(from), 0);
+            finish(&mut shop, &work, Some(ask.ask().await)).await;
+            assert_eq!(moves(from), 1);
+        }
+        for _ in 0..2 {
+            shop.receive(None).await.unwrap();
+            shop.flush().await.unwrap();
+            shop.send_now().await.unwrap();
+        }
+        assert_eq!(moves(from), 1);
+    }
+}
+
 /// The steps of a send repeat no request to the own Dispatch: whatever has aged meanwhile is
 /// read once, before the message goes.
 #[tokio::test]

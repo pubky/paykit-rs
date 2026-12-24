@@ -25,6 +25,8 @@ pub(crate) struct Sends {
     time: CarriedTime,
     /// The deny change told by the last step, with no read of the lists since.
     told: Option<u64>,
+    /// A flush wants the cursor move the reads deferred to go once nothing is left to send.
+    pub(crate) moves_cursor: bool,
     /// Whether a call sends what it noted before it returns ([`send_before_return`]).
     #[cfg(feature = "test-support")]
     before_return: bool,
@@ -138,6 +140,9 @@ impl Paykit {
             self.app.put_off(work);
         }
         self.forget_time_once_sent();
+        if step.is_ok() {
+            self.move_cursor().await?;
+        }
         step
     }
 
@@ -148,6 +153,20 @@ impl Paykit {
             self.sends.time = CarriedTime::default();
             self.sends.told = None;
         }
+    }
+
+    /// Send the cursor move the reads deferred, if a flush wants it and nothing is left to
+    /// send: the app may stop reading then (Dispatch spec 8.2). A reply grant that went with a
+    /// message has taken it along.
+    pub(crate) async fn move_cursor(&mut self) -> Result<()> {
+        if self.sends.moves_cursor && self.app.messages_to_send().is_empty() {
+            self.sends.moves_cursor = false;
+            // One that can't go now goes with a later write.
+            if let Err(error) = Box::pin(self.app.flush_cursor()).await {
+                crate::pay::unless_stop(error)?;
+            }
+        }
+        Ok(())
     }
 
     async fn peer_step_inner(

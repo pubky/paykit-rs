@@ -2466,6 +2466,9 @@ impl Paykit {
     /// its recipient can't be reached, stays queued for a later flush, and
     /// [`Paykit::message_delivery`] says so.
     ///
+    /// Call it before the app stops reading, as when it goes to the background: once nothing
+    /// is left to send, the cursor move the reads deferred goes too (Dispatch spec 8.2).
+    ///
     /// # Errors
     ///
     /// The client's errors.
@@ -2494,7 +2497,9 @@ impl Paykit {
         self.send_outbox().await?;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
-        on_heap(|| self.recover_pending_replies()).await
+        on_heap(|| self.recover_pending_replies()).await?;
+        self.sends.moves_cursor = true;
+        self.move_cursor().await
     }
 }
 
