@@ -87,6 +87,7 @@ mod status_after_restore;
 mod steps_before_a_restore;
 mod stored;
 mod subscription_cancelled;
+mod unjudged;
 mod unrequested;
 mod unrequested_claim;
 mod waiting_proofs;

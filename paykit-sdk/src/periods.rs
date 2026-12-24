@@ -1322,7 +1322,9 @@ impl Paykit {
     /// Allowance-funded request or period. [`Refusal::NotAutomatic`] is a stop for this
     /// period: the verified subscription acceptance came after the period ended, or its
     /// automatic window has ended. [`Refusal::NotNow`] holds a period whose acceptance time
-    /// can't be verified yet: a later read can date it, so try again.
+    /// can't be verified yet: a later read can date it, so try again. It holds every period
+    /// too while a message of the payee waits to be judged, until a receive judges it (Paykit
+    /// spec 8.1).
     pub async fn pay_period_automatically(
         &mut self,
         request: &RequestRef,
@@ -1590,6 +1592,9 @@ impl Paykit {
         // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
         let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
         if automatic {
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
+            }
             for key in [record_key, period_record_key] {
                 if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {
                     return Err(self.divergent_refusal(key).await?);

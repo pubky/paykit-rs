@@ -2602,7 +2602,7 @@ impl Paykit {
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
     /// read bound to its key, as a restore reads it (`state::Stored`): one that fails it is a
     /// corrupt store, never no stop.
-    async fn kept_stop_copies(
+    pub(crate) async fn kept_stop_copies(
         &self,
         target: &ActivityTarget,
     ) -> Result<std::collections::BTreeMap<String, (ReceivedAt, StoredMessage)>> {
@@ -3718,7 +3718,10 @@ impl Paykit {
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
     /// do not cover the request refuse automatic acceptance. So does a request that may be an
     /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
-    /// spec 7.2): the user may accept it by hand.
+    /// spec 7.2): the user may accept it by hand. While a message from the payee waits to be
+    /// judged, which may be their cancellation or `allowance_end`,
+    /// [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then call again
+    /// (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept meanwhile.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3840,6 +3843,11 @@ impl Paykit {
             }
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
+            }
+            // An acceptance under an Allowance waits as a payment under it does (Paykit spec
+            // 8.2). Only a receive changes the answer, and none runs before the batch.
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
