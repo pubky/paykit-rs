@@ -10,14 +10,15 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::{PaymentAmount, PaymentEndpointPayload};
 use paykit_sdk::rail::{Behaviour, EndpointSelection, PaymentEndpointCandidate};
 use paykit_sdk::{
-    AcceptOptions, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, RateSource, Refusal,
-    RequestDraft, RequestRef, RequestStatus, ShownDestination,
+    AcceptOptions, EndpointSource, PaidFor, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
+    RateSource, Refusal, RequestDraft, RequestRef, RequestStatus, ShownDestination,
 };
 use pubky_dispatch_client::app::{AppError, LeaveMode, Refusal as ClientRefusal, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::START_MS;
 
 use crate::common::{btc, endpoint, list_version, store, FinishRestore, World, HOUR_MS};
+use crate::destinations::handed_for;
 use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
@@ -196,6 +197,34 @@ async fn test_period_destination_preview_of_private_lists_paid() {
     unpaid(&w, &wallet, applied).await;
     let options = naming(&shown[0]);
     pays(&w, &mut wallet, &request, january(), options, "lno1new").await;
+}
+
+#[tokio::test]
+async fn test_period_destination_method_told_where_the_endpoint_comes_from() {
+    // January is paid at the request's own endpoint, February at the one its details bring.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let draft = monthly().with_per_period_endpoints();
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, draft).await;
+    by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
+    w.clock.set_ms(february().starts_at);
+    wallet.receive(None).await.unwrap();
+    let offered = february_details(&[(INVOICE, "lnbc1feb")]);
+    send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
+    by_user(&mut wallet, &request, february(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        handed_for(&w),
+        [(EndpointSource::PeriodDetails, PaidFor::BillingPeriod)]
+    );
 }
 
 #[tokio::test]

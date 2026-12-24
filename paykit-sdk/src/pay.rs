@@ -79,8 +79,8 @@ use crate::journal::{
 use crate::notices::NoticeKind;
 use crate::paykit::Paykit;
 use crate::rail::{
-    CandidateId, PaymentEndpointCandidate, RailDeclaration, RailError, RailOutcome, RailPaid,
-    RailPayment, Transfer,
+    CandidateId, EndpointSource, PaidFor, PaymentEndpointCandidate, RailDeclaration, RailError,
+    RailOutcome, RailPaid, RailPayment, Transfer,
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{
@@ -943,6 +943,24 @@ impl Choice {
             reserve,
         }
     }
+
+    /// Where the endpoint comes from, for the payment method. The journal writes a Billing
+    /// Period's details as `request`, as the wire does (Paykit wire 5.3): the message that
+    /// carries them tells.
+    fn source(&self) -> Result<EndpointSource> {
+        Ok(match self.destination.source()? {
+            DestinationSource::Public => EndpointSource::Public,
+            DestinationSource::List => EndpointSource::PrivatePaymentList,
+            DestinationSource::Request => match &self.carrier {
+                Carrier::Message(message)
+                    if matches!(message.body(), Body::PaymentPeriodDetails(_)) =>
+                {
+                    EndpointSource::PeriodDetails
+                }
+                _ => EndpointSource::Request,
+            },
+        })
+    }
 }
 
 /// A selected destination with its call argument, exact transfer evidence and kept price.
@@ -1079,6 +1097,15 @@ impl<'a> Pricing<'a> {
             by: Initiator::User,
             under_allowance: false,
             unanswered: false,
+        }
+    }
+
+    /// What the payment is for.
+    fn paid_for(&self) -> PaidFor {
+        match (self.request, self.period) {
+            (None, _) => PaidFor::Unrequested,
+            (Some(_), None) => PaidFor::Request,
+            (Some(_), Some(_)) => PaidFor::BillingPeriod,
         }
     }
 
@@ -3813,7 +3840,7 @@ impl Paykit {
         if gathered.is_empty() {
             return Ok(GatheredEligibility::NonePayable);
         }
-        let ordered = self.rail_order(gathered, Some(pricing.requested))?;
+        let ordered = self.rail_order(gathered, pricing)?;
         let mut first_limit = None;
         let mut unusable = None;
         let mut refused = None;
@@ -6358,7 +6385,8 @@ impl Paykit {
     }
 
     /// The payment method's choice among `gathered` ([`crate::Rail::select_endpoints`]): each one
-    /// handed in as a candidate whose ID is its place, in the order gathered, with `amount`.
+    /// handed in as a candidate whose ID is its place, in the order gathered, with the amount
+    /// asked and what the payment is for (`pricing`).
     /// Returns the places of the ones it pays, in its order, and the first error of one it
     /// couldn't judge, by the order handed in.
     ///
@@ -6367,7 +6395,7 @@ impl Paykit {
     /// The method's error for the whole call; [`RailError::InvalidSelection`] for an ID that
     /// isn't one of the candidates', or one returned twice, or both as payable and undecided:
     /// the method answered about something it wasn't asked.
-    fn rail_order(&self, gathered: &[Choice], amount: Option<&PaymentAmount>) -> Result<Ordered> {
+    fn rail_order(&self, gathered: &[Choice], pricing: &Pricing<'_>) -> Result<Ordered> {
         let mut candidates = Vec::with_capacity(gathered.len());
         for (at, choice) in gathered.iter().enumerate() {
             let id = u32::try_from(at).map_err(|_| {
@@ -6377,9 +6405,13 @@ impl Paykit {
                 CandidateId::new(id),
                 choice.endpoint_id.clone(),
                 choice.payload.clone(),
+                choice.source()?,
+                pricing.paid_for(),
             ));
         }
-        let selection = self.rail.select_endpoints(&candidates, amount)?;
+        let selection = self
+            .rail
+            .select_endpoints(&candidates, Some(pricing.requested))?;
         let place = |id: CandidateId| {
             usize::try_from(id.get())
                 .ok()
@@ -6434,7 +6466,7 @@ impl Paykit {
         if gathered.is_empty() {
             return Ok(None);
         }
-        let ordered = self.rail_order(&gathered, Some(pricing.requested))?;
+        let ordered = self.rail_order(&gathered, pricing)?;
         let mut gathered: Vec<Option<Choice>> = gathered.into_iter().map(Some).collect();
         let mut found: Option<Found> = None;
         let mut refused = None;
