@@ -177,7 +177,9 @@ impl Paykit {
 
     /// Every receipt kept of `settlement`: its record names it, or this app's method named
     /// it for its proof when the receipt was kept, or names it now if it couldn't then
-    /// (Paykit spec 8.1 step 4, Paykit wire 5.3).
+    /// (Paykit spec 8.1 step 4, Paykit wire 5.3). A receipt found here need not name
+    /// `settlement` in the copy kept of it: the row also holds one that a later write of its
+    /// record named.
     ///
     /// # Errors
     ///

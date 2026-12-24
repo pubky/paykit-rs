@@ -124,11 +124,11 @@ pub(crate) struct Standing {
     /// (`rc/`), with the sender it names.
     pub(crate) credited: Vec<([u8; 32], [u8; 32])>,
     /// Each held record of Paykit's policy whose credit this app can't tell: a value that
-    /// doesn't open, read or bind, or, in a record needing care ([`Paykit::records_in_doubt`]),
-    /// a receipt of the settlement whose signed request is unavailable.
+    /// doesn't open, read or bind.
     pub(crate) unknown: Vec<[u8; 32]>,
-    /// Each retained receipt of the settlement whose signed request is unavailable, by the
-    /// record it names.
+    /// Each receipt of the settlement whose signed request is unavailable, retained or in a
+    /// record in doubt ([`Paykit::records_in_doubt`]), by the record it is in. It may be a
+    /// credit, so no other is made, by hand either, until the app takes that request.
     pub(crate) retained_unknown: Vec<[u8; 32]>,
     /// Each record holding a different write at its held version: counted for no one here;
     /// a credit's own check decides on it ([`Paykit::confirm_payment`]).
@@ -669,7 +669,7 @@ impl Paykit {
                     standing.add_credit(held.key, bound.counterparty);
                 }
                 Ok(crate::receipts::ReceiptBinding::MissingRequest) => {
-                    standing.unknown.push(held.key);
+                    standing.retained_unknown.push(held.key);
                 }
                 Ok(crate::receipts::ReceiptBinding::Invalid) => {}
                 Err(error) if says_nothing(&error) => standing.unknown.push(held.key),
