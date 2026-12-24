@@ -9,6 +9,7 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -31,6 +32,10 @@ enum Command {
     #[cfg(test)]
     Lend(oneshot::Sender<Paykit>, oneshot::Receiver<Paykit>),
 }
+
+/// When the newest record read of each app was signed, and the hash of its body, by identity
+/// and App ID.
+type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 
 /// One open, exclusively owned Paykit wallet.
 ///
@@ -59,6 +64,11 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<dyn Transport>,
+    /// Which addresses that host contacts for another party's URL.
+    pub(crate) relays: crate::relay::Relays,
+    /// The app records of swap providers read while the wallet is open: one older than those isn't
+    /// used (Dispatch spec 4.2).
+    pub(crate) swap_records_seen: std::sync::Mutex<SeenRecords>,
 }
 
 impl NativeWallet {
@@ -66,6 +76,7 @@ impl NativeWallet {
         mut app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
+        relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
@@ -96,6 +107,8 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            relays,
+            swap_records_seen: Default::default(),
         }))
     }
 
@@ -616,9 +629,13 @@ impl WalletHost {
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let (env, owner) = self.session_env(id).await?;
         match open(env).await {
-            Ok(app) => {
-                NativeWallet::opened(app, self.rail.clone(), self.transport.clone(), Some(owner))
-            }
+            Ok(app) => NativeWallet::opened(
+                app,
+                self.rail.clone(),
+                self.transport.clone(),
+                self.relays,
+                Some(owner),
+            ),
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.
