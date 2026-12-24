@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/b129688a5fd8515971aa1cfcff8a955f7dbf2a8a/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/0794d2ffdbec19827ee0f41831b3d4697c68b635/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1552,7 +1552,7 @@ The call answers within `limitMs`, and never takes longer than 5 seconds, also w
 - `TakenOver`: another copy of the app took over ("When another copy of this app takes over"), whether the wallet already knew it or this call found it out. Only this device's keys and state are gone. The other device goes on under the same App ID, so a backup you keep for that App ID is the other device's: leave it. Never tell the user to remove the app here, since that would cut the other device off.
 - `Pending`: it isn't known to have left, for example because the device is offline. Show no error. Another copy may have taken over without this one knowing, so leave the backup here too. The app may stay listed as one of the identity's apps until the user removes it in the app that manages their Pubky identity.
 
-`Left` is also the answer when the app's certificate had expired, though the app wasn't taken off the list of the identity's apps then: it stays there until the user removes it. A copy of the app on another device can go on after a renewal, so if there may be one, keep the backup.
+`Pending` is also the answer when the app's certificate had expired, since the Dispatch takes no leave then, and for a wallet that was just restored from a backup and signs out before its first `receive`: it took nothing over yet, so the device the backup came from goes on.
 
 Whatever it answered, an error included, the wallet does nothing any more: it is closed, its store is released, and its other calls, a `feedWait` that is still waiting included, answer `Closed`, except `appId` and `identity`, which still answer. Finish the sign-out at once: let go of the wallet, then delete its store and the app's keys. To let go of it, call `close()` in Kotlin and `uniffiDestroy()` in React Native, and drop the last reference in Swift. A call your app was already given, such as `pay`, runs to its own end, and Paykit no longer uses its answer. The leave doesn't stop a call of the `WalletHost`, such as `resumeAppApprovals`: let one that is running answer, which it does within its own limits, before you delete the store, since that holds the signer's records too.
 

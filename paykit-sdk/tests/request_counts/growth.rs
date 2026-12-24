@@ -311,7 +311,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -320,7 +320,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -329,7 +329,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [32, 46],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
@@ -338,7 +338,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [114, 114],
+        store_calls: [115, 115],
         entries: [52, 66],
         families: &["p/paykit/j/"],
         reason: "an ordinary one-time payment lists the whole payment journal \

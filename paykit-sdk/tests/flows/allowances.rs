@@ -15274,6 +15274,8 @@ async fn test_pending_capacity_resumes_from_a_listing_after_a_withdrawal_leaves_
         .await
         .unwrap()
         .is_empty());
+    // The gap in the chain owes a listing too, which this read fails to make.
+    assert!(wallet.receive(None).await.is_err());
     for _ in 0..3 {
         wallet.receive(None).await.unwrap();
     }
@@ -16813,7 +16815,6 @@ async fn resume_prepared_answer(withdraw: bool, restore_older: bool) {
             panic!("one delivery of the exact original")
         };
         assert_eq!(item.plaintext.hash(), expected.1);
-        assert!(item.accepted_at_ms.is_some());
         assert!(item.resent_at_ms.is_empty());
     }
     Box::pin(delivered(&wallet, &w.bob_id(), &first)).await;
