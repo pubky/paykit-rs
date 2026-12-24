@@ -1011,6 +1011,15 @@ struct Pays {
     bound: TransferBound,
 }
 
+/// This app's journal entries of one obligation, as the checks before a new attempt read them
+/// ([`Paykit::earlier_attempts`]).
+pub(crate) struct EarlierAttempts {
+    /// Every entry of the obligation, each checked in full.
+    entries: Vec<JournalEntry>,
+    /// Those of them a restore left unresolved, in order.
+    restored: Vec<AttemptId>,
+}
+
 /// Whether checking a payment's doubt asks the payment method about earlier attempts
 /// ([`Paykit::refuse_doubtful`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3077,14 +3086,14 @@ impl Paykit {
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
-        restored: Vec<AttemptId>,
+        earlier: EarlierAttempts,
         options: &PayOptions,
         by: Initiator,
         reads: Reads,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         if reads == Reads::Writing {
             return self
-                .payable_claim(obligation, request, period, deadline, restored, options, by)
+                .payable_claim(obligation, request, period, deadline, earlier, options, by)
                 .await;
         }
         let view = self.claim_as_kept(obligation).await?;
@@ -3095,7 +3104,7 @@ impl Paykit {
                 period,
                 deadline,
                 view.as_ref(),
-                restored,
+                earlier,
                 options,
                 by,
                 MethodHistory::AsKept,
@@ -3207,14 +3216,14 @@ impl Paykit {
             .await?;
         // A blocked payee's request is paid only once the user confirms it (Paykit spec 8.1).
         let blocked = self.denied_reading(&request.payee, reads).await?;
-        let restored = self.restored_attempts(&obligation).await?;
+        let earlier = self.earlier_attempts(&obligation).await?;
         let (claim, doubt_confirmed) = self
             .claim_reading(
                 &obligation,
                 &stored,
                 None,
                 deadline,
-                restored,
+                earlier,
                 &options,
                 by,
                 reads,
@@ -4802,14 +4811,16 @@ impl Paykit {
         self.save(entry).await
     }
 
-    /// The attempts a restore left unresolved for the obligation, which make it "may be
+    /// This app's journal entries of the obligation, read once for all of a payment's checks
+    /// before its attempt, with the attempts a restore left unresolved, which make it "may be
     /// paid" (Paykit spec 7.2); an open entry of this app's otherwise is a payment in
     /// progress. A restored handoff the user resolved as paid with no claim to write it on,
     /// and one the method reported paid whose outcome isn't written yet, are
     /// [`Refusal::AlreadyPaid`].
-    pub(crate) async fn restored_attempts(&self, obligation: &[u8; 32]) -> Result<Vec<AttemptId>> {
+    pub(crate) async fn earlier_attempts(&self, obligation: &[u8; 32]) -> Result<EarlierAttempts> {
+        let entries = self.journal_for_obligation(obligation).await?;
         let mut restored = Vec::new();
-        for entry in self.journal_for_obligation(obligation).await? {
+        for entry in &entries {
             // The user said a restored handoff no claim showed was paid: its obligation is
             // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
             if entry.user_paid {
@@ -4829,7 +4840,7 @@ impl Paykit {
             restored.push(entry.attempt()?);
         }
         restored.sort();
-        Ok(restored)
+        Ok(EarlierAttempts { entries, restored })
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
@@ -4945,7 +4956,7 @@ impl Paykit {
     /// bound, unless a service lost since settled it ([`Paykit::settled_before_a_loss`]);
     /// another open attempt is another wallet's; a pinned deadline other than this app's may
     /// already be paid, with no confirmation passing it. Otherwise the doubt,
-    /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
+    /// `earlier`'s with the claim's and a provider loss's for `request`, or its Billing Period
     /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
     /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
     /// refused an automatic payment `by` whatever was confirmed. A Billing Period with
@@ -4962,7 +4973,7 @@ impl Paykit {
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
-        restored: Vec<AttemptId>,
+        earlier: EarlierAttempts,
         options: &PayOptions,
         by: Initiator,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
@@ -5045,7 +5056,7 @@ impl Paykit {
                 period,
                 deadline,
                 view.as_ref(),
-                restored,
+                earlier,
                 options,
                 by,
                 MethodHistory::Ask,
@@ -5057,7 +5068,7 @@ impl Paykit {
     /// Refused while the claim `view` leaves the payment in doubt and the user hasn't
     /// confirmed exactly that doubt (Paykit spec 7.1, 7.3; [`Paykit::payable_claim`]): an open
     /// attempt under a pinned deadline other than this app's, which no confirmation passes;
-    /// else the doubt of `restored`, the claim's and a provider loss's for `request`, or its
+    /// else the doubt of `earlier`, the claim's and a provider loss's for `request`, or its
     /// Billing Period named by `period`; one a provider loss leaves in doubt is refused an
     /// automatic payment `by` whatever was confirmed. With [`MethodHistory::Ask`], the
     /// payment method is asked about earlier failed or `unknown` attempts, as a payment asks;
@@ -5077,7 +5088,7 @@ impl Paykit {
         period: Option<PeriodRef>,
         deadline: Option<u64>,
         view: Option<&ClaimView>,
-        restored: Vec<AttemptId>,
+        earlier: EarlierAttempts,
         options: &PayOptions,
         by: Initiator,
         history: MethodHistory,
@@ -5110,6 +5121,7 @@ impl Paykit {
         let (pending_at_method, other_app_failed) = self
             .pending_at_method(
                 obligation,
+                earlier.entries,
                 view,
                 history,
                 options.may_be_paid_confirmed.as_ref(),
@@ -5134,7 +5146,7 @@ impl Paykit {
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.map(|v| v.step),
-            restored,
+            restored: earlier.restored,
             unknown: ids(unknown),
             orphaned: ids(kept.orphaned),
             next_possibly_duplicate: kept.next_possibly_duplicate
@@ -5209,6 +5221,9 @@ impl Paykit {
     /// ([`Paykit::keep_paid_answer`]), so the payment's proof is sent and the next call
     /// refuses from it without asking again.
     ///
+    /// `earlier` is this app's journal entries of the obligation
+    /// ([`Paykit::journal_for_obligation`]), read in the same call.
+    ///
     /// # Errors
     ///
     /// [`Refusal::AlreadyPaid`] for a failed or `unknown` attempt known paid. A
@@ -5217,6 +5232,7 @@ impl Paykit {
     async fn pending_at_method(
         &mut self,
         obligation: &[u8; 32],
+        earlier: Vec<JournalEntry>,
         view: Option<&ClaimView>,
         history: MethodHistory,
         confirmed: Option<&PaymentDoubt>,
@@ -5302,8 +5318,11 @@ impl Paykit {
         }
         // This app's own finished attempts of the obligation that still ask the method and
         // that the claim doesn't list, such as once it holds only stubs of them or is gone:
-        // judged as the claim's `failed` ones are.
-        for earlier in self.journal_for_obligation(obligation).await? {
+        // judged as the claim's `failed` ones are. They are as `earlier` read them: this call
+        // holds the handle, through which alone the journal is written, and since that read it
+        // has only read the claim and the method's history, whose answers are kept beside the
+        // attempts the claim lists, passed over here.
+        for earlier in earlier {
             let id = earlier.attempt()?;
             if earlier.stage != Stage::Finished
                 || !(earlier.ask_method || earlier.failed_by_method)
@@ -5349,6 +5368,24 @@ impl Paykit {
         other_apps.sort();
         other_apps.dedup();
         Ok((pending, other_apps))
+    }
+
+    /// [`Paykit::pending_at_method`] for the other attempts on `entry`'s `claim`, asked now,
+    /// before `entry`'s handoff or a repeat of it.
+    async fn pending_beside(
+        &mut self,
+        entry: &JournalEntry,
+        claim: &ClaimView,
+    ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
+        let earlier = self.journal_for_obligation(&entry.obligation).await?;
+        self.pending_at_method(
+            &entry.obligation,
+            earlier,
+            Some(claim),
+            MethodHistory::Ask,
+            None,
+        )
+        .await
     }
 
     /// Whether this app's failed `attempt` on `obligation` holds a payment as a preview judges
@@ -10366,10 +10403,7 @@ impl Paykit {
         entry: &JournalEntry,
         claim: &ClaimView,
     ) -> Result<bool> {
-        let mut doubtful = match self
-            .pending_at_method(&entry.obligation, Some(claim), MethodHistory::Ask, None)
-            .await
-        {
+        let mut doubtful = match self.pending_beside(entry, claim).await {
             Ok((pending, other_apps)) => [pending, other_apps].concat(),
             Err(PaykitError::Refused(Refusal::AlreadyPaid)) => return Ok(true),
             Err(error) => {
@@ -10972,10 +11006,7 @@ impl Paykit {
                 }
             }
         };
-        let doubtful = match self
-            .pending_at_method(&entry.obligation, Some(view), MethodHistory::Ask, None)
-            .await
-        {
+        let doubtful = match self.pending_beside(entry, view).await {
             Ok((pending, other_apps)) => [pending, other_apps].concat(),
             Err(error) => return answer(Err(error)),
         };
