@@ -2274,7 +2274,12 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
             .restore(app_id.clone(), backup)
             .await?;
         receive(&copy).await?;
-        assert!(wallet.receive().await?.stopped);
+        // It lists its records first, over more than one read.
+        let mut report = wallet.receive().await?;
+        while report.more {
+            report = wallet.receive().await?;
+        }
+        assert!(report.stopped);
         wallet.shutdown().await?;
 
         let paused = wallet_host.load(app_id).await?;
@@ -2679,7 +2684,14 @@ fn test_swap_request_left_unheld_is_held_before_payments_resume() {
 #[test]
 fn test_swap_request_left_unheld_is_held_before_a_reconcile() {
     run(Backend::Scripted, async |world: &World| {
-        left_unheld(world, async |wallet| wallet.reconcile().await.map(drop)).await
+        left_unheld(world, async |wallet| loop {
+            // Called again while it goes on listing the records.
+            match wallet.reconcile().await {
+                Err(WalletError::RetryLater { failure }) if failure.code == "records_unlisted" => {}
+                done => return done.map(drop),
+            }
+        })
+        .await
     });
 }
 

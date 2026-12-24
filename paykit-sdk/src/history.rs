@@ -676,7 +676,7 @@ mod tests {
             let opaque = paykit_lib::kinds::OPAQUE_MEMBERS;
             let message = pubky_dispatch_core::message::Message::parse(plaintext.json(), opaque);
             let proof = StoredMessage::from_received(
-                shop.identity(),
+                wallet.identity(),
                 wallet.app.cert().clone(),
                 plaintext,
                 message.unwrap(),
@@ -685,7 +685,9 @@ mod tests {
             .unwrap();
             let position = FeedPosition { generation: 1, seq };
             let id = &proof.message().msg_id;
-            let kept = key::kept_reply(&wallet.identity(), &[seq as u8; 32], id);
+            let of_request = kept_request_target(&shop.identity(), &proof, &request.request_hash);
+            let record = shop.activity_key(&of_request).unwrap();
+            let kept = key::kept_reply(&wallet.identity(), &record, id);
             let mut tx = Tx::default();
             tx.put(&kept, &KeptMessage::taken_at(&proof, position))
                 .unwrap();
@@ -703,7 +705,8 @@ mod tests {
         shop.local_commit(tx).await.unwrap();
         let by_hand = shop.credits_by_hand().await.unwrap();
         assert_eq!(by_hand.len(), 1);
-        assert_eq!(by_hand[0].activity.billing_period, Some(period));
+        let proof = by_hand[0].activity.proof.as_ref().unwrap();
+        assert_eq!(proof.body().billing_period(), Some(&period));
     }
 
     #[test]
