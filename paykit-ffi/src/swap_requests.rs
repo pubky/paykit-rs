@@ -393,20 +393,16 @@ impl Pass {
     }
 
     /// Hold the last request again unless it left the queue, and let the next one go. Returns
-    /// its message ID, `None` once each had its turn. The deny list was read as the pass began
-    /// ([`providers`]).
+    /// its message ID, `None` once each had its turn. A failure ends the pass and is told, not
+    /// one before it. The deny list was read as the pass began ([`providers`]).
     pub(crate) async fn send_next(
         &mut self,
         app: &mut Paykit,
     ) -> Result<Option<String>, WalletError> {
         let sent = self.let_next_go(app).await;
-        if let Err(error) = sent {
+        if sent.is_err() {
             // What failed may have left one let go, or the store to be read again.
             recover_queued(app).await;
-            // The turn's own answer when the Dispatch refuses the app, so that the worker looks
-            // for the app's removal ([`crate::wallet::job`]).
-            let first = self.failed.take().filter(|_| !error.refuses_app());
-            return Err(first.unwrap_or(error));
         }
         sent
     }
