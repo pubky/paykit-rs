@@ -15,6 +15,7 @@ use pubky_dispatch_client::{
     app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
     transport::{BoxFuture, TransportError},
 };
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
 use std::{
     error::Error,
@@ -256,6 +257,18 @@ async fn pay(wallet: Arc<NativeWallet>, request: RequestId) {
     ));
 }
 
+/// Counts the tries to send a message to `to` from now on.
+fn tries_to(world: &World, to: [u8; 32]) -> Arc<AtomicUsize> {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let (count, inbox) = (tries.clone(), format!("/{}/inbox", pubky_id(&to)));
+    world.distort(move |request, _| {
+        if request.method == "POST" && request.url().contains(&inbox) {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    tries
+}
+
 /// Read `app`'s feed until it brought `count` messages of `kind`.
 async fn received(app: &mut Paykit, kind: &str, count: usize) -> TestResult {
     let mut brought = 0;
@@ -350,7 +363,7 @@ async fn provider_lookups_hold_up_no_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, _, silent) = Box::pin(opened(world, root.path(), account)).await?;
-    let provider = pubky_dispatch_core::enc::pubky_id(&silent);
+    let provider = pubky_id(&silent);
     wallet
         .swap_request_list(provider, None, None, false)
         .await?;
@@ -373,8 +386,8 @@ fn test_lookups_of_swap_providers_hold_up_no_call() {
 }
 
 /// The wallet answers a payment before its proof is out, whose payee has to be looked up. The
-/// proof goes once the payee's Homeserver answers. A shutdown meanwhile leaves it queued, and
-/// it goes once, after the wallet is opened again.
+/// proof goes once the payee's Homeserver answers. A shutdown right after the payment leaves it
+/// queued, and it goes once, with the first flush after the wallet is opened again.
 async fn payment_waits_for_no_lookup(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -399,15 +412,18 @@ async fn payment_waits_for_no_lookup(world: &World) -> TestResult {
     received(&mut seller, "paykit.payment_proof", 1).await?;
     homes.asked(1).await;
 
-    pay_slowly(&mut seller, "second").await?;
-    homes.asked(2).await;
     let app_id = wallet.app_id().await?;
+    pay_slowly(&mut seller, "second").await?;
     soon(wallet.shutdown()).await?;
     homes.left().await;
     let wallet = host.load(app_id).await?;
     homes.gate.close();
-    while soon(wallet.flush()).await? {}
-    while soon(wallet.flush()).await? {}
+    // The acceptance and the proof, each in one try.
+    let tries = tries_to(world, seller.identity());
+    for _ in 0..2 {
+        assert!(!soon(wallet.flush()).await?);
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+    }
     received(&mut seller, "paykit.payment_proof", 1).await?;
     wallet.shutdown().await?;
     Ok(())
@@ -417,6 +433,43 @@ async fn payment_waits_for_no_lookup(world: &World) -> TestResult {
 fn test_lookups_payment_answers_before_its_proof_is_out() {
     run(Backend::Scripted, payment_waits_for_no_lookup);
     run(Backend::Service, payment_waits_for_no_lookup);
+}
+
+/// A payment made while an earlier message to its payee waits for the payee's lookup: its proof
+/// goes with that message, after the one lookup, and once.
+async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let payee = seller.identity();
+    let earlier = Box::pin(requested(&mut seller, &wallet, "earlier")).await?;
+    let request = Box::pin(requested(&mut seller, &wallet, "meanwhile")).await?;
+    homes.silence(world, payee);
+    soon(wallet.reject_request(earlier, None)).await?;
+    homes.asked(1).await;
+
+    // The payment looks its payee up itself, and is answered.
+    homes.silent.lock().unwrap().clear();
+    let tries = tries_to(world, payee);
+    pay(wallet.clone(), request).await;
+    assert_eq!(tries.load(Ordering::SeqCst), 0);
+    homes.gate.close();
+    // The rejection, the acceptance and the proof, each in one try.
+    for _ in 0..2 {
+        assert!(!soon(wallet.flush()).await?);
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
+    }
+    homes.asked(1).await;
+    received(&mut seller, "paykit.payment_proof", 1).await?;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_proof_goes_with_an_earlier_message_to_its_payee() {
+    run(Backend::Scripted, proof_goes_with_the_message_before_it);
+    run(Backend::Service, proof_goes_with_the_message_before_it);
 }
 
 /// A request waits for its own delivery and says how it went. One whose caller stops waiting
