@@ -1579,7 +1579,7 @@ An Allowance accepted before the loss but never granted here has nothing to resu
 When the Dispatch loses an account's data for good, or shows data that contradicts what it showed before, every app of the identity stops once it reads that, so that nothing is paid twice. No wait ends that: the user has the account start again, at a new generation, in the app that signs for the identity (Dispatch spec 12.6, 12.8). In the wallet bindings:
 
 1. After each `receive`, one that failed included, and after `load`, ask `accountLoss()`. It sends no request. It answers nothing while the Dispatch works, in an outage of any length, while the operator may still bring the data back, and in a wallet another copy took over from. Otherwise it answers an `AccountLoss`. In a wallet the user removed from the identity it fails with `app_removed`, as `receive` does.
-2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap, and go on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
+2. While it answers a loss, offer the start: in a pop-up the user can close, and in the app's settings. Remove both once it answers nothing. Meanwhile fund no swap. The device that funded an open one claims or refunds it as while the Dispatch can't be reached, and goes on raising the fee of a claim or refund already sent (swap spec 6, 9.2).
 3. When the user taps it, call `WalletHost.startAccountAgain(identitySecret, signerId, dispatchOrigin, loss)`, with the signer ID saved in the wallet's backup, the Dispatch address the app sets identities up at and the `AccountLoss` as it came. The tap is the confirmation: ask nothing more, and never call it without one.
 4. Save the `signerId` it returns, and show its `cutOff` and `recordsReplaced`, as after a restore of the signer ("Replacing the signer").
 5. Call `receive`, and `finishReconciliation` after each one until it answers `Done`; in a wallet that runs `swap`, `finishSwapReconciliation` too. Then ask `accountLoss()` again.
@@ -1603,7 +1603,7 @@ Its answers, beside those of the calls in "Replacing the signer":
 
 Where no copy of `identity.json` is left anywhere, not on the Homeserver, in the signer's backup or on the device, the identity key alone starts the account that the Dispatch says is lost. The new one then lists no app, and `cutOff` can't name them: the wallet itself enrolls again, as on a first use, and so does every other app.
 
-A wallet that enrolls again, here or because `cutOff` names it, may be the only one that holds its open swaps. Keep its old store until every swap in its `swapRecords()` is final. In the new wallet, write each one that has a contract and that the new account lacks, with `swapWriteRecord` and `recovered: true`. Where the old store is gone, `swapRequestList` to the providers the wallet used finds them (swap spec 6, 9.3).
+A wallet that enrolls again, here or because `cutOff` names it, may be the only one that holds its open swaps. Keep its old store until every swap in its `swapRecords()` is final, and treat those swaps as "After the signer removed this app" says for a provider loss. Where the old store is gone, `swapRequestList` to the providers the wallet used finds them (swap spec 6, 9.3).
 
 Money, contacts and history stay. What changes for the user:
 
