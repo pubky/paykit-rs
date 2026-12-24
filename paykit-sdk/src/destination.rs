@@ -51,7 +51,7 @@ use paykit_lib::app_record::PaykitMember;
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::kinds::check_sender_scopes;
 use paykit_lib::records::{DestinationSource, StoredMessage};
-use paykit_lib::scopes::{acts_as_payee, check_certificate, holds, PaykitScope};
+use paykit_lib::scopes::{acts_as_payee, holds, PaykitScope};
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
     DispatchCopy, Initiator, MayAct, PeerIdentity, UserConfirmed, DOC_CACHE_MS,
@@ -976,13 +976,10 @@ fn known(expired: Option<String>, refusal: Refusal) -> Refusal {
 }
 
 /// The app `app_id` that sent the carrier, or whose record it is, is current in the payee's
-/// `identity.json`, with a certificate that passes Paykit's verifiers' checks (Paykit wire
-/// 3.1: its scope rules, and permissions with none missing and, without another protocol's
-/// scope, no other), allows the destination and, when listed, hasn't expired. Requests and
-/// period details may come from a labelled selling app. A list or public record requires
-/// plain `paykit_request`. The record stays within the identity's age limit (Paykit spec 4). The Dispatch takes a
-/// certificate Paykit's verifiers refuse, so a record's, which nothing else checks, is
-/// checked here.
+/// `identity.json`, with a certificate that allows the destination and, when listed, hasn't
+/// expired. Nothing else of the certificate counts (Paykit wire 3.1). Requests and period
+/// details may come from a labelled selling app. A list or public record requires plain
+/// `paykit_request`. The record stays within the identity's age limit (Paykit spec 4).
 pub(crate) fn current(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -1013,10 +1010,9 @@ pub(crate) fn current(
 }
 
 /// `record`, of the app `app_id`, may speak for the payee whatever its time (Paykit spec 4,
-/// Paykit wire 3.1): its certificate passes Paykit's verifiers' checks, allows public
-/// endpoints (plain `paykit_request`), and is the app's in `doc` at `now`, listed and not
-/// expired or still within a renewal. Every check of a record used ([`current`]) but its
-/// time limits.
+/// Paykit wire 3.1): its certificate allows public endpoints (plain `paykit_request`), and is
+/// the app's in `doc` at `now`, listed and not expired or still within a renewal. Every check
+/// of a record used ([`current`]) but its time limits.
 pub(crate) fn record_speaks(
     doc: &IdentityDoc,
     app_id: &[u8; 16],
@@ -1060,7 +1056,6 @@ fn current_app(
     at: u64,
     now: u64,
 ) -> std::result::Result<(), String> {
-    check_certificate(cert).map_err(|error| error.to_string())?;
     if !allowed {
         return Err("Paykit spec 4: the certificate doesn't allow this destination".into());
     }
@@ -1578,42 +1573,49 @@ mod tests {
         }
     }
 
+    /// Bob's app holding `scope` as a later signer may issue it: without the scopes it
+    /// requires, beside scopes nothing reads, and with every permission (Paykit wire 3.1).
+    fn later(scope: &str) -> Party {
+        Party::with_permissions(
+            "bob",
+            "shop",
+            &[scope, "paykit_future", "paykit_ext:cap", "paykit_prune"],
+            &pubky_dispatch_core::scopes::Permission::ALL,
+        )
+    }
+
     #[test]
-    fn test_destination_record_carrier_with_wrong_permissions_refused() {
-        use pubky_dispatch_core::scopes::Permission;
-        // A public record's certificate is checked in full before it carries a destination
-        // (Paykit wire 3.1): permissions missing one `paykit_request` needs, or holding another.
-        let missing = Party::with_permissions(
-            "bob",
-            "shop",
-            &["paykit_request", "paykit_settlements", "paykit_contacts"],
-            &[],
-        );
-        let extra = Party::with_permissions(
-            "bob",
-            "shop",
-            &["paykit_request", "paykit_settlements", "paykit_contacts"],
-            &[
-                Permission::ClaimsRead,
-                Permission::ListsRead,
-                Permission::ReplyAdd,
-            ],
-        );
-        for app in [&missing, &extra] {
+    fn test_destination_certificate_needs_the_request_scope_alone() {
+        let short = Party::with_permissions("bob", "shop", &["paykit_request"], &[]);
+        for app in [&later("paykit_request"), &short] {
             let carrier = Carrier::Record(Box::new(app.record(&["paykit.payment_request"])));
-            let refused = current(&app.doc(&[app]), &app.app_id(), &carrier, NOW).unwrap_err();
-            assert!(refused.contains("permissions"), "{refused}");
+            assert_eq!(
+                current(&app.doc(&[app]), &app.app_id(), &carrier, NOW),
+                Ok(())
+            );
         }
-        let valid = Party::new(
-            "bob",
-            "shop",
-            &["paykit_request", "paykit_settlements", "paykit_contacts"],
-        );
-        let carrier = Carrier::Record(Box::new(valid.record(&["paykit.payment_request"])));
-        assert_eq!(
-            current(&valid.doc(&[&valid]), &valid.app_id(), &carrier, NOW),
-            Ok(())
-        );
+        let other = later("paykit_contacts");
+        let carrier = Carrier::Record(Box::new(other.record(&["paykit.payment_request"])));
+        assert!(current(&other.doc(&[&other]), &other.app_id(), &carrier, NOW).is_err());
+    }
+
+    #[test]
+    fn test_destination_stored_copy_needs_the_senders_scope_alone() {
+        let (payer, _) = parties();
+        for (kind, body) in [
+            ("paykit.payment_request", request_body()),
+            ("paykit.private_payment_list", list_body(NOW + 60_000)),
+        ] {
+            let seller = later("paykit_request");
+            let stored = seller.message(&payer, kind, vec![], body.clone());
+            let carrier = Carrier::Message(Box::new(stored));
+            current(&seller.doc(&[&seller]), &seller.app_id(), &carrier, NOW)
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            // No copy of one from an app without it is kept, so none is ever used.
+            assert!(later("paykit_contacts")
+                .try_message(&payer, kind, vec![], body)
+                .is_err());
+        }
     }
 
     #[test]

@@ -6605,11 +6605,8 @@ enum Unauthorized {
     /// Listed for a minute and then expired, while the shop's earlier certificate is renewed
     /// and open.
     Expired,
-    /// Listed, missing a Dispatch permission its scopes need, while the shop's earlier
-    /// certificate is renewed and open.
-    WrongPermissions,
-    /// Listed without `paykit_request`, with the permissions its scopes need, while the
-    /// shop's earlier certificate is renewed and open.
+    /// Listed without `paykit_request`, with every Dispatch permission, while the shop's
+    /// earlier certificate is renewed and open.
     NoRequestScope,
 }
 
@@ -6692,18 +6689,9 @@ fn shop_certificates(
             list_instead(w, id, &expiring, &listed, None);
             (listed, expiring)
         }
-        Unauthorized::WrongPermissions => {
-            let mut permissions = listed.permissions().to_vec();
-            assert!(permissions.pop().is_some());
-            let spec = AppSpec::new(&scopes).with_permissions(&permissions);
-            let missing = issue_cert(key, &keys, &spec, now + 1).unwrap();
-            list_instead(w, id, &missing, &listed, None);
-            (listed, missing)
-        }
         Unauthorized::NoRequestScope => {
-            let scopes = vec!["paykit_contacts".to_owned()];
-            let permissions = paykit_lib::scopes::permissions_for(&scopes);
-            let spec = AppSpec::new(&["paykit_contacts"]).with_permissions(&permissions);
+            let spec = AppSpec::new(&["paykit_contacts"])
+                .with_permissions(&pubky_dispatch_core::scopes::Permission::ALL);
             let contacts = issue_cert(key, &keys, &spec, now + 1).unwrap();
             list_instead(w, id, &contacts, &listed, None);
             (listed, contacts)
@@ -6764,11 +6752,6 @@ async fn test_final_check_repeat_not_bound_by_a_record_under_an_expired_certific
 }
 
 #[tokio::test]
-async fn test_final_check_repeat_not_bound_by_a_record_under_wrong_permissions() {
-    repeat_after_an_unauthorized_record(Unauthorized::WrongPermissions).await;
-}
-
-#[tokio::test]
 async fn test_final_check_repeat_not_bound_by_a_record_without_the_request_scope() {
     repeat_after_an_unauthorized_record(Unauthorized::NoRequestScope).await;
 }
@@ -6822,7 +6805,6 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
                 "the sending app isn't current in the payee's identity.json"
             }
             Unauthorized::Expired => "the sending app's listed certificate has expired",
-            Unauthorized::WrongPermissions => "permissions aren't exactly what",
             Unauthorized::NoRequestScope => "the certificate doesn't allow this destination",
         };
         assert!(

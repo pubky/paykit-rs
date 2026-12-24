@@ -1351,10 +1351,10 @@ mod tests {
     }
 
     #[test]
-    fn test_app_records_record_with_wrong_permissions_ignored() {
+    fn test_app_records_record_with_other_permissions_taken() {
         use pubky_dispatch_core::scopes::Permission;
-        // The Dispatch takes both certificates; Paykit's verifiers refuse them (Paykit wire
-        // 3.1): `paykit_request` needs exactly `reply.add`.
+        // A reader asks for plain `paykit_request` alone: neither a permission missing nor one
+        // too many says anything of the destination (Paykit wire 3.1).
         let missing = Party::with_permissions(
             "bob",
             "shop",
@@ -1374,7 +1374,7 @@ mod tests {
         for app in [&missing, &extra] {
             let doc = app.doc(&[app]);
             let bytes = record_bytes(app, tip_jar(), NOW, Some(NOW + DAY_MS));
-            assert!(usable_bytes(&app.id(), &app.app_id(), &bytes, &doc, NOW + 1).is_none());
+            assert!(usable_bytes(&app.id(), &app.app_id(), &bytes, &doc, NOW + 1).is_some());
         }
     }
 

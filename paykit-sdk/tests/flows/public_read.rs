@@ -626,12 +626,12 @@ async fn read_during_renewal(already_listed: bool) {
     let keys = w.bob.identity().app_keys(name);
     let held = w.bob.dispatch().app(&id).record.unwrap();
     let old = AppRecord::verify(&held, &w.bob_id()).unwrap();
-    paykit_lib::scopes::check_certificate(old.cert()).unwrap();
+    paykit_lib::scopes::check_own_certificate(old.cert()).unwrap();
     let scopes: Vec<_> = old.cert().scopes().iter().map(String::as_str).collect();
     let spec = AppSpec::new(&scopes).with_permissions(old.cert().permissions());
     w.clock.advance_ms(1);
     let renewed = issue_cert(w.bob.identity().key(), &keys, &spec, w.clock.now_ms()).unwrap();
-    paykit_lib::scopes::check_certificate(&renewed).unwrap();
+    paykit_lib::scopes::check_own_certificate(&renewed).unwrap();
     let mut replacement = old.body().clone();
     replacement.cert = renewed.signed().clone();
     let list_renewal = move |w: &World| {

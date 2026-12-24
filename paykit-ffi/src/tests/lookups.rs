@@ -22,6 +22,7 @@ use pubky_dispatch_signer::Signer;
 use std::{
     error::Error,
     future::{poll_fn, Future},
+    panic::Location,
     path::Path,
     pin::Pin,
     sync::{
@@ -99,32 +100,36 @@ impl Homes {
     }
 
     /// Wait until the silent Homeservers were asked `times` in all.
-    async fn asked(&self, times: usize) {
-        soon(async {
+    #[track_caller]
+    fn asked(&self, times: usize) -> impl Future<Output = ()> + '_ {
+        soon(async move {
             while self.asked.lock().unwrap().len() < times {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            assert_eq!(self.asked.lock().unwrap().len(), times);
         })
-        .await;
-        assert_eq!(self.asked.lock().unwrap().len(), times);
     }
 
     /// Wait until no read of a silent Homeserver is under way.
-    async fn left(&self) {
+    #[track_caller]
+    fn left(&self) -> impl Future<Output = ()> + '_ {
         soon(async {
             while self.waiting.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
-        .await;
     }
 }
 
-/// Await `call`, failing the test instead of hanging when it waits for a silent Homeserver.
-async fn soon<T>(call: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), call)
-        .await
-        .expect("the call waited for a silent Homeserver")
+/// Await `call`, failing the test instead of hanging when it doesn't end. The failure names the
+/// line that waited.
+#[track_caller]
+fn soon<T>(call: impl Future<Output = T>) -> impl Future<Output = T> {
+    let step = Location::caller();
+    async move {
+        let ended = tokio::time::timeout(Duration::from_secs(60), call).await;
+        ended.unwrap_or_else(|_| panic!("the wait at {step} didn't end"))
+    }
 }
 
 /// A wallet that pays, requests and swaps, opened on `root`, its host's Homeservers, and a
@@ -369,14 +374,12 @@ fn silent_contacts(world: &World, homes: &Homes, count: usize) -> TestResult<Vec
 async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
     Box::pin(requested(&mut seller, &wallet, "before")).await?;
 
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
-    let to = || Vec::from(silent);
-    soon(wallet.publish_list_to(to(), list("lno1first"))).await?;
-    for away in silent_contacts(world, &homes, count - 1)? {
+    for away in silent_contacts(world, &homes, count)? {
         soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
     }
     homes.asked(0).await;
@@ -384,8 +387,11 @@ async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestRes
     homes.asked(places).await;
 
     assert!(soon(wallet.payments()).await?.is_empty());
-    soon(wallet.publish_list_to(to(), list("lno1second"))).await?;
-    soon(wallet.withdraw_list_from(to())).await?;
+    // A contact whose look-up is under way: one whose list is withdrawn before its first turn
+    // has nothing left to send, and isn't looked up at all.
+    let asked = homes.asked.lock().unwrap()[0];
+    soon(wallet.publish_list_to(asked.into(), list("lno1second"))).await?;
+    soon(wallet.withdraw_list_from(asked.into())).await?;
     let request = Box::pin(requested(&mut seller, &wallet, "meanwhile")).await?;
     pay(wallet.clone(), request).await;
     assert_eq!(soon(wallet.payments()).await?.len(), 1);
@@ -723,7 +729,11 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
 
     // The payment waits for that lookup too, and asks for none of its own.
     let tries = tries_to(world, payee);
-    let paying = tokio::spawn(pay(wallet.clone(), request));
+    let mut paying = Box::pin(pay(wallet.clone(), request));
+    // In line now, so it has its turn before the one that takes the lookup's answer.
+    assert!(!ended(&mut paying).await);
+    let paying = tokio::spawn(paying);
+    // It leaves the wallet free meanwhile.
     for _ in 0..5 {
         assert!(soon(wallet.payments()).await?.is_empty());
     }
