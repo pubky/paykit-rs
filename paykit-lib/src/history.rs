@@ -30,28 +30,17 @@ pub fn old(date: u64, device_time: u64, service_time: Option<u64>) -> bool {
         .is_some_and(|from| from <= device_time.max(service_time.unwrap_or(0)))
 }
 
-/// How long the service keeps a claim at least that no deadline ends, in milliseconds: 400
-/// days, the least a Dispatch may set (Dispatch wire 9.2; Paykit wire 5.11).
-pub const CLAIM_KEPT_MS: u64 = 34_560_000_000;
-
-/// Whether the claim decides a payment by hand of an old subject (Paykit spec 6.1, "Not
-/// here"; Paykit wire 5.11): every attempt left one, and the service still holds it, so where
-/// it holds none, nothing was ever attempted. That is so for an attempt with a `deadline`,
-/// past which none is made, and else less than 400 days after `request_created_at`, the
-/// signed `created_at` of the request, on the later of the device clock and the highest
-/// service time verified. For a Billing Period the request's counts too, since a period may
-/// be paid before it starts.
-pub fn claim_decides(
-    request_created_at: u64,
+/// Whether the `deadline` of a subject shows that its record was never moved, however old the
+/// subject is (Paykit spec 6.1, "Not here"; Paykit wire 5.11): a record is moved only once 30
+/// days have passed since its deadline too, by the clocks of [`old`]. So while an attempt can
+/// still be made its record is never one that moved, and the claim decides the payment, as it
+/// does for a record that is here. A subject without a deadline shows nothing.
+pub fn kept_by_deadline(
     deadline: Option<u64>,
     device_time: u64,
     service_time: Option<u64>,
 ) -> bool {
-    let now = device_time.max(service_time.unwrap_or(0));
-    deadline.is_some()
-        || request_created_at
-            .checked_add(CLAIM_KEPT_MS)
-            .is_none_or(|until| now < until)
+    deadline.is_some_and(|deadline| !old(deadline, device_time, service_time))
 }
 
 /// The date of `period` of the recurring `request`: the end of the time in which it can be
@@ -96,21 +85,19 @@ mod tests {
     }
 
     #[test]
-    fn test_history_claim_decides_for_400_days_from_the_request() {
-        let until = DATE + CLAIM_KEPT_MS;
-        assert!(claim_decides(DATE, None, until - 1, None));
-        assert!(!claim_decides(DATE, None, until, None));
+    fn test_history_kept_by_a_deadline_until_it_is_old_too() {
+        let from = DATE + MOVED_AFTER_MS;
+        assert!(kept_by_deadline(Some(DATE), from - 1, None));
+        assert!(!kept_by_deadline(Some(DATE), from, None));
         // By the later clock.
-        assert!(!claim_decides(DATE, None, 0, Some(until)));
-        assert!(!claim_decides(DATE, None, until, Some(DATE)));
-        assert!(claim_decides(DATE, None, DATE, Some(until - 1)));
-        assert!(claim_decides(u64::MAX, None, u64::MAX, None));
+        assert!(!kept_by_deadline(Some(DATE), 0, Some(from)));
+        assert!(!kept_by_deadline(Some(DATE), from, Some(DATE)));
+        assert!(kept_by_deadline(Some(u64::MAX), u64::MAX, None));
     }
 
     #[test]
-    fn test_history_claim_decides_whenever_the_attempt_has_a_deadline() {
-        let late = DATE + 2 * CLAIM_KEPT_MS;
-        assert!(claim_decides(DATE, Some(DATE + 1), late, Some(late)));
+    fn test_history_not_kept_without_a_deadline() {
+        assert!(!kept_by_deadline(None, DATE, None));
     }
 
     #[test]

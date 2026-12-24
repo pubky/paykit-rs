@@ -1982,17 +1982,10 @@ impl Paykit {
         if crate::records::activity_base_changed(held.as_ref()) {
             return Ok(FloorNoteRecord::BaseChanged);
         }
-        let own = self.identity();
-        let bound = held.as_ref().and_then(|held| {
-            crate::records::bind_activity(
-                held.content.value()?,
-                &own,
-                paykit_lib::records::ActivitySide::Payer,
-                None,
-                &held.key,
-                |t| self.app.record_key(t).ok(),
-            )
-        });
+        let payer = paykit_lib::records::ActivitySide::Payer;
+        let bound = held
+            .as_ref()
+            .and_then(|held| self.bind_held(held, payer, None));
         if let Some(record) = bound {
             return Ok(FloorNoteRecord::Held(Box::new(record)));
         }
@@ -2214,6 +2207,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            deleted: false,
             different_write_at_held_version: false,
             divergent,
         }

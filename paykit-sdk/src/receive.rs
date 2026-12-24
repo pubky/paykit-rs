@@ -278,7 +278,7 @@ pub(crate) fn effect(
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if held.is_none()
                     && (one_time && came_back_from_block(cx, &sender, stored, continuity)?
-                        || step_may_be_moved(cx, &target.record_target(), stored, None)?)
+                        || step_may_be_moved(cx, &target.record_target(), stored, seq, None)?)
                 {
                     place_manual_only(
                         cx,
@@ -998,6 +998,14 @@ fn bound_activity(
     ))
 }
 
+/// Whether what the app holds at `target` is a copy it keeps over a delete: a message that
+/// updates it is kept, and nothing written, since the record's file may hold more than the
+/// copy (Paykit spec 6.1, "Joining").
+fn kept_over_a_delete(cx: &ReceiveContext<'_>, target: &ActivityTarget) -> Result<bool, Fail> {
+    let held = cx.record(&target.record_target())?;
+    Ok(held.is_some_and(|held| held.deleted))
+}
+
 /// Whether the app's copy holds the record at `target` ([`holds_record`]).
 fn held_request(cx: &ReceiveContext<'_>, target: &ActivityTarget) -> Result<bool, Fail> {
     Ok(holds_activity(cx.record(&target.record_target())?.as_ref()))
@@ -1189,15 +1197,9 @@ fn held_bound_record(
     }) else {
         return Ok(None);
     };
-    let key = cx.record_key(&target.record_target())?;
-    Ok(crate::records::bind_activity(
-        value,
-        &cx.identity(),
-        target.side.side(),
-        target.label().as_ref(),
-        &key,
-        |t| cx.record_key(t).ok(),
-    ))
+    Ok(bound_activity(cx, target, value)?
+        .zip(held)
+        .map(|(record, held)| crate::history::over_a_delete(record, held)))
 }
 
 fn place(
@@ -1251,8 +1253,11 @@ fn place_with(
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
     // Whatever is held that doesn't read may have held this message or its answer: nothing is
-    // opened over it, a delete included, which never reads as never written (Paykit spec 6).
-    if read.is_none() && held.is_some() {
+    // opened over it. Over a delete, which never reads as never written, a record is opened
+    // only with the mark (Paykit spec 6.1, "A request that arrives").
+    let over_a_delete =
+        manual_only && matches!(&held, Some(held) if held.content == RecordContent::Deleted);
+    if read.is_none() && held.is_some() && !over_a_delete {
         return hold_until_it_reads(cx, stored);
     }
     // A record that reads names its counterparty: a message about it from anyone else is
@@ -1770,14 +1775,10 @@ fn period_details_effect(
             }
         }
     }
-    if cx
-        .record(&target.record_target())?
-        .is_some_and(|held| held.content == RecordContent::Deleted)
-    {
-        // New details cannot replace the evidence a deleted period may have held.
-        return Ok(());
-    }
     let period = match held_value(cx, &target)? {
+        _ if kept_over_a_delete(cx, &target)? => {
+            return keep_until_placed(cx, stored, position, scopes, &request_target);
+        }
         None if held_request(cx, &target)? => {
             return keep_until_placed(cx, stored, position, scopes, &request_target);
         }
@@ -1813,7 +1814,13 @@ fn period_details_effect(
     // Over the place of a period record that may have been moved, the period is paid only by
     // hand (Paykit spec 6.1, "Not here").
     let manual_only = period.is_none()
-        && step_may_be_moved(cx, &target.record_target(), stored, record.request.as_ref())?;
+        && step_may_be_moved(
+            cx,
+            &target.record_target(),
+            stored,
+            seq,
+            record.request.as_ref(),
+        )?;
     // The period record is of the request record's side, whose hold was judged above, and
     // `place_with` holds the entry while its value waits for its key.
     place_with(
@@ -1936,7 +1943,7 @@ fn payer_reply(
                     crate::publish::answers::note_proof(cx, stored, proof)?;
                 }
             }
-            if disputed {
+            if disputed || kept_over_a_delete(cx, &target)? {
                 keep_reply(cx, &request_target, stored, position)?;
                 return Ok(true);
             }
@@ -1954,6 +1961,7 @@ fn payer_reply(
                         cx,
                         &target.record_target(),
                         stored,
+                        position.seq,
                         bound.request.as_ref(),
                     )? =>
                     {
@@ -2036,7 +2044,11 @@ fn payer_reply(
             // payer held; one dropped as never processed shows nothing (Paykit spec 9). It is
             // judged when the proof is taken: a kept proof evicted later for room leaves the
             // evidence, which was genuine.
-            if held_request(cx, &target)? && held_bound(cx, &target)?.is_none() {
+            // One the app keeps over a delete takes no message now either
+            // ([`kept_over_a_delete`]).
+            if held_request(cx, &target)?
+                && (held_bound(cx, &target)?.is_none() || kept_over_a_delete(cx, &target)?)
+            {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
                     crate::publish::answers::note_proof(cx, stored, proof)?;
@@ -2182,7 +2194,10 @@ fn receipt_effect(
         }
         return Ok(());
     };
-    if found.waits_for_proof || waits_for_requested_record(stored, held.as_ref()) {
+    if found.waits_for_proof
+        || waits_for_requested_record(stored, held.as_ref())
+        || held.as_ref().is_some_and(|held| held.deleted)
+    {
         return keep_reply(cx, &target, stored, position);
     }
     let mut conditions = Vec::new();
@@ -2960,13 +2975,16 @@ fn record_gone(condition: &pubky_dispatch_core::ops::Condition) -> bool {
 }
 
 /// Whether `held` is a live record that disappeared from the service with no delete and no
-/// covering provider loss (Paykit spec 6, "A record that disappears").
+/// covering provider loss (Paykit spec 6, "A record that disappears"). Not one whose finished
+/// records move to the Homeserver: the service forgets their deletes, and the copy is written
+/// back (Paykit spec 6.1, "A copy over a delete").
 pub(crate) fn record_disappeared_without_loss(
     held: &pubky_dispatch_client::app::SharedRecord,
     condition: &pubky_dispatch_core::ops::Condition,
     recovery_from: Option<u64>,
 ) -> bool {
     record_gone(condition)
+        && !held.deleted
         && held.content.value().is_some()
         && !recovery_from.is_some_and(|from| held.version.generation <= from)
 }

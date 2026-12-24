@@ -1302,6 +1302,16 @@ impl Paykit {
             .await?
         {
             match self.bound_payee_record(&held) {
+                // A copy over a delete may lack a receipt written since: it is never shown as
+                // unpaid (Paykit spec 6.1, "A copy over a delete").
+                Ok((_, record))
+                    if held.deleted
+                        && record.receipt.is_none()
+                        && !rejected(&record)
+                        && !cancelled(&record) =>
+                {
+                    left_out += 1;
+                }
                 Ok((_, record)) => bound.push((held, record)),
                 // A record that doesn't open or bind isn't acted on (Paykit wire 5.3): it is
                 // left out. A failure to read it is not.
@@ -3027,7 +3037,8 @@ impl Paykit {
     /// 7.4.9): only a write the read shows current is evidence, never a copy the app keeps
     /// from before. A value is held only when it reads and is bound to the key it was read
     /// at, whose natural key the request derives, so it holds that same request (Paykit wire
-    /// 5.3). The Dispatch holding none (`404`) is [`Fresh::Missing`]; a newer write the app
+    /// 5.3). The Dispatch holding none (`404`) is [`Fresh::Missing`], unless the app keeps its
+    /// copy over the record's delete, which is [`Fresh::Held`]; a newer write the app
     /// refused, or one no newer than what it holds, is [`Fresh::Unreadable`]: the copy kept
     /// then shows nothing of the request now.
     ///
@@ -3053,6 +3064,18 @@ impl Paykit {
     ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
+            // The app acts on its copy of a record deleted at the Dispatch, but pays nothing
+            // automatically on it: no write is current (Paykit spec 6.1, "A copy over a
+            // delete").
+            RecordRead::Kept {
+                record: Some(copy),
+                reason: KeptReason::NotFound,
+            } if copy.deleted => {
+                return Ok(match self.read_activity(target, Some(&copy)) {
+                    Some(record) => (Fresh::Held(Box::new(record)), None),
+                    None => (Fresh::Unreadable, None),
+                })
+            }
             RecordRead::Kept { reason, .. } => return Ok((fresh_kept(&reason)?, None)),
             // A read a later client names: nothing shows the Dispatch's write held now.
             _ => return Ok((Fresh::Unreadable, None)),

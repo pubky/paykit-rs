@@ -3479,13 +3479,14 @@ impl Paykit {
             user_resolved: None,
             billing_period: None,
         };
+        let unmarked = !record.manual_only || self.kept_over_a_delete(&target).await?;
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
             carrier,
             step,
             reserve,
-            create: if allowance.is_some() || by == Initiator::User && !record.manual_only {
+            create: if allowance.is_some() || by == Initiator::User && unmarked {
                 Some(record)
             } else {
                 None
@@ -7926,12 +7927,12 @@ impl Paykit {
         }
         self.release_acceptance(entry, None).await?;
         let held = self.app.shared_record(&key).await?;
-        let write = match held.as_ref().map(|r| &r.content) {
-            Some(RecordContent::Value(value)) => {
-                let Some(mut record) = activity::read(Some(value), &own, ActivitySide::Payer)
-                else {
+        let write = match held.as_ref().map(|r| (r, &r.content)) {
+            Some((held, RecordContent::Value(value))) => {
+                let Some(record) = activity::read(Some(value), &own, ActivitySide::Payer) else {
                     return Ok(());
                 };
+                let mut record = crate::history::over_a_delete(record, held);
                 if self.place_acceptance(&mut record, entry)? {
                     let value = record.to_json()?;
                     Some(
@@ -7943,8 +7944,8 @@ impl Paykit {
                     None
                 }
             }
-            Some(RecordContent::Unreadable(_)) => return Ok(()),
-            None | Some(RecordContent::Deleted) => None,
+            Some((_, RecordContent::Unreadable(_))) => return Ok(()),
+            None | Some((_, RecordContent::Deleted)) => None,
         };
         let mut finished = entry.clone();
         let ask = entry.may_have_handed_off()

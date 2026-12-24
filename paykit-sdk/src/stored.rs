@@ -2011,6 +2011,7 @@ impl Paykit {
             }
         }
         let disputed = held.as_ref().is_some_and(crate::records::content_disputed);
+        let kept_over_a_delete = held.as_ref().is_some_and(|record| record.deleted);
         let content = held.map(|record| record.content);
         // Absent or deleted while the copy of its side may lack records: the copy decides
         // nothing yet (Paykit spec 8.1, "Records not listed yet"), whatever key the record's
@@ -2041,7 +2042,15 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None => {
+            // A request or period details open their record over a delete too, paid only by
+            // hand (Paykit spec 6.1, "A request that arrives"). No other message does: a delete
+            // never reads as a record never written (Paykit spec 6).
+            Some(RecordContent::Deleted)
+                if !matches!(role, Role::Request | Role::PeriodDetails) =>
+            {
+                return Ok(Placed::Not)
+            }
+            None | Some(RecordContent::Deleted) => {
                 if !creates {
                     return Ok(Placed::Not);
                 }
@@ -2082,9 +2091,7 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            // A delete is never taken, so it never reads as a record never written (Paykit spec
-            // 6).
-            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);
@@ -2095,6 +2102,11 @@ impl Paykit {
                 if role != Role::Receipt && record.counterparty != stored.sender() {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
+                }
+                // The record's file may hold more than a copy over a delete: a message the
+                // copy lacks waits, and nothing is written (Paykit spec 6.1, "Joining").
+                if kept_over_a_delete && !record.reflects(&stored.message().msg_id) {
+                    return Ok(Placed::Not);
                 }
                 if role == Role::Receipt {
                     return Box::pin(self.place_receipt(target, &record, stored, order, locals))

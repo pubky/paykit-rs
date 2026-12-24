@@ -305,24 +305,13 @@ impl Paykit {
     }
 
     pub(crate) async fn payer_records_with_keys(&self) -> Result<Vec<([u8; 32], ActivityRecord)>> {
-        let own = self.identity();
         let mut out = Vec::new();
         for held in self
             .app
             .records_of(Collection::PayerActivity.name())
             .await?
         {
-            let Some(value) = held.content.value() else {
-                continue;
-            };
-            if let Some(record) = crate::records::bind_activity(
-                value,
-                &own,
-                ActivitySide::Payer,
-                None,
-                &held.key,
-                |t| self.app.record_key(t).ok(),
-            ) {
+            if let Some(record) = self.bind_held(&held, ActivitySide::Payer, None) {
                 out.push((held.key, record));
             }
         }

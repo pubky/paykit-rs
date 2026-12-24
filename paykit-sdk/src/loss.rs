@@ -525,7 +525,7 @@ pub(crate) struct FloorVerdict {
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
 /// `list` is past; and that the list's record can't have been moved
-/// ([`crate::history::step_may_be_moved`]; Paykit spec 6.1, "Not here"). Note: a clean backup
+/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"). Note: a clean backup
 /// restore without a chain gap or provider loss still has continuous history (`Paykit spec 6,
 /// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
 /// needs no check: the client runs no step while one stands, and the read that ends one goes on
@@ -536,7 +536,8 @@ pub(crate) fn continuous_history_for_list_in_cx(
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-    if cx.chain_gap() || crate::history::step_may_be_moved(cx, &target, list, None)? {
+    let absent = crate::history::step_absent(cx, &target, list.message().created_at_ms)?;
+    if cx.chain_gap() || absent.may_be_moved() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;

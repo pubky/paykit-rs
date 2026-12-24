@@ -1827,6 +1827,7 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
+            deleted: false,
             different_write_at_held_version: false,
             divergent: false,
         }

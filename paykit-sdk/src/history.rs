@@ -10,15 +10,22 @@
 //!
 //! The rule comes after the checks of continuous history (Paykit spec 6, "Continuous
 //! history"), which the callers make first: a delete the app hasn't read yet is theirs.
+//!
+//! A copy the app keeps over a delete ([`SharedRecord::deleted`]) is such a record too
+//! ([`over_a_delete`]).
 
 use paykit_lib::bodies::Body;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_lib::history::{billing_period_date, claim_decides, old};
+use paykit_lib::history::{billing_period_date, kept_by_deadline, old};
 use paykit_lib::periods::PeriodRef;
-use paykit_lib::records::StoredMessage;
+use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
+use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::Label;
-use pubky_dispatch_client::app::{Initiator, ReceiveContext, RecordContent, RecordTarget};
+use pubky_dispatch_client::app::{
+    History, Initiator, ReceiveContext, RecordContent, RecordTarget, SharedRecord,
+};
+use pubky_dispatch_core::ident::Policy;
 
 use crate::activity::{self, ActivityTarget};
 use crate::error::{PaykitError, Result};
@@ -34,14 +41,14 @@ pub(crate) enum Absent {
     /// Its subject is old and records of its side were moved, so it may have been too, with a
     /// payment in it.
     MayBeMoved,
-    /// The app read its delete and holds no copy: there was a record, whatever its date.
+    /// The app read its delete: there was a record, whatever its date.
     Deleted,
 }
 
 impl Absent {
-    /// The one rule. `deleted`: the app read a delete of the record and holds no copy of it, so
-    /// there was one, whatever its date. `history`: records of its side were moved, or the
-    /// app can't tell. `old`: the record's subject is old ([`old`]).
+    /// The one rule. `deleted`: the app read a delete of the record, so there was one, whatever
+    /// its date. `history`: records of its side were moved, or the app can't tell. `old`: the
+    /// record's subject is old ([`old`]).
     fn of(deleted: bool, history: bool, old: bool) -> Self {
         if deleted {
             Self::Deleted
@@ -58,13 +65,13 @@ impl Absent {
     }
 
     /// Whether a payment `by` of its subject goes only over the doubt that it may already be
-    /// paid, where the claim holds none against it. By hand the claim decides an old subject
-    /// while the service must still hold it (`claim_decides`), but never one whose delete the
-    /// app read; an automatic payment is refused both.
-    fn doubtful(self, by: Initiator, claim_decides: bool) -> bool {
+    /// paid, where the claim holds none against it. By hand a subject whose deadline shows that
+    /// its record never moved (`kept`, [`kept_by_deadline`]) is left to its claim, but never one
+    /// whose delete the app read; an automatic payment is refused both.
+    fn doubtful(self, by: Initiator, kept: bool) -> bool {
         match self {
             Self::New => false,
-            Self::MayBeMoved => by == Initiator::Automatic || !claim_decides,
+            Self::MayBeMoved => by == Initiator::Automatic || !kept,
             Self::Deleted => true,
         }
     }
@@ -81,6 +88,42 @@ pub(crate) fn history_target(
         activity::dispatch_collection(history, label),
         &natural_key::history(own),
     )
+}
+
+/// The history of the records of `collection` under `policy`, a history record's own included
+/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of the role that reads
+/// it. `None` for records that never leave the Dispatch.
+pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Option<History> {
+    let collection = Collection::from_name(collection)?;
+    let label = collection.policy_label(policy)?;
+    let history = match collection {
+        Collection::PayerHistory | Collection::PayeeHistory => collection,
+        _ => collection.history()?,
+    };
+    let ScopeName::Paykit(role) = PaykitScope::classify(&policy.read_scope) else {
+        return None;
+    };
+    Some(History {
+        record: history_target(own, history, label.as_ref()),
+        folder: role.homeserver_folder()?,
+    })
+}
+
+/// `record` as read from `held`, the app's copy of it. Over a delete, a payer's request or
+/// Billing Period counts as one opened over the place of a moved record (Paykit spec 6.1, "A
+/// copy over a delete"): paid only by hand (`manual_only`, Paykit wire 5.3), as is the record
+/// that a later write puts back from the copy.
+pub(crate) fn over_a_delete(mut record: ActivityRecord, held: &SharedRecord) -> ActivityRecord {
+    if held.deleted && record.side == ActivitySide::Payer && record.unrequested.is_none() {
+        record.manual_only = true;
+    }
+    record
+}
+
+/// Whether the app read a delete of the record it holds `held` of: with a copy it keeps, or
+/// with none.
+fn read_deleted(held: &SharedRecord) -> bool {
+    held.deleted || held.content == RecordContent::Deleted
 }
 
 /// The history record that speaks for the record at `target`, under the same label, with the
@@ -104,9 +147,7 @@ pub(crate) fn step_absent(
     target: &RecordTarget,
     date_ms: u64,
 ) -> std::result::Result<Absent, Fail> {
-    let deleted = cx
-        .record(target)?
-        .is_some_and(|held| held.content == RecordContent::Deleted);
+    let deleted = cx.record(target)?.as_ref().is_some_and(read_deleted);
     let old = old(date_ms, 0, cx.highest_service_time());
     let history = match history_of(&cx.identity(), target) {
         Some((record, side)) if old => {
@@ -119,19 +160,41 @@ pub(crate) fn step_absent(
 
 /// Whether the record `stored` goes into at `target`, which the app doesn't hold, may have
 /// been moved ([`step_absent`]); `request` is the request a message naming a Billing Period is
-/// about.
+/// about. Not over the place of a request or period details, the entry at `seq`, that
+/// [`never_moved`].
 pub(crate) fn step_may_be_moved(
     cx: &ReceiveContext<'_>,
     target: &RecordTarget,
     stored: &StoredMessage,
+    seq: u64,
     request: Option<&StoredMessage>,
 ) -> std::result::Result<bool, Fail> {
     let date = subject_date(stored, request)
         .map_err(|_| Fail::Drop("Paykit spec 6.1: a Billing Period without a date".into()))?;
-    Ok(match date {
-        Some(date) => step_absent(cx, target, date)?.may_be_moved(),
-        None => false,
+    let Some(date) = date else {
+        return Ok(false);
+    };
+    Ok(match step_absent(cx, target, date)? {
+        Absent::New => false,
+        Absent::MayBeMoved => !never_moved(cx.held_cursor(), stored, seq, date),
+        Absent::Deleted => true,
     })
+}
+
+/// Whether the request or period details `stored`, the entry at `seq` about a subject dated
+/// `date`, open a record that was never written, however late the app reads them (Paykit spec
+/// 6.1, "A request that arrives"): the inbox accepted them before the subject was old, and
+/// `held_cursor`, the cursor the service holds for the app, hasn't passed them. A record is
+/// moved only once its subject is old, so its delete would come after them, and the service
+/// keeps a delete until every current app's cursor has passed it: the write that opens the
+/// record would fail on it. `None` for an entry from the app's own store, which the cursor has
+/// passed.
+fn never_moved(held_cursor: Option<u64>, stored: &StoredMessage, seq: u64, date: u64) -> bool {
+    matches!(
+        stored.body(),
+        Body::PaymentRequest(_) | Body::PaymentPeriodDetails(_)
+    ) && held_cursor.is_some_and(|held| held < seq)
+        && stored.accepted_at().is_some_and(|at| !old(date, at, None))
 }
 
 /// The date of what the record `stored` goes into is about (Paykit spec 6.1): the signed
@@ -160,11 +223,8 @@ impl Paykit {
     /// the app can't read too, and so does a copy of the side's records that may lack it.
     pub(crate) async fn absent(&self, target: &RecordTarget, date_ms: u64) -> Result<Absent> {
         let key = self.app.record_key(target)?;
-        let deleted = self
-            .app
-            .shared_record(&key)
-            .await?
-            .is_some_and(|held| held.content == RecordContent::Deleted);
+        let held = self.app.shared_record(&key).await?;
+        let deleted = held.as_ref().is_some_and(read_deleted);
         let old = old(date_ms, self.now(), self.service_time());
         let history = match history_of(&self.identity(), target) {
             Some((record, side)) if old => {
@@ -184,7 +244,7 @@ impl Paykit {
     /// Such a record was there from the start. One with the mark may have been opened over the
     /// place of a moved one: that is how an app opens the record of an old request sent again.
     /// A payment by hand sets the mark too, so an occurrence one left unpaid counts as not
-    /// here as well, which is the safe side.
+    /// here as well, which is the safe side. So does a copy over a delete ([`over_a_delete`]).
     pub(crate) async fn occurrence_may_be_moved(
         &self,
         request: &StoredMessage,
@@ -198,9 +258,8 @@ impl Paykit {
         let Body::PaymentRequest(body) = request.body() else {
             return Err(PaykitError::corrupt());
         };
-        let created_at = request.message().created_at_ms;
         let (date, named) = match &period {
-            None => (created_at, None),
+            None => (request.message().created_at_ms, None),
             Some(period) => (
                 billing_period_date(body, period)?,
                 Some(body.named_period(period)?),
@@ -209,8 +268,8 @@ impl Paykit {
         let target = occurrence_target(request, period);
         let absent = self.absent(&target.record_target(), date).await?;
         let deadline = body.attempt_deadline(named.as_ref())?;
-        let claim_decides = claim_decides(created_at, deadline, self.now(), self.service_time());
-        Ok(absent.doubtful(by, claim_decides))
+        let kept = kept_by_deadline(deadline, self.now(), self.service_time());
+        Ok(absent.doubtful(by, kept))
     }
 
     /// [`Paykit::occurrence_may_be_moved`], the occurrence's record read first: the check a
@@ -249,7 +308,15 @@ impl Paykit {
         self.marked_as_credited(id, target).await
     }
 
-    /// [`step_may_be_moved`] outside the receive step.
+    /// Whether what the app holds at `target` is a copy it keeps over a delete. An attempt by
+    /// hand then writes the record back, so none exists without its mark (Paykit spec 8.3,
+    /// "Manual only").
+    pub(crate) async fn kept_over_a_delete(&self, target: &ActivityTarget) -> Result<bool> {
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        Ok(held.is_some_and(|held| held.deleted))
+    }
+
+    /// [`step_may_be_moved`] outside the receive step, for a message the cursor has passed.
     pub(crate) async fn may_be_moved(
         &self,
         target: &RecordTarget,
@@ -318,23 +385,23 @@ mod tests {
     }
 
     #[test]
-    fn test_history_absent_doubtful_by_hand_only_where_no_claim_decides() {
-        for (absent, claim_decides, doubtful) in [
+    fn test_history_absent_doubtful_by_hand_only_where_no_deadline_kept_it() {
+        for (absent, kept, doubtful) in [
             (Absent::New, false, false),
             (Absent::MayBeMoved, true, false),
             (Absent::MayBeMoved, false, true),
             (Absent::Deleted, true, true),
         ] {
-            assert_eq!(absent.doubtful(Initiator::User, claim_decides), doubtful);
+            assert_eq!(absent.doubtful(Initiator::User, kept), doubtful);
         }
     }
 
     #[test]
     fn test_history_absent_doubtful_for_every_automatic_payment_but_of_a_new_one() {
-        for claim_decides in [true, false] {
-            assert!(!Absent::New.doubtful(Initiator::Automatic, claim_decides));
-            assert!(Absent::MayBeMoved.doubtful(Initiator::Automatic, claim_decides));
-            assert!(Absent::Deleted.doubtful(Initiator::Automatic, claim_decides));
+        for kept in [true, false] {
+            assert!(!Absent::New.doubtful(Initiator::Automatic, kept));
+            assert!(Absent::MayBeMoved.doubtful(Initiator::Automatic, kept));
+            assert!(Absent::Deleted.doubtful(Initiator::Automatic, kept));
         }
     }
 
