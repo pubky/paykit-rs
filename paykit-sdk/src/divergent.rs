@@ -90,7 +90,10 @@
 //! took, by its ID: the same event delivered again, as after a stop before the commit that
 //! counts it taken, changes nothing, so it never pauses again a record confirmed after it;
 //! an event raised again under a new ID while a paused mark waits, as after a restore,
-//! leaves the pause as it is. At a load, every record held is looked at once too.
+//! leaves the pause as it is. At a load, every record held is looked at once too. A payment
+//! doesn't wait for the next receive to take it: each of its gates takes the waiting reports
+//! of its records first ([`Paykit::take_waiting_reports`]), and a mark that a view sets takes
+//! the report of that view, so the user is asked about one divergence once.
 //!
 //! **Restore.** A backup carries the marks and the kept writes. A restore installs every
 //! mark unconfirmed, a confirmation given before it included: the restored app pauses each
@@ -107,7 +110,7 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    AppError, EventId, Initiator, ReceiveContext, RecordContent, RecordTarget,
+    AppError, AppEvent, EventId, Initiator, ReceiveContext, RecordContent, RecordTarget,
     Refusal as ClientRefusal, SharedRecord, UserConfirmed,
 };
 use pubky_dispatch_core::enc::serde_b64;
@@ -1376,6 +1379,9 @@ impl Paykit {
         let marked = self.marked(&held.key, Some(&view)).await?;
         if let Some(after) = marked.after_view(&view) {
             self.put_mark(&held.key, &after).await?;
+            // The mark takes the client's report of this divergence, so the report doesn't
+            // pause the record again once the user has confirmed it.
+            self.take_waiting_reports(&[held.key]).await?;
         }
         self.pause_with(&held.key, &marked, Some(&view)).await
     }
@@ -1436,7 +1442,8 @@ impl Paykit {
     }
 
     /// Refused while any of `records` holds back a payment that `by` starts, naming those, for
-    /// the user to confirm ([`Refusal::Divergent`]). Each record's view is taken first.
+    /// the user to confirm ([`Refusal::Divergent`]). Each record's waiting reports
+    /// ([`Paykit::take_waiting_reports`]) and its view are taken first.
     pub(crate) async fn refuse_payment_over(
         &mut self,
         records: &[[u8; 32]],
@@ -1446,6 +1453,7 @@ impl Paykit {
             Initiator::User => Pause::blocks_by_hand,
             _ => Pause::blocks_automatic,
         };
+        self.take_waiting_reports(records).await?;
         self.refuse_where(records, gate, false).await
     }
 
@@ -1630,6 +1638,32 @@ impl Paykit {
         };
         if let Some(after) = marked.after_event(&view, event) {
             self.put_mark(record, &after).await?;
+        }
+        Ok(())
+    }
+
+    /// Take the client's reports that any of `records` was seen divergent which no receive has
+    /// taken yet, each as the next receive would ([`Paykit::take_divergent_event`]). Every gate
+    /// of a payment runs this before it judges its records: any read since the last receive,
+    /// a plan's or a wait's included, may have shown one divergent, and a newer view cleared
+    /// it since (Paykit spec 6). Nothing is read for an identity that has lost no provider:
+    /// only an upload after a loss makes a record divergent (Dispatch spec 12.6).
+    pub(crate) async fn take_waiting_reports(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        if !self.lost_a_provider() {
+            return Ok(());
+        }
+        for duty in self.app.pending_duty_events().await? {
+            let AppEvent::RecordDivergent { id, key, .. } = &duty.event else {
+                continue;
+            };
+            // One Paykit has acknowledged may still be owed to another protocol.
+            let owed = duty
+                .owners
+                .iter()
+                .any(|owner| owner == crate::protocol::BACKUP_NAME);
+            if owed && records.contains(key) {
+                self.take_divergent_event(key, id).await?;
+            }
         }
         Ok(())
     }

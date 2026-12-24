@@ -955,12 +955,12 @@ impl Paykit {
             // A reply's mark can outlive its delivery: shown, not waited on.
             return Err(execution_held("a reply to the Allowance waits to be written").into());
         }
-        let target = ledger_target(payee, &view.allowance_id);
+        let ledger = self
+            .app
+            .record_key(&ledger_target(payee, &view.allowance_id))?;
+        Box::pin(self.take_waiting_reports(&[*record, ledger])).await?;
         if self.pause_at(record).await?.blocks_automatic()
-            || self
-                .pause_at(&self.app.record_key(&target)?)
-                .await?
-                .blocks_automatic()
+            || self.pause_at(&ledger).await?.blocks_automatic()
         {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }

@@ -11142,8 +11142,10 @@ impl Paykit {
         self.keep_divergence_at(&records).await
     }
 
-    /// [`Paykit::keep_divergence`], of `records`.
+    /// [`Paykit::keep_divergence`], of `records`, one that the client has reported and no
+    /// receive has taken yet included ([`Paykit::take_waiting_reports`]).
     async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        on_heap(|| self.take_waiting_reports(records)).await?;
         for record in records {
             on_heap(|| self.pause_at(record)).await?;
         }
@@ -11291,7 +11293,7 @@ impl Paykit {
     /// Whether the identity has lost a provider: an upload can then conflict with a record and
     /// leave its version as it is, so only a read shows it divergent (Paykit spec 6, Divergent
     /// records; Dispatch spec 12.6).
-    fn lost_a_provider(&self) -> bool {
+    pub(crate) fn lost_a_provider(&self) -> bool {
         self.app.own_identity().body().recovery_from.is_some()
     }
 
