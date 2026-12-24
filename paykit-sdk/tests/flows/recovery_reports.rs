@@ -41,7 +41,7 @@ async fn party(w: &World, name: &str, scopes: AppScopes, lists_read: bool) -> Ap
     .await
     .unwrap();
     assert_eq!(
-        paykit_lib::scopes::check_certificate(app.cert()).is_ok(),
+        paykit_lib::scopes::check_own_certificate(app.cert()).is_ok(),
         lists_read
     );
     app
@@ -247,13 +247,11 @@ async fn test_recovery_reports_accepts_a_relay_for_a_contacts_only_original() {
 }
 
 #[tokio::test]
-async fn test_recovery_reports_omits_an_original_missing_a_required_permission() {
-    assert!(!Box::pin(reads_report(false, true, None)).await);
-}
-
-#[tokio::test]
-async fn test_recovery_reports_omits_a_publisher_missing_a_required_permission() {
-    assert!(!Box::pin(reads_report(true, false, None)).await);
+async fn test_recovery_reports_counts_no_permission_of_either_signer() {
+    // Each app refuses such a certificate as its own; the reader asks the publisher's only
+    // for `paykit_recovery` (Paykit wire 3.1, 5.10).
+    assert!(Box::pin(reads_report(false, true, None)).await);
+    assert!(Box::pin(reads_report(true, false, None)).await);
 }
 
 #[tokio::test]
