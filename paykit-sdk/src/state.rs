@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left, settled by the method's history since or not (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -59,6 +59,8 @@
 //! | `lof/<recipient>/<generation>/<counter>` | what that version of the recipient's list offered it: each endpoint with its payload, none for a withdrawal, and the version's expiry; written in the commit that reserves the version, whatever becomes of its delivery, and gone 30 days after that expiry (`publish/offers.rs`, Paykit spec 8.4, "Only what it offered"); an in-place restore keeps the versions of both copies | yes |
 //! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind: never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
+//! | `uc/<record key>` | the user's cancellation of a subscription, not recorded yet: the request and the reason, written before its batch is submitted, so neither a crash nor a lost answer loses it; gone in the commit that applies the batch, once the request record shows the request ended, or when the call that wrote it changed nothing (Paykit spec 8.2, "Ending") | yes |
+//! | `ub/<record key>` | the ID of the batch the client keeps of that cancellation (`uc/`), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, no other is made; never restored, since the client leaves its kept batches out of a restore | |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
 //! | `lr` | when the app last read the lists, on the device clock; absent before the first read and after a due read failed, when new activity waits (Paykit wire 4.1); never restored, so a restored app reads the deny list again before any payment | |
@@ -211,7 +213,8 @@ fn of_other_version(key: &[u8], value: &[u8]) -> bool {
             | StateKey::HeldWrite { .. }
             | StateKey::LedgerBatch { .. }
             | StateKey::EndBatch(_)
-            | StateKey::GrantBatch(_),
+            | StateKey::GrantBatch(_)
+            | StateKey::CancellationBatch(_),
         ) => true,
         // A receipt's batch is its raw ID until the batch applies, a record after.
         Some(StateKey::ReceiptBatch { .. }) => value.len() == 16,
@@ -870,7 +873,8 @@ impl Stored for [u8; 16] {
             | StateKey::HeldWrite { .. }
             | StateKey::EndBatch(_)
             | StateKey::FloorBatch
-            | StateKey::GrantBatch(_) => Ok(()),
+            | StateKey::GrantBatch(_)
+            | StateKey::CancellationBatch(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -2472,6 +2476,20 @@ impl Stored for ConsentEntry {
     }
 }
 
+impl sealed::Sealed for crate::requests::OwnCancellation {}
+
+/// A payer's own cancellation, of the request whose record its key names.
+impl Stored for crate::requests::OwnCancellation {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let request = natural_key::request_record(&self.payee, &self.request_hash);
+        let record_key = binder.record_key(&ActivityTarget::payer(request).record_target())?;
+        match family {
+            StateKey::OwnCancellation(record) if *record == record_key => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for OwedEnd {}
 
 /// An own crossing end owed while sends were held: of the Allowance record its key names,
@@ -3334,6 +3352,19 @@ pub(crate) mod key {
         )
     }
 
+    pub(crate) const OWN_CANCELLATIONS: &str = "uc/";
+
+    /// The user's cancellation of the subscription whose request record is `record_key`, until
+    /// it is recorded.
+    pub(crate) fn own_cancellation(record_key: &[u8; 32]) -> String {
+        format!("{OWN_CANCELLATIONS}{}", b64(record_key))
+    }
+
+    /// The ID of the batch the client keeps of that cancellation.
+    pub(crate) fn cancellation_batch(record_key: &[u8; 32]) -> String {
+        format!("ub/{}", b64(record_key))
+    }
+
     /// The prefix of every cancellation kept as a stop of the request record `record_key`.
     pub(crate) fn kept_cancellations(record_key: &[u8; 32]) -> String {
         format!("{KEPT_CANCELLATIONS}{}/", b64(record_key))
@@ -3765,6 +3796,10 @@ pub(crate) enum StateKey {
     /// `eo/<record key>`: this app's own crossing end, recorded while sends were held, whose
     /// message is owed.
     OwedEnd([u8; 32]),
+    /// `uc/<record key>`: the user's cancellation of a subscription, not recorded yet.
+    OwnCancellation([u8; 32]),
+    /// `ub/<record key>`: the kept batch of that cancellation.
+    CancellationBatch([u8; 32]),
     /// The exact own signed end recorded by the producer.
     EndOrigin(String),
     /// The unresolved native batch that will record an automatic end before queueing.
@@ -4040,6 +4075,8 @@ impl StateKey {
                     "eb" => Self::EndBatch(msg_id(rest)?),
                     "gb" => Self::GrantBatch(b64_32(rest)?),
                     "eo" => Self::OwedEnd(b64_32(rest)?),
+                    "uc" => Self::OwnCancellation(b64_32(rest)?),
+                    "ub" => Self::CancellationBatch(b64_32(rest)?),
                     "rs" => {
                         let (requester, id) = rest.split_once('/')?;
                         Self::Resent {
@@ -5287,6 +5324,14 @@ mod tests {
             (key::missed(9), StateKey::Missed { from_ms: 9 }),
             (key::missed_item(9), StateKey::MissedItem { from_ms: 9 }),
             (key::peer(&pubky), StateKey::Peer(pubky)),
+            (
+                key::own_cancellation(&pubky),
+                StateKey::OwnCancellation(pubky),
+            ),
+            (
+                key::cancellation_batch(&pubky),
+                StateKey::CancellationBatch(pubky),
+            ),
             (
                 key::kept_cancellation(&pubky, &[5; 32], 1),
                 StateKey::KeptCancellation {

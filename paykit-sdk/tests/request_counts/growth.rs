@@ -53,8 +53,7 @@
 //!
 //! N is 2: 14 more items show any per-item store call or entry at once, and building the
 //! six histories, the largest 16 paid requests on each of two apps, takes about four
-//! seconds on the scripted backend. The sent messages a send authenticates make the
-//! building itself grow faster than the history, so N = 4 already took ten.
+//! seconds on the scripted backend.
 //!
 //! The growth is counted on the scripted backend only, and no service world is started for
 //! it. Building the six histories on the Dispatch service took 74 seconds, against the 8
@@ -289,18 +288,9 @@ pub struct GrowthGap {
     pub tracking: Option<&'static str>,
 }
 
-/// Why a send reads every message it sent.
-const SENT_ON_SEND: &str = "each send has the Dispatch client authenticate every message copy \
-                            it keeps from the last 30 days (`sent/`, its `retained_copies`), \
-                            several times over, as it queues the request and flushes the \
-                            outbox";
-
-/// Why a receive reads every processed message and message it sent.
-const PROCT_AND_SENT_ON_RECEIVE: &str = "the feed read scans every processed message pair \
-                                         (`proct/`), as on the records axis, and its flush of \
-                                         the outbox has the Dispatch client authenticate every \
-                                         message copy it keeps from the last 30 days (`sent/`, \
-                                         its `retained_copies`)";
+/// Why a receive reads every processed message.
+const PROCT_ON_RECEIVE: &str = "the feed read prunes the processed message pairs by scanning \
+                               them (`proct/`)";
 
 /// Why a receive of a request reads the index of requests not yet accepted as well.
 const PROCT_AND_COUNTED_ON_RECEIVE: &str = "the feed read prunes the processed message pairs by \
@@ -310,40 +300,13 @@ const PROCT_AND_COUNTED_ON_RECEIVE: &str = "the feed read prunes the processed m
                                            30 days (`p/paykit/oc/`, Paykit spec 8.1), at most \
                                            128 a sender";
 
-/// Why a receive of a request reads every processed message, message it sent and counted
-/// request.
-const PROCT_SENT_AND_COUNTED_ON_RECEIVE: &str =
-    "the feed read scans every processed message pair (`proct/`), as on the records axis, its \
-     flush of the outbox has the Dispatch client authenticate every message copy it keeps \
-     from the last 30 days (`sent/`, its `retained_copies`), and the request is judged by the \
-     limit on requests not yet accepted, which reads the index of the counted requests of \
-     the last 30 days (`p/paykit/oc/`, Paykit spec 8.1), at most 128 a sender";
-
 /// Every known growth, on the scripted backend.
 pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
-        action: "send_request_warm",
-        axis: Axis::Messages,
-        store_calls: [151, 151],
-        entries: [85, 225],
-        families: &["sent/"],
-        reason: SENT_ON_SEND,
-        tracking: None,
-    },
-    GrowthGap {
-        action: "send_request_warm",
-        axis: Axis::Journal,
-        store_calls: [151, 151],
-        entries: [105, 385],
-        families: &["sent/"],
-        reason: SENT_ON_SEND,
-        tracking: None,
-    },
-    GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [227, 227],
-        entries: [43, 71],
+        store_calls: [221, 221],
+        entries: [37, 65],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
@@ -351,42 +314,30 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [227, 227],
-        entries: [49, 119],
-        families: &["p/paykit/oc/", "proct/", "sent/"],
-        reason: PROCT_SENT_AND_COUNTED_ON_RECEIVE,
+        store_calls: [221, 221],
+        entries: [37, 65],
+        families: &["p/paykit/oc/", "proct/"],
+        reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [227, 227],
-        entries: [53, 151],
-        families: &["proct/", "sent/"],
-        reason: PROCT_AND_SENT_ON_RECEIVE,
-        tracking: None,
-    },
-    GrowthGap {
-        action: "pay_request_warm",
-        axis: Axis::Messages,
-        store_calls: [176, 176],
-        entries: [96, 166],
-        families: &["sent/"],
-        reason: "before money moves, queueing the acceptance has the Dispatch client \
-                 authenticate every message copy it keeps from the last 30 days (`sent/`, its \
-                 `retained_copies`)",
+        store_calls: [221, 221],
+        entries: [35, 49],
+        families: &["proct/"],
+        reason: PROCT_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [176, 176],
-        entries: [110, 278],
-        families: &["p/paykit/j/", "sent/"],
+        store_calls: [163, 163],
+        entries: [79, 107],
+        families: &["p/paykit/j/"],
         reason: "an ordinary one-time payment reads the whole payment journal \
                  (`p/paykit/j/`), again for this app's earlier attempts of the obligation \
-                 its claim doesn't list (Paykit spec 7.1), and queueing its acceptance \
-                 authenticates every message copy kept from the last 30 days (`sent/`)",
+                 its claim doesn't list (Paykit spec 7.1)",
         tracking: Some(JOURNAL_ISSUE),
     },
 ];

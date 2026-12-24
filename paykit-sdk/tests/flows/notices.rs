@@ -535,17 +535,23 @@ async fn receipt_read_answered(w: &World, code: ErrorCode) -> (Paykit, [u8; 32])
 
 /// [`receipt_read_answered`], with bob's shop.
 async fn receipt_read_answered_by(w: &World, code: ErrorCode) -> (Paykit, [u8; 32], Paykit) {
+    let answer = Fault::Error {
+        path: "claims".into(),
+        code,
+        current: serde_json::Value::Null,
+    };
+    receipt_read_met_with(w, answer).await
+}
+
+/// [`receipt_read_answered_by`], the claim's read meeting `fault`.
+async fn receipt_read_met_with(w: &World, fault: Fault) -> (Paykit, [u8; 32], Paykit) {
     let (wallet, mut shop, _) = paid_after_failed(w).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     drop(wallet);
     let mut other = w.wallet("second").await;
     other.receive(None).await.unwrap();
     receipt(&mut shop).await;
-    w.alice.dispatch().fail_next(Fault::Error {
-        path: "claims".into(),
-        code,
-        current: serde_json::Value::Null,
-    });
+    w.alice.dispatch().fail_next(fault);
     (other, obligation, shop)
 }
 
@@ -576,6 +582,39 @@ async fn test_notices_receipt_claim_read_to_try_again_settles_it_once_read() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.view.status, ClaimStatus::Settled);
+}
+
+#[tokio::test]
+async fn test_notices_receipt_claim_read_answered_with_an_unknown_code_settles_it_once_read() {
+    // A refusal with a code the client doesn't know says nothing of the claim (Dispatch wire
+    // 7.6): never taken as one for good, which would leave the claim unsettled.
+    for status in [403, 404] {
+        let w = World::new();
+        let answer = Fault::UnknownCode {
+            path: "claims".into(),
+            status,
+            code: "a_later_code".into(),
+            retry_after: None,
+        };
+        let (mut other, obligation, _) = receipt_read_met_with(&w, answer).await;
+        other.receive(None).await.unwrap();
+        assert!(
+            other.requests().await.unwrap()[0].receipt.is_none(),
+            "{status}"
+        );
+        other.receive(None).await.unwrap();
+        assert!(
+            other.requests().await.unwrap()[0].receipt.is_some(),
+            "{status}"
+        );
+        let claim = other
+            .app_mut()
+            .read_claim(&obligation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.view.status, ClaimStatus::Settled, "{status}");
+    }
 }
 
 #[tokio::test]

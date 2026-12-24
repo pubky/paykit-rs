@@ -411,7 +411,8 @@ impl From<sdk::StoppedBy> for StoppedBy {
 }
 
 /// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3), or,
-/// on the payer's side, a period attempted with no record yet that may be paid.
+/// on the payer's side, a period attempted with no record the app can read that is or may be
+/// paid.
 #[derive(uniffi::Record)]
 pub struct PeriodView {
     /// The period record key (Paykit wire 5.3). `verify_payment` and `confirm_payment` take
@@ -422,11 +423,15 @@ pub struct PeriodView {
     /// The payee's signed period details valid against the request, latest first. Each stays
     /// valid until its own expiry (Paykit wire 4.9, 5.3).
     pub details: Vec<PeriodDetailsView>,
-    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire 4.10).
+    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire
+    /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
+    /// request's `Paid` (Paykit spec 7.1).
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made
-    /// (Paykit spec 7.2, 7.3). Show it as a one-time request's `MayBePaid`. Never set on the
-    /// payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or may
+    /// still be: one is being made, by this wallet or another own one, or its outcome isn't
+    /// known (Paykit spec 7.2, 7.3). Show it as a status, also on a cancelled subscription,
+    /// where it stays set until the payment's outcome (Paykit spec 8.2, "Ending"). Never set
+    /// on the payee's side.
     pub may_be_paid: bool,
     /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
     pub credited: bool,
