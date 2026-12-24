@@ -1372,8 +1372,10 @@ impl Paykit {
             let same_list = same_choice && prior.revision == revision;
             // A raw receive can settle the conditional publication before Paykit resumes. One
             // whose delivery ended isn't tried: what is owed in its place is decided below.
+            // Nor is one known to have arrived, unless it is being sent again.
             if same_list
                 && prior.delivery == FirstDelivery::Open
+                && (recipient.answers.first(prior).is_none() || recipient.answers.owes_repeat())
                 && by == PublishedBy::Host
                 && !self.try_open_list(&prior.id).await?
             {
