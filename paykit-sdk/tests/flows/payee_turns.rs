@@ -181,7 +181,7 @@ impl Payer {
 
     /// The next turn of the payment of the request.
     async fn turn(&mut self, look_up: PayeeLookUp) -> PayeeTurn<PayResult> {
-        let request = self.request.clone();
+        let request = self.request;
         self.servers.in_turn.store(true, Ordering::SeqCst);
         let paying = self.wallet.payee_turn(look_up, move |app| {
             Box::pin(async move { app.pay_request(&request, PayOptions::default()).await })
@@ -348,7 +348,7 @@ async fn test_payee_turns_late_answer_stops_the_next_payment() {
     // Bob's Dispatch has a newer document, without his shop, which his Homeserver doesn't.
     crate::final_check::change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
     let shown = {
-        let request = p.request.clone();
+        let request = p.request;
         let options = PayOptions::default();
         p.wallet
             .payee_turn(look_up, move |app| {

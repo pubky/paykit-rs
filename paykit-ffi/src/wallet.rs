@@ -199,7 +199,7 @@ impl NativeWallet {
     }
 
     /// Wait for the try of the message `sent`, to the contact named beside it if one is due.
-    async fn sent<T: Sent>(&self, (mut sent, to): (T, Option<[u8; 32]>)) -> Result<T, WalletError> {
+    async fn sent<T: Sent>(&self, (mut sent, to): SentTo<T>) -> Result<T, WalletError> {
         if let Some(to) = to {
             self.senders.finish(to).await;
             let (msg_id, delivery) = sent.message();
@@ -243,11 +243,14 @@ impl NativeWallet {
     }
 }
 
+/// What a call sent, with the contact whose try of it is due.
+type SentTo<T> = (T, Option<[u8; 32]>);
+
 /// What `call` sent, with the contact whose try of it is due.
 fn noting_whom<'a, T, F>(
     app: &'a mut Paykit,
     call: F,
-) -> BoxFuture<'a, Result<(T, Option<[u8; 32]>), WalletError>>
+) -> BoxFuture<'a, Result<SentTo<T>, WalletError>>
 where
     T: Sent + Send + 'static,
     F: for<'b> FnOnce(&'b mut Paykit) -> BoxFuture<'b, Result<T, WalletError>> + Send + 'static,
