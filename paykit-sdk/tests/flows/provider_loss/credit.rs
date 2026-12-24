@@ -1,0 +1,349 @@
+//! Crediting after a provider loss: the settlement buckets marked before it came to the new
+//! service in a recovery upload (Paykit spec 6 and 8.1 step 4, wire 5.7). The service holds
+//! such a write at the version its transition proof gives, or, for a proof of an earlier
+//! generation than the one lost, at a lower bound (Dispatch wire 7.4.14).
+
+use std::collections::BTreeMap;
+
+use paykit_lib::bodies::ListEndpoint;
+use paykit_lib::collections::Collection;
+use paykit_lib::derive::{natural_key, settlement_bucket, settlement_tag};
+use paykit_lib::PaymentEndpointPayload;
+use paykit_sdk::rail::Behaviour;
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, Paykit, ReceiptsOf, Refusal, UnrequestedPayment,
+};
+use pubky_dispatch_client::app::{QueuedMessage, RecordTarget};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+
+use super::{declare_loss, declare_second_loss, follow_loss};
+use crate::common::{asked, btc, endpoint, possibly_delivered, World};
+use crate::credit_once::{all_confirmed, paid_request, payee_target, selling};
+use crate::period_payments::{by_user, january, monthly};
+use crate::periods::{payee_request_at, writes_value};
+
+const ON: &str = "btc-lightning-bolt12";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occurrence {
+    Request,
+    Unrequested,
+}
+
+/// The settlement number `n` of the fake rail and the bucket its mark goes in.
+fn settlement(shop: &Paykit, n: u64) -> ([u8; 32], u16) {
+    let mut settlement = [0; 32];
+    settlement[24..].copy_from_slice(&n.to_be_bytes());
+    let proof = serde_json::json!({ "rail": "fake", "tx": format!("{n:064x}") });
+    let id = paykit_sdk::rail::fake_settlement_id(proof.as_object().unwrap()).unwrap();
+    let tag = settlement_tag(shop.app().naming_key(), &id);
+    (settlement, settlement_bucket(&tag))
+}
+
+/// Three settlements of one bucket, that bucket, and a settlement of another.
+fn settlements(shop: &Paykit) -> ([[u8; 32]; 3], u16, [u8; 32]) {
+    let (first, bucket) = settlement(shop, 1);
+    let mut same = (2..).map(|n| settlement(shop, n));
+    let mut next = || same.find(|(_, other)| *other == bucket).unwrap().0;
+    let in_one = [first, next(), next()];
+    let (other, elsewhere) = settlement(shop, 2);
+    assert_ne!(elsewhere, bucket);
+    (in_one, bucket, other)
+}
+
+fn bucket_target(number: u16) -> RecordTarget {
+    payee_target(
+        Collection::Settlements,
+        &natural_key::settlement_bucket(number),
+    )
+}
+
+/// Bob's wallet, which alice's `shop` sends a Private Payment List.
+async fn buyer(w: &World, shop: &mut Paykit) -> Paykit {
+    let pay = AppScopes::new().pay().build().unwrap();
+    let mut buyer = w.join(&w.bob, "wallet", pay).await;
+    buyer.app_mut().invite(&w.alice_id()).await.unwrap();
+    shop.app_mut().invite(&w.bob_id()).await.unwrap();
+    let offer = ListEndpoint {
+        payload: PaymentEndpointPayload::new("lno1reusable").unwrap(),
+        single_use: false,
+    };
+    shop.publish_list_to(w.bob_id(), BTreeMap::from([(endpoint(ON), offer)]))
+        .await
+        .unwrap();
+    buyer.receive(None).await.unwrap();
+    buyer
+}
+
+/// `buyer` pays alice's `shop` in `settlement`: the shop's record of the payment.
+async fn pays(
+    w: &World,
+    shop: &mut Paykit,
+    buyer: &mut Paykit,
+    how: Occurrence,
+    settlement: [u8; 32],
+) -> [u8; 32] {
+    if how == Occurrence::Request {
+        return paid_request(w, shop, buyer, ON, settlement).await.1;
+    }
+    w.rail.next(Behaviour::InSettlement(settlement));
+    let payment = UnrequestedPayment::new(w.alice_id(), btc("0.0015"))
+        .with_options(PayOptions::default().with_endpoint(endpoint(ON)));
+    let outcome = buyer.pay_without_request(payment).await.outcome.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    let sales = shop.payee_activity().await.unwrap();
+    let sale = sales.iter().find(|s| s.attempt_id == Some(attempt_id));
+    sale.unwrap().record
+}
+
+/// `shop` credits `record` with nothing confirmed, and the receipt reaches `buyer` once.
+async fn credits(shop: &mut Paykit, buyer: &mut Paykit, record: &[u8; 32], case: &str) -> String {
+    let credit = shop.confirm_payment(record).await;
+    receipted(credit, buyer, case).await
+}
+
+/// `credit` gave a receipt, and it reaches `buyer` once.
+async fn receipted(
+    credit: paykit_sdk::Result<Option<String>>,
+    buyer: &mut Paykit,
+    case: &str,
+) -> String {
+    let Ok(Some(receipt)) = credit else {
+        panic!("{case}: {credit:?}")
+    };
+    buyer.receive(None).await.unwrap();
+    let received = buyer.receipts(ReceiptsOf::All).await.unwrap();
+    let copies = received.iter().filter(|r| r.msg_id == receipt).count();
+    assert_eq!(copies, 1, "{case}");
+    receipt
+}
+
+/// Whether the service holds the bucket's current write at a lower version than `app` does.
+async fn held_lower(app: &mut Paykit, number: u16) -> bool {
+    let target = bucket_target(number);
+    let read = app.app_mut().read_record_application(&target).await;
+    let read = read.unwrap().unwrap();
+    assert!(read.installed_version <= read.record.version, "{read:?}");
+    read.installed_version < read.record.version
+}
+
+/// The window of the last loss is over: a payment made now is dated after it.
+fn past_the_window(w: &World, uncertain_until_ms: u64) {
+    let after = uncertain_until_ms + CLOCK_TOLERANCE_MS + 1_000;
+    w.clock.advance_ms(after.saturating_sub(w.clock.now_ms()));
+}
+
+/// The apps of alice follow `losses` provider losses, in the order given.
+async fn lost(w: &World, apps: &mut [&mut Paykit], losses: usize) {
+    for n in 0..losses {
+        w.clock.advance_ms(60_000);
+        if n == 0 {
+            declare_loss(w);
+        } else {
+            declare_second_loss(w);
+        }
+        for app in apps.iter_mut() {
+            let until = follow_loss(app).await;
+            past_the_window(w, until);
+        }
+    }
+}
+
+async fn credited_before_and_after(how: Occurrence, losses: usize, second_app: bool) {
+    let case = format!("{how:?}, {losses} losses, second app: {second_app}");
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let mut buyer = buyer(&w, &mut shop).await;
+    let ([before, open, after], bucket, elsewhere) = settlements(&shop);
+    let first = pays(&w, &mut shop, &mut buyer, how, before).await;
+    let receipt = credits(&mut shop, &mut buyer, &first, &case).await;
+    let waiting = pays(&w, &mut shop, &mut buyer, how, open).await;
+    if second_app {
+        till.receive(None).await.unwrap();
+        // The till uploads first, so the bucket at the new service is from its upload.
+        lost(&w, &mut [&mut till, &mut shop], losses).await;
+    } else {
+        lost(&w, &mut [&mut shop], losses).await;
+    }
+    // A proof of the generation just lost dates an upload; one of an earlier generation
+    // doesn't (Dispatch wire 7.4.14, "Generations").
+    assert_eq!(held_lower(&mut shop, bucket).await, losses > 1, "{case}");
+
+    // The payment credited before keeps its one receipt, and nothing else paid in its
+    // settlement is credited, whatever the user confirms.
+    let again = shop.confirm_payment_with(&first, all_confirmed()).await;
+    assert_eq!(again.unwrap(), Some(receipt), "{case}");
+    let same = pays(&w, &mut shop, &mut buyer, Occurrence::Request, before).await;
+    let twice = shop.confirm_payment_with(&same, all_confirmed()).await;
+    assert!(matches!(twice, Ok(None)), "{case}: {twice:?}");
+
+    // The payment left uncredited before, whose own record came in the upload too, may have
+    // been credited at the lost service: a request's is credited once the user confirms, one
+    // without a request never by hand (Paykit spec 8.1 step 4).
+    let unconfirmed = shop.confirm_payment(&waiting).await;
+    let credit = shop.confirm_payment_with(&waiting, all_confirmed()).await;
+    if how == Occurrence::Request {
+        let refused = unconfirmed.unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::MaybeCredited), "{case}");
+        receipted(credit, &mut buyer, &case).await;
+    } else {
+        assert!(matches!(unconfirmed, Ok(None)), "{case}: {unconfirmed:?}");
+        assert!(matches!(credit, Ok(None)), "{case}: {credit:?}");
+    }
+
+    // Later payments are credited, in the same bucket and in a new one.
+    for settlement in [after, elsewhere] {
+        let record = pays(&w, &mut shop, &mut buyer, how, settlement).await;
+        credits(&mut shop, &mut buyer, &record, &case).await;
+        let same = pays(&w, &mut shop, &mut buyer, Occurrence::Request, settlement).await;
+        let twice = shop.confirm_payment_with(&same, all_confirmed()).await;
+        assert!(matches!(twice, Ok(None)), "{case}: {twice:?}");
+        if second_app {
+            till.receive(None).await.unwrap();
+            let twice = till.confirm_payment_with(&same, all_confirmed()).await;
+            assert!(matches!(twice, Ok(None)), "{case}, by the till: {twice:?}");
+        }
+    }
+    // The first bucket is a write at the new service now, with the marks from before.
+    assert!(!held_lower(&mut shop, bucket).await, "{case}");
+    let same = pays(&w, &mut shop, &mut buyer, Occurrence::Request, before).await;
+    let twice = shop.confirm_payment_with(&same, all_confirmed()).await;
+    assert!(matches!(twice, Ok(None)), "{case}: {twice:?}");
+}
+
+#[tokio::test]
+async fn test_provider_loss_credit_after_one_loss() {
+    for how in [Occurrence::Request, Occurrence::Unrequested] {
+        for second_app in [false, true] {
+            credited_before_and_after(how, 1, second_app).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_request_credited_after_two_losses() {
+    for second_app in [false, true] {
+        credited_before_and_after(Occurrence::Request, 2, second_app).await;
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_payment_without_a_request_credited_after_two_losses() {
+    for second_app in [false, true] {
+        credited_before_and_after(Occurrence::Unrequested, 2, second_app).await;
+    }
+}
+
+/// Alice's `shop` credits the payment of `record`, and the answer to its batch is lost.
+/// Returns the receipt kept with the batch.
+async fn credit_unanswered(w: &World, shop: &mut Paykit, record: &[u8; 32]) -> QueuedMessage {
+    let path = "/ops".into();
+    w.alice.dispatch().fail_next(Fault::LoseAnswer { path });
+    let unanswered = shop.confirm_payment(record).await.unwrap_err();
+    let kept = unanswered.kept_batch();
+    assert!(kept.is_some(), "{unanswered:?}");
+    let queued = shop.app().queued_messages("paykit").await.unwrap();
+    queued.into_iter().find(|m| m.kept_batch == kept).unwrap()
+}
+
+/// The receipts `shop` was restored with whose delivery it hasn't told its host of yet.
+async fn receipts_waiting(shop: &Paykit) -> Vec<String> {
+    let markers = shop.app().protocol_scan("paykit", b"ir/").await.unwrap();
+    let id = |key: Vec<u8>| {
+        let key = String::from_utf8(key).unwrap();
+        key.rsplit('/').next().unwrap().to_owned()
+    };
+    markers.into_iter().map(|(key, _)| id(key)).collect()
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_receipt_of_an_unanswered_credit_is_told_possibly_delivered() {
+    for losses in [1, 2] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let mut till = w.join(&w.alice, "till", selling()).await;
+        let mut buyer = buyer(&w, &mut shop).await;
+        let (settlement, _) = settlement(&shop, 1);
+        let record = pays(&w, &mut shop, &mut buyer, Occurrence::Request, settlement).await;
+        let receipt = credit_unanswered(&w, &mut shop, &record).await;
+        // The till reads the receipt the shop wrote.
+        till.receive(None).await.unwrap();
+        let backup = shop.backup().await.unwrap();
+        drop(shop);
+        lost(&w, &mut [&mut till], losses).await;
+        let mut shop = super::restored(&w, &backup).await;
+        follow_loss(&mut shop).await;
+        shop.receive(None).await.unwrap();
+        // Nothing shows whether another copy finished the delivery: the receipt doesn't go
+        // by itself, and the host is told (Paykit spec 7.2, "What a restore loses").
+        buyer.receive(None).await.unwrap();
+        assert!(buyer.receipts(ReceiptsOf::All).await.unwrap().is_empty());
+        assert_eq!(
+            shop.confirm_payment(&record).await.unwrap(),
+            Some(receipt.msg_id.clone())
+        );
+        assert!(
+            possibly_delivered(&shop, &receipt.msg_id).await,
+            "{losses} losses"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_receipt_of_a_period_waits_while_its_request_doesnt_read() {
+    // A Billing Period's receipt is checked against its request, in a record of its own. While
+    // that one was refused, the receipt says nothing yet, and the receive goes on to its later
+    // steps (Paykit spec 6, "Verified receipts", and 7.2, "What a restore loses").
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut till = w.join(&w.alice, "till", selling()).await;
+    let mut buyer = buyer(&w, &mut shop).await;
+    let sent = shop.send_request(w.bob_id(), monthly()).await.unwrap();
+    let subscription = sent.request.unwrap();
+    buyer.receive(None).await.unwrap();
+    buyer.accept_subscription(&subscription).await.unwrap();
+    let paid = by_user(&mut buyer, &subscription, january(), PayOptions::default()).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    let receipt = credit_unanswered(&w, &mut shop, &period).await.msg_id;
+    till.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    lost(&w, &mut [&mut till], 1).await;
+
+    // The till writes the subscription's request as a value no reader takes.
+    let target = payee_request_at(&subscription);
+    let held = till.app_mut().read_record(&target).await.unwrap().unwrap();
+    let readable = held.content.value().unwrap().to_vec();
+    let mut value: serde_json::Value = serde_json::from_slice(&readable).unwrap();
+    value["v"] = serde_json::json!(99);
+    writes_value(&mut till, &target, &serde_json::to_vec(&value).unwrap()).await;
+    let mut shop = super::restored(&w, &backup).await;
+    assert!(asked(&shop, &w.bob_id()).await.is_empty());
+    follow_loss(&mut shop).await;
+    shop.receive(None).await.unwrap();
+    let request = shop.app().record_key(&target).unwrap();
+    let request = shop.app().shared_record(&request).await.unwrap().unwrap();
+    assert!(request.flagged || request.not_taken, "{request:?}");
+    assert_eq!(receipts_waiting(&shop).await, [receipt.as_str()]);
+    assert!(!possibly_delivered(&shop, &receipt).await);
+    // The re-sends a loss asks for go out after the restored receipts are noted.
+    assert!(!asked(&shop, &w.bob_id()).await.is_empty());
+
+    // Once the request reads again, the next receive tells the host of the receipt.
+    writes_value(&mut till, &target, &readable).await;
+    shop.receive(None).await.unwrap();
+    assert!(receipts_waiting(&shop).await.is_empty());
+    assert!(possibly_delivered(&shop, &receipt).await);
+    buyer.receive(None).await.unwrap();
+    assert!(buyer.receipts(ReceiptsOf::All).await.unwrap().is_empty());
+}

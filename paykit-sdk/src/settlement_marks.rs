@@ -433,8 +433,7 @@ impl Paykit {
             {
                 return Ok(());
             }
-            let conditions =
-                crate::settlements::bucket_conditions(key, current.version, condition)?;
+            let conditions = crate::settlements::bucket_conditions(key, &current, condition)?;
             // The observer of the covering write retires this duty. A failed comparison
             // or a lost reply leaves the authenticated marks available to the next read.
             self.app

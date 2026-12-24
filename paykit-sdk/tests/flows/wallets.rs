@@ -791,7 +791,7 @@ async fn the_phone_hangs_for(
 
 /// A second on, Alice's signer removes `app` from her `identity.json`, distrusted from
 /// then; another second passes.
-fn remove_from_alice(w: &World, app: [u8; 16]) {
+pub(crate) fn remove_from_alice(w: &World, app: [u8; 16]) {
     w.clock.advance_ms(1000);
     let now = w.clock.now_ms();
     w.alice
