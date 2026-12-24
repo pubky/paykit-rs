@@ -822,6 +822,11 @@ pub trait Rail: Send + Sync {
     /// occurrence only when it lies within the occurrence's times (Paykit spec 7.1), so it is
     /// the time the payment's evidence dates it, never a placeholder.
     ///
+    /// It is asked about a payment without a request too, on every endpoint, also where the
+    /// method can't state who paid: a confirmed payment to a single-use endpoint of a list
+    /// this app sent brings its sender the next one, and while a request for that waits, each
+    /// receive asks again (Paykit spec 8.4, "Answering a list request").
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the method can't check now.
@@ -865,9 +870,10 @@ pub trait Rail: Send + Sync {
     /// Whether the method can state, for a payment to `endpoint_id` that it confirms, that the
     /// identity that sent the proof is the one that paid ([`Rail::paid_by`]; Paykit spec 7.2,
     /// "What a payment method declares"; 8.4, "Who paid"). Where it can't, the payer is
-    /// unknown: the app keeps nothing of a proof of a payment without a request to that
-    /// endpoint, and asks the method nothing about it. It answers from what the method is, at
-    /// once and always the same for one endpoint. The default is `false`.
+    /// unknown: the app opens no record for a proof of a payment without a request to that
+    /// endpoint, and keeps the proof only to ask [`Rail::verify`] when its sender's next list
+    /// may go. It answers from what the method is, at once and always the same for one
+    /// endpoint. The default is `false`.
     fn states_payer(&self, _endpoint_id: &PaymentEndpointIdentifier) -> bool {
         false
     }
