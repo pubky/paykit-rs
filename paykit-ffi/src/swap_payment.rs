@@ -316,7 +316,8 @@ impl NativeWallet {
     ///
     /// `NeedsUser` with `swap_not_fundable` for a record that can't be funded on any more, such
     /// as one from before a provider loss: this call funded nothing, but the swap may have been
-    /// funded before, and `swap_fail_payment` ends its attempt past the funding deadline; with
+    /// funded before, and `swap_fail_payment` ends its attempt past the funding deadline, on a
+    /// disputed record only as it says there; with
     /// `swap_record_unreadable` for a record this version can't read, which needs an update of
     /// the app; and with `dispatch_client_hold` while the wallet reconciles.
     pub async fn swap_fund_payment(
@@ -475,7 +476,8 @@ impl NativeWallet {
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
     /// copies, which any newer write to it settles, also once the attempt ended. A `disputed`
     /// record's funding deadline is no proof either: its attempt waits until the user resolves
-    /// the swap (`user_resolved`).
+    /// the swap (`user_resolved`), or until the record is final (`final_at`) where its contract
+    /// was recovered.
     ///
     /// `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved,
     /// and with `swap_record_unreadable` for a record this version can't read,
@@ -1064,9 +1066,11 @@ async fn fail(
 
 /// Whether only evidence of payment, a confirmed spend of the lockup or the user's word ends the
 /// attempt of `record`: a disputed one, whose funding deadline ends nothing (routing Section 4.2
-/// items 5 and 6).
+/// items 5 and 6). A contract recovered after the user's word ends only on evidence of its own,
+/// which the record then shows as final (swap spec Section 6, Several devices).
 fn awaits_the_user(record: &SwapRecord) -> bool {
-    disputed(record) && !record.user_resolved
+    let resolved = record.user_resolved && record.recovered != Some(true);
+    disputed(record) && record.final_at.is_none() && !resolved
 }
 
 /// Stop before funding the swap of `read`, whose record holds its contract: `unfunded` is recorded

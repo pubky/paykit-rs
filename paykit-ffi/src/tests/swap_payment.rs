@@ -917,11 +917,53 @@ fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
         ));
         assert!(waits(buyer.fail(&attempt).await), "the user ends it");
         assert!(buyer.payment(&attempt).await?.commit_pending);
+        // A contract recovered after that word needs evidence of its own.
         buyer
-            .put(|record| record["user_resolved"] = json!(true))
+            .put(|record| {
+                record["user_resolved"] = json!(true);
+                record["recovered"] = json!(true);
+            })
+            .await?;
+        assert!(waits(buyer.fail(&attempt).await), "it was recovered");
+        buyer
+            .put(|record| record["recovered"] = json!(false))
             .await?;
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// So it does where another device's write marks the record while the call writes it.
+#[test]
+fn test_swap_payment_waits_where_its_record_is_disputed_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let scopes = WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        };
+        let (other, _) = swap::wallet_with(world, "buyer", scopes, false).await?;
+        world.advance_ms(VALID_MS + FUND_MS);
+        world.hold_back_next("POST", "/ops");
+        let meanwhile = async {
+            while world.held_back_now() < 1 {
+                tokio::task::yield_now().await;
+            }
+            let put = swap::put_past_rules(&other, buyer.provider, |record| {
+                record["disputed"] = json!(true);
+                record["uploaded"] = json!(true);
+            });
+            let put = put.await;
+            world.let_go();
+            put
+        };
+        let (failed, put) = tokio::join!(buyer.fail(&attempt), meanwhile);
+        put?;
+        assert!(waits(failed), "the user ends it");
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
     });
 }
 
