@@ -597,13 +597,13 @@ const RECORD_PUBLIC_PAYMENT_LATE: Row = Row {
 /// allows "at most one call to each Pubky Dispatch involved" and says "The only other calls
 /// allowed are the background and parallel Homeserver calls listed in Section 14", and that
 /// list doesn't name the reads of the payee's `identity.json` and of each of its app records
-/// (Paykit spec 4), which this action makes one after another.
+/// (Paykit spec 4). This action makes the reads of the records together, after the first.
 const READ_PUBLIC_ENDPOINTS: Row = Row {
     action: "read_public_endpoints",
     cite: "Paykit spec 14, design rule",
     target: Target::None {
         why: "Section 14 has no row for reading a payee's public endpoints, and its design \
-              rule doesn't list the sequential Homeserver reads of the payee's identity.json \
+              rule doesn't list the Homeserver reads of the payee's identity.json \
               and of each of its app records",
     },
 };
@@ -613,14 +613,13 @@ const READ_PUBLIC_ENDPOINTS: Row = Row {
 /// compare the sequential requests before handoff with and without it, and sets no ceiling
 /// (Paykit spec 14). Its design rule says "The only other calls allowed are the background
 /// and parallel Homeserver calls listed in Section 14", and that list doesn't name the reads
-/// of each of the payee's app records before handoff, which this action makes one after
-/// another.
+/// of each of the payee's app records before handoff, which this action makes together.
 const PAY_PUBLIC_ENDPOINT_SEVERAL_APPS: Row = Row {
     action: "pay_public_endpoint_several_apps",
     cite: "Paykit spec 14, design rule; Paying a public endpoint",
     target: Target::None {
         why: "the spec sets a public payment no ceiling, and its design rule doesn't list \
-              the sequential Homeserver reads of each of the payee's app records before \
+              the Homeserver reads of each of the payee's app records before \
               handoff",
     },
 };

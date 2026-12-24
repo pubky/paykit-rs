@@ -205,12 +205,13 @@ async fn late_answer_stops_the_next_payment(world: &World) -> TestResult {
 
     pay(wallet.clone(), first).await;
     held_back(world, 1).await;
-    // Unconfirmed after the grace of Paykit spec 7.2, on the host's timer.
-    let shown = soon(preview(&wallet, payee)).await?;
-    let Err(WalletError::NeedsUser { failure }) = shown else {
-        return Err("the preview needs the user".into());
+    // Unconfirmed after the grace of Paykit spec 7.2, on the host's timer and by its clock.
+    world.advance_ms(2_000);
+    let unconfirmed = match soon(preview(&wallet, payee)).await? {
+        Err(WalletError::NeedsUser { failure }) => failure.refusal().ok_or("missing refusal")?,
+        Err(error) => return Err(error.into()),
+        Ok(shown) => return Err(format!("shown under an unconfirmed copy: {shown:?}").into()),
     };
-    let unconfirmed = failure.refusal().ok_or("missing refusal")?;
     assert!(matches!(
         unconfirmed.kind(),
         RefusalKind::IdentityUnconfirmed
