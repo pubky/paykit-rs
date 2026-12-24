@@ -546,7 +546,6 @@ async fn test_allowance_sighting_independent_of_the_proof_replaces_it_and_outliv
     // request's deadline and the 30 days after it pass, and a resume prunes the entry and the
     // record. The facts stay: the ledger still lists the attempt.
     Box::pin(payer.resume_payments()).await.unwrap();
-    Box::pin(payer.flush()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
     let sale = shop
         .payee_activity()

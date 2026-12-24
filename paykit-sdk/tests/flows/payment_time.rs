@@ -96,7 +96,6 @@ async fn paid_dated(
     w.rail.settle_at(&pending.attempt_id(), paid_at);
     w.clock.advance_ms(1_000);
     let resumed = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"
@@ -212,7 +211,6 @@ async fn test_payment_time_billing_period_evidence_before_the_request_is_not_cre
     w.rail.settle_at(&pending.attempt_id(), paid_at);
     w.clock.advance_ms(1_000);
     let resumed = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"

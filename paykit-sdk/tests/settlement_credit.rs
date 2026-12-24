@@ -1947,7 +1947,6 @@ async fn dated_before_the_request(world: &World) -> TestResult {
     rail.settle_at(&pending.attempt_id(), created - 1);
     world.advance_ms(1_000);
     buyer.resume_payments().await?;
-    buyer.flush().await?;
     seller_wallet.receive(None).await?;
     let sale = seller_wallet
         .payee_activity()

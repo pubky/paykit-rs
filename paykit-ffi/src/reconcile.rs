@@ -86,8 +86,7 @@ pub enum ConfirmedResolution {
 #[uniffi::export]
 impl NativeWallet {
     /// Reconcile the journal and claims against method history and shared records.
-    /// Return the outcomes and payments still in doubt (Paykit spec 7.3). It only queues the
-    /// messages of these payments: call `flush` after it, also when it returned nothing.
+    /// Return the outcomes and payments still in doubt (Paykit spec 7.3).
     pub async fn reconcile(&self) -> Result<WalletReconciliation, WalletError> {
         let flights = self.rail().flights().clone();
         self.with_wallet(move |app| {
@@ -198,8 +197,6 @@ impl NativeWallet {
     ///   upload, or a raise of the block floor to send again. The call makes none of these
     ///   itself. Nothing ended, though the call may have reconciled already, which is safe to
     ///   repeat; call again after the next `receive`, show nothing.
-    ///
-    /// It only queues the messages of the payments it finished: call `flush` after it.
     ///
     /// It asks the user nothing, also when the wallet can't verify its history, as after more
     /// than 30 days away: the end of reconcile mode ends that too (Dispatch spec 8.3).

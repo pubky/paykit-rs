@@ -43,7 +43,6 @@ async fn paid_after_failed_by(
     };
     w.rail.complete_after_failure(&attempt_id);
     let resumed = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"
@@ -154,7 +153,6 @@ async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_on
     }
     w.rail.settle(&attempt_id, true);
     let resumed = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     assert!(
         resumed.iter().any(
             |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
@@ -266,7 +264,6 @@ async fn test_notices_claim_failure_read_by_an_unwritten_outcome_outlives_the_cl
         .unwrap()
         .is_none());
     let resumed = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     assert!(
         resumed.iter().any(
             |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
@@ -414,7 +411,6 @@ async fn test_notices_late_receipt_raised_by_an_owner_restored_from_before_the_f
     };
     w.rail.complete_after_failure(&attempt_id);
     wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     drop(wallet);
     let mut restored = Paykit::restore(

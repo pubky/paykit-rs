@@ -215,7 +215,6 @@ async fn check_subscription_periods(
                 "{outcomes:?}"
             );
             assert_eq!(rail.pay_calls(&attempt_id), 2);
-            Box::pin(buyer.flush()).await?;
             attempt_id
         } else {
             let PayOutcome::Paid { attempt_id, .. } = result.outcome? else {

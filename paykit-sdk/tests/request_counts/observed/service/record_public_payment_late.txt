@@ -7,7 +7,7 @@
 # change in the pull request.
 
 action: record_public_payment_late
-what: once its Dispatch can be reached again, the wallet's Paykit::resume_payments records the attempt pay_public_endpoint_dispatch_unreachable handed off, through Transport::send_before, and the Paykit::flush after it sends the proof; clock: right after it
+what: once its Dispatch can be reached again, the wallet's Paykit::resume_payments records the attempt pay_public_endpoint_dispatch_unreachable handed off, through Transport::send_before; clock: right after it
 latency: 80 ms per request
 
 totals
@@ -17,8 +17,8 @@ totals
   virtual time: 640 ms
   rounds: 8
   wire bytes: up 11414, down 9122
-  store calls: get 171, scan 113, commit 22, commit_if 0, acquire 0
-  store bytes: read 69292, scanned 101443, written 122762
+  store calls: get 151, scan 106, commit 21, commit_if 0, acquire 0
+  store bytes: read 68452, scanned 92872, written 122439
   timers armed: none
   rail calls: none
 
@@ -29,21 +29,18 @@ marks
 
 store bytes scanned by key family
   chain/: 0
-  kbt/: 189
+  kbt/: 252
   ocert/: 1706
   opq/: 52082
-  out/: 18146
+  out/: 7202
   outgone/: 0
-  p/paykit/ao/: 0
-  p/paykit/ap/: 0
-  p/paykit/bw/: 0
   p/paykit/dw/: 0
   p/paykit/j/: 24465
   p/paykit/jf/: 2094
   p/paykit/kc/: 0
   p/paykit/po/: 372
   p/paykit/ps/: 0
-  sent/: 2310
+  sent/: 4620
   sentt/: 79
 
 calls in order

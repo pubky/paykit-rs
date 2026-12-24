@@ -7703,7 +7703,7 @@ impl Paykit {
         self.save(entry).await?;
         if let Some(msg_id) = entry.acceptance_msg_id.clone() {
             // Not awaited for paying: a delivery failure leaves it queued.
-            if let Err(error) = self.send_for_payment(&msg_id).await {
+            if let Err(error) = self.send_message(&msg_id).await {
                 unless_stop(error)?;
             }
         }
@@ -8236,8 +8236,7 @@ impl Paykit {
     }
 
     /// Steps 3 and 4: the outcome, the activity record and the proof, in one batch, then
-    /// the proof is sent, or left to a flush in a resume ([`Paykit::send_for_payment`]). A
-    /// failure to write a payment made is reported as
+    /// the proof is sent. A failure to write a payment made is reported as
     /// [`PayOutcome::PaidOutcomeUnwritten`], never as the payment's error (Paykit spec 7.2),
     /// unless it stops the wallet, which a payment call tells as
     /// [`PayOutcome::PaidUnreported`] ([`Paykit::told_after_the_call`]).
@@ -8332,7 +8331,7 @@ impl Paykit {
             // After the payment and its outcome's batch, which finished the entry: the payment
             // is reported `Paid`, as nothing later reports a finished entry, and a delivery
             // failure, a stop included, leaves the proof queued for the outbox to meet again.
-            let _ = self.send_for_payment(&msg_id).await;
+            let _ = self.send_message(&msg_id).await;
         }
         Ok(PayOutcome::Paid {
             attempt_id,
@@ -9006,11 +9005,12 @@ impl Paykit {
     /// is resolved only from a history that survives a restore. A repeat on an idempotent
     /// method passes every check a first handoff does.
     ///
-    /// **Messages.** The acceptances and proofs of these payments, and what a kept batch queued,
-    /// stay queued: the host calls [`Paykit::flush`] after this call, also when it returned
-    /// nothing. So no counterparty that can't be reached delays it, but for the payee of an open
-    /// payment it repeats, whose `identity.json` and endpoints are read again, and for a
-    /// restore's first read still owed, made as [`Paykit::receive`] makes it.
+    /// **Messages.** For a host that sends apart ([`Paykit::send_apart`]), the acceptances and
+    /// proofs of these payments go after the call. So it waits for no counterparty but the payee
+    /// of an open payment it repeats, whose `identity.json` and endpoints are read again.
+    /// Without that it also waits for the payee it sends a proof to, and the proof of a payment
+    /// that a batch kept from an earlier call ended goes with the next [`Paykit::flush`]. Other
+    /// queued messages wait for a flush.
     ///
     /// **Journal pruning** (Paykit spec 7.1, 7.2; Dispatch spec 6.3). After every payment's own
     /// work, a resume drops the `Finished` and `Abandoned` entries past their claim's window:
@@ -9068,7 +9068,6 @@ impl Paykit {
         // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
         // are kept for this call only, whatever it returns.
         let _lookups = self.resume_lookups.start();
-        let _queued = self.leave_messages_queued();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.resume_payments_inner()).await
     }
@@ -9181,10 +9180,9 @@ impl Paykit {
             on_heap(|| self.record_ledger_outcomes()).await?;
         }
         // An outcome whose batch got no answer is kept: it is sent once more, so the payment can
-        // still end in this call. The messages queued, an acceptance or a proof among them, are
-        // left to the host's flush, so the resume waits for none of their recipients. A
-        // wallet-wide stop met here is returned. Pruning comes last, so after a stop every
-        // entry this call finished is still listed by `payments`.
+        // still end in this call. No queued message is tried, so the resume waits for none of
+        // their recipients. A wallet-wide stop met here is returned. Pruning comes last, so
+        // after a stop every entry this call finished is still listed by `payments`.
         if let Err(error) = self.send_kept_batches().await {
             if stops_resume(&error) {
                 return Err(error);
@@ -9196,6 +9194,19 @@ impl Paykit {
         let after = EntryFacts::of(&self.journal_with_facts().await?);
         let out = resume_outcomes(&before, &after, &turns);
         self.record_payment_outcomes(&out).await?;
+        // A payment that a kept batch ended never came to its own step, which sends the proof:
+        // it goes apart here, as the others do. For another host it stays queued for a flush.
+        if self.senders.apart {
+            for outcome in &out {
+                if let PayOutcome::Paid {
+                    proof_msg_id: Some(proof),
+                    ..
+                } = outcome
+                {
+                    self.send_later(proof).await?;
+                }
+            }
+        }
         // A failure stands only while what it failed at is still to do: a step's while its
         // entry is open, an owed acceptance's while the entry still owes it, a recheck's
         // lookup while the recheck still asks. A later resume meets it again. One whose work

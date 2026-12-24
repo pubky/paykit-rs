@@ -518,8 +518,6 @@ async fn payment(
         .find(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == attempt))
         .ok_or("the background settle outcome did not reach the host after reopen")?;
     let finished = Box::pin(restored.resume_payments()).await?;
-    // The background settle and the resume leave the proof to the host's flush.
-    while Box::pin(restored.flush()).await? {}
     assert!(finished
         .iter()
         .any(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == attempt)));

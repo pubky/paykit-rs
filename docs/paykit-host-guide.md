@@ -689,8 +689,8 @@ spec 11, 12.4).
 After loading, read the durable journal with `Paykit::payments()`. Match the
 existing `PaymentView::attempt_id` and use its `stage` to track progress. A durable
 `Stage::RailPaid` entry means the rail paid, with outcome reporting still
-pending. Use `resume_payments` to progress outstanding work, then call `flush`
-to send what it queued, and read `payments()` again to refresh the journal view.
+pending. Use `resume_payments` to progress outstanding work, then read
+`payments()` again to refresh the journal view.
 
 `resume_payments` returns every payment outcome the host has not yet acknowledged:
 one outcome for each payment that is still open, one for each payment the call ended,
@@ -797,7 +797,7 @@ payment of that request, by hand too, is refused as
 `NotNowReason::ValueAwaitsKey`, since the record may show it paid. Once the
 signer has stored the key, the record opens at the next `receive`. The first
 finish after that reconciles again: a payment made after the backup, which only
-that record names, is reported and its proof queued for `flush`. That is why the finish is
+that record names, is reported and its proof sent. That is why the finish is
 called at every start. Until then nothing needs the user, and a key that never
 comes leaves that one request unpaid through Paykit.
 
@@ -1206,7 +1206,7 @@ Start a pass over the queue (Dispatch spec 11):
 - when the app starts, returns to the foreground or gets its network back;
 - after a `receive` whose report shows another `generation` or `sequence` than the report before it;
 - after a call of the host's own that queues something, such as `publishListTo` in the wallet bindings;
-- after every `resumePayments`, `reconcile` and `finishReconciliation`, also one that returned nothing: they send no message, and leave the acceptances and proofs of the payments they finish, and what a kept batch queued, to `flush`. So no contact that can't be reached delays them. A payment that ends in the background, once the method answers late, queues its proof in the same way, and its record moves the `sequence` the next `receive` reports, which starts a pass as above;
+- after `resumePayments`, `reconcile` and `finishReconciliation`, which try no message queued before them, so that no contact that can't be reached delays them;
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
@@ -1219,7 +1219,7 @@ In the wallet bindings, each contact's messages go on their own. A call that sen
 - A call that answers with the delivery of its one message (`sendRequest`, `proposeAllowance`, `proposeExecutableAllowance`, `sendPeriodDetails`, `acceptSubscription`, `acceptSubscriptionUnderAllowance`) waits until that message was tried. A host that stops waiting leaves it queued, and it goes all the same.
 - `flush` returns `false` once every send under way at that moment has ended, those of earlier calls included. Call it until then before the app goes to the background: what the system stops there stays queued until a later pass. A cancelled `flush` ends only the wait.
 
-A Rust host gets the same from `Paykit::send_apart`. It then takes the contacts with something to send after every call on the wallet (`Paykit::take_sendings`) and drives each in a task of its own (`Paykit::send_step`, whose documentation has the loop). Without it, `Paykit::flush` and every call that sends hold the wallet while they look a contact up.
+A Rust host gets the same from `Paykit::send_apart`. It then takes the contacts with something to send after every call on the wallet (`Paykit::take_sendings`) and drives each in a task of its own (`Paykit::send_step`, whose documentation has the loop). Without it, `Paykit::flush` and every call that sends hold the wallet while they look a contact up, and the proof of a payment whose outcome only a later `Paykit::resume_payments` could write may wait for the next `Paykit::flush`.
 
 A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
 

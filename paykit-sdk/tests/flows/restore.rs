@@ -677,7 +677,6 @@ async fn test_restore_resolves_a_restored_journal_entry_and_sends_its_proof() {
         "{report:?}"
     );
     app.finish_restore().await.unwrap();
-    app.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     assert_eq!(
         shop.payee_activity().await.unwrap()[0].status,
@@ -877,7 +876,6 @@ async fn test_restore_restored_failure_found_paid_keeps_its_claim_failure_throug
         "{refused:?}"
     );
     let resumed = app.resume_payments().await.unwrap();
-    app.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"
@@ -1005,7 +1003,6 @@ async fn test_restore_paid_attempt_after_the_backup_writes_and_sends_its_proof()
     // gone (Paykit spec 7.2), and the payee gets it and verifies it.
     assert!(record_holds_proof(&app, &request).await);
     app.finish_restore().await.unwrap();
-    app.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales[0].status, paykit_sdk::PayeeStatus::ProofReceived);
@@ -1115,7 +1112,6 @@ async fn test_restore_paid_attempt_to_a_single_use_list_endpoint_sends_its_proof
 
     let mut app = restored(&w, &backup).await;
     let report = app.reconcile().await.unwrap();
-    app.flush().await.unwrap();
     assert!(report.doubtful.is_empty(), "{report:?}");
     assert!(record_holds_proof(&app, &request).await);
     shop.receive(None).await.unwrap();
@@ -2497,7 +2493,6 @@ async fn test_restore_failure_rebuilt_that_completed_after_all_sends_its_proof()
     // 7.2).
     w.rail.complete_after_failure(&attempt_id);
     let resumed = app.resume_payments().await.unwrap();
-    app.flush().await.unwrap();
     assert!(
         matches!(
             resumed.as_slice(),
@@ -3419,7 +3414,6 @@ async fn restored_with_a_released_acceptance(
     drop(wallet);
     let mut app = restored(&w, &backup).await;
     app.reconcile().await.unwrap();
-    app.flush().await.unwrap();
     (w, app, shop, request)
 }
 
@@ -5783,7 +5777,6 @@ async fn test_restore_rebuilds_a_priced_outcome_without_authorizing_another_hand
     );
     assert_eq!(app.payments().await.unwrap()[0].paid, None);
     app.resume_payments().await.unwrap();
-    app.flush().await.unwrap();
     assert_eq!(w.rail.executions(&attempt_id), 1);
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
@@ -6904,7 +6897,6 @@ async fn test_restore_in_place_keeps_the_installations_claim_failure_over_an_old
         .unwrap()
         .is_none());
     again.resume_payments().await.unwrap();
-    again.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let record = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());

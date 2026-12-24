@@ -211,7 +211,6 @@ async fn pay_public(disconnect: bool) {
     }
     wallet.resume_payments().await.unwrap();
     wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     let claim = wallet
         .app_mut()
         .read_claim(&entries[0].obligation)
@@ -872,7 +871,6 @@ async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool
     restored.reconcile().await.unwrap();
     restored.finish_restore().await.unwrap();
     let outcomes = restored.resume_payments().await.unwrap();
-    restored.flush().await.unwrap();
     assert!(
         matches!(
             outcomes.as_slice(),

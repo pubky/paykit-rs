@@ -3927,7 +3927,6 @@ async fn restored_compacted_failure_paid(history_first: bool) {
         assert_eq!(seen_from(facts), json!({"kind": "paid_history"}));
     }
     Box::pin(restored.resume_payments()).await.unwrap();
-    Box::pin(restored.flush()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
     let sale = shop
         .payee_activity()
@@ -4033,7 +4032,6 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
     let declared = history_without_answer(&world);
     world.rail.complete_after_failure(&attempt_id);
     Box::pin(payer.resume_payments()).await.unwrap();
-    Box::pin(payer.flush()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
     let sale = shop
         .payee_activity()
@@ -8851,7 +8849,6 @@ async fn first_read_of_a_settled_tombstone(receipted: bool) {
     // generation. The shop's receipts supersede the payer records it confirms.
     world.rail.settle(&hanging, true);
     let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
-    Box::pin(payer.flush()).await.unwrap();
     for outcome in &outcomes {
         payer.acknowledge_payment_outcome(outcome).await.unwrap();
     }
@@ -9161,7 +9158,6 @@ async fn settled_tombstone_seen_paid_before(later: LaterRead) {
     let third = Box::pin(change_dropping(&world, &second, &mut payer, &[], [75; 32])).await;
     world.rail.settle(&hanging, true);
     let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
-    Box::pin(payer.flush()).await.unwrap();
     for outcome in &outcomes {
         payer.acknowledge_payment_outcome(outcome).await.unwrap();
     }
@@ -9340,7 +9336,7 @@ async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_
         .unwrap();
     assert_eq!(usage_pending.lifetime().as_str(), "60");
 
-    // Once the payment settles paid, resume reports it paid once, queues the proof, and
+    // Once the payment settles paid, resume reports it paid once, delivers the proof, and
     // marks the ledger entry spent (Done).
     world.rail.settle(&first, true);
     let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
@@ -9355,7 +9351,6 @@ async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_
         payer.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(Box::pin(payer.resume_payments()).await.unwrap().is_empty());
-    Box::pin(payer.flush()).await.unwrap();
     let (ledger, _) = only_ledger(&payer).await;
     assert_eq!(
         ledger.entries[0].outcome,

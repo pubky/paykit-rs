@@ -326,10 +326,9 @@ impl Paykit {
     /// journal's payments, resolve the own open attempts the payment method's history can,
     /// and report what stays doubtful. An own attempt the journal lacks that was marked `failed`
     /// has its proof sent too, once the method's own answer to its handoff says it was paid
-    /// ([`crate::Rail::handoff_answer`]). The proofs and acceptances are only queued, as in
-    /// [`Paykit::resume_payments`]: the host calls [`Paykit::flush`] after the call, whatever
-    /// it returned, and the re-send requests after a restore go with the next
-    /// [`Paykit::receive`]. The app stays in reconcile mode until
+    /// ([`crate::Rail::handoff_answer`]). Of the messages queued it sends only those of these
+    /// payments, as [`Paykit::resume_payments`]; the re-send requests after a restore go with
+    /// the next [`Paykit::receive`]. The app stays in reconcile mode until
     /// [`Paykit::finish_reconcile`] ends it.
     ///
     /// # Errors
@@ -346,7 +345,6 @@ impl Paykit {
     pub async fn reconcile(&mut self) -> Result<ReconcileReport> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        let _queued = self.leave_messages_queued();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.reconcile_inner(false)).await
     }
@@ -1443,8 +1441,6 @@ impl Paykit {
     ///   finds the wait later has reconciled already, which is safe to run again. Call again
     ///   after the next receive and show nothing.
     ///
-    /// It sends no message, as [`Paykit::reconcile`]: the host calls [`Paykit::flush`] after it.
-    ///
     /// It asks the user nothing, also when the app can't verify its history, as after more
     /// than 30 days away: the end of the mode ends that too (Dispatch spec 8.3). The answer
     /// comes from state only: a call that answers `Later` leaves the next call the same answer
@@ -1484,7 +1480,6 @@ impl Paykit {
     pub async fn finish_reconcile(&mut self) -> Result<ReconcileFinish> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        let _queued = self.leave_messages_queued();
         on_heap(|| self.finish_reconcile_inner()).await
     }
 

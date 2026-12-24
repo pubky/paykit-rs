@@ -795,10 +795,6 @@ pub struct Paykit {
     /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
     /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
     pub(crate) resume_lookups: crate::executor::ResumeLookups,
-    /// Held, as a clone, by each resume and reconciliation under way: the acceptances and
-    /// proofs they queue are left to a flush ([`Paykit::send_for_payment`]). A clone dropped
-    /// with a cancelled call ends it too.
-    pub(crate) messages_wait: Arc<()>,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
@@ -970,7 +966,6 @@ impl Paykit {
             timer,
             lookups: HashMap::new(),
             resume_lookups: Default::default(),
-            messages_wait: Arc::default(),
             last_public_read: None,
             config,
             hold_bound_owed: true,
@@ -2466,8 +2461,7 @@ impl Paykit {
     }
 
     /// Try queued messages, at most four a call and within the client's time budget (Dispatch
-    /// spec 11). This is what sends the Private Payment Lists a receive queued, and the
-    /// acceptances and proofs a resume or a reconciliation queued.
+    /// spec 11). This is what sends the Private Payment Lists a receive queued.
     ///
     /// Returns `true` while the client's pass over the outbox has messages left that it hasn't
     /// tried ([`OutboxReport::more`](pubky_dispatch_client::app::OutboxReport::more)): call

@@ -159,26 +159,6 @@ impl Paykit {
         Box::pin(self.app.flush_message(msg_id)).await
     }
 
-    /// Try `msg_id`, the acceptance or the proof of a payment just queued. A resume or a
-    /// reconciliation leaves it queued for the host's next [`Paykit::flush`], so it waits for
-    /// no payee ([`Paykit::leave_messages_queued`]).
-    pub(crate) async fn send_for_payment(
-        &mut self,
-        msg_id: &str,
-    ) -> std::result::Result<(), AppError> {
-        if std::sync::Arc::strong_count(&self.messages_wait) > 1 {
-            return Ok(());
-        }
-        self.send_message(msg_id).await.map(|_| ())
-    }
-
-    /// Leave the messages of payments queued while the answer is held
-    /// ([`Paykit::send_for_payment`]).
-    #[must_use]
-    pub(crate) fn leave_messages_queued(&self) -> std::sync::Arc<()> {
-        std::sync::Arc::clone(&self.messages_wait)
-    }
-
     /// Flush the outbox. Its error is Paykit's own: the list step before the flush can
     /// fail outside the client, such as the random generator a fresh withdrawal needs, and
     /// that failure is reported as itself, never as a corrupt store.
@@ -202,7 +182,7 @@ impl Paykit {
         Ok(report)
     }
 
-    /// Send the batches kept from earlier calls to the own Dispatch, and no queued message, so
+    /// Send the batches kept from earlier calls to the own Dispatch, and try no message, so
     /// the caller waits for no counterparty. The steps before a flush run as there
     /// ([`Paykit::send_outbox`]): what the carried lists owe is recorded, and what a restore
     /// holds past its deadline is given up. A batch that can't be sent now stays kept.

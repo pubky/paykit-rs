@@ -400,7 +400,6 @@ async fn test_other_app_failed_attempt_held_until_its_claim_settles_alone() {
     held_automatically(&w, &mut second, &request, attempt).await;
     w.rail.complete_after_failure(&attempt);
     first.resume_payments().await.unwrap();
-    first.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let record = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());

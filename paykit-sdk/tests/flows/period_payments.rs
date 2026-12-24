@@ -493,7 +493,6 @@ async fn confirm_period_settlement(terms: SettlementTerms, after_start_ms: u64, 
     // The payer first learns the result after the deadline, even when it was paid on time.
     w.clock.advance_ms(1_000);
     let outcome = payer.resume_payments().await.unwrap();
-    payer.flush().await.unwrap();
     assert!(matches!(outcome.as_slice(), [PayOutcome::Paid { .. }]));
 
     let mut second = w
@@ -1620,7 +1619,6 @@ async fn restore_before_original_completion(answered: bool, priced: bool) {
     };
 
     let first = wallet.resume_payments().await.unwrap();
-    wallet.flush().await.unwrap();
     let [PayOutcome::Paid {
         attempt_id,
         proof_msg_id: Some(original_id),
@@ -3300,7 +3298,6 @@ async fn test_period_payments_reconcile_finds_a_period_paid_after_the_backup() {
     drop(wallet);
     let mut app = restored(&w, &backup).await;
     let report = app.reconcile().await.unwrap();
-    app.flush().await.unwrap();
     assert!(report.doubtful.is_empty(), "{report:?}");
     assert!(
         report

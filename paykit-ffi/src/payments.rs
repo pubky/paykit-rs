@@ -355,8 +355,6 @@ impl NativeWallet {
     ///
     /// Returns all payment outcomes not yet acknowledged by the host, including outcomes
     /// produced by a background settle, a cancelled call, or before a restart (Paykit spec 7.2).
-    /// It only queues the acceptances and proofs of these payments: call `flush` after it, also
-    /// when it returned nothing.
     pub async fn resume_payments(&self) -> Result<Vec<PaymentOutcome>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {

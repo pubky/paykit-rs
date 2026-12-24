@@ -4644,7 +4644,7 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
     assert!(wallet.resume_payments().await.unwrap().is_empty());
     assert_eq!(stage(&wallet, &attempt_id).await, Stage::Finished);
 
-    // The payment settles after all: the next resume reports it paid once and queues the proof.
+    // The payment settles after all: the next resume reports it paid once and sends the proof.
     w.rail.settle(&attempt_id, true);
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
@@ -4658,7 +4658,6 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
         wallet.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(wallet.resume_payments().await.unwrap().is_empty());
-    wallet.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -4737,7 +4736,6 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
         restored.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(restored.resume_payments().await.unwrap().is_empty());
-    restored.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -5042,7 +5040,6 @@ async fn test_resume_finished_done_handoff_failed_then_paid_does_not_mark_failed
     // stays false because the claim shows `done`, not `failed`.
     w.rail.complete_after_failure(&attempt_id);
     let late = restored.resume_payments().await.unwrap();
-    restored.flush().await.unwrap();
     assert!(
         matches!(
             late.as_slice(),
@@ -6089,14 +6086,18 @@ async fn assert_accepted(wallet: &Paykit, msg_id: &str) {
     );
 }
 
-/// A payment's proof goes with the host's flush after the resume, also when only a kept batch
-/// wrote its outcome, so the payment's own step never came to it (Paykit spec 7.2).
+/// A payment's proof goes also when only a kept batch wrote its outcome, so the payment's own
+/// step never came to it (Paykit spec 7.2): by itself for a host that sends apart, else with
+/// the flush after the resume.
 #[tokio::test]
-async fn test_flush_after_a_resume_sends_the_proof_of_an_outcome_a_kept_batch_wrote() {
-    for later_payment in [false, true] {
+async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
+    for (later_payment, apart) in [(false, false), (true, false), (false, true), (true, true)] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let attempts = two_in_flight(&w, &mut wallet).await;
+        if apart {
+            wallet.send_apart();
+        }
         w.rail.settle(&attempts[0], true);
         w.alice.dispatch().fail_next(Fault::LoseAnswer {
             path: "/ops".into(),
@@ -6108,7 +6109,11 @@ async fn test_flush_after_a_resume_sends_the_proof_of_an_outcome_a_kept_batch_wr
         wallet.resume_payments().await.unwrap();
         wallet.resume_payments().await.unwrap();
         assert_eq!(stage(&wallet, &attempts[0]).await, Stage::Finished);
-        while wallet.flush().await.unwrap() {}
+        if apart {
+            crate::senders::finish_all(&mut wallet).await;
+        } else {
+            while wallet.flush().await.unwrap() {}
+        }
         let proof = wallet
             .payment_outcomes()
             .await
@@ -6200,7 +6205,8 @@ async fn wallet_with_a_payment_to_carol(
 }
 
 /// Queue a rejection of `request` that bob's Dispatch doesn't take, then let his Homeserver
-/// answer nothing more, his identity due to be read again (Dispatch spec 4.3). Returns the rejection's `msg_id`.
+/// answer nothing more, his identity due to be read again (Dispatch spec 4.3). Returns the
+/// rejection's `msg_id`.
 async fn queue_for_silent_bob(
     w: &World,
     wallet: &mut Paykit,
@@ -6224,7 +6230,7 @@ async fn queue_for_silent_bob(
 }
 
 /// Nothing was asked of bob since `before`, and once he answers again, a flush sends him the
-/// rejection and, for a payment made to carol, sends her its proof.
+/// rejection. A payment made to carol is finished, its proof with her.
 async fn flush_sends_what_waited(
     w: &World,
     wallet: &mut Paykit,
@@ -6234,10 +6240,8 @@ async fn flush_sends_what_waited(
 ) {
     let log = w.router.log().split_off(before);
     assert_eq!(homeserver.asked.load(Ordering::SeqCst), 0);
-    for contact in [&w.bob, &w.carol] {
-        let asked = requests_with(&log, [contact.origin(), ""]);
-        assert!(asked.is_empty(), "{log:?}");
-    }
+    let asked = requests_with(&log, [w.bob.origin(), ""]);
+    assert!(asked.is_empty(), "{log:?}");
     homeserver.silence(None);
     while wallet.flush().await.unwrap() {}
     assert_accepted(wallet, rejection).await;
@@ -6313,4 +6317,35 @@ async fn test_finish_reconcile_asks_nothing_of_a_contact_that_never_answers() {
         let waited = (before, rejection.as_str());
         flush_sends_what_waited(&w, &mut restored, &homeserver, waited, paid).await;
     }
+}
+
+/// For a host that sends apart, a resume doesn't wait for the payee of a payment it finishes
+/// either: the proof goes once she answers, with no flush (Dispatch spec 11).
+#[tokio::test]
+async fn test_resume_sending_apart_waits_for_no_payee() {
+    let w = World::new();
+    let homeserver = SilentHomeserver::new(&w);
+    let (mut wallet, _, paid) = wallet_with_a_payment_to_carol(&w, &homeserver, true).await;
+    let paid = paid.expect("a payment to carol");
+    wallet.send_apart();
+    w.clock
+        .advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS + 1);
+    homeserver.silence(Some(w.carol_id()));
+    w.rail.settle(&paid, true);
+    let before = w.router.log().len();
+    let outcomes = wallet.resume_payments().await.unwrap();
+    let [PayOutcome::Paid {
+        proof_msg_id: Some(proof),
+        ..
+    }] = outcomes.as_slice()
+    else {
+        panic!("{outcomes:?}");
+    };
+    assert_eq!(homeserver.asked.load(Ordering::SeqCst), 0);
+    let log = w.router.log().split_off(before);
+    let asked = requests_with(&log, [w.carol.origin(), ""]);
+    assert!(asked.is_empty(), "{log:?}");
+    homeserver.silence(None);
+    crate::senders::finish_all(&mut wallet).await;
+    assert_accepted(&wallet, proof).await;
 }
