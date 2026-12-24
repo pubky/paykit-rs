@@ -139,7 +139,7 @@ pub(crate) fn over_a_delete(mut record: ActivityRecord, held: &SharedRecord) -> 
 
 /// Whether the app read a delete of the record it holds `held` of: with a copy it keeps, or
 /// with none.
-fn read_deleted(held: &SharedRecord) -> bool {
+pub(crate) fn read_deleted(held: &SharedRecord) -> bool {
     held.deleted || held.content == RecordContent::Deleted
 }
 
@@ -267,16 +267,18 @@ impl Paykit {
                 && self.dated_before_a_loss(date_ms).await?)
     }
 
-    /// Whether a payment `by` of the one-time `request`, or of its Billing Period `period`, is
-    /// in doubt because the payer may have paid it under a record that was moved (Paykit spec
-    /// 6.1, "Not here"). `from_the_start` is whether the app holds the occurrence's record
+    /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
+    /// been moved, for a payment `by`: a payment, a rejection or a cancellation may be in it
+    /// (Paykit spec 6.1, "Not here"). `from_the_start` is whether the app holds the record
     /// without `manual_only`.
     ///
     /// Such a record was there from the start. One with the mark may have been opened over the
-    /// place of a moved one: that is how an app opens the record of an old request sent again.
-    /// A payment by hand sets the mark too, so an occurrence one left unpaid counts as not
-    /// here as well, which is the safe side. So does a copy over a delete ([`over_a_delete`]).
-    pub(crate) async fn occurrence_may_be_moved(
+    /// place of a moved one, as the record of an old request sent again is, or written back by
+    /// an app that couldn't tell what was moved, also with an acceptance (Paykit spec 6.1, "Here
+    /// counts"). A payment by hand sets the mark too, so an occurrence one left unpaid counts as
+    /// not here as well, which is the safe side. So does a copy over a delete
+    /// ([`over_a_delete`]).
+    pub(crate) async fn record_may_be_moved(
         &self,
         request: &StoredMessage,
         period: Option<PeriodRef>,
@@ -295,39 +297,39 @@ impl Paykit {
             .transpose()?;
         let target = occurrence_target(request, period);
         let absent = self.absent(&target.record_target(), date).await?;
-        let deadline = body.attempt_deadline(named.as_ref())?;
+        let deadline = match named {
+            None if body.is_recurring() => body.acceptance_end(),
+            named => body.attempt_deadline(named.as_ref())?,
+        };
         let kept = kept_by_deadline(deadline, self.now(), self.service_time());
         Ok(absent.doubtful(by, kept))
     }
 
-    /// [`Paykit::occurrence_may_be_moved`], the occurrence's record read first: the check a
-    /// payment makes before it is planned, one call that judges what the app holds, with no
-    /// request.
+    /// [`Paykit::record_may_be_moved`] for a payment `by` of the one-time `request`, or of its
+    /// Billing Period `period`: the check a payment makes before it is planned, which judges
+    /// what the app holds, with no request.
     ///
     /// A recurring request decides for its Billing Periods, whatever their own records, dates
-    /// and deadlines: the copy of a request whose delete the app read may lack a cancellation.
-    /// Any other request that may have been moved needs no look here. An automatic payment is
-    /// refused by its `manual_only`, and by hand it counts as here once accepted, before which
-    /// no period is paid.
+    /// and deadlines: a record of it that was moved may hold a cancellation.
     pub(crate) async fn payment_may_be_moved(
         &self,
         request: &StoredMessage,
         period: Option<PeriodRef>,
         by: Initiator,
     ) -> Result<bool> {
-        if period.is_some()
-            && self
-                .kept_over_a_delete(&occurrence_target(request, None))
+        for record in period.map(|_| None).into_iter().chain([period]) {
+            let held = self
+                .held_activity(&occurrence_target(request, record))
+                .await?;
+            let from_the_start = held.is_some_and(|held| !held.manual_only);
+            if self
+                .record_may_be_moved(request, record, from_the_start, by)
                 .await?
-        {
-            return Ok(true);
+            {
+                return Ok(true);
+            }
         }
-        let here = self
-            .held_activity(&occurrence_target(request, period))
-            .await?;
-        let from_the_start = here.is_some_and(|record| !record.manual_only);
-        self.occurrence_may_be_moved(request, period, from_the_start, by)
-            .await
+        Ok(false)
     }
 
     /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
@@ -435,13 +437,8 @@ impl Paykit {
             }
             let held = self.app.shared_record(&record).await?;
             let mut activity = match self.read_activity(&target, held.as_ref()) {
-                Some(copy) => {
-                    let deleted = held.is_some_and(|held| held.deleted);
-                    if !deleted || copy.proof.is_some() || copy.receipt.is_some() {
-                        continue;
-                    }
-                    copy
-                }
+                Some(copy) if held.as_ref().is_some_and(|held| held.deleted) => copy,
+                Some(_) => continue,
                 None => {
                     let at = target.record_target();
                     if holds_activity(held.as_ref())
@@ -503,7 +500,7 @@ impl Paykit {
     }
 }
 
-/// The date of the one-time `request`, or of its Billing Period `period` (Paykit spec 6.1).
+/// The date of `request`, or of its Billing Period `period` (Paykit spec 6.1).
 fn occurrence_date(request: &StoredMessage, period: Option<PeriodRef>) -> Result<u64> {
     let Body::PaymentRequest(body) = request.body() else {
         return Err(PaykitError::corrupt());
@@ -514,7 +511,7 @@ fn occurrence_date(request: &StoredMessage, period: Option<PeriodRef>) -> Result
     })
 }
 
-/// The payer's record of the one-time `request`, or of its Billing Period `period`.
+/// The payer's record of `request`, or of its Billing Period `period`.
 fn occurrence_target(request: &StoredMessage, period: Option<PeriodRef>) -> ActivityTarget {
     let (payee, hash) = (request.sender(), request.hash());
     ActivityTarget::payer(match period {

@@ -8,12 +8,14 @@ use paykit_lib::bodies::PaymentDeadline;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef, RequestStatus,
-    Stage,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef,
+    RequestStatus, Stage,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -21,11 +23,13 @@ use crate::allowances::write_record;
 use crate::common::{
     as_listed, draft, list_version, reconcile_listed, refuse_writes, FinishRestore, World,
 };
+use crate::over_a_delete::credited_by_hand;
 use crate::paid_after_failure::{handed_off_with, undated};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, period_record, request_record,
     subscribed_to, write_payer_record,
 };
+use crate::periods::period_proof;
 use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, restored};
 
 /// Write the history record of `app`'s side `history`, as the own app that moved a record does.
@@ -358,23 +362,66 @@ async fn test_not_here_old_subscription_is_never_paid_automatically() {
         let after_ms = MOVED_AFTER_MS + 2 * DAY_MS;
         let (mut wallet, _shop, request) = sent_again(&w, monthly(), after_ms, moved).await;
         wallet.receive(None).await.unwrap();
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Open);
         wallet.accept_subscription(&request).await.unwrap();
         let paid = by_policy(&mut wallet, &request, february()).await;
         if moved {
             let refused = paid.as_ref().err().and_then(PaykitError::refusal);
             assert!(matches!(refused, Some(Refusal::ManualOnly)), "{paid:?}");
-            // By hand its period goes by its own date.
-            let paid = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
-            assert!(is_paid(&paid), "{paid:?}");
+            // A cancellation of it may have been moved: its user is told before each payment.
+            let shown = as_listed(&wallet, &request).await;
+            assert_eq!(shown.status, RequestStatus::Subscribed);
+            for period in [february(), march()] {
+                w.clock.set_ms(w.clock.now_ms().max(period.starts_at));
+                wallet.receive(None).await.unwrap();
+                let paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+                let over = moved_doubt(&paid);
+                let paid = by_user(&mut wallet, &request, period, over).await;
+                assert!(is_paid(&paid), "{paid:?}");
+            }
+            assert_eq!(executions(&w), 2);
         } else {
             assert!(is_paid(&paid), "{paid:?}");
         }
     }
 }
 
+#[tokio::test]
+async fn test_not_here_subscription_paid_only_by_hand_puts_each_period_in_doubt() {
+    // Whether records of the payer's were moved, until which day the subscription could be
+    // accepted, and whether a cancellation of it may have been moved by day 75.
+    for (moved, open_until, doubtful) in [(true, 1, true), (true, 60, false), (false, 1, false)] {
+        let w = World::new();
+        let draft = monthly().with_proposal_expires_at_ms(START_MS + open_until * DAY_MS);
+        let (mut wallet, _shop, request, _) = on_day_75_of(&w, draft, moved, false).await;
+        // Written so by an own app that couldn't tell what was moved.
+        let mut record = request_record(&w, &wallet, &request).await;
+        record.manual_only = true;
+        record.attempted_periods = vec![february().start_secs()];
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        write_payer_record(&mut wallet, &natural, &record).await;
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Subscribed);
+        let maybe = shown.periods.iter().any(|period| period.may_be_paid);
+        assert_eq!(maybe, doubtful, "{moved} {open_until}");
+        // February isn't old itself.
+        let mut paid = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
+        if doubtful {
+            let over = moved_doubt(&paid);
+            paid = by_user(&mut wallet, &request, february(), over).await;
+        }
+        assert!(is_paid(&paid), "{moved} {open_until}: {paid:?}");
+    }
+}
+
 /// Alice's subscription of day 0, on day 75, in March: January's date is more than 30 days
 /// back, February's 16. `payer` and `payee`: whether records of that side were moved.
-async fn on_day_75(w: &World, payer: bool, payee: bool) -> (Paykit, Paykit, RequestRef, [u8; 32]) {
+pub(crate) async fn on_day_75(
+    w: &World,
+    payer: bool,
+    payee: bool,
+) -> (Paykit, Paykit, RequestRef, [u8; 32]) {
     on_day_75_of(w, monthly(), payer, payee).await
 }
 
@@ -515,7 +562,7 @@ async fn periods_and_kept(shop: &Paykit) -> (usize, usize) {
 }
 
 #[tokio::test]
-async fn test_not_here_payee_keeps_the_proof_of_an_old_period() {
+async fn test_not_here_payee_credits_the_proof_of_an_old_period_only_by_hand() {
     for moved in [true, false] {
         let w = World::new();
         let (mut wallet, mut shop, request, _) = on_day_75(&w, false, moved).await;
@@ -524,10 +571,60 @@ async fn test_not_here_payee_keeps_the_proof_of_an_old_period() {
         // Again at the next receive, whose later write judges it the same.
         for _ in 0..2 {
             shop.receive(None).await.unwrap();
-            let expected = if moved { (0, 1) } else { (1, 0) };
-            assert_eq!(periods_and_kept(&shop).await, expected, "{moved}");
+            // Shown for its user to credit, and still kept.
+            let kept = usize::from(moved);
+            assert_eq!(periods_and_kept(&shop).await, (1, kept), "{moved}");
+        }
+        let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
+        if moved {
+            credited_by_hand(&mut shop, &record).await;
+            assert_eq!(periods_and_kept(&shop).await, (1, 0));
+        } else {
+            assert!(shop.confirm_payment(&record).await.unwrap().is_some());
         }
     }
+}
+
+#[tokio::test]
+async fn test_not_here_payee_credits_by_hand_only_the_payers_own_valid_proof() {
+    let w = World::new();
+    let (_wallet, mut shop, request, _) = on_day_75(&w, false, true).await;
+    let pays = AppScopes::new().pay().build().unwrap();
+    let _carol = w.join(&w.carol, "wallet", pays).await;
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let shop_id = shop.app_id();
+    let prove = |payer, details: Option<[u8; 32]>| {
+        let refs = [request.request_hash].into_iter().chain(details).collect();
+        let kind = "paykit.payment_proof";
+        w.inject(
+            payer,
+            "wallet",
+            &w.bob,
+            &[shop_id],
+            kind,
+            refs,
+            body.clone(),
+        )
+    };
+    // From someone else, or naming details the shop doesn't hold.
+    prove(&w.carol, None);
+    prove(&w.alice, Some([7; 32]));
+    shop.receive(None).await.unwrap();
+    assert_eq!(periods_and_kept(&shop).await, (0, 2));
+    // Of several the first one counts.
+    let first = prove(&w.alice, None);
+    for _ in 0..5 {
+        w.clock.advance_ms(1);
+        prove(&w.alice, None);
+    }
+    shop.receive(None).await.unwrap();
+    assert_eq!(periods_and_kept(&shop).await, (1, 8));
+    let record = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    credited_by_hand(&mut shop, &record).await;
+    let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+    let value = held.content.value().unwrap();
+    let credited = ActivityRecord::read(value, &w.bob_id(), ActivitySide::Payee).unwrap();
+    assert_eq!(credited.proof.unwrap().message().msg_id, first);
 }
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 //! A record that another own app deleted, as one that moved it to the Homeserver does (Paykit
 //! spec 6.1). An app that holds a copy keeps it: a payer never pays on it automatically, and by
 //! hand only over the doubt that it may already be paid. A message for it is kept, and nothing
-//! written, since the record's file may hold more than the copy ("Joining"). An app that holds
+//! written, since the record's file may hold more than the copy ("Joining"); a payee's user may
+//! credit a kept proof by hand. An app that holds
 //! none opens a request's record again for payment by hand only, whatever its date ("A request
 //! that arrives").
 
@@ -10,21 +11,26 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, Refusal, RequestStatus, Stage,
+    PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, ReceiptDetails, Refusal,
+    RequestStatus, Stage, UserConfirmed,
 };
-use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget, SharedRecord};
+use pubky_dispatch_client::app::{
+    Collection as DispatchCollection, RecordContent, RecordTarget, SharedRecord,
+};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
 use pubky_dispatch_core::records::DAY_MS;
 
 use crate::common::{as_listed, endpoint, finish_listing, request_from, World};
-use crate::not_here::{is_paid, moved_doubt, one_time, pay, sent_again, signed, Paid};
+use crate::credit_once::selling;
+use crate::not_here::{is_paid, moved_doubt, on_day_75, one_time, pay, sent_again, signed, Paid};
 use crate::paid_after_failure::{self, handed_off_with, holds, renew_all};
 use crate::period_payments::{
-    by_policy, by_user, details, january, monthly, period_natural, period_record, request_record,
-    subscribed_to, write_payer_record,
+    by_policy, by_user, details, february, january, march, monthly, period_natural, period_record,
+    request_record, subscribed_to, write_payer_record,
 };
+use crate::periods::period_proof;
 use crate::protected_records::inject_proved_delete;
 use crate::provider_loss::executions;
 use crate::publishing::pays;
@@ -51,8 +57,19 @@ async fn moved_away(
     collection: Collection,
     natural: &[u8],
 ) -> RecordTarget {
+    moved_away_by("mover", signer, app, collection, natural).await
+}
+
+/// [`moved_away`], by the own app named `mover`, which the identity doesn't have yet.
+async fn moved_away_by(
+    mover: &str,
+    signer: &TestSigner,
+    app: &mut Paykit,
+    collection: Collection,
+    natural: &[u8],
+) -> RecordTarget {
     let target = target(collection, natural);
-    inject_proved_delete(signer, app, &target, natural, "mover").await;
+    inject_proved_delete(signer, app, &target, natural, mover).await;
     app.receive(None).await.unwrap();
     let copy = held(app, &target).await;
     assert!(copy.deleted && copy.content.value().is_some(), "{copy:?}");
@@ -282,6 +299,27 @@ async fn test_over_a_delete_subscription_puts_each_period_in_doubt() {
 }
 
 #[tokio::test]
+async fn test_over_a_delete_subscription_written_back_stays_in_doubt() {
+    // The payment of February writes the subscription back over a cancellation that may have
+    // been moved, so March goes only over the doubt too.
+    let w = World::new();
+    let (mut wallet, _shop, request, _) = on_day_75(&w, true, false).await;
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let activity = Collection::PayerActivity;
+    let target = moved_away(&w.alice, &mut wallet, activity, &natural).await;
+    for (period, deleted) in [(february(), true), (march(), false)] {
+        assert_eq!(held(&wallet, &target).await.deleted, deleted);
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Subscribed);
+        let paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
+        let over = moved_doubt(&paid);
+        let paid = by_user(&mut wallet, &request, period, over).await;
+        assert!(is_paid(&paid), "{paid:?}");
+    }
+    assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
 async fn test_over_a_delete_period_is_paid_by_hand_over_the_doubt() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -356,9 +394,30 @@ async fn test_over_a_delete_receipt_waits() {
     }
 }
 
+/// `shop` credits the proof of `record` only once its user has seen that the payment may be
+/// credited already, under the record that was moved, and then once.
+pub(crate) async fn credited_by_hand(shop: &mut Paykit, record: &[u8; 32]) {
+    let refused = [
+        shop.verify_payment(record).await.unwrap_err(),
+        shop.confirm_payment(record).await.unwrap_err(),
+    ];
+    for error in &refused {
+        assert_eq!(error.refusal(), Some(&Refusal::MaybeCredited), "{error:?}");
+    }
+    let held = shop.app().shared_record(record).await.unwrap();
+    assert!(held.is_none_or(|held| held.deleted || held.content == RecordContent::Deleted));
+    let seen = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    let receipt = shop.confirm_payment_with(record, seen).await.unwrap();
+    assert!(receipt.is_some());
+    let held = shop.app().shared_record(record).await.unwrap().unwrap();
+    assert!(!held.deleted && held.content.value().is_some(), "{held:?}");
+    assert_eq!(shop.confirm_payment(record).await.unwrap(), receipt);
+}
+
 #[tokio::test]
-async fn test_over_a_delete_payees_late_proof_waits() {
-    for recurring in [false, true] {
+async fn test_over_a_delete_payees_late_proof_is_credited_only_by_hand() {
+    // A request, or a Billing Period, whose request is here or was deleted too.
+    for (recurring, request_deleted) in [(false, false), (true, false), (true, true)] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -375,10 +434,15 @@ async fn test_over_a_delete_payees_late_proof_waits() {
             (request, natural)
         };
         wallet.receive(None).await.unwrap();
+        let of_request = natural_key::request_record(&request.payee, &request.request_hash);
+        let request_record = target(Collection::PayeeActivity, &of_request);
         let target = moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
-        // The copy may lack a receipt written since, so it isn't shown as unpaid.
-        let shown = shop.payee_activity().await.unwrap();
-        assert_eq!(shown.left_out, 1);
+        // The copy may lack a proof written since, so it isn't shown as unpaid.
+        assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
+        if request_deleted {
+            let activity = Collection::PayeeActivity;
+            moved_away_by("laptop", &w.bob, &mut shop, activity, &of_request).await;
+        }
         let options = PayOptions::default();
         let paid = if recurring {
             by_user(&mut wallet, &request, january(), options).await
@@ -392,9 +456,77 @@ async fn test_over_a_delete_payees_late_proof_waits() {
             // A one-time request's payment sends its acceptance too.
             let waiting = if recurring { 1 } else { 2 };
             assert_eq!(kept(&shop, "pr/").await.len(), waiting, "{recurring}");
-            assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
         }
+        // Its user is shown the proof, not an unpaid request.
+        let shown = shop.payee_activity().await.unwrap();
+        assert_eq!((shown.entries.len(), shown.left_out), (1, 0));
+        let record = if recurring {
+            assert!(shown[0].periods[0].paid && !shown[0].periods[0].credited);
+            shown[0].periods[0].record
+        } else {
+            assert_eq!(shown[0].status, PayeeStatus::ProofReceived);
+            shown[0].record
+        };
+        credited_by_hand(&mut shop, &record).await;
+        shop.receive(None).await.unwrap();
+        assert!(kept(&shop, "pr/").await.is_empty(), "{recurring}");
+        assert!(!held(&shop, &request_record).await.deleted);
+        let shown = shop.payee_activity().await.unwrap();
+        assert!(!recurring || shown[0].periods[0].credited);
+        assert!(recurring || shown[0].status == PayeeStatus::Receipted);
     }
+}
+
+#[tokio::test]
+async fn test_over_a_delete_proof_of_a_period_an_app_never_held_is_credited_only_by_hand() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let first = details(january(), "lnbc1january", january().ends_at);
+    shop.send_period_details(&sale, first).await.unwrap();
+    let natural = period_natural(&request, january());
+    moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
+    let mut till = w.join(&w.bob, "till", selling()).await;
+    finish_listing(&mut till).await;
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    let (to, refs) = ([till.app_id()], vec![request.request_hash]);
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &to,
+        "paykit.payment_proof",
+        refs,
+        body,
+    );
+    // The first write names no version and meets the delete.
+    for _ in 0..3 {
+        till.receive(None).await.unwrap();
+    }
+    let shown = till.payee_activity().await.unwrap();
+    assert_eq!(shown[0].periods.len(), 1);
+    credited_by_hand(&mut till, &shown[0].periods[0].record).await;
+}
+
+#[tokio::test]
+async fn test_over_a_delete_proof_in_the_payees_copy_is_credited_only_by_hand() {
+    // Another own app may have credited it before the record was deleted.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), one_time(&w)).await;
+    wallet.receive(None).await.unwrap();
+    let paid = pay(&mut wallet, &request, PayOptions::default()).await;
+    assert!(is_paid(&paid), "{paid:?}");
+    shop.receive(None).await.unwrap();
+    let natural = natural_key::request_record(&request.payee, &request.request_hash);
+    moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
+    let shown = shop.payee_activity().await.unwrap();
+    assert_eq!((shown.entries.len(), shown.left_out), (1, 0));
+    assert_eq!(shown[0].status, PayeeStatus::ProofReceived);
+    credited_by_hand(&mut shop, &shown[0].record).await;
 }
 
 #[tokio::test]
@@ -433,6 +565,10 @@ async fn test_over_a_delete_payee_writes_no_further_proof_of_a_payment() {
             assert!(held(&shop, &target).await.deleted, "{credited}");
             let waiting = kept(&shop, "pr/").await.len();
             assert_eq!(waiting, usize::from(!credited));
+        }
+        if !credited {
+            // Its settlement has no mark, which alone decides: it is credited as ever.
+            assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
         }
     }
 }

@@ -103,12 +103,12 @@ pub enum ProofWait {
     OpeningPending,
 }
 
-/// The receipt batch the client keeps that writes a record with one kept proof, a waiting one
-/// that opens it or one credited by hand ([`KeptProof`]) (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`]): `at` is the key the client keeps
-/// the batch's ID at. Written before the batch is submitted and removed by it when it
-/// applies; one whose batch the client no longer keeps goes when read. With the marker of
-/// a proof's own later write (`hw/`), it names exactly which proof a kept batch opens its
-/// record with (Paykit spec 8.4, "Opened once verified").
+/// The receipt batch the client keeps that writes a record with one kept proof
+/// (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`], [`KeptProof`]): `at` is the key the
+/// client keeps the batch's ID at. Written before the batch is submitted and removed by it when
+/// it applies; one whose batch the client no longer keeps goes when read. With the marker of a
+/// proof's own later write (`hw/`), it names exactly which proof a kept batch writes its record
+/// with (Paykit spec 8.4, "Opened once verified").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpeningBatch {
@@ -854,9 +854,9 @@ impl Paykit {
         Some(self.begin_method_answers(false))
     }
 
-    /// Whether a proof of `order` is past its 30 days with the copy of the payee side listed: it is given
-    /// up, so no batch opens its record with it any more (Paykit spec 8.1, "Kept batch";
-    /// 8.4).
+    /// Whether a kept proof, accepted as `order` says, is past its 30 days with the copy of the
+    /// payee side listed: it is given up, so no batch writes its record with it any more (Paykit
+    /// spec 8.1, "Kept batch"; 8.4).
     pub(crate) async fn past_its_window(&self, order: KeptOrder) -> Result<bool> {
         Ok(crate::stored::past_window(order.0, self.service_time())
             && !self.side_unlisted(crate::hold::RecordSide::Payee).await?)
