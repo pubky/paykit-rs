@@ -9,6 +9,7 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -32,6 +33,10 @@ enum Command {
     Lend(oneshot::Sender<Paykit>, oneshot::Receiver<Paykit>),
 }
 
+/// When the newest record read of each app was signed, and the hash of its body, by identity
+/// and App ID.
+type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
+
 /// One open, exclusively owned Paykit wallet.
 ///
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
@@ -43,6 +48,9 @@ enum Command {
 /// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
+    /// Fixed while the wallet is open, so read once, at the opening.
+    app_id: AppId,
+    identity: [u8; 32],
     commands: mpsc::UnboundedSender<Command>,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
@@ -56,6 +64,11 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<dyn Transport>,
+    /// Which addresses that host contacts for another party's URL.
+    pub(crate) relays: crate::relay::Relays,
+    /// The app records of swap providers read while the wallet is open: one older than those isn't
+    /// used (Dispatch spec 4.2).
+    pub(crate) swap_records_seen: std::sync::Mutex<SeenRecords>,
 }
 
 impl NativeWallet {
@@ -63,6 +76,7 @@ impl NativeWallet {
         mut app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
+        relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
@@ -74,6 +88,7 @@ impl NativeWallet {
         let (senders, turns) = Senders::new(closing.subscribe());
         let work_senders = senders.clone();
         app.send_apart();
+        let (app_id, identity) = (app.app_id(), app.identity());
         runtime::spawn(async move {
             let queues = (queue, turns);
             if let Some(ended) = work(app, flights, own, queues, work_senders, cut, ownership).await
@@ -82,6 +97,8 @@ impl NativeWallet {
             }
         })?;
         Ok(Arc::new(Self {
+            app_id,
+            identity,
             commands,
             leave_by,
             closing,
@@ -90,6 +107,8 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            relays,
+            swap_records_seen: Default::default(),
         }))
     }
 
@@ -503,11 +522,12 @@ async fn serve(
 
 #[uniffi::export]
 impl NativeWallet {
-    /// Finish the call in progress, refuse later calls and release writer ownership so
-    /// another handle can load. The messages still to be sent stay queued, those of the calls
-    /// just made included ([`NativeWallet::flush`]). Dropping the last handle does the same
-    /// without waiting. Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns
-    /// once that one has released the store. It succeeds then: only the first shutdown reports a
+    /// Finish the call in progress, refuse later calls ([`NativeWallet::app_id`] and
+    /// [`NativeWallet::identity`] still answer) and release writer ownership so another handle
+    /// can load. The messages still to be sent stay queued, those of the calls just made
+    /// included ([`NativeWallet::flush`]). Dropping the last handle does the same without
+    /// waiting. Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns once
+    /// that one has released the store. It succeeds then: only the first shutdown reports a
     /// release that failed.
     pub async fn shutdown(&self) -> Result<(), WalletError> {
         runtime::refuse_reentry()?;
@@ -581,15 +601,17 @@ impl NativeWallet {
         })
         .await
     }
-    /// Read this installation's App ID.
+    /// Read this installation's App ID. It doesn't wait for the wallet, and answers after it is
+    /// closed too.
     pub async fn app_id(&self) -> Result<Vec<u8>, WalletError> {
-        self.read_wallet(|app| Box::pin(async move { Ok(app.app_id().into()) }))
-            .await
+        runtime::refuse_reentry()?;
+        Ok(self.app_id.into())
     }
-    /// Read the identity key that approved this wallet.
+    /// Read the identity key that approved this wallet. It doesn't wait for the wallet, and
+    /// answers after it is closed too.
     pub async fn identity(&self) -> Result<Vec<u8>, WalletError> {
-        self.read_wallet(|app| Box::pin(async move { Ok(app.identity().into()) }))
-            .await
+        runtime::refuse_reentry()?;
+        Ok(self.identity.into())
     }
     /// Produce the SDK backup for explicit protected storage by the host. The first one after a
     /// load reads the Dispatch once, in a removed app too, to see whether another copy of the
@@ -607,9 +629,13 @@ impl WalletHost {
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let (env, owner) = self.session_env(id).await?;
         match open(env).await {
-            Ok(app) => {
-                NativeWallet::opened(app, self.rail.clone(), self.transport.clone(), Some(owner))
-            }
+            Ok(app) => NativeWallet::opened(
+                app,
+                self.rail.clone(),
+                self.transport.clone(),
+                self.relays,
+                Some(owner),
+            ),
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.

@@ -946,6 +946,10 @@ fn test_swap_payment_of_a_disputed_funded_swap_stays_open() {
             Dir::Reverse,
             json!({"observed": {"claim_txid": "22".repeat(32)}}),
         ),
+        (
+            Dir::Reverse,
+            json!({"observed": {"funding_txid": "33".repeat(32)}}),
+        ),
         (Dir::Reverse, json!({"recovered": null})),
     ];
     for (dir, shown) in shown {
