@@ -888,6 +888,53 @@ async fn test_subscription_record_unread_and_the_failed_write_too_waits_for_a_re
 }
 
 #[tokio::test]
+async fn test_subscription_deny_list_unread_before_paying_a_period_by_hand_fails_the_attempt() {
+    // The deny copy turns ten minutes old once the attempt is made, and the read of the list
+    // before the payment starts fails: the attempt is written failed and the user's next try
+    // pays once. When that write fails too, a resume makes it (Paykit spec 8.1).
+    for ops_too in [false, true] {
+        let mut s = subscribed().await;
+        s.wallet.allow_list().await.unwrap();
+        s.w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS - 1);
+        let (clock, dispatch) = (s.w.clock.clone(), s.w.alice.dispatch().clone());
+        s.stages.on_stage("attempted", move || {
+            clock.advance_ms(1);
+            for path in ["/allow"].into_iter().chain(ops_too.then_some("/ops")) {
+                dispatch.fail_next(Fault::Unreachable {
+                    path: path.into(),
+                    after: 0,
+                });
+            }
+        });
+        let failed = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+        let failed = refusal(&failed.unwrap_err());
+        if ops_too {
+            assert!(
+                matches!(failed, Refusal::DispatchUnavailable(_)),
+                "{failed:?}"
+            );
+            let again = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+            assert_eq!(refusal(&again.unwrap_err()), Refusal::PaymentInProgress);
+            s.wallet.resume_payments().await.unwrap();
+        } else {
+            assert!(
+                matches!(&failed, Refusal::AttemptFailed(why)
+                    if matches!(**why, Refusal::DispatchUnavailable(_))),
+                "{failed:?}"
+            );
+        }
+        assert_eq!(all_pay_calls(&s.w), 0);
+        assert_eq!(
+            outcome(&mut s.wallet, &s.request, january()).await,
+            Outcome::Failed
+        );
+        let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        assert_eq!(all_pay_calls(&s.w), 1);
+    }
+}
+
+#[tokio::test]
 async fn test_subscription_record_unread_leaves_a_staged_attempt_waiting() {
     // The host's commit is made, and the read before the payment starts fails: the attempt
     // waits, its commit kept, and is funded once the Dispatch answers.

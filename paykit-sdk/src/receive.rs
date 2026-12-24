@@ -4766,31 +4766,46 @@ impl Paykit {
     /// Whether the identity's deny list holds `pubky`, for a payment the user starts (Paykit
     /// spec 8.1): as read at most [`LISTS_REFRESH_MS`] ago, on the device clock, so the
     /// payment makes no call of its own for it; read first ([`Paykit::denied`]) when the copy
-    /// is older or missing, and a read that fails then never counts as not blocked.
+    /// doesn't tell ([`Paykit::deny_copy_for_user`]), and a read that fails then never counts
+    /// as not blocked.
     ///
     /// # Errors
     ///
     /// As [`Paykit::denied`].
     pub(crate) async fn denied_for_user(&mut self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
-        // An own unblock that counts no more took `pubky` out of the copy: read the list.
+        match self.deny_copy_for_user(pubky).await? {
+            Some(denied) => Ok(denied),
+            None => self.denied(pubky).await,
+        }
+    }
+
+    /// Whether the copy of the deny list this app holds names `pubky`, for a payment the user
+    /// starts, with no request (Paykit spec 8.1, "How fresh the deny list is"). The app's own
+    /// block or unblock is in the copy at once. `None` when the list has to be read: the copy
+    /// is [`LISTS_REFRESH_MS`] old or missing, a provider loss's lists aren't settled, or an
+    /// own unblock that counts no more took `pubky` out of it.
+    pub(crate) async fn deny_copy_for_user(
+        &self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<Option<bool>> {
         if let Some(mark) = self
             .local_get::<OwnBlockMark>(&key::own_block(pubky))
             .await?
         {
             if self.own_change(&mark).await?.is_none() {
-                return self.denied(pubky).await;
+                return Ok(None);
             }
+        }
+        if self.loss_lists().await? == LossLists::Before {
+            return Ok(None);
         }
         let read = self.lists_read_at().await?;
         let copy = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await?;
+        // The age is judged on the clock after the last wait.
         let now = self.now();
-        let settled = self.loss_lists().await? != LossLists::Before;
-        match (read, copy) {
-            (Some(read), Some(denied)) if lists_read_is_fresh(read, now) && settled => {
-                Ok(denied.contains(pubky))
-            }
-            _ => self.denied(pubky).await,
-        }
+        Ok(copy
+            .filter(|_| read.is_some_and(|read| lists_read_is_fresh(read, now)))
+            .map(|denied| denied.contains(pubky)))
     }
 
     /// Block `pubky`: the identity's deny list takes it (`deny.put`, the client's
