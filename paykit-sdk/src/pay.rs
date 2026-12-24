@@ -2360,8 +2360,9 @@ pub(crate) enum FinalCheck {
     /// Not now: nothing is paid and the attempt stays open.
     Hold,
     /// Not now, as [`FinalCheck::Hold`], for a first handoff that every check but one lets
-    /// go: the payee's copy of `identity.json`, for a destination a verified message carries,
-    /// is no longer read in the last 10 minutes ([`Paykit::handoff`] may read it again).
+    /// go: a copy is no longer read in the last 10 minutes, the payee's `identity.json` for a
+    /// destination a verified message carries, or, once `Paying` is journaled, the deny list
+    /// for a payment by hand ([`Paykit::handoff`] may read it again).
     AgedCopy,
     /// A repeat past the idempotency retention or the obligation's payment deadline, one
     /// that might not complete before its attempt is orphaned, or one under an Allowance that
@@ -8170,13 +8171,13 @@ impl Paykit {
     ///
     /// `claim` is the view a first handoff's pay gate judged its attempt on, `None` for a
     /// repeat. A first handoff that the final payment check or the fence holds only because
-    /// the payer's copy of the payee's `identity.json`, for a destination a verified message
-    /// carries, passed its 10 minutes during the pay ([`FinalCheck::AgedCopy`]) is run again
-    /// once, from `Attempted`: the pay gate on `claim`, which reads the copy again, then the
-    /// final payment check, `Paying` and the fence, all within the pre-handoff budget
-    /// (Paykit spec 7.2). A staged attempt whose commit stage has run isn't: held, it stays
-    /// pending with its commit kept, for [`Paykit::fund_staged_attempt`] to read the copy
-    /// again.
+    /// a copy passed its 10 minutes during the pay ([`FinalCheck::AgedCopy`]), the payee's
+    /// `identity.json` for a destination a verified message carries or, by hand, the deny list,
+    /// is run again once, from `Attempted`: the pay gate on `claim`, which reads the payee's
+    /// copy again, then the final payment check, which reads the deny list again, `Paying` and
+    /// the fence, all within the pre-handoff budget (Paykit spec 7.2, 8.1). A staged attempt
+    /// whose commit stage has run isn't: held, it stays pending with its commit kept, for
+    /// [`Paykit::fund_staged_attempt`] to read the copy again.
     #[allow(clippy::too_many_arguments)] // `claim` is the pay gate's, for that one retry.
     async fn handoff(
         &mut self,
@@ -8298,12 +8299,13 @@ impl Paykit {
                     }
                 }
             };
-            // The one retry, for a payee copy that aged during the pay (Paykit spec 7.2 step
-            // 1). It rests on these:
+            // The one retry, for a payee or deny copy that aged during the pay (Paykit spec 7.2
+            // step 1, 8.1). It rests on these:
             // - the entry is `Attempted`, known unsubmitted: no call of the method was made,
             //   and the acceptance isn't journaled nor the host's commit called again;
-            // - every check of step 1 runs again: the pay gate, which reads an aged copy
-            //   again, then the final payment check, `Paying` and the fence, none skipped;
+            // - every check of step 1 runs again: the pay gate, which reads an aged payee copy
+            //   again, then the final payment check, which reads an aged deny copy again,
+            //   `Paying` and the fence, none skipped;
             // - the pre-handoff budget bounds it: a first handoff goes only while its attempt
             //   is under 5 minutes old (the budget less the clock tolerance), so a copy read
             //   again now stays under its 10 minutes until then, and one retry is enough.
@@ -8463,8 +8465,8 @@ impl Paykit {
         }
     }
 
-    /// A handoff whose fence failed, before the payment method's call: a read of the Dispatch,
-    /// the store or the client failed, so nothing shows whether the payment may go now. So is
+    /// A handoff whose fence failed, before the payment method's call: the store, the client or
+    /// a read of the Dispatch failed, so nothing shows whether the payment may go now. So is
     /// the final payment check of a Billing Period paid by hand, before `Paying`, whose reads
     /// of the subscription and period records no fence makes again. The
     /// failure is the caller's to see, never a pending payment. A repeat's entry stays
@@ -11048,13 +11050,14 @@ impl Paykit {
     /// handoff's call follows the journal write of `Paying`; after it, and for a repeat
     /// after this check, an automatic payment makes the check of 0 again
     /// ([`Paykit::automatic_handoff_held`]), and the fence ([`Paykit::payment_fence`]) runs
-    /// 1 to 6 again, with no await after them before the call. A Billing Period paid by hand
-    /// has its subscription and period records read before `Paying`, and judged again after it
-    /// as read ([`Paykit::period_activity_by_hand`]). Anything but
-    /// [`FinalCheck::Pay`]: nothing is paid. A first handoff held only because the payee's
-    /// copy for a destination a verified message carries passed its 10 minutes during the
-    /// pay ([`FinalCheck::AgedCopy`]) runs the pay gate, which reads the copy again, and
-    /// these checks once more ([`Paykit::handoff`]); any other hold stays for a resume.
+    /// 1 to 6 again, with no await after them before the call. A payment by hand has the deny
+    /// list, when its copy is too old, and a Billing Period's subscription and period records
+    /// read before `Paying`, and all of them judged again after it as read
+    /// ([`Paykit::deny_copy_for_user`], [`Paykit::period_activity_by_hand`]). Anything but
+    /// [`FinalCheck::Pay`]: nothing is paid. A first handoff held only because a copy passed
+    /// its 10 minutes during the pay ([`FinalCheck::AgedCopy`]) runs the pay gate and these
+    /// checks once more, which read it again ([`Paykit::handoff`]); any other hold stays for
+    /// a resume.
     /// Returns the payee's copy the checks judged, for the fence.
     pub(crate) async fn final_payment_check(
         &mut self,
@@ -11132,8 +11135,9 @@ impl Paykit {
 
     /// Judge every handoff's local pauses and the shared deny list by its initiator's
     /// rules (Paykit spec 6, 8.1). User consent authorizes only the selected first handoff.
-    /// `None` lets it go; [`FinalCheck::Hold`] holds it; [`FinalCheck::Refused`] stops a
-    /// handoff that ends a wait for good ([`Paykit::wait_ended`]).
+    /// `None` lets it go; [`FinalCheck::Hold`] holds it; [`FinalCheck::AgedCopy`] holds a
+    /// payment by hand whose deny copy turned too old after `Paying`; [`FinalCheck::Refused`]
+    /// stops a handoff that ends a wait for good ([`Paykit::wait_ended`]).
     async fn handoff_held(
         &mut self,
         entry: &JournalEntry,
@@ -11242,15 +11246,25 @@ impl Paykit {
         {
             return Ok(HOLD);
         }
-        Ok((self.denied_for_user(&entry.payee).await?
-            && !matches!(
-                kind,
-                Handoff::First {
-                    blocked_confirmed: true,
-                    ..
-                }
-            ))
-        .then_some(FinalCheck::Hold))
+        // The deny list is read before `Paying` alone, when the copy is too old. After it the
+        // copy is judged with no request, and one that turned too old meanwhile is read again
+        // from `Attempted` ([`FinalCheck::AgedCopy`]; Paykit spec 8.1, 14, "Payment checks").
+        let denied = if entry.stage == Stage::Paying {
+            match self.deny_copy_for_user(&entry.payee).await? {
+                Some(denied) => denied,
+                None => return Ok(Some(FinalCheck::AgedCopy)),
+            }
+        } else {
+            self.denied_for_user(&entry.payee).await?
+        };
+        let confirmed = matches!(
+            kind,
+            Handoff::First {
+                blocked_confirmed: true,
+                ..
+            }
+        );
+        Ok((denied && !confirmed).then_some(FinalCheck::Hold))
     }
 
     /// Whether `entry`'s attempt, which waits before its handoff, can no longer end in one
@@ -11813,12 +11827,17 @@ impl Paykit {
     ) -> Result<FinalCheck> {
         let mut may_take_answer = matches!(kind, Handoff::First { .. });
         loop {
-            // A check that fails here, a payment by hand's read of the deny list or the store, is
-            // the caller's error, not a hold ([`Paykit::unread_at_the_fence`]). An automatic
-            // payment's checks take a read that fails as a hold themselves.
-            if let Some(stop) = self.handoff_held(entry, by, kind).await? {
-                return Ok(stop);
-            }
+            // A check that fails here is the caller's error, not a hold
+            // ([`Paykit::unread_at_the_fence`]): a first payment by hand asks only the store,
+            // but for the request record of an identity that has lost a provider
+            // ([`Paykit::pays_on_the_held_request`]). An automatic payment's checks take a
+            // read that fails as a hold themselves.
+            let aged = match self.handoff_held(entry, by, kind).await? {
+                None => false,
+                // Read again only when the checks below let the handoff go.
+                Some(FinalCheck::AgedCopy) => true,
+                Some(stop) => return Ok(stop),
+            };
             // An obligation a provider loss leaves in doubt goes only by hand: an
             // automatic handoff and a resume's repeat, the repeat of an attempt the user
             // started over that doubt included, are held, whatever the user stated (Paykit
@@ -11836,7 +11855,11 @@ impl Paykit {
             });
             let Some((confirmed_document, learned_nothing)) = ready else {
                 // No await from these checks through to the call of the payment method.
-                return self.final_gates(entry, &payee, by, confirmed, kind);
+                let check = self.final_gates(entry, &payee, by, confirmed, kind)?;
+                return Ok(match check {
+                    FinalCheck::Pay if aged => FinalCheck::AgedCopy,
+                    check => check,
+                });
             };
             if !may_take_answer || entry.destination.source()? == DestinationSource::Public {
                 return Ok(FinalCheck::Hold);
