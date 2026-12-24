@@ -708,6 +708,18 @@ After durably recording or showing an outcome returned by `pay_*`, `resume_payme
 again unless a more conclusive outcome supersedes it (such as a payment found paid
 after an earlier open or failed outcome; Paykit spec 7.2).
 
+A host may show a payment as sent as soon as its own payment method reports it
+paid, before the `pay_*` call returns. Every answer of the call after that,
+`Paid`, `PaidUnreported`, `PaidOutcomeUnwritten`, `RecordHeld` or
+`RecordDivergent`, only says how far the payment's record is, and none takes the
+"sent" back. Neither does `Pending`: the call answers it when the method took
+longer than Paykit waits for it (30 seconds in the Kotlin and Swift bindings),
+when the store couldn't keep the proof, or when the proof isn't a JSON object
+Paykit can read. The attempt then stays open. An answer that came too late is
+recorded by the wallet itself. In the other cases, and after a restart, a resume
+asks the method for the payment by its attempt ID, so that lookup must report it
+paid too. The outcome comes through `payment_outcomes`.
+
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
 goes on only through `fund_staged_attempt`. That call reads the claim and the
 request record again and repeats every check before the method is called.
