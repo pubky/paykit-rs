@@ -582,10 +582,17 @@ async fn assert_no_credit_notice(shop: &Paykit, case: &str) {
     );
 }
 
-/// Fill the shop's settlement bucket of `attempt`'s payment with 9,000 marks of other
+/// Fill the shop's settlement bucket of `attempt`'s payment with 8,500 marks of other
 /// settlements: the bucket can take no new mark (Paykit wire 5.7).
 async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {
-    write_bucket(w, shop, attempt, None, 9000).await;
+    write_bucket(
+        w,
+        shop,
+        attempt,
+        None,
+        paykit_lib::records::MAX_SETTLEMENT_MARKS,
+    )
+    .await;
 }
 
 /// Write the shop's settlement bucket of `attempt`'s payment, a bucket of its own
@@ -629,15 +636,17 @@ async fn write_bucket(
         }
         marks.push(SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; 8],
+            day: 0,
         });
     }
     if let Some((kind, occurrence)) = marked {
         marks.push(SettlementMark {
             settlement: mark_settlement_tag(&tag),
-            kind,
+            kind: kind.code(),
             occurrence,
+            day: 0,
         });
     }
     let mut marks: Vec<_> = marks.iter().map(SettlementMark::to_bytes).collect();
@@ -666,7 +675,7 @@ async fn write_bucket(
 
 #[tokio::test]
 async fn test_waiting_proofs_unrequested_full_bucket_raises_no_notice() {
-    // The settlement's bucket holds 9,000 marks of other settlements. The credit of a
+    // The settlement's bucket holds 8,500 marks of other settlements. The credit of a
     // payment without a request credits nothing, keeps no receipt and asks the user
     // nothing, also when the user confirms a credit without a mark (Paykit spec 8.1 step 4;
     // Paykit wire 5.7).
