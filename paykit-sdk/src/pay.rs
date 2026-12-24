@@ -3170,6 +3170,7 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
+        self.refuse_by_files(&stored, None)?;
         // A payment of the obligation seen made: paid, whatever the claim shows now or whether
         // it is still there, and read before any warning a user could confirm (Paykit spec
         // 7.1, No new attempt once paid).

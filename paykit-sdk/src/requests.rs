@@ -116,7 +116,7 @@ pub struct RequestRef {
 
 impl RequestRef {
     /// The payer's record of the request (Paykit wire 5.2).
-    fn record(&self) -> ActivityTarget {
+    pub(crate) fn record(&self) -> ActivityTarget {
         ActivityTarget::payer(natural_key::request_record(&self.payee, &self.request_hash))
     }
 }
@@ -3853,7 +3853,7 @@ impl Paykit {
             (false, self.delivery_held(&request.payee).await?)
         };
         let (target, mut record) = on_heap(|| self.payer_request(request)).await?;
-        let (_, body) = request_of(&record).ok_or(Refusal::NotFound)?;
+        let (stored, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let recurring = body.is_recurring();
         let label = body.label.clone();
         let acceptance_end = body.acceptance_end();
@@ -3863,6 +3863,9 @@ impl Paykit {
             Answer::Accept | Answer::Reject => self.kept_stop(&target).await?,
         };
         self.refuse_answer(&record, body, answer, stopped)?;
+        if answer == Answer::Accept {
+            self.refuse_by_files(stored, None)?;
+        }
         // An acceptance takes paying's guards: held after a restore, it waits for the user
         // to see the payee may have cancelled it, which ends the hold (Paykit spec 7.2); a
         // blocked payee's waits for the user's confirmation (Paykit spec 8.1).

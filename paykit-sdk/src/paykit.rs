@@ -787,6 +787,9 @@ pub struct Paykit {
     pub(crate) clock: Arc<dyn Clock>,
     /// The Homeserver reader, for the payees' app records (Paykit spec 4).
     pub(crate) homeserver: Arc<dyn HomeserverReader>,
+    /// What the history files hold of the records looked up since the app was opened, by record
+    /// key ([`crate::HistoryWork`]). In memory only.
+    pub(crate) filed: BTreeMap<[u8; 32], Vec<paykit_lib::records::ActivityRecord>>,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
     /// The payees' Dispatch lookups still running after their grace: an answer that arrives
@@ -959,6 +962,7 @@ impl Paykit {
         let paykit = Self {
             clock: app.clock(),
             homeserver: app.homeserver_reader(),
+            filed: BTreeMap::new(),
             app,
             protocol,
             rail,

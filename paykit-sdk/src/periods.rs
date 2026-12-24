@@ -44,6 +44,7 @@ use crate::destination::Clocks;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::AllowanceReservation;
 use crate::heap::on_heap;
+use crate::history::Absent;
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
     BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer, ExecutorContext,
@@ -902,7 +903,10 @@ impl Paykit {
                 None => {
                     let date = billing_period_date(request, &details.billing_period)?;
                     let target = into.record_target();
-                    if self.payee_period_may_be_moved(&target, date).await? {
+                    if matches!(
+                        self.absent(&target, date).await?,
+                        Absent::MayBeMoved | Absent::Deleted
+                    ) {
                         return Err(period_record_moved());
                     }
                     None
@@ -1492,6 +1496,7 @@ impl Paykit {
         if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
+        self.refuse_by_files(&stored, Some(period))?;
         // A payment of the period's obligation seen made: paid, whatever the claim shows now
         // or whether it is still there, and read before any warning a user could confirm
         // (Paykit spec 7.1, No new attempt once paid).

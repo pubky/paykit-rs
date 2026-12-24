@@ -539,7 +539,7 @@ pub(crate) fn continuous_history_for_list_in_cx(
 ) -> std::result::Result<bool, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
     let absent = crate::history::step_absent(cx, &target, list.message().created_at_ms)?;
-    if cx.chain_gap() || absent == Absent::MayBeMoved {
+    if cx.chain_gap() || matches!(absent, Absent::NotListed | Absent::MayBeMoved) {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -561,6 +561,24 @@ pub(crate) fn continuous_history_for_list_in_cx(
         return Ok(false);
     }
     Ok(!boundary.uncertain(Some(list)))
+}
+
+/// [`Paykit::dated_before_a_loss`] in the receive step, for an identity with a provider loss
+/// or without one.
+pub(crate) fn step_dated_before_a_loss(
+    cx: &ReceiveContext<'_>,
+    date_ms: u64,
+) -> std::result::Result<bool, crate::receive::Fail> {
+    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
+    Ok(match kept {
+        Some(kept) if recorded.is_none_or(|lost| lost <= kept.generation) => {
+            kept.declared_at_ms == 0 || date_ms < kept.uncertain_until_ms
+        }
+        // One whose window isn't kept yet, or none at all: whether there was a loss, and with
+        // it a history record that is gone, the client says.
+        _ => true,
+    })
 }
 
 /// The first generation after the newest of the provider losses that began the generations
@@ -742,7 +760,7 @@ impl Paykit {
         }
         let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
         let absent = self.absent(&target, list.message().created_at_ms).await?;
-        if absent == Absent::MayBeMoved {
+        if matches!(absent, Absent::NotListed | Absent::MayBeMoved) {
             return Ok(false);
         }
         match self.loss_state().await? {
@@ -817,7 +835,18 @@ impl Paykit {
                 };
                 if let Some(answer) = answer.filter(|_| loss.statements_count) {
                     if self.local_get::<bool>(&answer).await?.is_some() {
-                        return Ok(LossDoubt::None);
+                        // Its later periods wait for what a file may hold of the subscription.
+                        let waits = match request.filter(|_| period.is_some()) {
+                            Some(subscription)
+                                if by == pubky_dispatch_client::app::Initiator::Automatic =>
+                            {
+                                self.subscription_untold(subscription).await?
+                            }
+                            _ => false,
+                        };
+                        if !waits {
+                            return Ok(LossDoubt::None);
+                        }
                     }
                 }
                 Ok(LossDoubt::Boundary(loss.boundary))
