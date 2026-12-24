@@ -273,7 +273,10 @@ async fn restored_after(case: Case, step: usize) {
             }
             _ => drop(wallet.receive(None).await.unwrap()),
         }
-        let shown = listed(&asked.listed(&wallet, request).await);
+        let status = asked.listed(&wallet, request).await;
+        // Only the installation that is gone was paying it.
+        assert_ne!(status, RequestStatus::BeingPaidHere, "{at}");
+        let shown = listed(&status);
         if !handed_off.is_empty() {
             assert!(shown.is_some(), "{at}: handed off");
         }
