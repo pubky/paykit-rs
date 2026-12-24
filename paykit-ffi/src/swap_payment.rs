@@ -352,11 +352,18 @@ impl NativeWallet {
                 if record.contract.is_none() {
                     return Err(later("the swap's record holds no contract yet"));
                 }
-                if dispute_left_open(record).is_some() {
-                    return Err(own_failure(SWAP_NOT_FUNDABLE));
+                if let Some(refused) = dispute_bars_funding(record) {
+                    return Err(refused);
                 }
                 if read.unfunded() {
-                    return stop(app, &attempt, &read, "the swap was recorded unfunded").await;
+                    return stop(
+                        app,
+                        &attempt,
+                        &read,
+                        "the swap was recorded unfunded",
+                        dispute_bars_funding,
+                    )
+                    .await;
                 }
                 let deadline =
                     funding_deadline_ms(record).ok_or_else(|| WalletError::invalid("record"))?;
@@ -364,7 +371,7 @@ impl NativeWallet {
                 // earlier one that a record's missing members are judged at.
                 let now_ms = service_time(app)?;
                 if now_ms >= deadline {
-                    return stop(app, &attempt, &read, PAST_DEADLINE).await;
+                    return stop(app, &attempt, &read, PAST_DEADLINE, dispute_bars_funding).await;
                 }
                 // Another app's swap, or one a provider loss may have overtaken, is never
                 // funded here (swap spec Section 6, "One funder").
@@ -392,8 +399,14 @@ impl NativeWallet {
                         if lockup.invoice_expires_at_s.saturating_mul(1000)
                             < now_ms.saturating_add(needed_s.saturating_mul(1000))
                         {
-                            return stop(app, &attempt, &read, "the invoice expires too soon")
-                                .await;
+                            return stop(
+                                app,
+                                &attempt,
+                                &read,
+                                "the invoice expires too soon",
+                                dispute_bars_funding,
+                            )
+                            .await;
                         }
                         mine.observed.funding_txid = Some(lockup.txid);
                     }
@@ -411,14 +424,22 @@ impl NativeWallet {
                                 at_ms: read.at_ms,
                             };
                             if read.unfunded() {
-                                return stop(app, &attempt, &read, "recorded unfunded").await;
+                                return stop(
+                                    app,
+                                    &attempt,
+                                    &read,
+                                    "recorded unfunded",
+                                    dispute_bars_funding,
+                                )
+                                .await;
                             }
                             if !fundable(&read.record) {
                                 return Err(own_failure(SWAP_NOT_FUNDABLE));
                             }
                         }
                         SwapWrite::FenceClosed => {
-                            return stop(app, &attempt, &read, PAST_DEADLINE).await
+                            return stop(app, &attempt, &read, PAST_DEADLINE, dispute_bars_funding)
+                                .await
                         }
                         SwapWrite::Conflict { member } => {
                             return Ok(SwapFunding::Conflict { member })
@@ -479,7 +500,8 @@ impl NativeWallet {
     /// the swap (`user_resolved`).
     ///
     /// `NeedsUser` with `swap_resolved` for a swap that the user resolved whose record holds no
-    /// contract, or is disputed and holds a recovered one: the attempt stays open,
+    /// contract, or is disputed and holds a recovered one or shows a claim or the payee's
+    /// preimage: the attempt stays open,
     /// and with `swap_record_unreadable` for a record this version can't read,
     /// which needs an update of the app. An attempt handed off, or one a restore brought back,
     /// is refused.
@@ -520,11 +542,18 @@ impl NativeWallet {
                 }
                 let now_ms = verified(read.at_ms)?;
                 if read.unfunded() {
-                    return stop(app, &attempt, &read, "the swap was recorded unfunded").await;
+                    return stop(
+                        app,
+                        &attempt,
+                        &read,
+                        "the swap was recorded unfunded",
+                        dispute_left_open,
+                    )
+                    .await;
                 }
                 if record.contract.is_some() {
                     if funding_deadline_ms(record).is_some_and(|deadline| now_ms >= deadline) {
-                        return stop(app, &attempt, &read, PAST_DEADLINE).await;
+                        return stop(app, &attempt, &read, PAST_DEADLINE, dispute_left_open).await;
                     }
                     return Err(later("the swap may still be funded"));
                 }
@@ -1066,38 +1095,48 @@ async fn fail(
 
 /// Why the attempt of a disputed `record` can't end as unfunded, if it can't: its funding deadline
 /// and `final_at` say nothing of what was funded, so only the user's word counts here (routing
-/// Section 4.2 items 5 and 6). On a recovered contract the word may be older than the contract,
-/// which needs evidence of its own then (swap spec Section 6, Several devices), and the record
-/// doesn't tell which came first.
+/// Section 4.2 items 5 and 6), and not against a record that shows a claim or the payee's
+/// preimage. On a recovered contract the word may be older than the contract, which needs
+/// evidence of its own then (swap spec Section 6, Several devices), and the record doesn't tell
+/// which came first.
 fn dispute_left_open(record: &SwapRecord) -> Option<WalletError> {
     if !disputed(record) {
         None
     } else if !record.user_resolved {
         Some(later(AWAITS_THE_USER))
-    } else if record.recovered == Some(true) {
+    } else if record.recovered != Some(false)
+        || record.preimage.is_some()
+        || record.observed.claim_txid.is_some()
+    {
         Some(own_failure(SWAP_RESOLVED))
     } else {
         None
     }
 }
 
+/// [`dispute_left_open`] as the funding call answers it: nobody funds on such a record.
+fn dispute_bars_funding(record: &SwapRecord) -> Option<WalletError> {
+    dispute_left_open(record).map(|_| own_failure(SWAP_NOT_FUNDABLE))
+}
+
 /// Stop before funding the swap of `read`, whose record holds its contract: `unfunded` is recorded
-/// first, so a restored wallet reads it, then the attempt fails. Refused on a dispute left open
-/// ([`dispute_left_open`]), also one that only the write found.
+/// first, so a restored wallet reads it, then the attempt fails. Refused as `left_open` says on a
+/// dispute left open, also one that only the write found.
 async fn stop(
     app: &mut Paykit,
     attempt: &AttemptId,
     read: &ReadSwap,
     reason: &str,
+    left_open: fn(&SwapRecord) -> Option<WalletError>,
 ) -> Result<SwapFunding, WalletError> {
-    if let Some(open) = dispute_left_open(&read.record) {
+    if let Some(open) = left_open(&read.record) {
         return Err(open);
     }
     let written = match record_unfunded(app, read).await? {
         Err(member) => return Ok(SwapFunding::Conflict { member }),
         Ok(written) => written,
     };
-    if let Some(open) = written.as_ref().and_then(dispute_left_open) {
+    if let Some(open) = written.as_ref().and_then(left_open) {
         return Err(open);
     }
     fail(app, attempt, reason).await
