@@ -2310,7 +2310,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    crate::swap_requests::send_requests(app, false, |_| true).await?;
+                    crate::swap_requests::send_requests(app, |_| true).await?;
                     Ok(refused)
                 })
             })
@@ -2824,9 +2824,9 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
     });
 }
 
-/// The lists can't be read while requests to several providers wait: the flush reads them once,
-/// not once for each. Then one flush tries every request, more than the outbox's pass tries at
-/// a time.
+/// The lists can't be read while several requests wait: the flush reads them once for the
+/// wallet and once for the requests, not once for each. Then one flush tries every request,
+/// more than the outbox's pass tries at a time.
 #[test]
 fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
     run(Backend::Scripted, async |world: &World| {
@@ -2847,7 +2847,9 @@ fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
             );
         }
         world.advance_ms(paykit_sdk::LISTS_REFRESH_MS + 1);
-        world.unreachable("GET", "/allow");
+        for _ in 0..2 {
+            world.unreachable("GET", "/allow");
+        }
         wallet.flush().await?;
         for sent in &sent {
             assert!(waits(&wallet, &sent.msg_id).await?);
@@ -2919,7 +2921,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    crate::swap_requests::send_requests(app, false, |_| true).await
+                    crate::swap_requests::send_requests(app, |_| true).await
                 })
             })
             .await?;

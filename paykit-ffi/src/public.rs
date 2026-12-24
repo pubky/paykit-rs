@@ -325,7 +325,7 @@ impl NativeWallet {
                         }
                     }
                     let known = |to: &[u8; 32]| lookups.iter().all(|(provider, _)| provider != to);
-                    send_requests(app, false, known).await?;
+                    send_requests(app, known).await?;
                 }
                 Ok((more, lookups))
             })

@@ -126,7 +126,7 @@ impl Senders {
                 Box::pin(async move {
                     app.refuse_removed()?;
                     let _held = app.app_mut().take_recipient(copy).await?;
-                    swap_requests::send_requests(app, true, |to| *to == provider).await
+                    swap_requests::send_requests(app, |to| *to == provider).await
                 })
             });
             turn.await

@@ -7,10 +7,10 @@ use super::{
 };
 use crate::{
     Amount, ListEndpoint, MessageDelivery, NativeWallet, PaymentDecision, PaymentOptions,
-    PaymentOutcome, PrivateListEndpoint, RequestDestination, RequestDraft, RequestId, SentRequest,
-    WalletError, WalletScopes,
+    PaymentOutcome, PrivateListEndpoint, ReconciliationFinish, RequestDestination, RequestDraft,
+    RequestId, SentRequest, WalletError, WalletScopes,
 };
-use paykit_sdk::{AppScopes, Paykit};
+use paykit_sdk::{AppScopes, Paykit, LISTS_REFRESH_MS};
 use pubky_dispatch_client::{
     app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
     transport::{BoxFuture, TransportError},
@@ -129,13 +129,28 @@ async fn opened(
     Arc<crate::WalletHost>,
     [u8; 32],
 )> {
-    let silent = world.identity("silent")?.public();
     let scopes = WalletScopes {
         pay: true,
         request: true,
         swap: true,
         ..Default::default()
     };
+    opened_with(world, root, account, scopes).await
+}
+
+/// [`opened`], with these scopes.
+async fn opened_with(
+    world: &World,
+    root: &Path,
+    account: Arc<Account>,
+    scopes: WalletScopes,
+) -> TestResult<(
+    Arc<NativeWallet>,
+    Arc<Homes>,
+    Arc<crate::WalletHost>,
+    [u8; 32],
+)> {
+    let silent = world.identity("silent")?.public();
     let enrolled = enrolled_wallet(world, root, account.clone(), scopes, None);
     let (_, wallet, app_id, _) = Box::pin(enrolled).await?;
     wallet.shutdown().await?;
@@ -489,6 +504,97 @@ async fn provider_lookups_hold_up_no_call(world: &World) -> TestResult {
 fn test_lookups_of_swap_providers_hold_up_no_call() {
     run(Backend::Scripted, provider_lookups_hold_up_no_call);
     run(Backend::Service, provider_lookups_hold_up_no_call);
+}
+
+/// How many times the queued message `msg_id` was tried.
+async fn tries(wallet: &NativeWallet, msg_id: String) -> TestResult<u64> {
+    match soon(wallet.message_delivery(msg_id)).await? {
+        Some(MessageDelivery::Queued { tries, .. }) => Ok(tries),
+        delivery => Err(format!("not queued: {delivery:?}").into()),
+    }
+}
+
+/// The scopes of a wallet that swaps and blocks contacts.
+fn swaps_and_blocks() -> WalletScopes {
+    WalletScopes {
+        pay: true,
+        swap: true,
+        manage_contacts: true,
+        ..Default::default()
+    }
+}
+
+/// The copy of the deny list gets too old while a swap provider is looked up: it is read again
+/// before the request goes, which waits for a copy that can tell.
+async fn provider_is_judged_when_its_request_goes(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let opened = opened_with(world, root.path(), account, swaps_and_blocks());
+    let (wallet, homes, _, silent) = Box::pin(opened).await?;
+    let provider = pubky_id(&silent);
+    let sent = wallet
+        .swap_request_list(provider, None, None, false)
+        .await?;
+    assert!(!soon(wallet.receive()).await?.more);
+    world.advance_ms(LISTS_REFRESH_MS - 60_000);
+    let flushing = flush(&wallet);
+    homes.asked(1).await;
+    world.advance_ms(120_000);
+    homes.gate.close();
+    assert!(!soon(flushing).await??);
+    assert_eq!(tries(&wallet, sent.msg_id).await?, 1);
+    homes.asked(1).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_provider_is_judged_when_its_request_goes() {
+    run(Backend::Scripted, provider_is_judged_when_its_request_goes);
+    run(Backend::Service, provider_is_judged_when_its_request_goes);
+}
+
+/// A swap request that a restore brought back goes to a provider the user blocked too, with no
+/// grant (`specs/swap/spec.md` Section 9.3): that provider is looked up like any other.
+async fn blocked_provider_holds_up_no_call(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let opened = opened_with(world, root.path(), account, swaps_and_blocks());
+    let (wallet, homes, _, silent) = Box::pin(opened).await?;
+    let provider = pubky_id(&silent);
+    let sent = wallet
+        .swap_request_list(provider, None, None, false)
+        .await?;
+    let (app_id, backup) = (wallet.app_id().await?, wallet.backup().await?);
+    wallet.shutdown().await?;
+
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let host = configured_host(world, root.path(), account, None);
+    let mut host = Arc::into_inner(host).unwrap();
+    host.home = homes.clone();
+    let wallet = Arc::new(host).restore(app_id, backup).await?;
+    while Box::pin(wallet.receive()).await?.more {}
+    wallet.block(silent.into()).await?;
+    let finished = wallet.finish_swap_reconciliation().await?;
+    assert!(matches!(finished, ReconciliationFinish::Done { .. }));
+    homes.asked(0).await;
+
+    let flushing = flush(&wallet);
+    homes.asked(1).await;
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!flushing.is_finished());
+    homes.gate.close();
+    assert!(!soon(flushing).await??);
+    assert_eq!(tries(&wallet, sent.msg_id).await?, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_a_blocked_provider_hold_up_no_call() {
+    run(Backend::Scripted, blocked_provider_holds_up_no_call);
+    run(Backend::Service, blocked_provider_holds_up_no_call);
 }
 
 /// The wallet answers a payment before its proof is out, whose payee has to be looked up. The
