@@ -280,10 +280,17 @@ A subject is **old** from 30 days after its date, by the later of the device clo
 - With no history record, the record was never written.
 - With a history record, or one that can't be read, a subject that isn't old was never written. It needs no look-up.
 - With a history record, or one that can't be read, an old subject **may have been moved**:
-  - A payer app never pays it automatically, whether the index lists it or not. Before a payment by hand it looks the record up. If a file holds the payer's own proof for that occurrence, the occurrence is paid and the app makes no payment. Otherwise the user may pay it as an occurrence that may already be paid (Section 7.3, Consent to one attempt).
-  - A payee app looks the record up before it credits a proof to it (A late message, below).
+  - A payer app never pays it automatically, whether the index lists it or not.
+  - By hand, its claim decides as for a record that is here (Section 7.1), where the occurrence has a deadline or its request's `created_at` is less than 400 days back by the later of the two clocks. Every attempt left a claim, and the service keeps it until 30 days after its deadline or, without one, for at least 400 days after its last entry (Pubky Dispatch spec, Section 6.3). So where the service holds no claim, nothing was ever attempted, and the user sees no warning.
+  - For any other occurrence, and where the app has read a delete, the app looks the record up before a payment by hand. If a file holds the payer's own proof for that occurrence, the occurrence is paid and the app makes no payment. Otherwise the user may pay it as an occurrence that may already be paid (Section 7.3, Consent to one attempt). So one never paid shows that warning by its age only without a deadline and from 400 days after its request's `created_at`: a Billing Period left unpaid, or a one-time request whose record holds `manual_only`.
+  - A payee app looks the record up before it credits a proof to it (A late message, below), and before it sends details of such a Billing Period, which it doesn't send while a file shows the period credited or while it can't tell.
   - A Private Payment List is not used. The payer asks for a newer one (Section 8.4, No usable list).
 - A delete that the app reads without holding a copy shows that there was a record. Its subject may have been moved, whatever its date and also with no history record.
+
+**A request that arrives.** A payer app reads a request, or period details, and the service holds nothing at the record's key:
+
+- If the inbox accepted the entry before the subject was old, and the cursor the service holds for the app hasn't passed the entry, the record was never written, and the app opens it like any other. A move would have deleted it after that entry, and the service keeps a delete until the cursor of every current app has passed it (Pubky Dispatch spec, Section 10.3). The write naming version 0 would then fail. After a restore that isn't clean the app's own position is older than that cursor, and the requests the restore holds still stay by hand (Section 7.2, What a restore loses).
+- Otherwise the record of an old subject may have been moved, and the app opens the new one with `manual_only` (wire 5.3). For a payment, a record that holds `manual_only` and whose subject is old counts as one that isn't here.
 
 **Paid** is shown only by the payer's signed proof. An app checks it in a file's record as in a record at the Dispatch, and the record against its key. No history record, index, status or receipt alone shows an occurrence as paid.
 

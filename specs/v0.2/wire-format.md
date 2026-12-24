@@ -1288,6 +1288,7 @@ A finished activity record moves to a sealed history file at the user's Homeserv
 | Payment without a request | none |
 
 - A subject with a date is **old** exactly when `now >= date + 2,592,000,000`, `now` being the later of the device clock and the highest service time the app has verified (spec 6.1). A sum past 64 bits is never reached.
+- **The claim decides** a payment by hand of an old subject (spec 6.1, Not here) when the attempt has a `deadline` (4.5), or when `now < created_at + 34,560,000,000` for the request's `created_at`. That is 400 days, the least `max_claim_age_ms` a Dispatch may have (Dispatch wire 9.2). For a Billing Period the request's `created_at` counts, since a period may be paid before it starts.
 - **A move's delete** carries the condition `server_time_in` with `start` = the latest of the date, the end of the request's deadlines and the service time of the record's last write, plus 2,592,600,000 ms, and `end` null (Dispatch wire 6.3). The number is 30 days and 10 minutes.
 
 Vectors: `identifiers.json` `policies` holds the permanent policies and their hashes, a label's among them. `periods.json` `history_dates` gives dates of each kind and whether each subject is old, by either clock, at the limit, a millisecond before it and after it. The files' vectors are the Dispatch's.
