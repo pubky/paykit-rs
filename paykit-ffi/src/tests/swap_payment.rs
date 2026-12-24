@@ -1702,13 +1702,29 @@ fn rebuilt_from_another_store(dir: Dir) {
         held["observed"]["funding_txid"] = json!(TXID);
         let marked = with(bare.clone(), json!({"disputed": true}));
         let both = with(held.clone(), json!({"disputed": true, "unfunded": true}));
+        // Compacted, it is final as it is.
+        let mut done = held.clone();
+        for member in ["quote", "commit", "contract"] {
+            done[member] = Value::Null;
+        }
+        done["recovered"] = json!(false);
+        done["funding_started"] = json!(dir == Dir::Reverse);
+        let done = with(done, compacted_with(true, PAYMENT_HASH));
+        let unpaid = json!({"paykit": {"attempt_id": null}});
         world.advance_ms(VALID_MS + FUND_MS);
         for (n, (record, outcome)) in [
             (held, SwapPaymentOutcome::Pending),
             (both, SwapPaymentOutcome::Pending),
-            (marked, SwapPaymentOutcome::Unavailable),
+            (marked.clone(), SwapPaymentOutcome::Unavailable),
             // Unmarked, the same record says that nobody funded it.
-            (bare, SwapPaymentOutcome::Failed),
+            (bare.clone(), SwapPaymentOutcome::Failed),
+            (done, SwapPaymentOutcome::Pending),
+            // The user's mark that it pays no request may be older than another copy.
+            (
+                with(marked, unpaid.clone()),
+                SwapPaymentOutcome::Unavailable,
+            ),
+            (with(bare, unpaid), SwapPaymentOutcome::NotThisPayment),
         ]
         .into_iter()
         .enumerate()
@@ -1729,10 +1745,15 @@ fn rebuilt_from_another_store(dir: Dir) {
                 .await?
                 .ok_or("no record")?;
             let kept: Value = serde_json::from_str(&read.json)?;
-            assert_eq!(kept["uploaded"], json!(is_marked), "{n}");
+            let rebuilt = is_marked || record["recovered"] == json!(true);
+            assert_eq!(kept["uploaded"], json!(rebuilt), "{n}");
             assert_eq!(kept["disputed"] == json!(true), is_marked, "{n}");
-            assert_eq!(kept["paykit"], record["paykit"], "{n}");
-            assert_eq!(kept["final_at"].is_null(), n < 3, "{n}");
+            if n == 5 {
+                assert!(kept["paykit"].is_null());
+            } else {
+                assert_eq!(kept["paykit"], record["paykit"], "{n}");
+            }
+            assert_eq!(kept["final_at"].is_null(), rebuilt, "{n}");
             let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
             assert_eq!(answer, outcome, "{n}");
         }

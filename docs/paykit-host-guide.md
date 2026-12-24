@@ -1641,12 +1641,12 @@ After a provider loss, the removed wallet's store can hold the only copy of a sw
 
 Take each record from the old store's `swapRecords()`. Where the new wallet's `swapReadRecord` answers none, write it there with `swapWriteRecord`, with no `read`, changed as follows:
 
-- **It holds a contract**, so money may be locked: set `recovered` to `true`, and on a reverse swap `funding_started` to `false`. Keep everything else, `observed` and the Paykit attempt above all. With `recovered` still `false`, the call refuses it. The new wallet then goes on with the swap as with any it reads: it claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. The payment stays `Pending` until the chain, the preimage or the user shows its end.
-- **It holds no contract and no refusal:** set `disputed` to `true`. Without that it would read as a swap nobody funded, and its payment as failed once the quote expires. Another device may have held a contract, so ask the provider with `swapRequestStatus`. If one comes, write it with `recovered: true`, as above.
-- **It holds a refusal and no contract:** write it unchanged, unless it is `disputed`.
-- **It is compacted:** it ended long ago. Leave it.
+- **It holds a contract**, so money may be locked: set `recovered` to `true`, and on a reverse swap `funding_started` to `false`; the call refuses it otherwise. Keep everything else, `observed` and the Paykit attempt above all. The new wallet then goes on with the swap as with any it reads: it claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. The payment stays `Pending` until the chain, the preimage or the user shows its end, unless the record already says that nothing was funded.
+- **It holds no contract:** set `disputed` to `true`. Without that it would read as a swap nobody funded, and its payment as failed once the quote expires. Another device may have held a contract, so ask the provider with `swapRequestStatus`, and if one comes, write it with `recovered: true`. Only a record that holds a refusal which verifies as the provider's shows its end: write that one unchanged.
+- **The old store reads it as `divergent`, or it is `disputed` already:** set `disputed` to `true` as well, with or without a contract, and whatever refusal it holds.
+- **It is compacted:** it is final. Write it unchanged, also where it reads as `divergent`: a late lockup is refunded or claimed from it.
 
-The bindings drop `final_at` and a mark that the swap pays no Paykit request from the first two, since neither can be relied on after the loss. Show a swap as open until its record is written. If a write fails, keep the old store and try again: without the record, nobody claims or refunds the swap.
+On a record written with `recovered` or `disputed`, the bindings set `uploaded` and drop `final_at` and a mark that the swap pays no Paykit request, since neither can be relied on after the loss. Show a swap as open until its record is written. If a write fails, keep the old store and try again: without the record, nobody claims or refunds the swap.
 
 The payee may never get a proof of a payment that was open at the removal. A payee whose payment method watches a single-use endpoint still sees that payment by itself.
 

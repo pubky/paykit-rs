@@ -636,7 +636,7 @@ impl NativeWallet {
     /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
     ///
     /// `recovered` is written with the contract and never after it: `true` exactly for a contract
-    /// rebuilt where the Dispatch holds no record, or recovered over a record a provider loss
+    /// rebuilt where the Dispatch holds no record, which sets `uploaded` too, or recovered over a record a provider loss
     /// may have overtaken or the user resolved. Anything else is invalid input.
     pub async fn swap_write_record(
         &self,
@@ -678,6 +678,7 @@ pub(crate) async fn write_record(
         && read
             .as_ref()
             .is_some_and(|read| read.compacted == mine.compacted);
+    let was_uploaded = mine.uploaded;
     let mut last = None;
     for _ in 0..WRITE_ROUNDS {
         let held = fresh(app, &target).await?;
@@ -714,6 +715,8 @@ pub(crate) async fn write_record(
         let merges = stored != read || carries_pair;
         let lacks =
             |s: &SwapRecord| marked || over_upload || s.uploaded || s.recovered == Some(true);
+        // One rebuilt from another store is final as it is too (Section 9.2).
+        let rebuilds_compacted = stored.is_none() && mine.compacted.is_some();
         let replaces = holds_compacted && !compacted && stored.as_ref().is_some_and(lacks);
         if marked && mine.compacted.is_some() && !replaces {
             return Err(WalletError::invalid("compacted"));
@@ -767,19 +770,24 @@ pub(crate) async fn write_record(
             // Rebuilt from another store after a provider loss: nothing missing from it is
             // evidence (Section 9.2).
             let marked = disputed(&mine);
-            if marked || mine.compacted.is_none() && mine.recovered == Some(true) {
+            mine.uploaded = if rebuilds_compacted {
+                was_uploaded
+            } else {
+                marked || mine.recovered == Some(true)
+            };
+            if mine.uploaded && !rebuilds_compacted {
                 mine.final_at = None;
                 mine.paykit = mine.paykit.filter(names_attempt);
             }
-            mine.uploaded = marked;
             mark_disputed(&mut mine, marked, None);
         }
-        if !replaces && !recovery_fits(stored.as_ref(), &mine, over_upload) {
+        let whole = replaces || rebuilds_compacted;
+        if !whole && !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
         }
         read = stored.clone();
         let value = serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
-        let fence = if replaces {
+        let fence = if whole {
             None
         } else {
             fence_of(stored.as_ref(), &mine, funds)?
