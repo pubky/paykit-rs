@@ -13,7 +13,7 @@ use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::records::{app_record_path, AppCert, AppCertBody, AppRecord};
-use pubky_dispatch_core::records::{AppRecordBody, IdentityDoc, ListedApp};
+use pubky_dispatch_core::records::{AppRecordBody, IdentityDoc, ListedApp, IDENTITY_PATH};
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -41,6 +41,8 @@ struct Answer {
     recipient: Option<[u8; 32]>,
     /// Another certificate, and its keys.
     signer: Option<(AppKeys, AppCert)>,
+    /// Its Homeserver goes down as it answers.
+    then_away: bool,
     /// The HTTP response, whole, in place of a frame.
     raw: Option<Vec<u8>>,
 }
@@ -178,7 +180,7 @@ impl Provider {
             provider.cert.clone(),
         );
         let (answer, asked) = (provider.answer.clone(), provider.asked.clone());
-        let clock = world.clock().clone();
+        let (clock, files) = (world.clock().clone(), world.files().clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -186,6 +188,7 @@ impl Provider {
                 asked.lock().unwrap().push(frame.clone());
                 let answer = answer.lock().unwrap().clone();
                 let reply = answered(public, &keys, &cert, &frame, clock.now_ms(), &answer);
+                files.set_down(answer.then_away);
                 // The wallet stops reading an answer that is too large.
                 let _ = stream.write_all(&reply);
             }
@@ -733,6 +736,17 @@ fn test_swap_quote_of_an_unread_provider_can_be_asked_again() {
         let code = failure(&wallet, &provider, reverse()).await?;
         assert_eq!(code, "swap_quote_unanswered");
         world.files().set_down(false);
+        // Nor does one that serves something else.
+        let served = world
+            .files()
+            .identity_doc(&provider.public())
+            .ok_or("doc")?;
+        world
+            .files()
+            .put(provider.public(), IDENTITY_PATH, b"{}".to_vec());
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
+        world.files().publish(&served)?;
         wallet.clone().swap_quote(provider.id(), reverse()).await?;
         Ok(())
     });
@@ -760,6 +774,43 @@ fn test_swap_quote_asks_the_next_app_of_the_provider() {
         let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
         assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
         assert_eq!(provider.times_asked(), 1);
+        Ok(())
+    });
+}
+
+/// A copy that grows old while the app records are read is read again.
+#[test]
+fn test_swap_quote_reads_again_an_identity_that_grew_old_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        wallet.clone().swap_offers(provider.id()).await?;
+        world.advance_ms(9 * 60 * 1_000);
+        world
+            .files()
+            .slow_reads(provider.public(), world.clock().clone(), 2 * 60 * 1_000);
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        assert!(matches!(answer, SwapQuoteAnswer::Quoted { .. }));
+        Ok(())
+    });
+}
+
+/// An answer from an app the copy held doesn't list proves nothing while neither the Homeserver
+/// nor the Dispatch can be read again.
+#[test]
+fn test_swap_quote_of_an_unlisted_app_can_be_asked_again_while_nothing_is_read() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        wallet.clone().swap_offers(provider.id()).await?;
+        provider.answers(Answer {
+            signer: Some(unlisted(world, &provider)?),
+            then_away: true,
+            ..Default::default()
+        });
+        world.unreachable("GET", &format!("/v1/{}/identity", provider.id()));
+        let code = failure(&wallet, &provider, reverse()).await?;
+        assert_eq!(code, "swap_quote_unanswered");
         Ok(())
     });
 }

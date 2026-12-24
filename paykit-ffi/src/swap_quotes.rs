@@ -9,8 +9,8 @@ use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
-    AppError, DispatchAnswer, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup,
-    Initiator, MayAct, PeerIdentity, Refusal as AppRefusal,
+    AppError, DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, HomeserverReader,
+    IdentityLookup, Initiator, MayAct, PeerIdentity, Refusal as AppRefusal,
 };
 use pubky_dispatch_client::approval::InboxHttp;
 use pubky_dispatch_client::clock::Clock;
@@ -30,7 +30,7 @@ use swap_protocol::client::check_certificate;
 use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
 use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
 use swap_protocol::PROTOCOL;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 
 /// How long a provider has to answer an RFQ. It is told so in `respond_by`, and the request
 /// ends then.
@@ -262,12 +262,43 @@ fn confirmed(identity: &PeerIdentity) -> bool {
     matches!(identity.dispatch_copy, DispatchCopy::Read)
 }
 
-/// Refuse a copy that is more than 10 minutes old by now, or whose lookup didn't end.
-fn fresh(identity: &PeerIdentity, clock: &dyn Clock) -> Result<(), WalletError> {
-    match identity.may_act(clock.now_ms(), Initiator::User, 0) {
-        MayAct::Now | MayAct::IfUserConfirms => Ok(()),
-        _ => Err(unanswered()),
+/// Whether `identity` is at most 10 minutes old by now (Section 4.2 step 6). One that is older and
+/// couldn't be read again judges nobody: it may still list an app the provider removed.
+fn fresh(identity: &PeerIdentity, clock: &dyn Clock) -> bool {
+    matches!(
+        identity.may_act(clock.now_ms(), Initiator::User, 0),
+        MayAct::Now | MayAct::IfUserConfirms
+    )
+}
+
+/// Whether the lookup of `identity` read neither copy, so that what it lacks proves nothing.
+fn unread(identity: &PeerIdentity) -> bool {
+    identity.homeserver == HomeserverCopy::Unavailable && !confirmed(identity)
+}
+
+/// Whether `bytes` are an `identity.json` of `provider`'s.
+fn verifies(provider: &[u8; 32], bytes: &[u8]) -> bool {
+    serde_json::from_slice::<SignedDoc>(bytes)
+        .is_ok_and(|signed| IdentityDoc::verify(&signed, provider).is_ok())
+}
+
+/// Run the Dispatch's half of a lookup, if there is one, until the set is dropped.
+fn beside(dispatch: Option<DispatchLookup>) -> JoinSet<DispatchAnswer> {
+    let mut running = JoinSet::new();
+    if let Some(dispatch) = dispatch {
+        running.spawn(dispatch);
     }
+    running
+}
+
+/// Refuse a quote request that the wallet couldn't commit on now.
+async fn may_ask_now(app: &mut Paykit) -> Result<(), WalletError> {
+    app.app_mut().pending_duty_events().await?;
+    runs_swap(app)?;
+    if app.app().reconcile_mode() {
+        return Err(reconciling());
+    }
+    Ok(())
 }
 
 /// Whether `identity` wasn't read at this lookup, so that a check it fails is made again on a
@@ -322,6 +353,7 @@ struct Found {
     /// Whether the Homeserver didn't answer for one of them.
     unread: bool,
     identity: PeerIdentity,
+    clock: Arc<dyn Clock>,
 }
 
 /// The signed RFQ, and what checking its answer needs.
@@ -333,9 +365,9 @@ struct Asked {
 }
 
 impl NativeWallet {
-    /// The first half of a lookup of the provider's `identity.json`, with what the rest
-    /// of it reads by: the copy held while it is under 10 minutes old, unless `refresh`, or the Homeserver's, with
-    /// the Dispatch's half to run beside the wallet's worker.
+    /// The first half of a lookup of the provider's `identity.json`, with what the rest of it
+    /// reads by: the copy held while it is under 10 minutes old, unless `refresh`, or the
+    /// Homeserver's, with the Dispatch's half to run beside the wallet's worker.
     async fn begin_lookup(
         &self,
         provider: [u8; 32],
@@ -363,8 +395,8 @@ impl NativeWallet {
             Err(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
                 let read = reads.homeserver.get(provider, IDENTITY_PATH.into()).await;
                 Err(match read {
-                    Ok(Some(_)) => refused.into(),
-                    Ok(None) | Err(_) => unanswered(),
+                    Ok(Some(bytes)) if verifies(&provider, &bytes) => refused.into(),
+                    _ => unanswered(),
                 })
             }
             Err(error) => Err(error.into()),
@@ -372,31 +404,24 @@ impl NativeWallet {
     }
 
     /// Take the Dispatch's half of a lookup, which `dispatch` runs, or `identity` as it is
-    /// without one. The copy is then at most 10 minutes old (Section 4.2 step 6): one that is
-    /// older and couldn't be read again judges nobody, since it may still list an app the
-    /// provider removed.
+    /// without one.
     async fn end_lookup(
         &self,
         identity: PeerIdentity,
-        dispatch: Option<JoinHandle<DispatchAnswer>>,
-        clock: &dyn Clock,
+        mut dispatch: JoinSet<DispatchAnswer>,
     ) -> Result<PeerIdentity, WalletError> {
-        let identity = match dispatch {
-            None => identity,
-            Some(dispatch) => {
-                let answer = dispatch.await.map_err(|_| unanswered())?;
-                self.with_wallet(move |app| {
-                    Box::pin(async move { Ok(app.app_mut().finish_identity_lookup(answer).await?) })
-                })
-                .await?
-            }
+        let Some(answer) = dispatch.join_next().await else {
+            return Ok(identity);
         };
-        fresh(&identity, clock)?;
-        Ok(identity)
+        let answer = answer.map_err(|_| unanswered())?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.app_mut().finish_identity_lookup(answer).await?) })
+        })
+        .await
     }
 
-    /// The offers `provider` publishes that are `wanted`. With none, the `identity.json` held is
-    /// read again before the answer stands.
+    /// The offers `provider` publishes that are `wanted`. With none, or an `identity.json` held
+    /// that grew old meanwhile, all is read again before the answer stands.
     async fn offers_of(
         &self,
         provider: [u8; 32],
@@ -405,12 +430,14 @@ impl NativeWallet {
     ) -> Result<Found, WalletError> {
         let mut found = self.read_offers(provider, client, false).await?;
         found.offers.retain(&wanted);
-        if found.offers.is_empty() && held(&found.identity) {
+        let stands = !found.offers.is_empty() && fresh(&found.identity, &*found.clock);
+        if !stands && held(&found.identity) {
             found = self.read_offers(provider, client, true).await?;
             found.offers.retain(&wanted);
         }
-        // With none, one that couldn't be read may be it.
-        if found.offers.is_empty() && found.unread {
+        // With none, what couldn't be read may hold it.
+        let missing = found.unread || unread(&found.identity);
+        if !fresh(&found.identity, &*found.clock) || (found.offers.is_empty() && missing) {
             return Err(unanswered());
         }
         Ok(found)
@@ -426,13 +453,13 @@ impl NativeWallet {
         refresh: bool,
     ) -> Result<Found, WalletError> {
         let (lookup, Reads { homeserver, clock }) = self.begin_lookup(provider, refresh).await?;
-        let dispatch = lookup.dispatch.map(tokio::spawn);
+        let dispatch = beside(lookup.dispatch);
         let mut read = HashMap::new();
         for listed in &lookup.identity.doc.body().apps {
             let path = app_record_path(&listed.app_id);
             read.insert(listed.app_id, homeserver.get(provider, path).await);
         }
-        let identity = self.end_lookup(lookup.identity, dispatch, &*clock).await?;
+        let identity = self.end_lookup(lookup.identity, dispatch).await?;
         // The Dispatch's copy may be newer, and list another app.
         for listed in &identity.doc.body().apps {
             if let Entry::Vacant(entry) = read.entry(listed.app_id) {
@@ -440,7 +467,6 @@ impl NativeWallet {
                 entry.insert(homeserver.get(provider, path).await);
             }
         }
-        fresh(&identity, &*clock)?;
         let now = clock.now_ms();
         let mut offers = Vec::new();
         let mut unread = false;
@@ -458,13 +484,17 @@ impl NativeWallet {
             offers,
             unread,
             identity,
+            clock,
         })
     }
 
-    /// Sign `rfq` for `provider` into a frame (Section 4.1).
+    /// Sign `rfq` for `provider` into a frame (Section 4.1), if it may still be asked: the wallet
+    /// took other calls since.
     async fn sign_rfq(&self, provider: [u8; 32], mut rfq: Rfq) -> Result<Asked, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                may_ask_now(app).await?;
+                refuse_blocked(app, &provider).await?;
                 let now = now_ms(app);
                 rfq.respond_by = now / 1000 + ANSWER_LIMIT.as_secs();
                 let body = match serde_json::to_value(&rfq) {
@@ -522,8 +552,12 @@ impl NativeWallet {
             current(&identity.doc, app_id, &frame.cert().hash())
         };
         let mut identity = self.identity_of(provider, false).await?;
-        if stands(&identity).is_err() && held(&identity) {
+        let holds = |identity: &PeerIdentity| stands(identity).is_ok() && fresh(identity, clock);
+        if !holds(&identity) && held(&identity) {
             identity = self.identity_of(provider, true).await?;
+        }
+        if !holds(&identity) && (unread(&identity) || !fresh(&identity, clock)) {
+            return Err(unanswered());
         }
         let now = clock.now_ms();
         if frame.cert().expired_at(now) {
@@ -576,26 +610,23 @@ impl NativeWallet {
         })
     }
 
-    /// The provider's `identity.json`, at most 10 minutes old, or read now with `refresh`.
+    /// The provider's `identity.json`: the copy held while it is under 10 minutes old, or read
+    /// now with `refresh`.
     async fn identity_of(
         &self,
         provider: [u8; 32],
         refresh: bool,
     ) -> Result<PeerIdentity, WalletError> {
-        let (lookup, Reads { clock, .. }) = self.begin_lookup(provider, refresh).await?;
-        let dispatch = lookup.dispatch.map(tokio::spawn);
-        self.end_lookup(lookup.identity, dispatch, &*clock).await
+        let (lookup, _) = self.begin_lookup(provider, refresh).await?;
+        self.end_lookup(lookup.identity, beside(lookup.dispatch))
+            .await
     }
 
     /// Refuse a quote request the wallet couldn't commit on, and name the provider's identity.
     async fn may_ask(&self, provider: String) -> Result<[u8; 32], WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
-                app.app_mut().pending_duty_events().await?;
-                runs_swap(app)?;
-                if app.app().reconcile_mode() {
-                    return Err(reconciling());
-                }
+                may_ask_now(app).await?;
                 let provider = other_identity(app, &provider)?;
                 refuse_blocked(app, &provider).await?;
                 Ok(provider)
