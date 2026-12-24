@@ -3072,7 +3072,7 @@ mod durable_event {
             .dispatch()
             .make_divergent(UPLOADER, record, [1; 32])
             .unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(
             wallet
                 .app()
@@ -3165,7 +3165,7 @@ mod durable_event {
             .dispatch()
             .make_divergent(UPLOADER, *record, [2; 32])
             .unwrap();
-        app.app_mut().receive(None).await.unwrap();
+        app.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(
             app.app()
                 .shared_record(record)

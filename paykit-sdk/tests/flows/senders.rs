@@ -475,7 +475,7 @@ async fn test_senders_request_with_a_failed_lookup_held_reads_nothing_more() {
     let mut shop = contacts_shop(&w, store()).await;
     let to = nobody(&w, "away");
     let lookup = shop.app_mut().recipient_lookup(&to).await.unwrap().unwrap();
-    let copy = lookup.read().await;
+    let copy = lookup.ask().await;
     let held = shop.app_mut().take_recipient(copy).await.unwrap();
     let draft = draft("1", w.clock.now_ms());
     shop.send_request(to, draft.clone()).await.unwrap();
@@ -483,4 +483,32 @@ async fn test_senders_request_with_a_failed_lookup_held_reads_nothing_more() {
     drop(held);
     shop.send_request(to, draft).await.unwrap();
     assert!(w.homeserver.identity_reads(&to) > 1);
+}
+
+/// A receive waits for no sender: the sender's `Sending` looks them up, and the next receive
+/// brings the message. A failed look-up is made again only after another receive.
+#[tokio::test]
+async fn test_senders_sender_of_a_received_message_is_looked_up_apart() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    wallet.send_apart();
+    let (from, to) = (shop.identity(), wallet.identity());
+    let sent = queue(&w, &mut shop, to, "1").await;
+    finish_all(&mut shop).await;
+
+    let reads = w.homeserver.identity_reads(&from);
+    assert!(received(&mut wallet).await.is_empty());
+    assert_eq!(w.homeserver.identity_reads(&from), reads);
+    let ask = asking(&mut wallet).await;
+    w.homeserver.set_down(true);
+    let failed = ask.ask().await;
+    w.homeserver.set_down(false);
+    finish(&mut wallet, failed).await;
+    assert!(wallet.take_sendings().is_empty());
+
+    assert!(received(&mut wallet).await.is_empty());
+    let again = sending(&mut wallet);
+    assert!(again.unreached());
+    finish(&mut wallet, again).await;
+    assert_eq!(received(&mut wallet).await, [sent]);
 }

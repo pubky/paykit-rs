@@ -1817,6 +1817,11 @@ impl Paykit {
     /// `resend_request`s received are answered and the re-sends the app needs are asked for
     /// (Paykit spec 9). `wait` is the long-poll wait in seconds.
     ///
+    /// A message whose sender's `identity.json` was not read in the last 10 minutes waits until
+    /// it is: this call reads it, and holds the wallet for as long as the slowest of those
+    /// Homeservers takes. For a host that sends apart ([`Paykit::send_apart`]) this call waits for
+    /// none of them, and the sender's [`crate::Sending`] reads it.
+    ///
     /// A new version of a Private Payment List that is due, a renewal included, is signed,
     /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
     /// counterparty that can't be reached to deliver one.
@@ -2005,7 +2010,16 @@ impl Paykit {
         self.sync_continuity();
         // Until this read shows the end of the feed, one that fails or is dropped included.
         self.feed_reads.at_end = false;
-        let received = Box::pin(self.app.receive(wait)).await;
+        // A host that sends apart looks the senders up in the same tasks. For any other this
+        // read does, while it holds the wallet, as its flush does for the recipients.
+        let received = if self.senders.apart {
+            Box::pin(self.app.receive(wait)).await
+        } else {
+            Box::pin(self.app.receive_and_look_up(wait)).await
+        };
+        if received.is_ok() {
+            self.note_senders_awaited();
+        }
         self.keep_removal_known();
         // A read that ends well committed every write `observe_record` told the continuity
         // copy of; one that fails may have told one its commit never applied, so the copy
@@ -2018,10 +2032,11 @@ impl Paykit {
         // client keeps: a credit may have changed (Paykit spec 8.4).
         self.standing_changed();
         self.sync_continuity();
-        // A read that stopped before any page got no response to observe (Paykit spec 8.1).
+        // A read that stopped before any page got no response to observe, nor did one that judged
+        // the last page again (Paykit spec 8.1).
         if received
             .as_ref()
-            .is_ok_and(|r| !r.stopped || r.held_cursor.is_some())
+            .is_ok_and(|r| (!r.stopped || r.held_cursor.is_some()) && !r.page_kept)
         {
             self.observe_service_time();
         }

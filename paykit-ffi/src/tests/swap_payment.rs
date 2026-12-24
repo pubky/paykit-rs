@@ -293,7 +293,7 @@ impl Buyer {
         self.declare_loss(world).await?;
         self.wallet = self.host.load(self.app_id.clone()).await?;
         for _ in 0..8 {
-            let _ = Box::pin(self.wallet.receive()).await;
+            let _ = Box::pin(self.wallet.receive_and_look_up()).await;
         }
         Ok(())
     }
@@ -2511,7 +2511,7 @@ fn test_swap_records_name_a_restored_attempt_only_after_a_provider_loss() {
             }
             buyer.wallet = buyer.host.restore(buyer.app_id.clone(), backup).await?;
             for _ in 0..8 {
-                let _ = Box::pin(buyer.wallet.receive()).await;
+                let _ = Box::pin(buyer.wallet.receive_and_look_up()).await;
             }
             receive(&buyer.wallet, 0).await?;
             let listed = buyer.wallet.swap_records().await?;
@@ -2567,13 +2567,13 @@ fn test_swap_records_are_not_complete_until_uploaded_after_a_provider_loss() {
         fault.fail_on(Some("/recovery/upload"));
         let wallet = host.load(buyer.app_id).await?;
         for _ in 0..4 {
-            let _ = Box::pin(wallet.receive()).await;
+            let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
         let listed = wallet.swap_records().await?;
         assert!(listed.records.len() == 1 && !listed.complete);
         fault.fail_on(None);
         for _ in 0..8 {
-            let _ = Box::pin(wallet.receive()).await;
+            let _ = Box::pin(wallet.receive_and_look_up()).await;
         }
         // The first answer after the upload makes the next read list the records anew.
         assert!(!wallet.swap_records().await?.complete);

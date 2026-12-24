@@ -197,7 +197,7 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     let wallet = wallet_host.complete_enrollment(reference).await?;
     assert_eq!(wallet.identity().await?, id.public().to_vec());
     assert_eq!(wallet.app_id().await?, info.app_id);
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     // A wallet without `swap` has no swap reconciliation to finish.
     assert!(matches!(
         wallet.finish_swap_reconciliation().await,
@@ -265,7 +265,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
         .await?;
     assert!(scopes.iter().any(|scope| scope == "swap"));
     assert!(!scopes.iter().any(|scope| scope == "swap_provide"));
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let app_id = wallet.app_id().await?;
     wallet.shutdown().await?;
 
@@ -276,7 +276,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             .with_wallet(|app| Box::pin(async move { Ok(app.app().protocols().contains("swap")) }))
             .await?
     );
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     // A swap commit and a status request still owed at the backup.
     let provider = world.identity("provider")?.public();
     let commit = wallet
@@ -325,7 +325,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
         .await?;
     assert!(scopes.iter().any(|scope| scope == "swap"));
     assert!(swap_registered);
-    restored.receive().await?;
+    restored.receive_and_look_up().await?;
     // Reconcile mode ends once Paykit and `swap` have both ended it (Dispatch spec 12.4).
     let mut remaining = 8;
     loop {
@@ -411,12 +411,12 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     );
     restored.shutdown().await?;
     let reloaded = restored_host.load(app_id).await?;
-    reloaded.receive().await?;
+    reloaded.receive_and_look_up().await?;
 
     // A duty for the whole app is owed to `swap` too, and acknowledging it acknowledges it
     // for both protocols.
     Box::pin(world.set_account_missing(origin, &id, true)).await?;
-    let report = Box::pin(reloaded.receive()).await?;
+    let report = Box::pin(reloaded.receive_and_look_up()).await?;
     let duty = report
         .events
         .iter()
@@ -1181,7 +1181,7 @@ async fn self_enrollment_superseded_installation(world: &World) -> TestResult {
         assert!(published(world, &id).await? == files);
     }
     let wallet = first.host.load(app_id).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
@@ -1263,7 +1263,7 @@ async fn self_enrollment_empty_store_after_a_take_over(world: &World) -> TestRes
 
     fresh.take_over().await?;
     let wallet = fresh.join(asked).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
@@ -1285,7 +1285,7 @@ async fn self_enrollment_empty_store_after_a_take_over(world: &World) -> TestRes
         .removed
         .iter()
         .any(|app| app.app_id == other_app));
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     assert!(wallet.admits(peer.into()).await?);
     wallet.shutdown().await?;
     Ok(())
@@ -1727,7 +1727,7 @@ async fn self_enrollment_damaged_records(world: &World) -> TestResult {
         assert_eq!(again.records_replaced, replaced);
     }
     let wallet = first.host.load(app_id).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     wallet.shutdown().await?;
     first.join(asked).await?.shutdown().await?;
 

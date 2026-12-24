@@ -195,6 +195,22 @@ pub(super) async fn enrolled_wallet(
     let wallet = Box::pin(current.complete_enrollment(reference)).await?;
     Ok((current, wallet, original.app_id, buyer))
 }
+impl NativeWallet {
+    /// [`NativeWallet::receive`], and once more after the look-ups of the senders it left, so
+    /// that what they sent is in the report.
+    pub(super) async fn receive_and_look_up(&self) -> Result<WalletReceiveReport, WalletError> {
+        let first = Box::pin(self.receive()).await?;
+        if first.senders_awaited == 0 {
+            return Ok(first);
+        }
+        self.senders.finish_all().await;
+        let mut report = Box::pin(self.receive()).await?;
+        report.events.splice(..0, first.events);
+        report.applied.splice(..0, first.applied);
+        Ok(report)
+    }
+}
+
 pub(super) async fn receive(wallet: &mut Paykit) -> TestResult {
     for _ in 0..8 {
         if !Box::pin(wallet.receive(None)).await?.report.more {
@@ -281,7 +297,7 @@ async fn connect_after_earlier_batch(
 async fn received_message(wallet: &NativeWallet, expected: &str) -> TestResult<EntryReceipt> {
     let mut receipt = None;
     for _ in 0..8 {
-        let report = Box::pin(wallet.receive()).await?;
+        let report = Box::pin(wallet.receive_and_look_up()).await?;
         for event in report.events {
             if let WalletEventData::Inbox {
                 event:
@@ -601,7 +617,7 @@ async fn payment(
         .request
         .ok_or("missing second checkout")?;
     for _ in 0..8 {
-        if !Box::pin(restored.receive()).await?.more {
+        if !Box::pin(restored.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -643,7 +659,7 @@ async fn alarmed_checkout(
         .ok_or("missing alarmed checkout")?
         .into();
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -695,7 +711,7 @@ async fn later_checkout(
         .ok_or("missing later checkout")?
         .into();
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -746,7 +762,7 @@ async fn later_checkout(
     ));
     assert_eq!(account.calls.load(Ordering::SeqCst), calls);
     wallet.backup().await?;
-    Box::pin(wallet.receive()).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
     wallet.payments().await?;
     wallet.shutdown().await?;
     let wallet = host.load(app_id.to_vec()).await?;
@@ -842,7 +858,7 @@ async fn lost_answer_checkout(
         .ok_or("missing lost-answer checkout")?
         .into();
     for _ in 0..8 {
-        if !Box::pin(wallet.receive()).await?.more {
+        if !Box::pin(wallet.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -1009,7 +1025,7 @@ async fn slow_method_pay(world: &World) -> TestResult {
     Box::pin(receive(&mut seller)).await?;
     let buyer = world.identity("buyer")?.public();
     seller.app_mut().allow_connect(&buyer).await?;
-    while Box::pin(payer.receive()).await?.more {}
+    while Box::pin(payer.receive_and_look_up()).await?.more {}
     payer.allow_connect(shop.public().into()).await?;
     let draft = RequestDraft::new(
         PaymentAmount {
@@ -1027,7 +1043,7 @@ async fn slow_method_pay(world: &World) -> TestResult {
         .request
         .ok_or("missing slow-pay checkout")?
         .into();
-    while Box::pin(payer.receive()).await?.more {}
+    while Box::pin(payer.receive_and_look_up()).await?.more {}
     account.park.store(true, Ordering::SeqCst);
     let mut paying = Box::pin(payer.pay_request(request, PaymentOptions::default()));
     tokio::select! {
@@ -1379,7 +1395,7 @@ async fn outcome_delivery(world: &World) -> TestResult {
     shop_signer.claim_delivered(&approved.request).await?;
     let buyer = world.identity("buyer")?.public();
     for _ in 0..8 {
-        if !Box::pin(payer.receive()).await?.more {
+        if !Box::pin(payer.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -1413,7 +1429,7 @@ async fn outcome_delivery(world: &World) -> TestResult {
     // acknowledgement across `resume_payments` or `reconcile`.
     let first_req = send_one(&mut seller, "cancelled-call", "lnbc1cancelled").await?;
     for _ in 0..8 {
-        if !Box::pin(payer.receive()).await?.more {
+        if !Box::pin(payer.receive_and_look_up()).await?.more {
             break;
         }
     }
@@ -1466,7 +1482,7 @@ async fn outcome_delivery(world: &World) -> TestResult {
     // report it again.
     let second_req = send_one(&mut seller, "background-settle", "lnbc1settle").await?;
     for _ in 0..8 {
-        if !Box::pin(reopened.receive()).await?.more {
+        if !Box::pin(reopened.receive_and_look_up()).await?.more {
             break;
         }
     }

@@ -305,7 +305,8 @@ impl NativeWallet {
     /// The wallet looks a recipient up on its Homeserver before it sends, which takes seconds
     /// for one that can't be reached. No other call and no message to another recipient waits
     /// for that. Only this call does, before it returns false: every send of the wallet under
-    /// way by then has ended, those of earlier calls such as a payment's proof included. So call
+    /// way by then has ended, those of earlier calls such as a payment's proof included, and so
+    /// has every look-up a received message waits for. So call
     /// it before the app goes to the background or shuts the wallet down. The sends go on for a
     /// host that stops waiting.
     pub async fn flush(&self) -> Result<bool, WalletError> {

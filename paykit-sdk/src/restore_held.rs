@@ -1036,7 +1036,7 @@ mod tests {
                     .dispatch()
                     .send_plaintext(bob, cert, message.plaintext(), &[app.app_id()])
                     .unwrap_or_else(|e| panic!("{prefix} delivery: {e}"));
-                Box::pin(app.app_mut().receive(None))
+                Box::pin(app.app_mut().receive_and_look_up(None))
                     .await
                     .unwrap_or_else(|e| panic!("{prefix} receive: {e}"));
                 seq

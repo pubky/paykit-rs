@@ -2177,6 +2177,7 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
         crate::common::draft("1", w.clock.now_ms()),
     )
     .await;
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let first = wallet.app().cert().clone();
     let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
     list(&w, me, &first, &reduced);
@@ -2187,8 +2188,8 @@ async fn test_certificate_stored_entry_the_app_cant_keep_stays_for_the_host() {
             code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
             current: serde_json::Value::Null,
         });
-    let _ = wallet.app_mut().receive(None).await;
-    let _ = wallet.app_mut().receive(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
+    let _ = wallet.app_mut().receive_and_look_up(None).await;
     assert_eq!(wallet.app().cert().hash(), reduced.hash());
     wallet.receive(None).await.unwrap();
     let events = wallet.app_mut().unacknowledged_events().await.unwrap();
@@ -3162,6 +3163,7 @@ async fn stored_entry_reported_under_a_refused_certificate(host_acks: bool) {
     let old = wallet.app().cert().clone();
     let refused = renew(&w, me, &refused_scopes(), 1_000);
     wallet.receive(None).await.unwrap();
+    crate::common::look_up(&mut wallet, w.bob_id()).await;
     let request = crate::common::request_from(
         &mut shop,
         w.alice_id(),

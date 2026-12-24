@@ -1,7 +1,8 @@
 //! The wallet's sends, one task per contact. A call only queues its messages; the contact's
 //! task tries them in short turns on the wallet's worker and asks the contact's Homeserver in
 //! between, without the wallet. So a contact that can't be reached holds up neither a call nor
-//! the messages to others (Dispatch spec 11).
+//! the messages to others (Dispatch spec 11). The same task looks up a contact whose own
+//! message waits for it, so a receive waits for no contact either (Dispatch spec 8.2).
 
 use crate::{
     runtime, swap_requests,
@@ -9,7 +10,7 @@ use crate::{
     MessageDelivery, WalletError,
 };
 use paykit_sdk::{Paykit, SendStep, Sending};
-use pubky_dispatch_client::{app::RecipientLookup, transport::BoxFuture};
+use pubky_dispatch_client::{app::PeerAsk, transport::BoxFuture};
 use std::{
     collections::HashMap,
     future::Future,
@@ -42,7 +43,7 @@ pub(crate) struct Senders {
     lookups_of_unreached: Arc<Semaphore>,
 }
 
-/// The task that sends to one contact.
+/// The task that sends to one contact and looks them up.
 struct Task {
     /// Loses its sender when the task ends, however it ends.
     ended: watch::Receiver<()>,
@@ -64,8 +65,8 @@ impl Senders {
         (senders, queue)
     }
 
-    /// Start a task for each contact that has messages to send and no task yet. The worker
-    /// does it after every use of `app`, before the caller has its answer.
+    /// Start a task for each contact that has messages to send, or has to be looked up, and no
+    /// task yet. The worker does it after every use of `app`, before the caller has its answer.
     pub(crate) fn start(&self, app: &mut Paykit) {
         let mut open = self.open();
         open.retain(|_, task| task.ended.has_changed().is_ok());
@@ -114,13 +115,13 @@ impl Senders {
     pub(crate) fn send_swap_requests(
         &self,
         provider: [u8; 32],
-        lookup: RecipientLookup,
+        lookup: PeerAsk,
     ) -> Result<JoinHandle<Option<Result<(), WalletError>>>, WalletError> {
         let senders = self.clone();
         self.spawn(async move {
             let copy = {
                 let _place = senders.lookups.acquire().await;
-                lookup.read().await
+                lookup.ask().await
             };
             let turn = senders.turn(move |app| {
                 Box::pin(async move {

@@ -1273,7 +1273,7 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     // client itself durably commits `chain.gap` alongside the checkpoint.
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()

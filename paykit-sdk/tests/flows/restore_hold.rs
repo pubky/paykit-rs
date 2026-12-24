@@ -1695,7 +1695,7 @@ async fn test_restore_clean_lift_lost_to_a_crash_leaves_the_hold() {
     .await
     .unwrap();
     app.app_mut().refresh_identity().await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
     faulty.fail_put_once(b"p/paykit/rh");
     assert!(app.receive(None).await.is_err());
     assert_eq!(app.app().restore_held_cursor(), Some(HeldCursor::Clean));

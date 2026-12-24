@@ -117,15 +117,15 @@ async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> Tes
     wallet
         .set_public_endpoint("btc-lightning-bolt11".into(), "lnbc1sale".into())
         .await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let backup = wallet.backup().await?;
     let account = Arc::new(Account::open(other.path(), world.clock().clone()));
     let copy = super::wallet::configured_host(world, other.path(), account, Some(config))
         .restore(app.clone(), backup)
         .await?;
-    while copy.receive().await?.more {}
+    while copy.receive_and_look_up().await?.more {}
     if known {
-        assert!(wallet.receive().await?.stopped);
+        assert!(wallet.receive_and_look_up().await?.stopped);
     }
     assert_eq!(wallet.paused().await?.is_some(), known);
 
@@ -140,7 +140,7 @@ async fn leave_spares_the_copy_that_took_over(world: &World, known: bool) -> Tes
     assert_eq!(standing.map(|app| app.standing), Some(AppStanding::Listed));
     let record = world.files().file(identity, &app_record_path(&app_id));
     assert!(record.is_some());
-    assert!(!copy.receive().await?.stopped);
+    assert!(!copy.receive_and_look_up().await?.stopped);
     assert_eq!(copy.paused().await?, None);
     copy.shutdown().await?;
     Ok(())
@@ -242,7 +242,7 @@ async fn leave_stops_a_busy_wallet(world: &World) -> TestResult {
         }
         wallet.clone().leave_dispatch(100).await
     };
-    let ((), answer) = tokio::join!(assert_closed(wallet.receive()), leaving);
+    let ((), answer) = tokio::join!(assert_closed(wallet.receive_and_look_up()), leaving);
     assert_eq!(answer?, LeaveOutcome::Pending);
     drop((wallet, host));
     unused(&store).await;
@@ -260,7 +260,7 @@ async fn leave_ends_a_feed_wait(world: &World) -> TestResult {
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let wallet = Box::pin(super::wallet::enrolled_payer(world, root.path(), account));
     let (_host, wallet, _app, _signer) = wallet.await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     world.hold_back("POST", LEAVE);
     let leaving = async {
         while world.held_reads() == 0 {
@@ -342,7 +342,7 @@ async fn leave_in_a_removed_app(world: &World, reached: bool) -> TestResult {
     let wallet = Box::pin(enrolled_wallet(world, root.path(), account, scopes, None));
     let (host, wallet, app, mut signer) = wallet.await?;
     let store = Arc::downgrade(&host.store);
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let confirmed = pubky_dispatch_signer::UserConfirmed::shown_and_confirmed();
     let app_id: [u8; 16] = app.clone().try_into().unwrap();
     signer.revoke(app_id, None, confirmed).await?;

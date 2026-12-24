@@ -168,7 +168,7 @@ async fn test_cancelled_request_never_goes_once_another_own_apps_cancellation_is
         let (record, _) = only(&till).await;
         till.cancel_sent_request(&record, None).await.unwrap();
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
             assert_eq!(owed(&shop).await, ["paykit.payment_request"]);
         } else {
             shop.receive(None).await.unwrap();
@@ -266,7 +266,7 @@ async fn test_cancelled_request_never_goes_from_its_own_kept_batch() {
             after: 0,
         });
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
         } else {
             shop.receive(None).await.unwrap();
         }
@@ -320,7 +320,7 @@ async fn test_cancelled_request_never_sends_its_period_details_from_a_kept_batch
             after: 0,
         });
         if through_client {
-            shop.app_mut().receive(None).await.unwrap();
+            shop.app_mut().receive_and_look_up(None).await.unwrap();
         } else {
             shop.receive(None).await.unwrap();
         }

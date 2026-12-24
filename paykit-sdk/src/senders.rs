@@ -2,12 +2,15 @@
 //! messages, and the host sends them in turns of their own, one task per contact. A contact
 //! that can't be reached then holds up neither the wallet nor the messages to others
 //! (Dispatch spec 11).
+//!
+//! The same task looks up a contact whose own message waits to be judged by their newest
+//! `identity.json`, so a read of the feed waits for no contact either (Dispatch spec 8.2).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_client::app::{
-    AppError, Delivery, LookedUpRecipient, OutboxDelivery, RecipientCopy, RecipientLookup,
+    AppError, Delivery, LookedUpRecipient, OutboxDelivery, PeerAnswer, PeerAsk,
     OUTBOX_TRIES_PER_FLUSH,
 };
 
@@ -16,8 +19,9 @@ use crate::paykit::Paykit;
 use crate::send_holds::CarriedTime;
 use crate::state::key;
 
-/// The messages noted for the host's sends. In memory only: a load begins with none, and
-/// what is queued then goes with the first flush.
+/// The messages noted for the host's sends, and the contacts to look up. In memory only: a
+/// load begins with none, what is queued then goes with the first flush, and the first read
+/// of the feed notes whom to look up.
 #[derive(Debug, Default)]
 pub(crate) struct Senders {
     /// Whether the host sends apart ([`Paykit::send_apart`]).
@@ -30,13 +34,14 @@ pub(crate) struct Senders {
     time: CarriedTime,
 }
 
-/// What is to be sent to one contact.
+/// What is to be sent to one contact: nothing to one who is only to be looked up.
 #[derive(Debug, Default)]
 struct Noted {
     /// Each message with the tries it had when it was noted, in the order noted.
     messages: Vec<(String, u64)>,
-    /// Whether one was noted since the contact's last [`Sending`] was given out, so one that
-    /// is dropped, as by a host whose lookup always panics, isn't given again for the same.
+    /// Whether one was noted, or the look-up, since the contact's last [`Sending`] was given
+    /// out, so one that is dropped, as by a host whose lookup always panics, isn't given again
+    /// for the same.
     due: bool,
     /// The mark of the contact's [`Sending`]: dead once that is dropped.
     open: Weak<()>,
@@ -73,7 +78,8 @@ impl Senders {
 }
 
 /// The messages to one contact that the host sends now ([`Paykit::take_sendings`]), one at a
-/// time per contact. What a call notes for the contact meanwhile goes with it.
+/// time per contact. What a call notes for the contact meanwhile goes with it. It may have no
+/// message, only the look-up that a message of the contact's own waits for.
 ///
 /// Dropping it, as a task that is cancelled or panics does, sends nothing more. Its messages stay
 /// queued, and go with the contact's next `Sending`, which the next message to the contact or
@@ -89,7 +95,7 @@ pub struct Sending {
     to: [u8; 32],
     unreached: bool,
     open: Arc<()>,
-    copy: Option<RecipientCopy>,
+    copy: Option<PeerAnswer>,
     looked_up: Option<LookedUpRecipient>,
 }
 
@@ -123,7 +129,7 @@ pub enum SendStep {
 #[must_use = "the messages stay queued until it is made"]
 pub struct SendAsk {
     sending: Sending,
-    lookup: RecipientLookup,
+    lookup: PeerAsk,
 }
 
 impl SendAsk {
@@ -134,29 +140,31 @@ impl SendAsk {
             mut sending,
             lookup,
         } = self;
-        sending.copy = Some(lookup.read().await);
+        sending.copy = Some(lookup.ask().await);
         sending
     }
 }
 
 impl Paykit {
     /// Send apart from now on, for as long as this value is loaded: no call tries the messages
-    /// it queues any more, and [`Paykit::flush`] asks no contact's Homeserver. An answer that
-    /// carries a delivery says `Queued` then, and [`Paykit::message_delivery`] says more once
-    /// the message was tried.
+    /// it queues any more, and neither [`Paykit::flush`] nor [`Paykit::receive`] asks a
+    /// contact's Homeserver. An answer that carries a delivery says `Queued` then, and
+    /// [`Paykit::message_delivery`] says more once the message was tried.
     ///
     /// The host must then call [`Paykit::take_sendings`] after every call on the wallet,
     /// [`Paykit::flush`] and [`Paykit::receive`] included, and drive each [`Sending`] to
     /// [`SendStep::Done`] ([`Paykit::send_step`]). Otherwise the messages of its calls, and
-    /// those to a contact that has to be looked up first, stay in the outbox, and nothing
-    /// tells the host.
+    /// those to a contact that has to be looked up first, stay in the outbox, a received
+    /// message whose sender has to be looked up stays unprocessed, and nothing tells the host.
+    /// Once such a sender was looked up, the wait for the feed ends (`App::feed_wait`), and the
+    /// next receive processes the message.
     pub fn send_apart(&mut self) {
         self.senders.apart = true;
     }
 
-    /// The contacts that got messages to send since their last [`Sending`] and have none now. It
-    /// reads no store, so a host calls it after every call on the wallet
-    /// ([`Paykit::send_apart`]). A call that failed may have noted messages too.
+    /// The contacts that got messages to send, or have to be looked up, since their last
+    /// [`Sending`] and have none now. It reads no store, so a host calls it after every call on
+    /// the wallet ([`Paykit::send_apart`]). A call that failed may have noted messages too.
     pub fn take_sendings(&mut self) -> Vec<Sending> {
         let Senders {
             noted, unreached, ..
@@ -237,6 +245,12 @@ impl Paykit {
                 self.senders.time = CarriedTime::default();
             }
         }
+        // The client lists no more contacts than may be looked up at once: this one's place
+        // is free for the next. After an error the next receive notes them, or a wallet that
+        // can't go on would try them over and over.
+        if matches!(step, Ok(SendStep::Done)) {
+            self.note_senders_awaited();
+        }
         step
     }
 
@@ -258,11 +272,10 @@ impl Paykit {
         }
         let mut left = self.still_to_try(&to).await?;
         self.senders.keep_time(self.protocol.delivery.carried());
-        let mut step = SendStep::Done;
+        let mut lookup = None;
         if !left.is_empty() {
-            if let Some(lookup) = self.app.recipient_lookup(&to).await? {
-                step = SendStep::Ask(SendAsk { sending, lookup });
-            } else {
+            lookup = self.app.recipient_lookup(&to).await?;
+            if lookup.is_none() {
                 let later = left.split_off(left.len().min(OUTBOX_TRIES_PER_FLUSH));
                 for (msg_id, _) in left {
                     Box::pin(self.app.flush_message(&msg_id)).await?;
@@ -274,15 +287,46 @@ impl Paykit {
                     }
                 }
                 left = later;
-                if !left.is_empty() {
-                    step = SendStep::Again(sending);
-                }
             }
+        }
+        let again = lookup.is_none() && !left.is_empty();
+        if lookup.is_none() && !again {
+            lookup = self.sender_lookup(&to).await?;
         }
         if let Some(noted) = self.senders.noted.get_mut(&to) {
             noted.messages = left;
         }
-        Ok(step)
+        Ok(match lookup {
+            Some(lookup) => SendStep::Ask(SendAsk { sending, lookup }),
+            None if again => SendStep::Again(sending),
+            None => SendStep::Done,
+        })
+    }
+
+    /// What to ask for `from`, whose message waits for their newest `identity.json`.
+    async fn sender_lookup(&mut self, from: &[u8; 32]) -> Result<Option<PeerAsk>> {
+        let due = self.app.work_due();
+        match due.iter().find(|work| work.contact() == *from) {
+            Some(work) => Ok(self.app.peer_step(work, None).await?),
+            None => Ok(None),
+        }
+    }
+
+    /// Note the contacts whose messages a read of the feed left waiting for their newest
+    /// `identity.json`, for the contacts' [`Sending`]s to look up.
+    pub(crate) fn note_senders_awaited(&mut self) {
+        if !self.senders.apart {
+            return;
+        }
+        for work in self.app.work_due() {
+            let from = work.contact();
+            if work.unreached() {
+                self.senders.unreached.insert(from);
+            } else {
+                self.senders.unreached.remove(&from);
+            }
+            self.senders.noted.entry(from).or_default().due = true;
+        }
     }
 
     /// The messages noted for `to` that no call tried since and nothing holds back now.
@@ -306,7 +350,11 @@ impl Paykit {
 
     /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart.
     pub(crate) fn sending_apart_to(&self) -> BTreeSet<[u8; 32]> {
-        self.senders.noted.keys().copied().collect()
+        let noted = self.senders.noted.iter();
+        noted
+            .filter(|(_, noted)| !noted.messages.is_empty())
+            .map(|(to, _)| *to)
+            .collect()
     }
 
     /// Note `owed` for the contact's [`Sending`], with the service time this call observed.
