@@ -698,8 +698,9 @@ const PAY_UNDER_ALLOWANCE: Row = Row {
 };
 
 /// "Before handing off a Billing Period by hand or automatically, read the subscription
-/// and period records (Section 8.2). On a first handoff, read both before and after
-/// recording in the journal that payment is starting" (Paykit spec 14, Payment checks).
+/// and period records (Section 8.2)", each "once per handoff, freshly: for a first handoff,
+/// after the attempt's batch has succeeded [...] and before the app records in its journal
+/// that payment is starting" (Paykit spec 14, Payment checks).
 const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
     action: "pay_period_under_allowance",
     cite: "Paykit spec 14, Payment checks",
@@ -707,6 +708,22 @@ const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
         why: "the spec lists the reads before a Billing Period's handoff, with no ceiling in \
               requests or rounds",
     },
+};
+
+/// As [`PAY_PERIOD_UNDER_ALLOWANCE`], paid by hand: the subscription and period records are
+/// read (Paykit spec 14, Payment checks). The first payment also reads whether the period has
+/// a record yet.
+const PAY_FIRST_PERIOD_BY_HAND: Row = Row {
+    action: "pay_first_period_by_hand",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
+};
+
+/// As [`PAY_FIRST_PERIOD_BY_HAND`], for a period after one paid, whose claim is read too.
+const PAY_LATER_PERIOD_BY_HAND: Row = Row {
+    action: "pay_later_period_by_hand",
+    cite: "Paykit spec 14, Payment checks",
+    target: PAY_PERIOD_UNDER_ALLOWANCE.target,
 };
 
 /// "Background processing, such as the payer's follow-ups after paying, the payee's
@@ -866,6 +883,8 @@ pub const TARGETS: &[Row] = &[
     ACCEPT_ALLOWANCE,
     PAY_UNDER_ALLOWANCE,
     PAY_PERIOD_UNDER_ALLOWANCE,
+    PAY_FIRST_PERIOD_BY_HAND,
+    PAY_LATER_PERIOD_BY_HAND,
     PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,
     RESTORE_AND_RECONCILE,
     APPROVE_APP,
