@@ -29,7 +29,17 @@ use crate::common::{
 /// Set (`on`) or clear the client's flag that the latest view of `record` shows it divergent,
 /// in the namespace of `app` on `store`.
 pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32], on: bool) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    set_divergent_for(store, &app.app_id(), record, on);
+}
+
+/// [`set_divergent`], in the namespace of the app `app_id`.
+pub(crate) fn set_divergent_for(
+    store: &Arc<dyn StateStore>,
+    app_id: &[u8; 16],
+    record: &[u8; 32],
+    on: bool,
+) {
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(record));
     let mut batch = WriteBatch::new();
     if on {

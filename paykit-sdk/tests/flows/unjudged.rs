@@ -508,10 +508,14 @@ async fn test_unjudged_cancellation_between_the_plan_and_the_last_check_holds_th
     let attempt = staged.attempt_id();
     s.cancel(&sale).await;
     s.receive_unjudged().await;
+    let from = s.w.router.log().len();
     let held = Box::pin(s.wallet.fund_staged_attempt(attempt))
         .await
         .unwrap();
     assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+    // Held before the reads for the handoff, the deny list's among them.
+    let log = s.w.router.log();
+    assert!(!log[from..].iter().any(|line| line.contains("/allow")));
     let payments = s.wallet.payments().await.unwrap();
     assert_eq!(payments.len(), 1);
     assert_eq!(payments[0].stage, paykit_sdk::Stage::Attempted);
