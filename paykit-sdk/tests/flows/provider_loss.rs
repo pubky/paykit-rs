@@ -2060,7 +2060,7 @@ async fn test_provider_loss_automatic_payment_of_an_obligation_from_before_is_re
 
 /// Alice's wallet restored from `backup` on a store of its own, the device the backup came
 /// from gone.
-async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
     Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),

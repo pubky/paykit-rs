@@ -10,6 +10,7 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_sdk::{
     PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef, RequestStatus,
+    Stage,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
@@ -17,12 +18,15 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
 use crate::allowances::write_record;
-use crate::common::{as_listed, draft, list_version, refuse_writes, World};
+use crate::common::{
+    as_listed, draft, list_version, reconcile_listed, refuse_writes, FinishRestore, World,
+};
+use crate::paid_after_failure::{handed_off_with, undated};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, period_record, request_record,
     subscribed_to, write_payer_record,
 };
-use crate::provider_loss::{doubt_of, executions};
+use crate::provider_loss::{doubt_of, executions, restored};
 
 /// Write the history record of `app`'s side `history`, as the own app that moved a record does.
 pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
@@ -243,9 +247,11 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
             moved_some(&mut wallet, Collection::PayerHistory).await;
         }
         let (plaintext, request) = signed(&w, one_time(&w));
-        // What a wallet writes after a month is written before the refused writes.
         w.clock.advance_ms(MOVED_AFTER_MS - 1);
         wallet.receive(None).await.unwrap();
+        // A receive key a day old is replaced once it opened an envelope: before the refused
+        // writes here, not among them.
+        wallet.app_mut().rotate().await.unwrap();
         w.clock.advance_ms(u64::from(!in_time));
         w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
         w.clock.advance_ms(u64::from(in_time));
@@ -254,14 +260,7 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status, RequestStatus::Unrecorded);
         assert_eq!(shown.manual_only, moved);
-        // A receive makes one or two writes, so it may meet a refusal that is left.
-        let mut written = wallet.receive(None).await;
-        for _ in 0..2 {
-            if written.is_err() {
-                written = wallet.receive(None).await;
-            }
-        }
-        written.unwrap();
+        wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status == RequestStatus::MayBePaid, moved);
         let record = request_record(&w, &wallet, &request).await;
@@ -281,6 +280,36 @@ async fn test_not_here_request_read_late_is_paid_as_ever() {
     wallet.accept_subscription(&request).await.unwrap();
     let paid = by_policy(&mut wallet, &request, march()).await;
     assert!(is_paid(&paid), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_not_here_own_payment_found_paid_after_a_restore_is_not_written() {
+    // The lost install handed the payment off. Its record moved before the restore, which
+    // finds neither the record nor its delete.
+    for moved in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
+        let (request, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+        let record = as_listed(&wallet, &request).await.record;
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        w.alice.dispatch().drop_record(&record).unwrap();
+        w.clock.advance_ms(MOVED_AFTER_MS);
+        w.rail.settle(&attempt, true);
+        let mut wallet = restored(&w, &backup).await;
+        reconcile_listed(&mut wallet).await;
+        wallet.finish_restore().await.unwrap();
+        wallet.resume_payments().await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, Stage::Finished);
+        assert!(payment.paid_by_method);
+        assert_eq!(w.alice.dispatch().record(&record).is_some(), !moved);
+        assert_eq!(executions(&w), 1);
+    }
 }
 
 #[tokio::test]
