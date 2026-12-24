@@ -419,8 +419,9 @@ impl Paykit {
                 return Ok(credit);
             }
         }
-        // Another occurrence's credit of the settlement, retained or live, and a retained
-        // receipt of it whose signed request is unavailable, from the settlement's standing.
+        // Another occurrence's credit of the settlement, retained or live, and a receipt of
+        // it, in either place, whose signed request is unavailable, from the settlement's
+        // standing.
         if standing.credited.iter().any(|(other, _)| other != record) {
             scan.add(false, ReceiptBinding::Verified);
         }

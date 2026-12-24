@@ -1414,9 +1414,9 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::CertificateRefused`] while the app's certificate fails Paykit's checks;
-    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a Billing
-    /// Period's record whose request record the app holds but can't open or bind yet;
-    /// [`Refusal::MaybeCredited`] while
+    /// [`Refusal::NotFound`] for a record without a proof; [`Refusal::NotNow`] for a record
+    /// whose value waits for its key, and for a Billing Period's record whose request record
+    /// the app holds but can't open or bind yet; [`Refusal::MaybeCredited`] while
     /// whether another record credits the settlement can't be told;
     /// [`Refusal::DispatchUnavailable`] while the settlement's bucket can't be read for now,
     /// or, when its mark names this occurrence, the record another own app credited it in,
@@ -1559,6 +1559,9 @@ impl Paykit {
         // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
         // spec 8.4, "Opened once verified" and "Who paid"; Paykit spec 6, First creation).
         let (target, bound, opening) = match self.credit_input(record).await? {
+            Some(held) if crate::hold::awaits_key(&held.content) => {
+                return Err(crate::hold::value_awaits_key())
+            }
             Some(held) => {
                 let (target, bound) = self.bound_payee_record(&held)?;
                 (target, bound, None)
@@ -1920,10 +1923,14 @@ impl Paykit {
                 {
                     SettlementCredit::SameOccurrence => {
                         // A competing app stored the receipt in the same batch as this
-                        // mark. Read and verify the signed activity before returning it.
+                        // mark. Read and verify the signed activity before returning it. A
+                        // value that opens and doesn't read shows no receipt either.
                         let read = self.app.read_record_fresh(&target.record_target()).await?;
                         let current = credited_record(read)?;
-                        if self.bound_payee_record(&current)?.1.receipt.is_none() {
+                        if !self
+                            .bound_payee_record(&current)
+                            .is_ok_and(|(_, credited)| credited.receipt.is_some())
+                        {
                             return Err(credited_without_its_receipt());
                         }
                         return on_heap(|| {
@@ -4243,9 +4250,13 @@ fn payee_activity_not_accepted() -> PaykitError {
 /// The payee record of an occurrence that its settlement's mark names, as `read` shows it now.
 /// The occurrence is credited, so a read that doesn't show the record is never answered as a
 /// payment that credits nothing: one that says nothing of the record now is made again later,
-/// and a record the Dispatch no longer holds shows no receipt.
+/// one of a value sealed under a key the app doesn't hold yet waits for the key, and a record
+/// the Dispatch no longer holds shows no receipt.
 fn credited_record(read: RecordRead) -> Result<pubky_dispatch_client::app::SharedRecord> {
     let reason = match read {
+        RecordRead::Fresh(record) if crate::hold::awaits_key(&record.content) => {
+            return Err(crate::hold::value_awaits_key())
+        }
         RecordRead::Fresh(record) => return Ok(record),
         RecordRead::Kept { reason, .. } => reason,
         // A read a later client names.
