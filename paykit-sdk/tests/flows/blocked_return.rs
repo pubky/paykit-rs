@@ -118,7 +118,7 @@ fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, on `store`, inviting bob.
-async fn contacts_wallet(w: &World, store: Arc<dyn StateStore>) -> Paykit {
+pub(crate) async fn contacts_wallet(w: &World, store: Arc<dyn StateStore>) -> Paykit {
     contacts_wallet_with(w, store, PaykitConfig::default()).await
 }
 
@@ -1955,7 +1955,7 @@ async fn test_blocked_return_open_request_the_floor_holds_shows_manual_only_whil
     assert!(view.manual_only);
     assert!(!held_for_the_user(&wallet).await);
     wallet.block(&w.carol_id()).await.unwrap();
-    let view = wallet.request(&carols).await.unwrap();
+    let view = crate::common::as_listed(&wallet, &carols).await;
     assert_eq!(view.status, paykit_sdk::RequestStatus::Blocked);
     assert!(view.manual_only, "{view:?}");
 }
