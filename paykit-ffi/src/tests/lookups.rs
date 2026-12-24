@@ -583,7 +583,9 @@ async fn offers_hold_up_no_call(world: &World) -> TestResult {
     assert!(soon(wallet.payments()).await?.is_empty());
     assert!(!asking.is_finished());
     homes.gate.close();
-    assert!(soon(asking).await??.offers.is_empty());
+    // It has no identity.json.
+    let unanswered = soon(asking).await?;
+    assert!(matches!(unanswered, Err(WalletError::RetryLater { .. })));
     homes.asked(1).await;
     wallet.shutdown().await?;
     Ok(())
