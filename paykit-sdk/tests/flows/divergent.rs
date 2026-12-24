@@ -42,6 +42,25 @@ pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32
     store.commit(batch).unwrap();
 }
 
+/// Change the row the client of `app` keeps of `record` on `store`.
+fn edit_held(
+    store: &Arc<dyn StateStore>,
+    app: &Paykit,
+    record: &[u8; 32],
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
+    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    let key = format!("rec/{}", pubky_dispatch_core::enc::b64(record)).into_bytes();
+    let held = store.get(&ns, &key).unwrap().expect("the record is held");
+    let mut row: serde_json::Value = serde_json::from_slice(&held).unwrap();
+    edit(&mut row["d"]);
+    let mut batch = WriteBatch::new();
+    batch
+        .put(&ns, key, serde_json::to_vec(&row).unwrap())
+        .unwrap();
+    store.commit(batch).unwrap();
+}
+
 /// Confirm `record` as the app shows it now ([`Paykit::divergent_records`]), as a host does
 /// once its user has seen it.
 pub async fn confirm(app: &mut Paykit, record: &[u8; 32]) -> paykit_sdk::Result<()> {
@@ -719,6 +738,93 @@ async fn test_divergent_credit_waits_for_the_record_and_another_of_the_payer() {
     assert_eq!(refused_records(&refused), vec![(paid, true, true)]);
     confirm_refused(&mut shop, &refused).await;
     assert!(shop.confirm_payment(&paid).await.unwrap().is_some());
+}
+
+/// How the shop holds another payer's divergent record.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// Its value reads: whose it is can be told.
+    Reads,
+    /// A different write is at its held version: its value still names its payer.
+    DifferentWrite,
+    /// Its value doesn't open: whose it is can't be told.
+    Unopened,
+}
+
+#[tokio::test]
+async fn test_divergent_credit_held_by_another_payers_record_only_while_it_doesnt_open() {
+    // Carol's divergent record holds no credit of alice's payment: whose it is, its signed
+    // request says, also with a different write at its version. One that doesn't open may be
+    // alice's, so it holds the credit until the user confirms it (Paykit spec 8.1 step 4).
+    for held in [Held::Reads, Held::DifferentWrite, Held::Unopened] {
+        let w = World::new();
+        let base = store();
+        let mut wallet = w.wallet("wallet").await;
+        let _carol = w
+            .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+            .await;
+        let mut shop = shop_on(&w, Arc::clone(&base)).await;
+        let first = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let carols = request_from(&mut shop, w.carol_id(), draft("2", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        wallet
+            .pay_request(&first, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        let paid = sale(&shop, &first).await.record;
+        let other = sale(&shop, &carols).await.record;
+        set_divergent(&base, &shop, &other, true);
+        edit_held(&base, &shop, &other, |row| match held {
+            Held::Reads => {}
+            Held::DifferentWrite => {
+                let mut applied = row["applied"].clone();
+                applied[2] = pubky_dispatch_core::enc::b64(&[7; 32]).into();
+                row["follow"] = serde_json::json!({
+                    "version": {
+                        "version": row["version"],
+                        "authenticated": false,
+                        "expected": row["expected"],
+                    },
+                    "applied": applied,
+                    "proof": null,
+                    "written_at_ms": null,
+                    "deleted": false,
+                    "named": false,
+                });
+            }
+            Held::Unopened => row["content"] = "DoesNotOpen".into(),
+        });
+        let copy = shop.app().shared_record(&other).await.unwrap().unwrap();
+        assert!(copy.divergent);
+        assert_eq!(
+            (
+                copy.different_write_at_held_version,
+                copy.content.value().is_none()
+            ),
+            (
+                matches!(held, Held::DifferentWrite),
+                matches!(held, Held::Unopened)
+            ),
+            "{held:?}"
+        );
+        // What doesn't open may be a credit of this settlement too: the user is asked that
+        // first, and has answered.
+        let details =
+            paykit_sdk::ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+        let credit = shop.confirm_payment_with(&paid, details.clone()).await;
+        if matches!(held, Held::Unopened) {
+            let refused = credit.unwrap_err();
+            assert_eq!(refused_records(&refused), vec![(other, true, true)]);
+            assert!(shown_for_a_credit(&refused));
+            confirm_refused(&mut shop, &refused).await;
+            let credit = shop.confirm_payment_with(&paid, details).await;
+            assert!(credit.unwrap().is_some());
+        } else {
+            assert!(matches!(credit, Ok(Some(_))), "{held:?}: {credit:?}");
+        }
+    }
 }
 
 #[tokio::test]

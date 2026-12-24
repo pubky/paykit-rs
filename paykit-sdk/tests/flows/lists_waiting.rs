@@ -550,6 +550,40 @@ async fn test_lists_waiting_bounds_the_lists_a_counterparty_can_ask_for_in_a_day
 }
 
 #[tokio::test]
+async fn test_lists_waiting_names_an_ask_past_the_daily_bound_a_day_later() {
+    // The counterparty asks and holds no list, as after each new installation. Four new ones
+    // a day answer it, and its further ask isn't lost: it waits, and a day later it is named
+    // with nothing new sent (Paykit spec 8.4, "Answering a list request").
+    let w = World::new();
+    let (mut shop, mut buyer) = shared(&w).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    let asked = [(payer, ListWaitReason::Requested)];
+    for ask in 1..=4 {
+        w.clock.advance_ms(HOUR_MS);
+        request_list(&mut buyer, &mut shop, publisher, None).await;
+        assert_eq!(waiting(&w, &shop).await, asked, "{ask}");
+        shop.publish_list_to(payer, reserved(&format!("lno1next{ask}")))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&w, &shop).await, [], "{ask}");
+    }
+    w.clock.advance_ms(HOUR_MS);
+    request_list(&mut buyer, &mut shop, publisher, None).await;
+    assert_eq!(waiting(&w, &shop).await, []);
+    // Not before a day has passed since the first of the four.
+    w.clock.advance_ms(19 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+    w.clock.advance_ms(5 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, asked);
+    shop.publish_list_to(payer, reserved("lno1next5"))
+        .await
+        .unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+}
+
+#[tokio::test]
 async fn test_lists_waiting_names_a_paid_list_after_a_restore_that_missed_earlier_ones() {
     let w = World::new();
     let (mut shop, mut buyer) = shared(&w).await;

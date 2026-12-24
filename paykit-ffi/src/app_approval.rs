@@ -554,7 +554,9 @@ impl WalletHost {
     /// `InvalidInput`, field `sign-in link`, and one whose relay isn't public HTTPS is the same,
     /// field `sign-in link relay`. `ApprovalRefused` answers a request made to
     /// another identity, the wallet's own app, scopes that are unknown or break their
-    /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
+    /// protocol's rules, and an App ID removed earlier. `Permanent` with the code `label_taken`
+    /// answers a selling label another app of the identity holds, which
+    /// `WalletFailure::taken_label` names. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
     /// behind, or no longer read or verify: call `WalletHost::restore_own_signer`, then this
     /// again. An unfinished enrollment, a restore that takes over from another installation, a

@@ -1347,7 +1347,9 @@ impl Paykit {
             return Ok(false);
         };
         let sealed = self.sealed_payer_records().await?;
-        Ok(before.iter().any(|record| !sealed.contains(record)))
+        Ok(before
+            .iter()
+            .any(|record| sealed.binary_search(record).is_err()))
     }
 
     /// The keys of the payer's activity records that wait for a scope key ([`awaits_key`]), in

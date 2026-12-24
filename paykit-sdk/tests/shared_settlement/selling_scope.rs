@@ -32,12 +32,13 @@ async fn labelled_sale(world: &World) -> TestResult {
         &rail,
     ))
     .await?;
+    // A label belongs to one app, so the sibling acts on its sale under the plain scope.
     let mut counter = Box::pin(join(
         world,
         &mut seller,
         "shop",
         "subscription-counter",
-        AppScopes::new().request_label(&label).build()?,
+        AppScopes::new().request().build()?,
         Arc::new(MemoryStore::new()),
         &rail,
     ))

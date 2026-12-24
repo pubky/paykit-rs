@@ -19,6 +19,7 @@ use pubky_dispatch_client::app::{
     AppEvent, Collection as DispatchCollection, OpBatch, RecordContent, RecordTarget, Unopened,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::Fault;
 use serde_json::json;
 
 use crate::common::{btc, draft, endpoint, inject_raw_value, store, World, HOUR_MS};
@@ -2786,6 +2787,37 @@ async fn check_prior_settlement(same_settlement: bool) {
     assert_eq!(
         w.rail.all_executions().values().sum::<u64>(),
         if same_settlement { 1 } else { 2 }
+    );
+}
+
+#[tokio::test]
+async fn test_periods_send_details_over_an_answer_from_before_the_record_refused_for_now() {
+    // The Dispatch answers for the shop's period record as it stood before the record, which
+    // says nothing of it now: the details wait for a later read, as while the Dispatch doesn't
+    // answer, and nothing asks the user about a record that doesn't read.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
+    let before = w.bob.dispatch().tip_seq();
+    let now = w.clock.now_ms();
+    shop.send_period_details(&sale, details(january(), "lnbc1a", now + DAY_MS))
+        .await
+        .unwrap();
+    let key = shop.app().record_key(&payee_period(&request)).unwrap();
+    w.bob.dispatch().drop_record(&key).unwrap();
+    w.bob.dispatch().fail_next(Fault::Head {
+        path: format!("/records/{}", pubky_dispatch_core::enc::b64(&key)),
+        at: Some(before),
+        forked: false,
+    });
+    let refused = shop
+        .send_period_details(&sale, details(january(), "lnbc1b", now + DAY_MS))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal(&refused), Refusal::DispatchUnavailable(_)),
+        "{refused:?}"
     );
 }
 

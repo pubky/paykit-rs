@@ -615,9 +615,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::RecordUnreadable,
         },
         RefusalKind::HeldForUser {
-            reason: HeldForUserKind::AllowanceNotResumed,
-        },
-        RefusalKind::HeldForUser {
             reason: HeldForUserKind::AllowanceNotResumedAfterRestore,
         },
         RefusalKind::HeldForUser {
@@ -1154,7 +1151,6 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::CancellationOrderUnknown
             | HeldForUserKind::PublicationConflict
             | HeldForUserKind::RecordUnreadable
-            | HeldForUserKind::AllowanceNotResumed
             | HeldForUserKind::AllowanceNotResumedAfterRestore
             | HeldForUserKind::AllowanceExecutionHeld
             | HeldForUserKind::AttemptCheck
@@ -1204,11 +1200,11 @@ fn test_wallet_errors_full_quota_comes_as_what_frees_it() {
             "dispatch_quota_open_attempts",
         ),
         (Some("record_keys"), "needs_user", "dispatch_quota_full"),
-        (Some("conversations"), "needs_user", "dispatch_quota_full"),
+        (Some("reply_peers"), "needs_user", "dispatch_quota_full"),
         (Some("deny"), "needs_user", "dispatch_quota_full"),
         (Some("invite_codes"), "needs_user", "dispatch_quota_full"),
         (Some("storage"), "needs_user", "dispatch_quota_full"),
-        (Some("contacts"), "needs_user", "dispatch_quota_full"),
+        (Some("kept_peers"), "needs_user", "dispatch_quota_full"),
         (Some("claims"), "not_sent", "dispatch_quota_wait"),
         (
             Some("connect_requests"),
@@ -1824,8 +1820,8 @@ fn test_wallet_errors_dispatch_client_failures_follow_the_sdk_wait_table() {
         "open_attempts",
         "storage",
         "record_keys",
-        "contacts",
-        "conversations",
+        "kept_peers",
+        "reply_peers",
         "deny",
         "invite_codes",
         "connect_requests",

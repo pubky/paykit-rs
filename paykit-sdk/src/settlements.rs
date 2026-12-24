@@ -443,7 +443,7 @@ mod tests {
         )));
         assert!(!refused_record_key(&answer(
             ErrorCode::QuotaExceeded,
-            "contacts"
+            "kept_peers"
         )));
     }
 
