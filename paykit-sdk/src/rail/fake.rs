@@ -1224,7 +1224,7 @@ impl Rail for FakeRail {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rail::PaidFor;
+    use crate::rail::{EndpointSource, PaidFor};
 
     fn amount(value: &str) -> PaymentAmount {
         PaymentAmount {
@@ -1383,6 +1383,8 @@ mod tests {
                 CandidateId::new(id),
                 PaymentEndpointIdentifier::new(endpoint).unwrap(),
                 PaymentEndpointPayload::new("payload").unwrap(),
+                EndpointSource::Public,
+                PaidFor::Unrequested,
             )
         };
         let candidates = [

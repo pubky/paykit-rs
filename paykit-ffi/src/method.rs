@@ -97,8 +97,35 @@ pub(crate) struct SupportedEndpoint {
     pub(crate) states_payer: bool,
 }
 
+/// Where a Payment Endpoint a payment may take comes from (Paykit spec 7.2, 8.4). A method
+/// can judge the same payload differently by it, such as a public address, which anyone may
+/// have paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum EndpointSource {
+    /// The Payment Request itself.
+    Request,
+    /// The period details of the Billing Period paid.
+    PeriodDetails,
+    /// A Private Payment List of the payee's.
+    PrivatePaymentList,
+    /// The payee's public endpoints, from an app record.
+    Public,
+}
+
+impl From<paykit_sdk::EndpointSource> for EndpointSource {
+    fn from(source: paykit_sdk::EndpointSource) -> Self {
+        match source {
+            paykit_sdk::EndpointSource::Request => Self::Request,
+            paykit_sdk::EndpointSource::PeriodDetails => Self::PeriodDetails,
+            paykit_sdk::EndpointSource::PrivatePaymentList => Self::PrivatePaymentList,
+            paykit_sdk::EndpointSource::Public => Self::Public,
+        }
+    }
+}
+
 /// A Payment Endpoint a payment may take, handed to `Rail::select_endpoints`: its candidate
-/// ID, its Payment Endpoint Identifier and its payload.
+/// ID, its Payment Endpoint Identifier and its payload, where it comes from, and what the
+/// payment is for, the same for every candidate of a call.
 #[derive(uniffi::Record)]
 pub struct EndpointCandidate {
     /// The candidate's ID in this call.
@@ -107,6 +134,10 @@ pub struct EndpointCandidate {
     pub identifier: String,
     /// The payload, sensitive, which only the rail interprets.
     pub payload: String,
+    /// Where the endpoint comes from.
+    pub source: EndpointSource,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
 }
 
 /// A failure of the payment method's call (Paykit spec 7.2). `Unknown` is ambiguous: a payment
@@ -274,14 +305,15 @@ pub struct MethodHandoff {
     /// The method's outcome, including a payment whose result is still unknown.
     pub outcome: MethodOutcome,
 }
-/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
+/// What a payment is for: one to make (`EndpointCandidate`), or the one a proof reports, as
+/// the proof message says (Paykit wire 4.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PaidFor {
     /// A one-time Payment Request.
     Request,
     /// One Billing Period of a Recurring Payment Request.
     BillingPeriod,
-    /// No request: the payer chose the amount, which the proof message states.
+    /// No request: the payer chose the amount, which a proof message states.
     Unrequested,
 }
 
@@ -337,6 +369,9 @@ pub trait PaymentMethod: Send + Sync {
     /// Return the candidates the method pays, best first, and the ones it can't judge now. One
     /// it doesn't pay is left out of both (`SelectedEndpoints`). An error for the whole call
     /// pays none of the candidates.
+    ///
+    /// Each candidate says where it comes from and what the payment is for, so the method can
+    /// leave out one it doesn't pay for that, such as a public address for a request.
     ///
     /// `requested_amount` is what the payee asked for, or the user entered for a payment
     /// without a request, in its own asset: dollars for a dollar request. It isn't what an
@@ -547,6 +582,8 @@ impl Rail for HostRail {
                 id: c.id.get(),
                 identifier: c.endpoint_id.as_str().into(),
                 payload: c.payload.as_str().into(),
+                source: c.source.into(),
+                paid_for: c.paid_for.into(),
             })
             .collect();
         let choices = in_callback(|| {

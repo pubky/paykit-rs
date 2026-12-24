@@ -1220,6 +1220,47 @@ impl Paykit {
         Ok(self.app.delivery(msg_id).await?.map(MessageDelivery::of))
     }
 
+    /// Try the queued message `msg_id` once now, however long [`Paykit::flush`] leaves it
+    /// alone, and answer where it is then, as [`Paykit::message_delivery`] does. A message
+    /// refused as not admitted or not current is tried by every flush only for
+    /// [`pubky_dispatch_client::app::UNDELIVERABLE_QUICK_MS`], and seldom after that.
+    ///
+    /// Call it only for a message somebody waits for, such as a request whose payment window
+    /// is open. A shop's server may call it repeatedly for such a request until the buyer's
+    /// inbox accepts it or the window ends; an app calls it when the user says the recipient
+    /// has added them. While the recipient doesn't admit the sender, each call is one request
+    /// to that contact's Dispatch. Don't call it for every queued message: the flushes try
+    /// those.
+    ///
+    /// It sends nothing of a message accepted or failed already, or one whose batch the
+    /// client still keeps, and answers so. A message held, such as one to a contact blocked
+    /// since, stays queued (Paykit spec 8.1, "Messages already queued"). `None` is as for
+    /// [`Paykit::message_delivery`].
+    ///
+    /// A host that sends apart ([`Paykit::send_apart`]) gets no try from this call: it notes
+    /// the message for the contact's [`crate::Sending`] ([`Paykit::take_sendings`],
+    /// [`Paykit::sending_to`]), and answers where the message stood before that try.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::AppRemoved`] in a removed app; a certificate Paykit refuses; after a
+    /// restore, the first read's failure or the Dispatch client's `NotNow` refusal while that
+    /// read can't settle yet; a store failure or an alarm. A try that doesn't deliver the
+    /// message is no error.
+    pub async fn retry_delivery(&mut self, msg_id: &str) -> Result<Option<MessageDelivery>> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        self.refresh_own()?;
+        on_heap(|| self.first_read_before_writing()).await?;
+        self.refresh_own()?;
+        // The try can end a message a restore carried: what that owes is recorded first, as
+        // before a flush (Paykit spec 7.2).
+        on_heap(|| self.carried_lists_owed()).await?;
+        on_heap(|| self.give_up_expired_held()).await?;
+        let delivery = on_heap(|| self.send_message(msg_id)).await?;
+        Ok(delivery.map(MessageDelivery::of))
+    }
+
     /// The payee's record at `record`, bound under its policy, with its target.
     pub(crate) async fn payee_record(
         &self,

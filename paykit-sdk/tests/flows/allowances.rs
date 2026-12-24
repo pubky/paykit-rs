@@ -5707,7 +5707,7 @@ async fn test_allowances_restore_own_rejection_in_a_record_sealed_under_a_key_no
         wallet.receive(None).await.unwrap();
     }
     w.clock.advance_ms(60_000);
-    wallet.flush_message_in_delivery(&rejection).await.unwrap();
+    wallet.retry_delivery(&rejection).await.unwrap();
     assert_eq!(Box::pin(taken(&mut shop, kind)).await, 1);
     assert!(Box::pin(held_deleted(&shop, &shop_pending)).await);
     assert_eq!(Box::pin(raw(&wallet, &wallet_pending)).await, recorded);
@@ -6647,10 +6647,7 @@ async fn rejection_before_its_pending(
     Box::pin(assert_pending_absent(proposer, &target)).await;
 
     w.clock.advance_ms(60_000);
-    let delivery_state = responder
-        .flush_message_in_delivery(&rejected)
-        .await
-        .unwrap();
+    let delivery_state = responder.retry_delivery(&rejected).await.unwrap();
     let mut observed = vec![first_read];
     for _ in 0..3 {
         observed.push(proposer.receive(None).await.unwrap());
@@ -7140,7 +7137,7 @@ async fn test_allowances_restore_own_rejection_waits_until_the_current_permanent
         path: format!("records/{}", pubky_dispatch_core::enc::b64(&a)),
         after: 0,
     });
-    restored.flush_message_in_delivery(&original).await.unwrap();
+    restored.retry_delivery(&original).await.unwrap();
     assert!(matches!(
         restored.app().delivery(&original).await.unwrap(),
         Some(Delivery::Queued { .. })
@@ -7159,7 +7156,7 @@ async fn test_allowances_restore_own_rejection_waits_until_the_current_permanent
     );
     // Once the key reads, the next try delivers it.
     w.clock.advance_ms(60_000);
-    restored.flush_message_in_delivery(&original).await.unwrap();
+    restored.retry_delivery(&original).await.unwrap();
     let got = shop.receive(None).await.unwrap();
     assert!(got
         .report
@@ -12038,8 +12035,8 @@ async fn test_allowances_crossing_end_rechecks_renewal_and_the_deny_copy_at_flus
     payer.receive(None).await.unwrap();
     payer.app_mut().release_queued(&w.bob_id()).await.unwrap();
     assert!(matches!(
-        payer.flush_message_in_delivery(msg_id).await.unwrap(),
-        Some(Delivery::Queued { .. })
+        payer.retry_delivery(msg_id).await.unwrap(),
+        Some(paykit_sdk::MessageDelivery::Queued { .. })
     ));
     assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
 
@@ -12050,8 +12047,8 @@ async fn test_allowances_crossing_end_rechecks_renewal_and_the_deny_copy_at_flus
     payer.block(&w.bob_id()).await.unwrap();
     payer.app_mut().release_queued(&w.bob_id()).await.unwrap();
     assert!(matches!(
-        payer.flush_message_in_delivery(msg_id).await.unwrap(),
-        Some(Delivery::Queued { .. })
+        payer.retry_delivery(msg_id).await.unwrap(),
+        Some(paykit_sdk::MessageDelivery::Queued { .. })
     ));
     assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
     payer.unblock(&w.bob_id()).await.unwrap();
@@ -12062,7 +12059,7 @@ async fn test_allowances_crossing_end_rechecks_renewal_and_the_deny_copy_at_flus
     ));
     assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
     payer.receive(None).await.unwrap();
-    payer.flush_message_in_delivery(msg_id).await.unwrap();
+    payer.retry_delivery(msg_id).await.unwrap();
     assert!(matches!(
         payer.app().delivery(msg_id).await.unwrap(),
         Some(Delivery::Accepted { .. })
@@ -16466,7 +16463,7 @@ async fn test_pending_rejection_waits_when_the_second_record_cannot_be_read() {
         Box::pin(taken(&mut bob, "paykit.allowance_rejection")).await,
         0
     );
-    alice.flush_message_in_delivery(&reply).await.unwrap();
+    alice.retry_delivery(&reply).await.unwrap();
     assert!(matches!(
         alice.app().delivery(&reply).await.unwrap(),
         Some(Delivery::Accepted { .. })

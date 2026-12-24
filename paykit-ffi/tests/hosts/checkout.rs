@@ -964,7 +964,7 @@ pub fn test_method_answers(
     endpoints: Vec<EndpointSupport>,
     proof_json: Vec<u8>,
 ) -> Result<MethodAnswers, WalletError> {
-    use paykit_sdk::{CandidateId, PaymentEndpointCandidate, Rail};
+    use paykit_sdk::{CandidateId, EndpointSource, PaidFor, PaymentEndpointCandidate, Rail};
     let rail = HostRail::new(
         method,
         declaration,
@@ -977,8 +977,13 @@ pub fn test_method_answers(
         asset: Asset::new("btc").map_err(invalid)?,
         value: Decimal::new("7").map_err(invalid)?,
     };
-    let candidate =
-        PaymentEndpointCandidate::new(CandidateId::new(1), endpoint.clone(), payload.clone());
+    let candidate = PaymentEndpointCandidate::new(
+        CandidateId::new(1),
+        endpoint.clone(),
+        payload.clone(),
+        EndpointSource::PrivatePaymentList,
+        PaidFor::Request,
+    );
     let proof = serde_json::from_slice(&proof_json).map_err(|_| WalletError::invalid("proof"))?;
     let selection = rail.select_endpoints(&[candidate], Some(&amount));
     Ok(MethodAnswers {
