@@ -152,8 +152,9 @@ pub fn swap_payment_outcome(
     // What a provider loss may have cut from the record proves nothing.
     let proves_absence = !upload && !record.uploaded && record.recovered != Some(true);
     if !record.holds_contract() {
-        // Final with no contract: refused, or past its quote.
-        if record.compacted.is_some() || refused(record) {
+        // Final with no contract: refused, or past its quote. The chain shows the end of one whose
+        // contract a provider loss cut.
+        if record.compacted.is_some() || refused(record) || spent_elsewhere {
             return Ok(Failed);
         }
         let no_swap = if record.user_resolved {
