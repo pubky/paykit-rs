@@ -174,6 +174,10 @@ async function stepCheckout(): Promise<string> {
     'the request was not paid'
   );
   const { attemptId } = decision.inner.outcome.inner;
+  // The payment answers before its proof is sent.
+  while (await wallet.flush()) {
+    // The pass has messages left.
+  }
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
   const receipts = await wallet.requestReceipts(sent);

@@ -501,7 +501,7 @@ impl Paykit {
             let Ok(message) = Message::parse(sent.plaintext.json(), OPAQUE_MEMBERS) else {
                 continue;
             };
-            let first = sent.accepted_at_ms.unwrap_or(0);
+            let first = sent.accepted_at_ms;
             // Only messages first accepted in the last 30 days (Paykit spec 9).
             if first < since {
                 continue;

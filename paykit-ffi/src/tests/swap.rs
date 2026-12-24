@@ -20,7 +20,7 @@ use crate::{
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
     ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
-    SharedRecord, StoreFailure,
+    SharedRecord, StoreFailure, DOC_CACHE_MS,
 };
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::Seeds;
@@ -48,7 +48,11 @@ pub(super) const PAYMENT_HASH: &str =
 pub(super) const KEY: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
 /// A wallet of `name` enrolled with Paykit, and with `swap` when `swap` is set.
-async fn wallet(world: &World, name: &str, swap: bool) -> Res<(Arc<NativeWallet>, [u8; 32])> {
+pub(super) async fn wallet(
+    world: &World,
+    name: &str,
+    swap: bool,
+) -> Res<(Arc<NativeWallet>, [u8; 32])> {
     let scopes = WalletScopes {
         pay: true,
         swap,
@@ -611,6 +615,8 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
         ..Default::default()
     };
     let (wallet, owner) = wallet_with(world, "granter", scopes, true).await?;
+    // Its Dispatch refuses the wallet, so each try is counted.
+    signer::serving(world, "provider").await?;
     let provider = world.identity("provider")?.public();
     let first = record_for(&wallet, provider, owner, world.now_ms(), QID).await?;
     wallet
@@ -1702,7 +1708,7 @@ fn small_retention() -> pubky_dispatch::limits::Limits {
 }
 
 /// The swap messages of `wallet` that a restore still holds, and those queued, each in order.
-async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
+pub(super) async fn swap_queue(wallet: &NativeWallet) -> Res<(Vec<String>, Vec<String>)> {
     Ok(wallet
         .with_wallet(|app| {
             Box::pin(async move {
@@ -2541,6 +2547,11 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
             paused.flush().await,
             Err(WalletError::Recovery { failure }) if failure.code == "paused"
         ));
+        // Nor does it ask a provider for anything.
+        assert!(matches!(
+            paused.clone().swap_offers(pubky_id(&provider)).await,
+            Err(WalletError::Recovery { failure }) if failure.code == "paused"
+        ));
         paused.shutdown().await?;
         copy.shutdown().await?;
         Ok(())
@@ -2762,7 +2773,11 @@ impl Protocol for NoListing {
 
 /// The app of a provider that runs `protocol` on its own Dispatch and takes messages from
 /// `owner`.
-async fn provider_desk(world: &World, owner: [u8; 32], protocol: Arc<dyn Protocol>) -> Res<App> {
+pub(super) async fn provider_desk(
+    world: &World,
+    owner: [u8; 32],
+    protocol: Arc<dyn Protocol>,
+) -> Res<App> {
     let mut signer = signer::serving(world, "provider").await?;
     let provider = world.identity("provider")?;
     let asking = Asking::for_scope(world.app_keys(&provider, "desk")?, "swap_provide")?;
@@ -2860,8 +2875,39 @@ fn test_swap_flush_goes_on_past_a_request_that_made_no_try() {
     });
 }
 
+/// A provider that still can't be reached costs a flush one try, whose request then isn't
+/// counted as tried again: its other request of the kind waits.
+#[test]
+fn test_swap_flush_tries_a_provider_out_of_reach_once() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let _desk = provider_desk(world, owner, Arc::new(SwapProtocol::new())).await?;
+        let provider = pubky_id(&world.identity("provider")?.public());
+        for quote in [QID, QID2] {
+            wallet
+                .swap_request_status(provider.clone(), quote.into())
+                .await?;
+        }
+        // Its Homeserver is down, so the wallet goes on with the copy it holds.
+        world.unreachable("POST", "/inbox");
+        wallet.flush().await?;
+        world.files().set_down(true);
+        for _ in 0..3 {
+            world.advance_ms(DOC_CACHE_MS);
+            world.unreachable("POST", "/inbox");
+            wallet.flush().await?;
+            assert_eq!(swap_queue(&wallet).await?.1.len(), 2);
+        }
+        world.files().set_down(false);
+        wallet.flush().await?;
+        assert!(swap_queue(&wallet).await?.1.is_empty());
+        Ok(())
+    });
+}
+
 /// The wallet `buyer`, with a status request to each of `providers` queued on a store that
-/// `fault` makes fail, and the requests' message IDs.
+/// `fault` makes fail, and the requests' message IDs. The providers' Dispatches refuse the
+/// wallet, so each try is counted.
 async fn asking_on_a_failing_store(
     world: &World,
     root: &std::path::Path,
@@ -2877,6 +2923,7 @@ async fn asking_on_a_failing_store(
     let (host, wallet, ..) = Box::pin(enrolled_wallet(world, root, account, scopes, None)).await?;
     let mut sent = Vec::new();
     for provider in providers {
+        signer::serving(world, provider).await?;
         let provider = pubky_id(&world.identity(provider)?.public());
         sent.push(
             wallet
@@ -2956,7 +3003,6 @@ fn test_swap_flush_returns_its_first_error() {
             .await?;
         // Two providers are looked up already, so the flush sends to both in one turn.
         for provider in &providers[..2] {
-            signer::serving(world, provider).await?;
             let provider = world.identity(provider)?.public();
             let turn = wallet.with_wallet(move |app| {
                 Box::pin(async move {

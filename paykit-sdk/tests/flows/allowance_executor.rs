@@ -6,6 +6,7 @@ mod ending;
 mod enrolled;
 mod own_lookups;
 mod pending;
+mod receive_read;
 mod refusals;
 mod resume;
 mod shown;
