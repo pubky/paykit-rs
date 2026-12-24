@@ -1,18 +1,21 @@
 //! The claims a reconciliation reads together (Paykit spec 7.3; Dispatch spec 12.4 step 2):
 //! what it reports and keeps is what a read of each claim by itself gives, for few requests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use paykit_lib::Collection;
+use paykit_lib::{AttemptId, Collection};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, RequestDraft,
     RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{AppError, ClaimOp, ClaimRead};
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::app::{AppConfig, AppError, ClaimOp, ClaimRead};
+use pubky_dispatch_client::clock::{Clock, TestClock};
+use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore};
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::keys::AppKeys;
@@ -85,11 +88,61 @@ fn stored(storage: &Arc<dyn StateStore>, app_id: &[u8; 16]) -> Vec<KeyValue> {
         .unwrap()
 }
 
-/// Alice's app `app_id` loaded from `storage`.
-async fn loaded(w: &World, storage: &Arc<dyn StateStore>, app_id: [u8; 16]) -> Paykit {
-    let clock = Arc::clone(&w.clock);
-    w.load_on_clock(&w.alice, Arc::clone(storage), app_id, clock)
-        .await
+/// How long the first read of claims takes on [`SlowClaims`].
+const FIRST_READ_MS: u64 = 1;
+
+/// The world's router, where the first read of claims, of the list or of one, takes
+/// [`FIRST_READ_MS`] on the app's clock.
+struct SlowClaims {
+    inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
+    read: AtomicBool,
+}
+
+impl Transport for SlowClaims {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if request.path_and_query.contains("/claims") && !self.read.swap(true, Ordering::SeqCst) {
+            self.clock.advance_ms(FIRST_READ_MS);
+        }
+        self.inner.send(request)
+    }
+}
+
+/// Alice's app `app_id` loaded from `storage`, on [`SlowClaims`] and a clock of its own; with
+/// `short`, its time budget ends with the first page of the list of claims.
+async fn loaded(w: &World, storage: &Arc<dyn StateStore>, app_id: [u8; 16], short: bool) -> Paykit {
+    let clock = w.device_clock(w.clock.now_ms());
+    let transport = Arc::new(SlowClaims {
+        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+        clock: Arc::clone(&clock),
+        read: AtomicBool::new(false),
+    });
+    let mut env = w.alice.env_with(Arc::clone(storage), transport);
+    env.clock = clock as Arc<dyn Clock>;
+    let mut config = AppConfig::default();
+    if short {
+        config.call_budget_ms = FIRST_READ_MS;
+    }
+    Paykit::load(
+        env,
+        PaykitConfig::default().with_app(config),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Has the next page of the list of claims of `at` name another page after its last claim, the
+/// last of `claims`.
+fn name_another_page(at: &ScriptedDispatch, claims: &[[u8; 32]]) {
+    let last = claims.iter().max().unwrap();
+    at.fail_next(Fault::Replace {
+        path: "/claims".into(),
+        member: "next".into(),
+        value: serde_json::json!(b64(last)),
+    });
 }
 
 /// The requests for the list of claims and for single claims in the router's log from `from`
@@ -179,46 +232,61 @@ async fn every_kind(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, Vec<Re
     (app, requests)
 }
 
+/// How a reconciliation reads its claims.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Singly,
+    List,
+    /// The call's time budget ends after the first page of the list.
+    FirstPage,
+}
+
 #[tokio::test]
 async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
     for lost in [false, true] {
         let w = World::new();
         let storage = store();
         let (mut app, requests) = every_kind(&w, &storage).await;
+        let mut at = Arc::clone(w.alice.dispatch());
         if lost {
-            declare_loss(&w);
+            at = declare_loss(&w);
             follow_loss(&mut app).await;
         }
         let app_id = app.app_id();
         drop(app);
 
-        // Two copies of the same state, each reconciling its own way.
+        // Copies of the same state, each reconciling its own way.
         let before = stored(&storage, &app_id);
         let mut runs = Vec::new();
-        for singly in [true, false] {
+        for way in [Way::Singly, Way::List, Way::FirstPage] {
             let copy = put_back(before.clone(), &app_id);
-            let mut app = loaded(&w, &copy, app_id).await;
-            if singly {
-                app.read_claims_singly();
+            let mut app = loaded(&w, &copy, app_id, way == Way::FirstPage).await;
+            match way {
+                Way::Singly => app.read_claims_singly(),
+                Way::FirstPage => {
+                    let claims = requests[NONE..].iter().map(|r| claim_of(&app, r));
+                    let listed: Vec<_> = claims.filter(|c| at.claim(c).is_some()).collect();
+                    name_another_page(&at, &listed);
+                }
+                Way::List => {}
             }
             let from = w.router.log().len();
             let report = app.reconcile().await.unwrap();
             let reads = claim_reads(&w, from);
-            runs.push((report, stored(&copy, &app_id), reads, app));
+            runs.push((way, report, stored(&copy, &app_id), reads, app));
         }
-        let (listed, by_list, list_reads, mut app) = runs.pop().unwrap();
-        let (single, by_single, single_reads, _) = runs.pop().unwrap();
-        assert_eq!(listed, single, "lost: {lost}");
-        for (one, other) in by_list.iter().zip(&by_single) {
-            assert_eq!(
-                one,
-                other,
-                "lost: {lost}: {}",
-                String::from_utf8_lossy(&one.0)
-            );
+        let (_, single, by_single, single_reads, _) = runs.remove(0);
+        assert_eq!(single_reads.0, 0, "lost: {lost}");
+        for (way, report, by_way, reads, _) in &runs {
+            assert_eq!(report, &single, "lost: {lost}, {way:?}");
+            for (one, other) in by_way.iter().zip(&by_single) {
+                let key = String::from_utf8_lossy(&one.0);
+                assert_eq!(one, other, "lost: {lost}, {way:?}: {key}");
+            }
+            assert_eq!(by_way.len(), by_single.len(), "lost: {lost}, {way:?}");
+            assert_eq!(reads.0, 1, "lost: {lost}, {way:?}");
         }
-        assert_eq!(by_list.len(), by_single.len(), "lost: {lost}");
-        assert_eq!((list_reads.0, single_reads.0), (1, 0), "lost: {lost}");
+        let (_, listed, _, first_page_reads, mut app) = runs.pop().unwrap();
 
         // Every kind was there.
         let mut views = Vec::new();
@@ -228,6 +296,13 @@ async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
             views.push(read.map(|read| read.view));
         }
         assert_eq!((&views[DELETED], &views[NONE]), (&None, &None));
+        // What the first page doesn't show finished is read at its turn.
+        let finished = views.iter().flatten().filter(|view| view.tombstone).count();
+        assert_eq!(
+            first_page_reads.1,
+            single_reads.1 - finished,
+            "lost: {lost}"
+        );
         let doubtful = |at: usize| {
             let claim = claim_of(&app, &requests[at]);
             listed.doubtful.iter().any(|d| d.obligation == claim)
@@ -482,4 +557,43 @@ async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim()
         let reads = log[from..].iter().filter(|l| l.contains(&single)).count();
         assert_eq!(reads, if settled_meanwhile { 2 } else { 0 });
     }
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_a_doubt_stays_where_the_list_didnt_reach_its_claim() {
+    // The time budget ends before the claim of a running payment's doubt is read. That says
+    // nothing about the claim: it is read by itself, and shows the attempt open.
+    let w = World::new();
+    let storage = store();
+    let (mut app, requests) = every_kind(&w, &storage).await;
+    let claim = [0x5a; 32];
+    let open = claim_of(&app, &requests[OWN_OPEN]);
+    let read = app.app_mut().read_claim(&open).await.unwrap().unwrap();
+    let attempt = read.view.attempts[0].attempt_id;
+    let slot = format!("jf/{}", AttemptId::from_bytes(attempt).to_text());
+    let mut facts = held_json(&app, &slot).await;
+    assert!(!facts["d"]["running_seen"].is_null());
+    facts["d"]["running_seen"]["obligation"] = serde_json::json!(b64(&claim));
+    put(&mut app, &slot, &facts).await;
+    let deadline = w.clock.now_ms() + 30 * DAY_MS;
+    let opened = ClaimOp::attempt(claim, 0, attempt, 60, Some(deadline));
+    let phone = w.alice.identity().app_keys("phone");
+    let at = Arc::clone(w.alice.dispatch());
+    at.app_op(&phone, opened.kind()).unwrap();
+    app.app_mut().read_claim(&claim).await.unwrap().unwrap();
+    let mut claims = vec![claim];
+    claims.extend(requests[OWN_DONE..].iter().map(|r| claim_of(&app, r)));
+    let app_id = app.app_id();
+    drop(app);
+
+    let mut app = loaded(&w, &storage, app_id, true).await;
+    name_another_page(&at, &claims);
+    let from = w.router.log().len();
+    app.reconcile().await.unwrap();
+    let facts = held_json(&app, &slot).await;
+    assert!(!facts["d"]["running_seen"].is_null(), "{facts}");
+    let single = format!("/claims/{}", b64(&claim));
+    let log = w.router.log();
+    let reads = log[from..].iter().filter(|l| l.contains(&single)).count();
+    assert_eq!((claim_reads(&w, from).0, reads), (1, 1));
 }

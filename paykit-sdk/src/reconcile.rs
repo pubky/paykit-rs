@@ -449,7 +449,8 @@ impl Paykit {
         //   journal, and a payment reads its claim itself before its `attempt` (Paykit spec 7.2);
         // - an unfinished claim is read again once the pass asked the method or wrote
         //   something: that takes time, and a write may send such a batch first. Until then
-        //   only local work came after the read.
+        //   only local work came after the read;
+        // - a claim the call didn't reach in its time says nothing: it is read at its turn.
         let obligations = self.obligations(&records)?;
         let claims = self.claims_of(&obligations).await?;
         let mut asked_or_written = false;
@@ -653,7 +654,8 @@ impl Paykit {
 
     /// The claims of `obligations`, read together (Dispatch spec 12.4 step 2): a finished one
     /// costs a share of a page of the list, not a request. A read that fails ends the pass, as
-    /// a failed read of one claim does.
+    /// a failed read of one claim does. A claim the map lacks wasn't reached in the call's time,
+    /// which doesn't mean that nobody wrote it.
     async fn claims_of(
         &mut self,
         obligations: &[Obligation],
@@ -672,7 +674,7 @@ impl Paykit {
     /// The claim `claim_key`, as a read of it now shows it, taken from `claims` where they hold
     /// it finished or not there, or where nothing was asked or written since
     /// (`asked_or_written`): the rule and its reasons are at the loop of
-    /// [`Paykit::reconcile`].
+    /// [`Paykit::reconcile`]. Any other claim is read here, one `claims` lack included.
     async fn claim_in(
         &mut self,
         claims: &BTreeMap<[u8; 32], ClaimLookup>,
