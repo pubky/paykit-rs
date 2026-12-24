@@ -4939,6 +4939,31 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
     assert!(pays(&w, &mut alice_wallet).await);
 }
 
+#[tokio::test]
+async fn test_publication_restore_withdraws_every_list_that_arrived() {
+    let w = World::new();
+    let (mut shop, _, _) = two_recipients(&w, crate::common::store()).await;
+    shop.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut restored = Paykit::restore(
+        w.env(&w.bob, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    receive_and_send(&mut restored).await;
+    for to in [w.alice_id(), w.carol_id()] {
+        assert_eq!(
+            lists_signed_to(&restored, &to).await.last(),
+            Some(&(version(2), Vec::new(), true))
+        );
+    }
+}
+
 /// Half of a Private Payment List's lifetime: past it, the list is renewed (Paykit wire
 /// 4.13, Renewal).
 pub(crate) const HALF_LIFETIME_MS: u64 = paykit_lib::bodies::PRIVATE_LIST_MAX_AGE_MS / 2;

@@ -434,6 +434,49 @@ impl Paykit {
         })
     }
 
+    /// [`Paykit::local_scan`], with `None` for a value that doesn't read or bind to its key:
+    /// for a scan whose reader judges each entry's damage by itself, as
+    /// [`Paykit::local_get_or_damaged`] does for one key.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn local_scan_or_damaged<T: BoundRead>(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Option<T>)>> {
+        let held = self
+            .app
+            .protocol_scan(crate::protocol::BACKUP_NAME, prefix.as_bytes())
+            .await?;
+        self.binding(|binder| {
+            Ok(held
+                .iter()
+                .filter_map(|(key, value)| {
+                    let rest = rest_of(key, prefix.as_bytes())?;
+                    Some((rest, bound(key, value, binder).ok()))
+                })
+                .collect())
+        })
+    }
+
+    /// The counterparties with an unresolved publication batch, each named as in the rest of
+    /// its other list keys (`lrec/`, `lres/`). An entry counts whether or not it reads:
+    /// [`Paykit::publication_batches`] judges it.
+    pub(crate) async fn publication_recipients(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let held = self
+            .app
+            .protocol_scan(crate::protocol::BACKUP_NAME, key::PUBLICATIONS.as_bytes())
+            .await?;
+        Ok(held
+            .iter()
+            .filter_map(|(key, _)| rest_of(key, key::PUBLICATIONS.as_bytes()))
+            .filter_map(|rest| rest.split('/').next().map(str::to_owned))
+            .collect())
+    }
+
     pub(crate) async fn publication_batches(
         &self,
         recipient: &[u8; 32],

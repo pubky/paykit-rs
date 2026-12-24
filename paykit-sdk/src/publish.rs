@@ -7,6 +7,7 @@
 //! retains outstanding originals from both stores and requires a fresh sharing choice.
 
 pub(crate) mod answers;
+mod due;
 pub(crate) mod history;
 pub(crate) mod offers;
 pub(crate) mod waiting;
@@ -1207,6 +1208,9 @@ impl Paykit {
         Ok(waiting)
     }
 
+    /// A receive's pass over the lists: bring each counterparty whose list is due
+    /// ([`due::ListDue`]) what it is owed, then renew those due for it. A list with nothing
+    /// due costs no store call of its own.
     pub(crate) async fn tend_private_lists(
         &mut self,
         report: Option<&ReceiveReport>,
@@ -1240,10 +1244,7 @@ impl Paykit {
             }
         }
         let mut due = Vec::new();
-        for (_, recipient) in self
-            .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
-            .await?
-        {
+        for recipient in self.due_lists().await? {
             match Box::pin(self.publish_recipient(recipient, report, PublishedBy::Pass)).await {
                 Ok(Some(renewal)) => due.push(renewal),
                 Err(error) if crate::hold::local_failure(&error) => return Err(error),
