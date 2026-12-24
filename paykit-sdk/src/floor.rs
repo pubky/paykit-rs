@@ -2212,6 +2212,7 @@ mod tests {
     /// The floor record as an app holds it: `content`, authenticated or not, divergent or not.
     fn held(content: RecordContent, authenticated: bool, divergent: bool) -> SharedRecord {
         SharedRecord {
+            deleted: false,
             key: [4; 32],
             collection: Collection::BlockFloor.name().into(),
             policy: Collection::BlockFloor.fixed_policy(),
