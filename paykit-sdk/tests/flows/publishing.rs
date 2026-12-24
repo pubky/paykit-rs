@@ -4957,7 +4957,7 @@ async fn test_publication_restore_withdraws_every_list_that_arrived() {
     for to in [w.alice_id(), w.carol_id()] {
         assert_eq!(
             lists_signed_to(&restored, &to).await.last(),
-            Some(&(version(2), Vec::new(), true))
+            Some(&(version(2), Vec::new()))
         );
     }
 }

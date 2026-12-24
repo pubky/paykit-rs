@@ -15277,6 +15277,8 @@ async fn test_pending_capacity_resumes_from_a_listing_after_a_withdrawal_leaves_
         .await
         .unwrap()
         .is_empty());
+    // The gap in the chain owes a listing too, which this read fails to make.
+    assert!(wallet.receive(None).await.is_err());
     for _ in 0..3 {
         wallet.receive(None).await.unwrap();
     }
