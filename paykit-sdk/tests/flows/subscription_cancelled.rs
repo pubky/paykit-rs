@@ -10,7 +10,7 @@ use std::sync::{
     mpsc, Arc,
 };
 
-use paykit_lib::bodies::PaymentProof;
+use paykit_lib::bodies::{PaymentProof, PeriodDetails};
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
 use paykit_lib::periods::PeriodRef;
@@ -1287,6 +1287,37 @@ async fn test_subscription_cancelled_beside_a_block_floor_raise_without_an_answe
         s.wallet.receive(None).await.unwrap();
         s.wallet.receive(None).await.unwrap();
         s.shop_is_told(false).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_kept_takes_no_period_details() {
+    // The payee's details of January arrive while the cancellation's batch still waits: they
+    // open no period.
+    for held in [false, true] {
+        let mut s = subscribed().await;
+        s.blocks(held).await;
+        s.cancels_with_no_answer().await;
+        let details = PeriodDetails {
+            billing_period: january(),
+            payment_endpoints: Some(std::collections::BTreeMap::from([(
+                endpoint("btc-lightning-bolt11"),
+                paykit_lib::PaymentEndpointPayload::new("lnbc1january").unwrap(),
+            )])),
+            rates: None,
+            expires_at: s.w.clock.now_ms() + 24 * 60 * 60_000,
+        };
+        let sent = s.shop.send_period_details(&s.sale, details).await;
+        sent.unwrap();
+        s.unreachable();
+        let _ = s.wallet.receive(None).await;
+        assert_eq!(unanswered(&s.wallet).await.len(), 1, "held {held}");
+        let opened = period_record(&s.w, &s.wallet, &s.request, january()).await;
+        assert!(opened.is_none(), "held {held}");
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        let opened = period_record(&s.w, &s.wallet, &s.request, january()).await;
+        assert!(opened.is_none(), "held {held}");
     }
 }
 
