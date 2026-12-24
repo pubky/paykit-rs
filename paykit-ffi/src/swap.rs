@@ -829,6 +829,10 @@ pub(crate) async fn write_record(
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
         } else {
+            // Lost since the host read it, a record isn't compacted before it is rebuilt.
+            if mine.compacted.is_some() && !rebuilds_compacted {
+                return Err(WalletError::invalid("compacted"));
+            }
             // Rebuilt from another store after a provider loss: nothing missing from it is
             // evidence (Section 9.2). With no contract it is disputed, unless its refusal shows
             // its end: `swap_commit` alone writes the record of a new swap.

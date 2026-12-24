@@ -2057,6 +2057,20 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
                 assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
             }
         }
+        // A record the Dispatch holds no more isn't compacted: another device may have held more.
+        let lost = json!({"quote_id": "0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b11"});
+        for contract in [true, false] {
+            let mut ended = with(held.clone(), lost.clone());
+            let mut mine = with(compact.clone(), lost.clone());
+            if !contract {
+                ended["contract"] = Value::Null;
+                mine["compacted"]["contract"] = Value::Null;
+            }
+            let written = buyer
+                .wallet
+                .swap_write_record(Some(ended.to_string()), mine.to_string());
+            assert!(invalid(written.await), "{contract}");
+        }
         // One read before only adds what was seen since, never another end.
         compact["uploaded"] = json!(false);
         let stored = with(held.clone(), json!({"disputed": true}));
