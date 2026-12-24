@@ -2,13 +2,9 @@
 
 use crate::{NativeWallet, WalletError};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::FlushStep;
 use pubky_dispatch_client::{app::Publication, transport::TransportError};
 use pubky_dispatch_core::http::ErrorCode;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 /// A public Payment Endpoint in the app's signed record (Paykit spec 4).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -306,48 +302,53 @@ impl NativeWallet {
     /// also with messages still queued. Swap requests don't count: each call tries them again,
     /// the least tried first, so a loop that waited for them might never end.
     ///
-    /// Other calls also go in during one flush, while it looks up recipients on their
-    /// Homeservers, which takes seconds for one that can't be reached. A host that stops
-    /// waiting then ends the flush, and what is queued goes at the next one.
+    /// The wallet looks a recipient up on its Homeserver before it sends, which takes seconds
+    /// for one that can't be reached. No other call and no message to another recipient waits
+    /// for that. Only this call does, before it returns false: every send of the wallet under
+    /// way by then has ended, those of earlier calls such as a payment's proof included. So call
+    /// it before the app goes to the background or shuts the wallet down. The sends go on for a
+    /// host that stops waiting.
     pub async fn flush(&self) -> Result<bool, WalletError> {
         use crate::swap_requests::{providers, ready_outbox, send_requests};
-        let mut copies = None;
-        // Held to the end, so no turn asks a Homeserver again that didn't answer, nor looks
-        // anybody up twice.
-        let mut unread = Vec::new();
-        loop {
-            let read = copies.take();
-            let turn = self.with_wallet(move |app| {
-                Box::pin(async move {
-                    // What refuses the copies refuses the flush too, which then says why.
-                    let held = match read {
-                        Some(read) => app.app_mut().take_recipients(read).await.ok(),
-                        None => None,
-                    };
-                    // Without `swap` the flush is all; a client that sends nothing says why.
-                    let swap = ready_outbox(app).await?;
-                    let also = if swap {
-                        providers(app).await?
-                    } else {
-                        BTreeSet::new()
-                    };
-                    // It reads the lists when they are due, so a provider blocked on another
-                    // own app is known before a grant, and sends a grant kept earlier again.
-                    let step = app.flush_or_look_up(also).await?;
-                    if swap && matches!(step, FlushStep::Flushed(_)) {
-                        send_requests(app).await?;
+        let turn = self.with_wallet(|app| {
+            Box::pin(async move {
+                // Without `swap` the flush is all; a client that sends nothing says why.
+                let swap = ready_outbox(app).await?;
+                // It reads the lists when they are due, so a provider blocked on another own
+                // app is known before a grant, and sends a grant kept earlier again.
+                let more = app.flush().await?;
+                let mut lookups = Vec::new();
+                if swap {
+                    for provider in providers(app).await? {
+                        if let Some(lookup) = app.app_mut().recipient_lookup(&provider).await? {
+                            lookups.push((provider, lookup));
+                        }
                     }
-                    Ok((step, held))
-                })
-            });
-            let (step, held) = turn.await?;
-            unread.extend(held);
-            match step {
-                FlushStep::Flushed(more) => return Ok(more),
-                // Another turn, since what was queued meanwhile may need a lookup too.
-                FlushStep::LookUp(lookup) => copies = Some(self.look_up(lookup).await?),
-            }
+                    let known = |to: &[u8; 32]| lookups.iter().all(|(provider, _)| provider != to);
+                    send_requests(app, false, known).await?;
+                }
+                Ok((more, lookups))
+            })
+        });
+        let (more, lookups) = turn.await?;
+        if more {
+            return Ok(true);
         }
+        let mut swaps = Vec::new();
+        for (provider, lookup) in lookups {
+            swaps.push(self.senders.send_swap_requests(provider, lookup)?);
+        }
+        self.senders.finish_all().await;
+        let mut sent = Ok(());
+        for swap in swaps {
+            let ended = swap.await.ok().flatten();
+            sent = sent.and(ended.unwrap_or(Err(WalletError::Closed)));
+        }
+        sent?;
+        if *self.closing.borrow() {
+            return Err(WalletError::Closed);
+        }
+        Ok(false)
     }
 
     /// Read the delivery retained for a message ID, or none if the client keeps no entry, including

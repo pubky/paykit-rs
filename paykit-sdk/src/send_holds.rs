@@ -270,6 +270,14 @@ struct ClockState {
     lists_read: Option<(u64, u64)>,
 }
 
+/// The time an operation observed with the device clock then, by which it ages, and whether
+/// its read failed, so none of those that go on with it reads again.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CarriedTime {
+    pub(crate) observed: Option<(u64, u64)>,
+    pub(crate) failed: bool,
+}
+
 impl DeliveryClock {
     /// Begin an operation unless one is under way. Whether this call began it.
     fn begin(&self) -> bool {
@@ -287,13 +295,6 @@ impl DeliveryClock {
     fn end(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.current = None;
-            state.observed = None;
-        }
-    }
-
-    /// Forget the time the current operation observed.
-    fn forget_observed(&self) {
-        if let Ok(mut state) = self.state.lock() {
             state.observed = None;
         }
     }
@@ -350,6 +351,29 @@ impl DeliveryClock {
                 let at_ms = earlier.map_or(at_ms, |earlier| earlier.max(at_ms));
                 state.observed = Some((op, at_ms, now_ms));
             }
+        }
+    }
+
+    /// What the current operation knows of the service time, for the sends it leaves to later
+    /// ones ([`Paykit::send_step`]).
+    pub(crate) fn carried(&self) -> CarriedTime {
+        let observed = self.state.lock().ok().and_then(|state| {
+            let (op, at_ms, then) = state.observed?;
+            (state.current == Some(op)).then_some((at_ms, then))
+        });
+        CarriedTime {
+            observed,
+            failed: self.has_failed(),
+        }
+    }
+
+    /// Let the current operation, which just began, go on with what an earlier one knew.
+    pub(crate) fn carry(&self, time: CarriedTime) {
+        if let Some((at_ms, then)) = time.observed {
+            self.observe(at_ms, then);
+        }
+        if time.failed {
+            self.read_failed();
         }
     }
 
@@ -808,19 +832,6 @@ impl Paykit {
         &mut self,
     ) -> crate::Result<pubky_dispatch_client::app::OutboxReport> {
         self.send_outbox().await
-    }
-
-    /// Whom the next flush of the outbox sends to, with no request. The highest service time
-    /// verified stands in for the one the flush will observe, to choose only: no message goes
-    /// on it (Paykit spec 8.1, "Messages already queued").
-    pub(crate) async fn next_recipients(&mut self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
-        let observed = self.protocol.delivery.observed(self.now()).is_some();
-        self.observe_service_time();
-        let recipients = self.app.outbox_recipients().await;
-        if !observed {
-            self.protocol.delivery.forget_observed();
-        }
-        Ok(recipients?)
     }
 
     /// Keep the highest service time verified, which a response just brought, as the current

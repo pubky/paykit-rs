@@ -362,18 +362,28 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 /// Each goes on its own, not with the outbox's pass, which would count one as tried while it
 /// was held. As that pass, this one starts no further request once a call's time budget is
 /// spent, but its first. The least tried go first, so those left get their turn next.
-pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
+///
+/// It sends to the providers that `goes` takes. `lists_read` is whether the flush already read
+/// the lists for them.
+pub(crate) async fn send_requests(
+    app: &mut Paykit,
+    mut lists_read: bool,
+    goes: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(), WalletError> {
     let clock = app.app().clock();
     let began_ms = clock.now_ms();
     let mut waiting = Vec::new();
     for queued in app.app().queued_messages(PROTOCOL).await? {
-        if is_request(&queued.kind) && queued.held && !from_restore(app, &queued).await? {
+        if is_request(&queued.kind)
+            && queued.held
+            && goes(&queued.to)
+            && !from_restore(app, &queued).await?
+        {
             waiting.push((tries(app, &queued.msg_id).await?, queued));
         }
     }
     waiting.sort_by_key(|(tries, _)| *tries);
     let mut failed = None;
-    let mut lists_read = false;
     let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
     for (tried, queued) in waiting {
@@ -420,7 +430,7 @@ pub(crate) async fn send_requests(app: &mut Paykit) -> Result<(), WalletError> {
     failed.map_or(Ok(()), Err)
 }
 
-/// The providers [`send_requests`] may send to, for the lookup before a flush: whether one is
+/// The providers [`send_requests`] may send to, for their lookups in a flush: whether one is
 /// blocked is judged on the lists as last read.
 pub(crate) async fn providers(app: &Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
     let mut providers = BTreeSet::new();

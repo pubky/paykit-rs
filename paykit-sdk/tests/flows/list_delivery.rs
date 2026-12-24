@@ -4,10 +4,11 @@
 
 use crate::common::{draft, over_hold, request_from, store, FinishRestore, World, HOUR_MS};
 use crate::publishing::{contacts_shop, offered, send_list_request, version, HALF_LIFETIME_MS};
+use crate::senders::{self, asking, finish_all};
 use paykit_sdk::{
-    AppScopes, FlushStep, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
+    AppScopes, ListCall, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, SendAsk,
 };
-use pubky_dispatch_client::app::{Delivery, RecipientLookup, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{Delivery, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use std::sync::Arc;
 
@@ -269,9 +270,9 @@ async fn test_list_delivery_receiving_and_paying_read_no_other_contact() {
     assert_eq!(read("all flushes"), contacts.len());
 }
 
-/// A shop whose list for `wallet`, version 1, is delivered, and whose host queued version 2.
-/// A flush asks first for the lookup of the contact, which is still to be read.
-async fn looking_up(w: &World) -> (Paykit, Paykit, RecipientLookup) {
+/// A shop that sends apart, whose list for `wallet`, version 1, is delivered, and whose host
+/// queued version 2. A flush leaves it to the contact's turns, which look the contact up first.
+async fn looking_up(w: &World) -> (Paykit, Paykit, SendAsk) {
     let mut shop = contacts_shop(w, store()).await;
     let mut wallet = reachable(w, &mut shop).await;
     let to = wallet.identity();
@@ -281,12 +282,11 @@ async fn looking_up(w: &World) -> (Paykit, Paykit, RecipientLookup) {
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(DOC_CACHE_MS);
     shop.queue_list(share(to, "lno1second")).await.unwrap();
-    let step = shop.flush_or_look_up([].into()).await.unwrap();
-    let FlushStep::LookUp(lookup) = step else {
-        panic!("the contact is looked up first: {step:?}");
-    };
+    shop.send_apart();
+    assert!(!shop.flush().await.unwrap());
+    let ask = asking(&mut shop).await;
     assert_eq!(accepted(&shop, &to).await, 1);
-    (shop, wallet, lookup)
+    (shop, wallet, ask)
 }
 
 fn share(recipient: [u8; 32], payload: &str) -> ListCall {
@@ -296,11 +296,9 @@ fn share(recipient: [u8; 32], payload: &str) -> ListCall {
     }
 }
 
-/// The end of the flush: what the lookup read is taken, and the outbox is tried.
-async fn finish(shop: &mut Paykit, lookup: RecipientLookup) -> bool {
-    let copies = lookup.read().await;
-    let _unread = shop.app_mut().take_recipients(copies).await.unwrap();
-    shop.flush().await.unwrap()
+/// The rest of the contact's turns, once its Homeserver answered.
+async fn finish(shop: &mut Paykit, ask: SendAsk) {
+    senders::finish(shop, ask.ask().await).await;
 }
 
 /// The payloads of the newest list `to`'s inbox accepted, and how many it accepted.
@@ -359,11 +357,15 @@ async fn test_list_delivery_newer_choice_during_a_lookup_wins() {
             (share(to, "lno1third"), vec!["lno1third".to_owned()])
         };
         shop.queue_list(call).await.unwrap();
-        assert!(!finish(&mut shop, lookup).await);
+        finish(&mut shop, lookup).await;
+        // The one that replaces it goes with the next flush, as every queued list.
+        assert!(!shop.flush().await.unwrap());
+        finish_all(&mut shop).await;
         assert_eq!(newest_accepted(&shop, &to).await, (newest.clone(), 2));
         // The later choice stands, and nothing sends the earlier list afterwards.
         shop.receive(None).await.unwrap();
         assert!(!shop.flush().await.unwrap());
+        finish_all(&mut shop).await;
         assert_eq!(newest_accepted(&shop, &to).await, (newest, 2));
     }
 }
@@ -380,6 +382,7 @@ async fn test_list_delivery_withdrawal_not_recorded_during_a_lookup_still_holds_
     finish(&mut shop, lookup).await;
     assert_eq!(accepted(&shop, &to).await, 1);
     shop.withdraw_list_from(to).await.unwrap();
+    finish_all(&mut shop).await;
     assert_eq!(accepted(&shop, &to).await, 2);
 }
 
@@ -391,19 +394,6 @@ async fn test_list_delivery_block_during_a_lookup_holds_the_list() {
     shop.block(&to).await.unwrap();
     finish(&mut shop, lookup).await;
     assert_eq!(accepted(&shop, &to).await, 1);
-}
-
-#[tokio::test]
-async fn test_list_delivery_flush_during_a_lookup_leaves_nothing_to_try() {
-    let w = World::new();
-    let (mut shop, wallet, lookup) = looking_up(&w).await;
-    let to = wallet.identity();
-    assert!(!shop.flush().await.unwrap());
-    assert_eq!(accepted(&shop, &to).await, 2);
-    let requests = w.router.log().len();
-    assert!(!finish(&mut shop, lookup).await);
-    assert_eq!(w.router.log().len(), requests, "it was sent already");
-    assert_eq!(accepted(&shop, &to).await, 2);
 }
 
 /// The requests the shop and the contact made since `from`, without the IDs in them.
@@ -418,10 +408,8 @@ fn requests_since(w: &World, from: &mut usize) -> Vec<String> {
     made.iter().map(parts).collect()
 }
 
-/// A lookup apart costs no request that a flush holding the app doesn't make, and with nobody
-/// to look up the one call sends as well. One case adds a read of the lists: they were due as
-/// the flush began, and the flush after the lookup observes a service time of its own (Paykit
-/// spec 8.1, "Messages already queued").
+/// Sending apart costs no request that a flush holding the app doesn't make: the contact's
+/// turns go on with the service time the flush observed.
 #[tokio::test]
 async fn test_list_delivery_lookup_apart_makes_no_other_request() {
     let mut logs = Vec::new();
@@ -433,39 +421,30 @@ async fn test_list_delivery_lookup_apart_makes_no_other_request() {
         shop.publish_list_to(to, offered("lno1first"))
             .await
             .unwrap();
+        if apart {
+            shop.send_apart();
+        }
         // The answer to a list request, then two renewals, each queued by a receive.
         wallet.receive(None).await.unwrap();
         let publisher = shop.app_id();
         send_list_request(&mut wallet, &shop, publisher, Some(version(1))).await;
         let mut made = Vec::new();
-        for (aged, waited, looked_up) in [
-            (0, 0, false),
-            (HALF_LIFETIME_MS + 1, 0, true),
-            (HALF_LIFETIME_MS + 1, DOC_CACHE_MS, true),
+        for (aged, waited) in [
+            (0, 0),
+            (HALF_LIFETIME_MS + 1, 0),
+            (HALF_LIFETIME_MS + 1, DOC_CACHE_MS),
         ] {
             w.clock.advance_ms(aged);
             shop.receive(None).await.unwrap();
             w.clock.advance_ms(waited);
             let mut from = w.router.log().len();
-            if !apart {
-                assert!(!shop.flush().await.unwrap());
-            } else if let FlushStep::LookUp(lookup) =
-                shop.flush_or_look_up([].into()).await.unwrap()
-            {
-                assert!(looked_up);
-                assert!(!finish(&mut shop, lookup).await);
-            } else {
-                assert!(!looked_up);
-            }
+            assert!(!shop.flush().await.unwrap());
+            finish_all(&mut shop).await;
             made.push(requests_since(&w, &mut from));
         }
         // Both renewals; the client keeps what it sent for 30 days.
         assert_eq!(accepted(&shop, &to).await, 2);
         logs.push((made, w.homeserver.identity_reads(&to)));
     }
-    let [(together, reads), (mut apart, reads_apart)] = logs.try_into().unwrap();
-    assert_eq!(reads, reads_apart);
-    let lists = apart[2].remove(0);
-    assert!(lists.ends_with("allow"), "{lists}");
-    assert_eq!(together, apart);
+    assert_eq!(logs[0], logs[1]);
 }

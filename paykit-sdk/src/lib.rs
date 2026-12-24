@@ -101,6 +101,7 @@ mod requests;
 mod resend;
 mod restore_held;
 mod send_holds;
+mod senders;
 mod settlement_marks;
 mod settlements;
 mod state;
@@ -134,7 +135,7 @@ pub use pay::{
     ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
 pub use paykit::{
-    orphan_floor_s, FlushStep, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
+    orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
     DEFAULT_RESEND_BUDGET, PRE_HANDOFF_BUDGET_MS,
 };
 pub use paykit_lib::bodies::RequestDestination;
@@ -165,6 +166,7 @@ pub use requests::{
     RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
+pub use senders::{SendAsk, SendStep, Sending};
 pub use timer::Timer;
 pub use waiting::{ProofWait, WaitingProof};
 

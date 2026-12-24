@@ -2310,7 +2310,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    crate::swap_requests::send_requests(app).await?;
+                    crate::swap_requests::send_requests(app, false, |_| true).await?;
                     Ok(refused)
                 })
             })
@@ -2700,6 +2700,21 @@ fn test_swap_flush_returns_its_first_error() {
                 store.fail_put_once(b"outheld/");
             })
             .await?;
+        // Both providers are looked up already, so the flush sends to both in one turn.
+        for provider in providers {
+            signer::serving(world, provider).await?;
+            let provider = world.identity(provider)?.public();
+            let turn = wallet.with_wallet(move |app| {
+                Box::pin(async move {
+                    let app = app.app_mut();
+                    let lookup = app.recipient_lookup(&provider).await?;
+                    let copy = lookup.expect("never looked up").read().await;
+                    let _held = app.take_recipient(copy).await?;
+                    Ok(())
+                })
+            });
+            turn.await?;
+        }
         let error = wallet.flush().await.expect_err("both failed");
         let WalletError::Storage { failure } = error else {
             return Err(error.into());
@@ -2723,10 +2738,13 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
         let (wallet, _) = wallet(world, "asker", true).await?;
         let mut sent = Vec::new();
         for provider in ["provider", "other-provider", "third-provider"] {
+            signer::serving(world, provider).await?;
             let provider = pubky_id(&world.identity(provider)?.public());
             sent.push(wallet.swap_request_status(provider, QID.into()).await?);
             world.advance_ms(1_000);
         }
+        // Each provider is looked up and tried once: from now on they share a flush's budget.
+        wallet.flush().await?;
         let clock = world.clock().clone();
         world.distort(move |request, _| {
             if request.method == "POST" && request.url().contains("/ops") {
@@ -2739,8 +2757,8 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
             for sent in &sent {
                 all.push(tries(&wallet, &sent.msg_id).await?);
             }
-            assert_eq!(all.iter().sum::<u64>(), tried, "{all:?}");
-            assert!(all.iter().all(|n| *n <= tried.div_ceil(3)), "{all:?}");
+            assert_eq!(all.iter().sum::<u64>(), 3 + tried, "{all:?}");
+            assert!(all.iter().all(|n| *n <= 1 + tried.div_ceil(3)), "{all:?}");
         }
         Ok(())
     });
@@ -2806,10 +2824,9 @@ fn test_swap_flush_tries_a_providers_failing_grant_once() {
     });
 }
 
-/// The lists can't be read while several requests wait: the flush reads them once for the
-/// wallet before the providers are looked up and once after, and once for the requests, not
-/// once for each. Then one flush tries every request, more than the outbox's pass tries at a
-/// time.
+/// The lists can't be read while requests to several providers wait: the flush reads them once,
+/// not once for each. Then one flush tries every request, more than the outbox's pass tries at
+/// a time.
 #[test]
 fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
     run(Backend::Scripted, async |world: &World| {
@@ -2830,9 +2847,7 @@ fn test_swap_flush_reads_the_lists_once_for_all_waiting_requests() {
             );
         }
         world.advance_ms(paykit_sdk::LISTS_REFRESH_MS + 1);
-        for _ in 0..3 {
-            world.unreachable("GET", "/allow");
-        }
+        world.unreachable("GET", "/allow");
         wallet.flush().await?;
         for sent in &sent {
             assert!(waits(&wallet, &sent.msg_id).await?);
@@ -2904,7 +2919,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    crate::swap_requests::send_requests(app).await
+                    crate::swap_requests::send_requests(app, false, |_| true).await
                 })
             })
             .await?;

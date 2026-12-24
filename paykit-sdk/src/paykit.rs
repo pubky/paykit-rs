@@ -11,7 +11,7 @@
 //! Recurring requests' Billing Periods have theirs (`periods.rs`); Allowances and publishing
 //! Private Payment Lists add their own the same way.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
@@ -19,7 +19,7 @@ use paykit_lib::scopes::{acts_as_payee, check_certificate};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, HomeserverReader,
-    IdentityRefresh, JoinRequest, ProtocolSet, ReceiveReport, RecipientLookup,
+    IdentityRefresh, JoinRequest, ProtocolSet, ReceiveReport,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
@@ -572,16 +572,6 @@ pub struct HeldMessages {
     pub still_held: Option<u32>,
 }
 
-/// What [`Paykit::flush_or_look_up`] did.
-#[derive(Debug)]
-#[must_use = "a lookup is to be read before the flush"]
-pub enum FlushStep {
-    /// It flushed: what [`Paykit::flush`] returns.
-    Flushed(bool),
-    /// It sent nothing: these recipients are to be looked up first.
-    LookUp(RecipientLookup),
-}
-
 /// What a [`Paykit::receive`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -862,6 +852,8 @@ pub struct Paykit {
     /// The identity-wide notices this load has told the host of (`crate::notices`): each
     /// once per load while what it tells stands.
     pub(crate) identity_told: Vec<crate::NoticeKind>,
+    /// What the host sends apart from the calls ([`Paykit::send_apart`]).
+    pub(crate) senders: crate::senders::Senders,
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
@@ -993,6 +985,7 @@ impl Paykit {
             held_change_untold: true,
             capability_snapshot: None,
             identity_told: Vec::new(),
+            senders: Default::default(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             offers_pruned_at: None,
@@ -2482,45 +2475,16 @@ impl Paykit {
     /// is `true` ends after one pass, also with messages still queued because their recipient
     /// can't be reached. Those go with a later flush.
     ///
+    /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
+    /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
+    /// already, is left to [`Paykit::take_sendings`]. `false` then says that every other
+    /// message was tried; those left may still be on their way.
+    ///
     /// # Errors
     ///
     /// The client's errors.
     pub async fn flush(&mut self) -> Result<bool> {
         let _delivery = self.delivery_operation();
-        on_heap(|| self.begin_flush()).await?;
-        self.finish_flush().await
-    }
-
-    /// [`Paykit::flush`] without holding the app while the recipients' Homeservers are asked
-    /// for their `identity.json`, which takes seconds for each that can't be reached. It
-    /// flushes at once when nobody has to be looked up, with the requests of a flush. `also`
-    /// names others the host sends to right after the flush.
-    ///
-    /// For a [`FlushStep::LookUp`], await its [`read`](RecipientLookup::read) without the app,
-    /// take what it read with [`App::take_recipients`], and call this again while holding the
-    /// answer, until it flushed: a message queued meanwhile can need a lookup of its own, and
-    /// no lookup asks for a recipient of an answer still held. A host that stops in between
-    /// leaves the messages queued for the next flush.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Paykit::flush`].
-    pub async fn flush_or_look_up(&mut self, also: BTreeSet<[u8; 32]>) -> Result<FlushStep> {
-        let _delivery = self.delivery_operation();
-        on_heap(|| self.begin_flush()).await?;
-        let mut recipients = self.next_recipients().await?;
-        recipients.extend(also);
-        let lookup = self.app.recipient_lookup(recipients).await?;
-        if lookup.is_empty() {
-            self.finish_flush().await.map(FlushStep::Flushed)
-        } else {
-            Ok(FlushStep::LookUp(lookup))
-        }
-    }
-
-    /// What a flush does before it sends. Done again right after, it makes no request, unless
-    /// the lists couldn't be read: they are then read again.
-    async fn begin_flush(&mut self) -> Result<()> {
         self.lists_read_this_pass = false;
         // A flush is a pass of its own, with or without a read.
         self.raise_tried_in_read = false;
@@ -2528,10 +2492,7 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         on_heap(|| self.refresh_lists_when_due()).await?;
-        on_heap(|| self.note_service_time()).await
-    }
-
-    async fn finish_flush(&mut self) -> Result<bool> {
+        on_heap(|| self.note_service_time()).await?;
         // A flush whose first read leaves held messages makes one more receive, so they are
         // decided as every receive decides them: through the one gate, after the read's
         // stops are placed (Paykit spec 7.2). Its summary is kept for the next receive. A
@@ -2673,7 +2634,6 @@ mod tests {
         assert_send(&wallet.backup());
         assert_send(&wallet.receive(None));
         assert_send(&wallet.flush());
-        assert_send(&wallet.flush_or_look_up(std::collections::BTreeSet::new()));
         assert_send(&wallet.public_endpoints(&key, Some(confirmed)));
         assert_send(&wallet.set_public_endpoints(std::collections::BTreeMap::new(), None));
         let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt12").unwrap();

@@ -119,6 +119,7 @@ private suspend fun checkSentRequest(fixture: CheckoutFixture, wallet: NativeWal
         acceptedFromMs = fixture.nowMs(), acceptedUntilMs = fixture.nowMs(), requestHashes = listOf(id.requestHash),
     ))
     check(UUID.fromString(resend).version() == 4 && resend != cancellation)
+    while (wallet.flush()) Unit
     check(wallet.messageDelivery(resend) is MessageDelivery.Accepted)
 
     // The shop pays a second request; the wallet verifies the proof and issues its receipt (Paykit spec 8.1).
