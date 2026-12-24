@@ -337,7 +337,7 @@ impl Paykit {
             let mut owed = self.app.outbox_delivery(&msg_id).await?;
             if owed.as_ref().is_some_and(|owed| owed.waits) {
                 // It may wait only for a service time, or for a fresh copy of the lists.
-                self.observe_for_delivery().await?;
+                self.observe_for_delivery(Some(&msg_id)).await?;
                 owed = self.app.outbox_delivery(&msg_id).await?;
             }
             if owed.is_some_and(|owed| !owed.waits && owed.tries == tries) {

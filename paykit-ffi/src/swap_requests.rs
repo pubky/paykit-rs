@@ -11,7 +11,7 @@ use crate::swap::{
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, ClaimLookup, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch,
+    AppError, ClaimLookup, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery,
     QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease,
     SharedRecord, DEFAULT_CALL_BUDGET_MS,
 };
@@ -373,15 +373,17 @@ pub(crate) async fn send_requests(
     let mut waiting = Vec::new();
     for queued in waiting_requests(app).await? {
         if goes(&queued.to) {
-            waiting.push((tries(app, &queued.msg_id).await?, queued));
+            if let Some(owed) = app.app().outbox_delivery(&queued.msg_id).await? {
+                waiting.push((owed, queued));
+            }
         }
     }
-    waiting.sort_by_key(|(tries, _)| *tries);
+    waiting.sort_by_key(|(owed, _)| owed.tries);
     let mut failed = None;
     let mut lists_read = false;
     let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
-    for (tried, queued) in waiting {
+    for (before, queued) in waiting {
         let route = (queued.to, queued.kind.clone());
         if undelivered.contains(&route) {
             continue;
@@ -405,8 +407,10 @@ pub(crate) async fn send_requests(
         }
         match send(app, &queued).await {
             // One that made no try, as when the service's time can't be read for it, says
-            // nothing of the provider.
-            Ok(Some(tries)) if tries > tried => undelivered.push(route),
+            // nothing of the provider. A try that still doesn't reach it may not be counted.
+            Ok(Some(owed)) if owed.unreached || owed.tries > before.tries => {
+                undelivered.push(route);
+            }
             Ok(_) => {}
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
@@ -474,26 +478,19 @@ fn held_back(blocked: Option<bool>, mark: Option<u8>) -> bool {
     }
 }
 
-/// How many times the queued message `msg_id` was tried.
-async fn tries(app: &Paykit, msg_id: &str) -> Result<u64, AppError> {
-    Ok(match app.app().delivery(msg_id).await? {
-        Some(Delivery::Queued { tries, .. }) => tries,
-        _ => 0,
-    })
-}
-
 /// Let the request `queued` go, try it once, and hold it again unless it left the queue: only
-/// after a next flush's checks is it tried again. Returns how many times it was tried by now,
-/// `None` once it left.
-async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<Option<u64>, AppError> {
+/// after a next flush's checks is it tried again. Returns where its delivery is now, `None`
+/// once it left.
+async fn send(
+    app: &mut Paykit,
+    queued: &QueuedMessage,
+) -> Result<Option<OutboxDelivery>, AppError> {
     let swap = app.app_mut();
     swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
         .await?;
     swap.flush_message(&queued.msg_id).await?;
-    if !swap.hold_message(PROTOCOL, &queued.msg_id).await? {
-        return Ok(None);
-    }
-    tries(app, &queued.msg_id).await.map(Some)
+    swap.hold_message(PROTOCOL, &queued.msg_id).await?;
+    swap.outbox_delivery(&queued.msg_id).await
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
