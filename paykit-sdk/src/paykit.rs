@@ -902,6 +902,9 @@ pub struct Paykit {
     /// How many journal entries this handle checked in full ([`Paykit::journal_checks`]).
     #[cfg(feature = "test-support")]
     pub(crate) journal_checks: std::sync::atomic::AtomicU64,
+    /// Whether a reconciliation reads each claim by itself ([`Paykit::read_claims_singly`]).
+    #[cfg(feature = "test-support")]
+    pub(crate) claims_read_singly: bool,
     /// The certificates this handle verified (`crate::records::Certificates`): empty when it
     /// is built, at a load, a join or a restore, so each certificate is verified in full the
     /// first time this handle reads it.
@@ -1005,6 +1008,8 @@ impl Paykit {
             activity_binds: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             journal_checks: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            claims_read_singly: false,
             certificates: std::sync::Mutex::default(),
             shown_entries: std::sync::Mutex::default(),
         };
@@ -1029,6 +1034,13 @@ impl Paykit {
     pub fn journal_checks(&self) -> u64 {
         self.journal_checks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Have this handle's reconciliations read each claim by itself, at its obligation's turn,
+    /// never from the list of claims. For tests that compare the two.
+    #[cfg(feature = "test-support")]
+    pub fn read_claims_singly(&mut self) {
+        self.claims_read_singly = true;
     }
 
     /// Move this handle's last unwritten floor raise try `ms` back on its monotonic clock, as
