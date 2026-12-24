@@ -619,7 +619,8 @@ impl NativeWallet {
     /// and `uploaded`, and takes back its `final_at` and the user's mark that the swap pays no
     /// Paykit request (Section 6, `disputed`): a removed copy may have shown a funding, a claim
     /// or a payment. Any write does that, an unchanged one included. The bindings keep the mark:
-    /// the host neither sets nor clears it. A disputed record is never compacted (invalid
+    /// the host can't clear it, and sets it only on a record rebuilt where the Dispatch holds
+    /// none (Section 9.2), which then starts without `final_at` and that user's mark too. A disputed record is never compacted (invalid
     /// input), and the host sets its `final_at` only on evidence of payment, a claim or refund
     /// with 6 confirmations, or `user_resolved`. A compacted copy is final whatever the others
     /// show: the current one stays as it is, and one the host read before, as `read`, replaces
@@ -763,7 +764,15 @@ pub(crate) async fn write_record(
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
         } else {
-            mark_disputed(&mut mine, false, None);
+            // Rebuilt from another store after a provider loss: nothing missing from it is
+            // evidence (Section 9.2).
+            let marked = disputed(&mine);
+            if marked || mine.compacted.is_none() && mine.recovered == Some(true) {
+                mine.final_at = None;
+                mine.paykit = mine.paykit.filter(names_attempt);
+            }
+            mine.uploaded = marked;
+            mark_disputed(&mut mine, marked, None);
         }
         if !replaces && !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
@@ -807,7 +816,7 @@ pub(crate) fn disputed(record: &SwapRecord) -> bool {
     record.compacted.is_none() && record.extra.get(DISPUTED) == Some(&Value::Bool(true))
 }
 
-/// Mark `mine` disputed, or give it what `stored` says: the host can neither set nor clear it.
+/// Mark `mine` disputed, or give it what `stored` says, whatever the host set.
 fn mark_disputed(mine: &mut SwapRecord, marked: bool, stored: Option<&SwapRecord>) {
     let kept = stored.and_then(|stored| stored.extra.get(DISPUTED));
     let value = if marked {

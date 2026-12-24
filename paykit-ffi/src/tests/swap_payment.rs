@@ -1688,6 +1688,68 @@ fn test_swap_write_record_rebuilds_a_lost_record_only_as_recovered() {
     });
 }
 
+/// Rebuilt from the store of a removed wallet (Section 9.2), nothing missing from a record is
+/// evidence: its payment isn't failed once its deadlines pass.
+fn rebuilt_from_another_store(dir: Dir) {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, dir).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let bare = serde_json::to_value(buyer.read().await?)?;
+        let mut held = bare.clone();
+        held["contract"] = buyer.contract(world, &commit).await?;
+        held["recovered"] = json!(true);
+        held["observed"]["funding_txid"] = json!(TXID);
+        let marked = with(bare.clone(), json!({"disputed": true}));
+        let both = with(held.clone(), json!({"disputed": true, "unfunded": true}));
+        world.advance_ms(VALID_MS + FUND_MS);
+        for (n, (record, outcome)) in [
+            (held, SwapPaymentOutcome::Pending),
+            (both, SwapPaymentOutcome::Pending),
+            (marked, SwapPaymentOutcome::Unavailable),
+            // Unmarked, the same record says that nobody funded it.
+            (bare, SwapPaymentOutcome::Failed),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Under an ID the Dispatch holds no record for.
+            let id = format!("0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b1{n}");
+            let mut record = with(record, json!({"quote_id": id}));
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+            let is_marked = record["disputed"] == json!(true);
+            let written = buyer
+                .wallet
+                .swap_write_record(None, record.to_string())
+                .await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), id)
+                .await?
+                .ok_or("no record")?;
+            let kept: Value = serde_json::from_str(&read.json)?;
+            assert_eq!(kept["uploaded"], json!(is_marked), "{n}");
+            assert_eq!(kept["disputed"] == json!(true), is_marked, "{n}");
+            assert_eq!(kept["paykit"], record["paykit"], "{n}");
+            assert_eq!(kept["final_at"].is_null(), n < 3, "{n}");
+            let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
+            assert_eq!(answer, outcome, "{n}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_rebuilds_an_open_reverse_swap() {
+    rebuilt_from_another_store(Dir::Reverse);
+}
+
+#[test]
+fn test_swap_write_record_rebuilds_an_open_submarine_swap() {
+    rebuilt_from_another_store(Dir::Submarine);
+}
+
 #[test]
 fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
     run(Backend::Scripted, async |world: &World| {

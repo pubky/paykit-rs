@@ -1637,7 +1637,16 @@ A payment that was still open at the removal shows `MayBePaid` in the new wallet
 
 In a wallet that swaps, take the open swaps from `swapRecords()`, which still answers, and stop what would start one. Keep bumping a claim or refund already broadcast, which needs only the chain. Start neither from the removed wallet: it can no longer record a claim, and it may not learn that the provider already paid a submarine swap's invoice. The new wallet, which reads the same records, claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. Say so when offering "Connect again" with a swap open. If no claim of a reverse swap was ever broadcast, its Lightning payment fails back; once one was, the provider can keep that payment and refund itself after the timeout, so the claim has to confirm. A submarine refund has no deadline (`specs/swap/spec.md` Section 9.2).
 
-After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. `specs/swap/spec.md` Section 9.2 has the new wallet rebuild each record it lacks from there, but the bindings have no call for that yet. Don't copy one with `swapWriteRecord`: it would read as a swap nobody funded, and its payment as failed. Show such a swap as open.
+After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. The removed wallet starts no claim and no refund, so the money in such a swap waits for the new wallet, which needs its record first (`specs/swap/spec.md` Section 9.2). Rebuild it as soon as the new wallet has read its records: a reverse swap has to be claimed before its timeout.
+
+Take each record from the old store's `swapRecords()`. Where the new wallet's `swapReadRecord` answers none, write it there with `swapWriteRecord`, with no `read`, changed as follows:
+
+- **It holds a contract**, so money may be locked: set `recovered` to `true`, and on a reverse swap `funding_started` to `false`. Keep everything else, `observed` and the Paykit attempt above all. With `recovered` still `false`, the call refuses it. The new wallet then goes on with the swap as with any it reads: it claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. The payment stays `Pending` until the chain, the preimage or the user shows its end.
+- **It holds no contract and no refusal:** set `disputed` to `true`. Without that it would read as a swap nobody funded, and its payment as failed once the quote expires. Another device may have held a contract, so ask the provider with `swapRequestStatus`. If one comes, write it with `recovered: true`, as above.
+- **It holds a refusal and no contract:** write it unchanged, unless it is `disputed`.
+- **It is compacted:** it ended long ago. Leave it.
+
+The bindings drop `final_at` and a mark that the swap pays no Paykit request from the first two, since neither can be relied on after the loss. Show a swap as open until its record is written. If a write fails, keep the old store and try again: without the record, nobody claims or refunds the swap.
 
 The payee may never get a proof of a payment that was open at the removal. A payee whose payment method watches a single-use endpoint still sees that payment by itself.
 
