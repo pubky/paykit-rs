@@ -400,7 +400,10 @@ impl Pass {
         if let Err(error) = sent {
             // What failed may have left one let go, or the store to be read again.
             recover_queued(app).await;
-            return Err(self.failed.take().unwrap_or(error));
+            // The turn's own answer when the Dispatch refuses the app, so that the worker looks
+            // for the app's removal ([`crate::wallet::job`]).
+            let first = self.failed.take().filter(|_| !error.refuses_app());
+            return Err(first.unwrap_or(error));
         }
         sent
     }
@@ -428,6 +431,7 @@ impl Pass {
             match goes {
                 Ok(true) => {}
                 Ok(false) => continue,
+                Err(error) if error.refuses_app() => return Err(error),
                 Err(error) => {
                     // The store may have to be read again before the next.
                     recover_queued(app).await;
