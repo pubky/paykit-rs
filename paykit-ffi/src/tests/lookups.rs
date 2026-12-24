@@ -19,12 +19,14 @@ use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
 use std::{
     error::Error,
-    future::Future,
+    future::{poll_fn, Future},
     path::Path,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -479,7 +481,13 @@ fn test_lookups_hold_up_no_message_to_another() {
     run(Backend::Service, contact_lookups_hold_up_no_message);
 }
 
-/// The provider of a swap request that waits for its reply grant is looked up in the same way.
+/// Whether `call` ended, looked at once.
+async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
+    poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx).is_ready())).await
+}
+
+/// The provider of a swap request that waits for its reply grant is looked up in the same way,
+/// once for two flushes under way.
 async fn provider_lookups_hold_up_no_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -491,10 +499,15 @@ async fn provider_lookups_hold_up_no_call(world: &World) -> TestResult {
     homes.asked(0).await;
     let flushing = flush(&wallet);
     homes.asked(1).await;
+    // The first look asks for its turn, before the one of the next call; by the second look it
+    // had that turn.
+    let mut also = Box::pin(wallet.flush());
+    assert!(!ended(&mut also).await);
     assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!ended(&mut also).await);
     assert!(!flushing.is_finished());
     homes.gate.close();
-    assert!(!soon(flushing).await??);
+    assert!(!soon(flushing).await?? && !soon(also).await?);
     homes.asked(1).await;
     wallet.shutdown().await?;
     Ok(())
@@ -730,11 +743,12 @@ fn test_lookups_request_waits_for_its_own_delivery_alone() {
 }
 
 /// Requests to a contact that doesn't admit the wallet, one more than a flush tries. The second
-/// flush ends the pass, with every request still queued, and the next one starts another.
+/// flush ends the pass, with every request still queued, and the next one starts another. A swap
+/// provider is looked up once a pass, by the flush that ends it.
 async fn flush_says_whether_messages_are_left(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (wallet, _, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
     assert!(!soon(wallet.flush()).await?);
     let scopes = AppScopes::new().pay();
     let peer = joined(world, &host, "peer", scopes, Default::default());
@@ -746,8 +760,13 @@ async fn flush_says_whether_messages_are_left(world: &World) -> TestResult {
             MessageDelivery::WaitingForAdmission { tries: 1, .. }
         ));
     }
-    for left in [true, false, true, false] {
+    homes.gate.close();
+    wallet
+        .swap_request_list(pubky_id(&silent), None, None, false)
+        .await?;
+    for (left, lookups) in [(true, 0), (false, 1), (true, 1), (false, 2)] {
         assert_eq!(soon(wallet.flush()).await?, left);
+        homes.asked(lookups).await;
     }
     wallet.shutdown().await?;
     Ok(())

@@ -2688,20 +2688,21 @@ fn test_swap_request_left_unheld_is_held_before_a_finish() {
 }
 
 /// One request's grant doesn't fit the store, then the store fails as another is held again: the
-/// flush returns the first error.
+/// flush returns the first error, and a third provider, which has to be looked up, still gets its
+/// turn.
 #[test]
 fn test_swap_flush_returns_its_first_error() {
     run(Backend::Scripted, async |world: &World| {
         let root = tempfile::tempdir()?;
-        let providers = ["provider", "other-provider"];
+        let providers = ["provider", "other-provider", "third-provider"];
         let (wallet, sent) =
             asking_on_a_failing_store(world, root.path(), &providers, |store, _| {
                 store.refuse_puts_as_too_large_once(b"opq/");
                 store.fail_put_once(b"outheld/");
             })
             .await?;
-        // Both providers are looked up already, so the flush sends to both in one turn.
-        for provider in providers {
+        // Two providers are looked up already, so the flush sends to both in one turn.
+        for provider in &providers[..2] {
             signer::serving(world, provider).await?;
             let provider = world.identity(provider)?.public();
             let turn = wallet.with_wallet(move |app| {
@@ -2725,6 +2726,7 @@ fn test_swap_flush_returns_its_first_error() {
         );
         assert!(waits(&wallet, &sent[0]).await?);
         assert_eq!(tries(&wallet, &sent[1]).await?, 1);
+        assert_eq!(tries(&wallet, &sent[2]).await?, 1);
         wallet.shutdown().await?;
         Ok(())
     });
