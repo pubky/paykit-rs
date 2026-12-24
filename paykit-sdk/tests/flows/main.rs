@@ -62,6 +62,7 @@ mod public_read;
 mod publishing;
 mod receipts;
 mod receive_faults;
+mod reconcile_claims;
 mod recovery;
 mod recovery_reports;
 mod recovery_state;

@@ -1,0 +1,459 @@
+//! The claims a reconciliation reads together (Paykit spec 7.3; Dispatch spec 12.4 step 2):
+//! what it reports and keeps is what a read of each claim by itself gives, for few requests.
+
+use std::sync::Arc;
+
+use paykit_lib::Collection;
+use paykit_sdk::rail::Behaviour;
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, Rail, RequestDraft,
+    RequestRef, RequestStatus,
+};
+use pubky_dispatch_client::app::{AppError, ClaimOp, ClaimRead};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore};
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
+use pubky_dispatch_core::enc::b64;
+use pubky_dispatch_core::keys::AppKeys;
+
+use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::local_state::{held, held_json, put};
+use crate::provider_loss::{declare_loss, follow_loss};
+use crate::restore::{put_back, restored};
+
+const HOUR_MS: u64 = 60 * 60 * 1_000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// How another own app leaves its attempt on a claim.
+#[derive(Clone, Copy)]
+enum Left {
+    Open,
+    Unknown,
+    Failed,
+    Done,
+}
+
+/// A request that may be paid for 60 days.
+fn long_draft(w: &World) -> RequestDraft {
+    let now = w.clock.now_ms();
+    draft("1", now).with_proposal_expires_at_ms(now + 60 * DAY_MS)
+}
+
+/// The claim of the one-time `request`.
+fn claim_of(app: &Paykit, request: &RequestRef) -> [u8; 32] {
+    paykit_lib::derive::request_obligation_blinded(
+        &app.app().blind(&request.payee),
+        &app.app().blind(&request.request_hash),
+        0,
+    )
+}
+
+/// Alice's phone, another app that pays, by its keys.
+async fn phone(w: &World) -> AppKeys {
+    w.join(&w.alice, "phone", AppScopes::new().pay().build().unwrap())
+        .await;
+    w.alice.identity().app_keys("phone")
+}
+
+/// The phone's attempt on `claim`, pinned to `deadline`, left as `left`.
+fn leave(w: &World, phone: &AppKeys, claim: [u8; 32], left: Left, deadline: u64) {
+    let at = w.alice.dispatch();
+    let attempt = [claim[0]; 16];
+    let opened = ClaimOp::attempt(claim, 0, attempt, 60, Some(deadline));
+    at.app_op(phone, opened.kind()).unwrap();
+    let outcome = match left {
+        Left::Open => return,
+        Left::Unknown => {
+            w.clock.advance_ms(61_000);
+            ClaimOp::unknown(claim, 1, attempt)
+        }
+        Left::Failed => ClaimOp::failed(claim, 1, attempt),
+        Left::Done => done(claim, 1, attempt),
+    };
+    at.app_op(phone, outcome.kind()).unwrap();
+}
+
+fn done(claim: [u8; 32], step: u64, attempt: [u8; 16]) -> ClaimOp {
+    ClaimOp::done(claim, step, attempt, Basis::Owner, None).unwrap()
+}
+
+/// What `storage` holds of `app_id`, by key.
+fn stored(storage: &Arc<dyn StateStore>, app_id: &[u8; 16]) -> Vec<KeyValue> {
+    storage
+        .scan(&client_namespace(app_id), b"", None, u32::MAX)
+        .unwrap()
+}
+
+/// Alice's app `app_id` loaded from `storage`.
+async fn loaded(w: &World, storage: &Arc<dyn StateStore>, app_id: [u8; 16]) -> Paykit {
+    let clock = Arc::clone(&w.clock);
+    w.load_on_clock(&w.alice, Arc::clone(storage), app_id, clock)
+        .await
+}
+
+/// The requests for the list of claims and for single claims in the router's log from `from`
+/// on.
+fn claim_reads(w: &World, from: usize) -> (usize, usize) {
+    let log = w.router.log();
+    let reads = |single: bool| {
+        log[from..]
+            .iter()
+            .filter(|line| line.starts_with("GET ") && line.contains("/claims"))
+            .filter(|line| line.contains("/claims/") == single)
+            .count()
+    };
+    (reads(false), reads(true))
+}
+
+/// The wallet pays `request`, its payment left running: an attempt open on the claim.
+async fn left_running(w: &World, wallet: &mut Paykit, request: &RequestRef) {
+    w.rail.next(Behaviour::Hang);
+    let paid = wallet.pay_request(request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome.unwrap(), PayOutcome::Pending { .. }));
+}
+
+/// The kinds of claim [`every_kind`] leaves, in the order of its requests.
+const DELETED: usize = 0;
+const NONE: usize = 1;
+const OWN_DONE: usize = 2;
+const OWN_FAILED: usize = 3;
+const OPEN: usize = 4;
+const UNKNOWN: usize = 5;
+const DONE: usize = 6;
+const FAILED: usize = 7;
+const OWN_OPEN: usize = 8;
+
+/// A wallet on `storage`, restored from a backup and reconciled once, with a request for
+/// every kind of claim.
+async fn every_kind(w: &World, storage: &Arc<dyn StateStore>) -> (Paykit, Vec<RequestRef>) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let phone = phone(w).await;
+    // Finished and seen by the wallet, then past its deletion time (Dispatch wire 6.8).
+    let mut requests = vec![request_from(&mut shop, w.alice_id(), long_draft(w)).await];
+    wallet.receive(None).await.unwrap();
+    let claim = claim_of(&wallet, &requests[DELETED]);
+    leave(w, &phone, claim, Left::Done, w.clock.now_ms() + HOUR_MS);
+    let seen = wallet.app_mut().read_claim(&claim).await.unwrap();
+    assert!(seen.unwrap().view.tombstone);
+    w.clock.advance_ms(31 * DAY_MS);
+    for _ in NONE..=OWN_OPEN {
+        requests.push(request_from(&mut shop, w.alice_id(), long_draft(w)).await);
+    }
+    wallet.receive(None).await.unwrap();
+    for (at, behaviour) in [
+        (OWN_DONE, Behaviour::Succeed),
+        (OWN_FAILED, Behaviour::Fail),
+    ] {
+        w.rail.next(behaviour);
+        let paid = wallet
+            .pay_request(&requests[at], PayOptions::default())
+            .await;
+        paid.outcome.unwrap();
+    }
+    let deadline = w.clock.now_ms() + 30 * DAY_MS;
+    for (at, left) in [
+        (OPEN, Left::Open),
+        (UNKNOWN, Left::Unknown),
+        (DONE, Left::Done),
+        (FAILED, Left::Failed),
+    ] {
+        leave(w, &phone, claim_of(&wallet, &requests[at]), left, deadline);
+    }
+    // Attempted after the backup, so the restored journal doesn't hold it.
+    let backup = wallet.backup().await.unwrap();
+    left_running(w, &mut wallet, &requests[OWN_OPEN]).await;
+    drop(wallet);
+    let mut app = Paykit::restore(
+        w.env(&w.alice, Arc::clone(storage)),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    app.receive(None).await.unwrap();
+    app.reconcile().await.unwrap();
+    (app, requests)
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_from_the_list_judged_as_single_reads() {
+    for lost in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let (mut app, requests) = every_kind(&w, &storage).await;
+        if lost {
+            declare_loss(&w);
+            follow_loss(&mut app).await;
+        }
+        let app_id = app.app_id();
+        drop(app);
+
+        // Two copies of the same state, each reconciling its own way.
+        let before = stored(&storage, &app_id);
+        let mut runs = Vec::new();
+        for singly in [true, false] {
+            let copy = put_back(before.clone(), &app_id);
+            let mut app = loaded(&w, &copy, app_id).await;
+            if singly {
+                app.read_claims_singly();
+            }
+            let from = w.router.log().len();
+            let report = app.reconcile().await.unwrap();
+            let reads = claim_reads(&w, from);
+            runs.push((report, stored(&copy, &app_id), reads, app));
+        }
+        let (listed, by_list, list_reads, mut app) = runs.pop().unwrap();
+        let (single, by_single, single_reads, _) = runs.pop().unwrap();
+        assert_eq!(listed, single, "lost: {lost}");
+        for (one, other) in by_list.iter().zip(&by_single) {
+            assert_eq!(
+                one,
+                other,
+                "lost: {lost}: {}",
+                String::from_utf8_lossy(&one.0)
+            );
+        }
+        assert_eq!(by_list.len(), by_single.len(), "lost: {lost}");
+        assert_eq!((list_reads.0, single_reads.0), (1, 0), "lost: {lost}");
+
+        // Every kind was there.
+        let mut views = Vec::new();
+        for request in &requests {
+            let claim = claim_of(&app, request);
+            let read: Option<ClaimRead> = app.app_mut().read_claim(&claim).await.unwrap();
+            views.push(read.map(|read| read.view));
+        }
+        assert_eq!((&views[DELETED], &views[NONE]), (&None, &None));
+        let doubtful = |at: usize| {
+            let claim = claim_of(&app, &requests[at]);
+            listed.doubtful.iter().any(|d| d.obligation == claim)
+        };
+        assert!(doubtful(OPEN) && doubtful(UNKNOWN) && doubtful(OWN_OPEN));
+        if lost {
+            assert!(views.iter().flatten().any(|view| view.rebuilt), "{views:?}");
+            assert!(doubtful(NONE), "in doubt from before the loss");
+        } else {
+            let view = |at: usize| views[at].as_ref().unwrap();
+            let outcome = |at: usize| view(at).attempts[0].outcome;
+            assert!(view(OWN_DONE).tombstone && view(DONE).tombstone);
+            assert_eq!(outcome(OWN_FAILED), Outcome::Failed);
+            assert_eq!(outcome(FAILED), Outcome::Failed);
+            assert_eq!(outcome(OPEN), Outcome::Open);
+            assert_eq!(outcome(UNKNOWN), Outcome::Unknown);
+            assert_eq!(outcome(OWN_OPEN), Outcome::Open);
+            assert!(!doubtful(NONE) && !doubtful(DONE) && !doubtful(DELETED));
+        }
+    }
+}
+
+/// `wallet`'s requests in the order a reconciliation judges them.
+async fn in_judging_order(wallet: &Paykit, requests: Vec<RequestRef>) -> Vec<RequestRef> {
+    let records = wallet
+        .app()
+        .records_of(Collection::PayerActivity.name())
+        .await
+        .unwrap();
+    let mut ordered = Vec::new();
+    for request in requests {
+        let record = wallet.request(&request).await.unwrap().record;
+        let at = records.iter().position(|held| held.key == record).unwrap();
+        ordered.push((at, request));
+    }
+    ordered.sort_by_key(|(at, _)| *at);
+    ordered.into_iter().map(|(_, request)| request).collect()
+}
+
+/// A wallet restored from a backup taken before it attempted the first of `count` requests in
+/// the order they are judged, that payment still running, and the requests in that order.
+async fn restored_before_an_attempt(w: &World, count: usize) -> (Paykit, Vec<RequestRef>) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut requests = Vec::new();
+    for _ in 0..count {
+        requests.push(request_from(&mut shop, w.alice_id(), long_draft(w)).await);
+    }
+    wallet.receive(None).await.unwrap();
+    let requests = in_judging_order(&wallet, requests).await;
+    let backup = wallet.backup().await.unwrap();
+    left_running(w, &mut wallet, &requests[0]).await;
+    drop(wallet);
+    (restored(w, &backup).await, requests)
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_unfinished_read_again_once_the_method_was_asked() {
+    // Another own app settles a claim, and fails another, while the method is asked about an
+    // earlier obligation: neither is judged on what the claims showed before.
+    let w = World::new();
+    let phone = phone(&w).await;
+    let (mut app, requests) = restored_before_an_attempt(&w, 3).await;
+    let deadline = w.clock.now_ms() + 30 * DAY_MS;
+    let claims = [1, 2].map(|at| claim_of(&app, &requests[at]));
+    for claim in claims {
+        leave(&w, &phone, claim, Left::Open, deadline);
+    }
+    let at: Arc<ScriptedDispatch> = Arc::clone(w.alice.dispatch());
+    w.rail.during_next_lookup(move || {
+        let [settled, failed] = claims;
+        at.app_op(&phone, done(settled, 1, [settled[0]; 16]).kind())
+            .unwrap();
+        at.app_op(&phone, ClaimOp::failed(failed, 1, [failed[0]; 16]).kind())
+            .unwrap();
+    });
+    let report = app.reconcile().await.unwrap();
+    let doubtful: Vec<_> = report.doubtful.iter().map(|d| d.obligation).collect();
+    assert_eq!(doubtful, [claim_of(&app, &requests[0])], "{report:?}");
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_an_attempt_after_the_backup_is_found_and_not_paid_again() {
+    // The attempt is in no journal and no record: only its claim shows it (Dispatch spec 12.4
+    // step 2). The method reports it paid; nothing is paid a second time.
+    let w = World::new();
+    let (mut app, requests) = restored_before_an_attempt(&w, 3).await;
+    let attempts = w.rail.all_pay_calls();
+    let (attempt, _) = attempts.first_key_value().unwrap();
+    w.rail.settle(attempt, true);
+    let report = app.reconcile().await.unwrap();
+    assert!(
+        matches!(report.resolved.as_slice(), [PayOutcome::Paid { attempt_id, .. }] if attempt_id == attempt),
+        "{report:?}"
+    );
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    app.finish_restore().await.unwrap();
+    let status = app.request(&requests[0]).await.unwrap().status;
+    assert_eq!(status, RequestStatus::Paid);
+    let again = app.pay_request(&requests[0], PayOptions::default()).await;
+    assert!(again.outcome.is_err());
+    assert_eq!(w.rail.all_pay_calls(), attempts);
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_a_failed_read_holds_payments_and_the_next_call_succeeds() {
+    // The list of claims fails, or a claim it shows unfinished does.
+    for path in ["/claims", "/claims/"] {
+        let w = World::new();
+        let (mut app, requests) = restored_before_an_attempt(&w, 3).await;
+        let paid = w.rail.all_pay_calls();
+        let fault = Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        };
+        w.alice.dispatch().fail_next(fault);
+        let from = w.router.log().len();
+        let error = app.reconcile().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                paykit_sdk::PaykitError::Client(AppError::Transport(_))
+            ),
+            "{path}: {error:?}"
+        );
+        assert_eq!(claim_reads(&w, from), (1, usize::from(path == "/claims/")));
+        for request in &requests {
+            let held = app.pay_request(request, PayOptions::default()).await;
+            assert!(held.outcome.unwrap_err().refusal().is_some(), "{path}");
+        }
+        assert!(app.app().reconcile_mode(), "{path}");
+        assert_eq!(w.rail.all_pay_calls(), paid, "{path}");
+
+        let report = app.reconcile().await.unwrap();
+        let doubtful: Vec<_> = report.doubtful.iter().map(|d| d.obligation).collect();
+        assert_eq!(doubtful, [claim_of(&app, &requests[0])], "{path}");
+        app.finish_restore().await.unwrap();
+        assert!(!app.app().reconcile_mode(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_requests_dont_grow_with_the_records() {
+    // Never paid, and paid: a page of the list holds a thousand claims.
+    for paid in [false, true] {
+        let mut costs = Vec::new();
+        for count in [4, 40] {
+            let w = World::new();
+            let mut wallet = w.wallet("wallet").await;
+            let mut shop = w.shop().await;
+            let mut requests = Vec::new();
+            for _ in 0..count {
+                // The Dispatch takes few messages a minute from one sender (Dispatch wire 9.4).
+                w.clock.advance_ms(10_000);
+                requests.push(request_from(&mut shop, w.alice_id(), long_draft(&w)).await);
+                wallet.receive(None).await.unwrap();
+            }
+            if paid {
+                for request in &requests {
+                    let paid = wallet.pay_request(request, PayOptions::default()).await;
+                    assert!(matches!(paid.outcome.unwrap(), PayOutcome::Paid { .. }));
+                }
+            }
+            let backup: PaykitBackup = wallet.backup().await.unwrap();
+            drop(wallet);
+            let mut app = restored(&w, &backup).await;
+            let from = w.router.log().len();
+            let report = app.reconcile().await.unwrap();
+            assert!(report.doubtful.is_empty(), "{report:?}");
+            assert_eq!(claim_reads(&w, from), (1, 0), "{count}, paid: {paid}");
+            costs.push(w.router.log().len() - from);
+            for request in &requests {
+                let claim = claim_of(&app, request);
+                let read = app.app_mut().read_claim(&claim).await.unwrap();
+                let settled = read.map(|read| read.view.status == ClaimStatus::Settled);
+                assert_eq!(settled, paid.then_some(true));
+            }
+        }
+        assert_eq!(costs[0], costs[1], "paid: {paid}");
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_claims_a_doubt_outside_the_records_ends_with_its_claim() {
+    // The doubt a running payment left, on a claim no payer record names. It ends once that
+    // claim is settled, whose mark is kept: from the list where it shows the claim finished,
+    // and from a read of its own where another app settles it while the method is asked.
+    for settled_meanwhile in [false, true] {
+        let w = World::new();
+        let phone = phone(&w).await;
+        let (mut app, _) = restored_before_an_attempt(&w, 1).await;
+        app.reconcile().await.unwrap();
+        let (attempt, _) = w.rail.all_pay_calls().pop_first().unwrap();
+        let slot = format!("jf/{}", attempt.to_text());
+        let claim = [0x5a; 32];
+        let mut facts = held_json(&app, &slot).await;
+        facts["d"]["running_seen"]["obligation"] = serde_json::json!(b64(&claim));
+        put(&mut app, &slot, &facts).await;
+        let deadline = w.clock.now_ms() + 30 * DAY_MS;
+        let opened = ClaimOp::attempt(claim, 0, attempt.to_bytes(), 60, Some(deadline));
+        let at: Arc<ScriptedDispatch> = Arc::clone(w.alice.dispatch());
+        at.app_op(&phone, opened.kind()).unwrap();
+        let settle = move || {
+            at.app_op(&phone, done(claim, 1, attempt.to_bytes()).kind())
+                .unwrap();
+        };
+        if settled_meanwhile {
+            app.app_mut().read_claim(&claim).await.unwrap();
+            w.rail.during_next_lookup(settle);
+        } else {
+            settle();
+            app.app_mut().read_claim(&claim).await.unwrap();
+        }
+        let from = w.router.log().len();
+        app.reconcile().await.unwrap();
+        let facts = held(&app, &slot).await;
+        let doubted = facts.is_some_and(|facts| {
+            let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+            !facts["d"]["running_seen"].is_null()
+        });
+        assert!(!doubted, "settled meanwhile: {settled_meanwhile}");
+        let mark = held(&app, &format!("so/{}", b64(&claim))).await;
+        assert!(mark.is_some(), "settled meanwhile: {settled_meanwhile}");
+        let single = format!("/claims/{}", b64(&claim));
+        let log = w.router.log();
+        let reads = log[from..].iter().filter(|l| l.contains(&single)).count();
+        assert_eq!(reads, if settled_meanwhile { 2 } else { 0 });
+    }
+}

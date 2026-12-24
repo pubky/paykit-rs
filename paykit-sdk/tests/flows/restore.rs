@@ -19,7 +19,7 @@ use crate::common::{
     draft, finish_listing, list_version, request_from, store, FinishRestore, World,
 };
 
-async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
+pub(crate) async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -416,7 +416,7 @@ async fn test_restore_elsewhere_copy_paused_under_a_new_certificate_reads_as_pau
 }
 
 /// `store`'s state of `app_id` in a store of its own: an older database put back.
-fn put_back(entries: Vec<KeyValue>, app_id: &[u8; 16]) -> Arc<dyn StateStore> {
+pub(crate) fn put_back(entries: Vec<KeyValue>, app_id: &[u8; 16]) -> Arc<dyn StateStore> {
     let (storage, ns) = (store(), client_namespace(app_id));
     let mut batch = WriteBatch::new();
     for (key, value) in entries {
