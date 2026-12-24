@@ -4585,7 +4585,8 @@ pub(crate) async fn two_recipients(
     (shop, alice, carol)
 }
 
-/// Each Private Payment List of `shop` that `to`'s inbox accepted, by version: its payloads.
+/// Each Private Payment List `shop` signed to `to` and the recipient's inbox accepted, by
+/// version, with its payloads.
 pub(crate) async fn lists_signed_to(
     shop: &Paykit,
     to: &[u8; 32],

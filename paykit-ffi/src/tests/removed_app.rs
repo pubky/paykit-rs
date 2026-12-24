@@ -316,6 +316,7 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
         finish_reconciliation(),
         finish_swap_reconciliation(),
         paused(),
+        account_loss(),
         swap_request_status(provider.clone(), QID.into()),
         swap_request_list(provider.clone(), None, None, true),
         swap_read_record(provider.clone(), QID.into()),

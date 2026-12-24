@@ -2602,7 +2602,7 @@ impl Paykit {
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
     /// read bound to its key, as a restore reads it (`state::Stored`): one that fails it is a
     /// corrupt store, never no stop.
-    async fn kept_stop_copies(
+    pub(crate) async fn kept_stop_copies(
         &self,
         target: &ActivityTarget,
     ) -> Result<std::collections::BTreeMap<String, (ReceivedAt, StoredMessage)>> {
@@ -2866,6 +2866,7 @@ impl Paykit {
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
+            period.being_paid_here = status == Some(RequestStatus::BeingPaidHere);
             // An open attempt may still pay the period too, whichever own app made it.
             period.may_be_paid = matches!(
                 status,
@@ -3080,6 +3081,30 @@ impl Paykit {
                 None => (Fresh::Unreadable, None),
             },
             _ => (Fresh::Unreadable, None),
+        })
+    }
+
+    /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
+    /// payment by hand ([`Paykit::pays_on_the_held_request`]). [`Fresh::Held`] only while the
+    /// value held is that of the write the app last saw the Dispatch hold, so a condition on
+    /// the record names the value's own write: over a write the app refused or did not take,
+    /// a record it found gone, or a write taken from an upload, the value held shows nothing
+    /// of the request now, and is [`Fresh::Unreadable`].
+    pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        let own_write = Condition::RecordVersion {
+            key,
+            version: held.version,
+        };
+        if self.app.record_condition(&key).await? != own_write {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(match self.read_activity(target, Some(&held)) {
+            Some(record) => Fresh::Held(Box::new(record)),
+            None => Fresh::Unreadable,
         })
     }
 
@@ -3693,7 +3718,10 @@ impl Paykit {
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
     /// do not cover the request refuse automatic acceptance. So does a request that may be an
     /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
-    /// spec 7.2): the user may accept it by hand.
+    /// spec 7.2): the user may accept it by hand. While a message from the payee waits to be
+    /// judged, which may be their cancellation or `allowance_end`,
+    /// [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then call again
+    /// (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept meanwhile.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3815,6 +3843,11 @@ impl Paykit {
             }
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
+            }
+            // An acceptance under an Allowance waits as a payment under it does (Paykit spec
+            // 8.2). Only a receive changes the answer, and none runs before the batch.
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
@@ -4050,7 +4083,8 @@ enum OtherCredit {
     CantTell,
 }
 
-/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]).
+/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
+/// app holds it ([`Paykit::request_as_held`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),
