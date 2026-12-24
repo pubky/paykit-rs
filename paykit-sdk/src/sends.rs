@@ -39,7 +39,7 @@ thread_local! {
 
 /// Have every [`Paykit`] opened on this thread from now on send the messages of a call before
 /// the call returns, and look the senders up that a receive met, while it holds the wallet: for
-/// tests of what is sent rather than of how. [`Paykit::send_apart`] takes one of them out.
+/// tests of what is sent rather than of how. [`Paykit::send_apart`] changes it for one of them.
 /// Test builds only.
 #[cfg(feature = "test-support")]
 pub fn send_before_return() {
@@ -232,11 +232,11 @@ impl Paykit {
         Ok(())
     }
 
-    /// Send as a production build does, also after [`send_before_return`]: a call only notes
-    /// its messages. Test builds only.
+    /// Whether this wallet sends as in a production build, where a call only notes its messages,
+    /// or as after [`send_before_return`], whatever thread opened it. Test builds only.
     #[cfg(feature = "test-support")]
-    pub fn send_apart(&mut self) {
-        self.sends.before_return = false;
+    pub fn send_apart(&mut self, apart: bool) {
+        self.sends.before_return = !apart;
     }
 
     /// Make every request there is, one after the other, with the wallet held: test builds

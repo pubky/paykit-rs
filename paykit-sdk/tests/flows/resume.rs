@@ -6096,7 +6096,7 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
         let mut wallet = w.wallet("wallet").await;
         let attempts = two_in_flight(&w, &mut wallet).await;
         if apart {
-            wallet.send_apart();
+            wallet.send_apart(true);
         }
         w.rail.settle(&attempts[0], true);
         w.alice.dispatch().fail_next(Fault::LoseAnswer {
@@ -6327,7 +6327,7 @@ async fn test_resume_sending_apart_waits_for_no_payee() {
     let homeserver = SilentHomeserver::new(&w);
     let (mut wallet, _, paid) = wallet_with_a_payment_to_carol(&w, &homeserver, true).await;
     let paid = paid.expect("a payment to carol");
-    wallet.send_apart();
+    wallet.send_apart(true);
     w.clock
         .advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS + 1);
     homeserver.silence(Some(w.carol_id()));

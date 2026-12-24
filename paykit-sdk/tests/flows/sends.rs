@@ -46,7 +46,7 @@ pub(crate) async fn finish(app: &mut Paykit, work: &PeerWork, answer: Option<Pee
 async fn apart(w: &World) -> (Paykit, Paykit) {
     let wallet = w.wallet("wallet").await;
     let mut shop = contacts_shop(w, store()).await;
-    shop.send_apart();
+    shop.send_apart(true);
     w.clock.advance_ms(DOC_CACHE_MS);
     (shop, wallet)
 }
@@ -141,7 +141,7 @@ async fn test_sends_two_messages_to_a_contact_go_in_order_past_a_flush() {
 async fn test_sends_lookups_that_fail_at_once_end() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
-    shop.send_apart();
+    shop.send_apart(true);
     let contacts: Vec<_> = (0..47).map(|n| nobody(&w, &format!("away{n}"))).collect();
     for to in &contacts {
         queue(&w, &mut shop, *to, "1").await;
@@ -206,7 +206,7 @@ async fn test_sends_answer_to_another_loaded_value_does_nothing() {
         let mut wallet = w.wallet("wallet").await;
         let kept = store();
         let mut shop = contacts_shop(&w, Arc::clone(&kept)).await;
-        shop.send_apart();
+        shop.send_apart(true);
         w.clock.advance_ms(DOC_CACHE_MS);
         let to = wallet.identity();
         let sent = queue(&w, &mut shop, to, "1").await;
@@ -215,7 +215,7 @@ async fn test_sends_answer_to_another_loaded_value_does_nothing() {
         drop(shop);
         let clock = Arc::clone(&w.clock);
         let mut shop = w.load_on_clock(&w.bob, kept, app_id, clock).await;
-        shop.send_apart();
+        shop.send_apart(true);
         let mut open = None;
         if own {
             shop.flush().await.unwrap();
@@ -250,7 +250,7 @@ async fn test_sends_unread_own_entry_leaves_the_message_queued() {
     let mut wallet = w.wallet("wallet").await;
     let kept = store();
     let mut shop = contacts_shop(&w, Arc::clone(&kept)).await;
-    shop.send_apart();
+    shop.send_apart(true);
     let to = wallet.identity();
     let sent = queue(&w, &mut shop, to, "1").await;
     let app_id = shop.app_id();
@@ -258,7 +258,7 @@ async fn test_sends_unread_own_entry_leaves_the_message_queued() {
     w.clock.advance_ms(DOC_CACHE_MS);
     let clock = Arc::clone(&w.clock);
     let mut shop = w.load_on_clock(&w.bob, kept, app_id, clock).await;
-    shop.send_apart();
+    shop.send_apart(true);
     let reads = w.homeserver.identity_reads(&to);
     for _ in 0..2 {
         shop.flush().await.unwrap();
@@ -326,7 +326,7 @@ async fn test_sends_steps_ask_the_own_dispatch_for_nothing_twice() {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = contacts_shop(&w, store()).await;
-        shop.send_apart();
+        shop.send_apart(true);
         let sent = queue(&w, &mut shop, wallet.identity(), "1").await;
         shop.app_mut().flush_cursor().await.unwrap();
         w.clock.advance_ms(DOC_CACHE_MS + aged);
@@ -476,7 +476,7 @@ async fn test_sends_steps_of_several_contacts_read_the_lists_once() {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = contacts_shop(&w, store()).await;
-        shop.send_apart();
+        shop.send_apart(true);
         let to = wallet.identity();
         for to in [to, nobody(&w, "one"), nobody(&w, "two")] {
             queue(&w, &mut shop, to, "1").await;
@@ -506,7 +506,7 @@ async fn test_sends_deny_change_after_a_failed_read_has_the_lists_read_again() {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = contacts_shop(&w, store()).await;
-        shop.send_apart();
+        shop.send_apart(true);
         let scopes = AppScopes::new().manage_contacts().build().unwrap();
         let mut other = w
             .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
@@ -552,7 +552,7 @@ async fn test_sends_lists_that_a_later_call_read_serve_a_send_begun_before() {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = contacts_shop(&w, store()).await;
-        shop.send_apart();
+        shop.send_apart(true);
         let (to, away) = (wallet.identity(), nobody(&w, "away"));
         let sent = queue(&w, &mut shop, to, "1").await;
         let waits = queue(&w, &mut shop, away, "1").await;
@@ -590,7 +590,7 @@ async fn test_sends_flush_reads_the_outbox_once() {
         let w = World::new();
         let store = Arc::new(FaultStore::new(store(), StoreFault::None));
         let mut shop = contacts_shop(&w, store.clone()).await;
-        shop.send_apart();
+        shop.send_apart(true);
         for n in 0..contacts {
             let away = nobody(&w, &format!("away {n}"));
             queue(&w, &mut shop, away, "1").await;
@@ -624,7 +624,7 @@ async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {
     let draft = draft("1", w.clock.now_ms());
     let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
-    wallet.send_apart();
+    wallet.send_apart(true);
     let from = w.router.log().len();
     let options = over_hold(&wallet, &request).await;
     let paid = wallet.pay_request(&request, options).await;
@@ -659,7 +659,7 @@ async fn test_sends_proof_of_a_payment_goes_after_the_call() {
 async fn test_sends_sender_of_a_received_message_is_looked_up_apart() {
     let w = World::new();
     let (mut shop, mut wallet) = apart(&w).await;
-    wallet.send_apart();
+    wallet.send_apart(true);
     let (from, to) = (shop.identity(), wallet.identity());
     let sent = queue(&w, &mut shop, to, "1").await;
     shop.send_now().await.unwrap();

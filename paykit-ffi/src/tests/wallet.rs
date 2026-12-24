@@ -990,7 +990,7 @@ pub(super) async fn load_app(
     id: [u8; 16],
 ) -> Result<Paykit, PaykitError> {
     let mut app = host.load_app(env, id).await?;
-    app.send_apart();
+    app.send_apart(true);
     Ok(app)
 }
 

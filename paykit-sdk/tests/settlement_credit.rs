@@ -87,9 +87,10 @@ async fn join(
     let env = world.app_env(store);
     let rail = Arc::clone(rail);
     let wallet = tokio::spawn(Box::pin(async move {
-        paykit_sdk::send_before_return();
         let mut wallet =
             Paykit::join(env, Default::default(), join, rail, Arc::new(TestTimer)).await?;
+        // The task may have moved to another thread meanwhile.
+        wallet.send_apart(false);
         wallet.receive(None).await?;
         Ok::<_, paykit_sdk::PaykitError>(wallet)
     }))

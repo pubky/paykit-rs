@@ -264,7 +264,7 @@ async fn looking_up(w: &World) -> (Paykit, Paykit, (PeerWork, PeerAsk)) {
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(DOC_CACHE_MS);
     shop.queue_list(share(to, "lno1second")).await.unwrap();
-    shop.send_apart();
+    shop.send_apart(true);
     shop.flush().await.unwrap();
     let ask = asking(&mut shop).await;
     assert_eq!(accepted(&shop, &to).await, 1);
