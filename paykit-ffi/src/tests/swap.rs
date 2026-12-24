@@ -1302,6 +1302,66 @@ fn test_swap_record_compacted_copy_replaces_an_upload_with_no_contract() {
     });
 }
 
+/// A compacted copy that a first try dropped as stale is no compacted copy on the next one: the
+/// record another app marked disputed meanwhile keeps its mark, and the end the copy showed
+/// fails no payment.
+async fn stale_compaction_goes_again(world: &World) -> TestResult {
+    let scopes = || WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (one, owner) = wallet_with(world, "twin", scopes(), true).await?;
+    let (other, _) = wallet_with(world, "twin", scopes(), false).await?;
+    let provider = world.identity("provider")?.public();
+    let mut first: Value =
+        serde_json::from_str(&record(&one, provider, owner, world.now_ms()).await?)?;
+    first["paykit"] = Value::Null;
+    one.swap_commit(pubky_id(&provider), commit_body(), first.to_string(), None)
+        .await?;
+    put_past_rules(&one, provider, contract).await?;
+    let read = || one.swap_read_record(pubky_id(&provider), QID.into());
+    let live = read().await?.ok_or("no record")?;
+    let mut compact: Value = serde_json::from_str(&live.json)?;
+    compact["unfunded"] = json!(true);
+    compacted(&mut compact);
+
+    // The first try finds the live record, which isn't final; the other app's write lands first.
+    world.hold_back_next("POST", "/ops");
+    let meanwhile = async {
+        while world.held_back_now() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let marked = put_past_rules(&other, provider, |record| {
+            record["disputed"] = json!(true);
+            record["uploaded"] = json!(true);
+        })
+        .await;
+        world.let_go();
+        marked
+    };
+    let (written, marked) = tokio::join!(
+        one.swap_write_record(Some(compact.to_string()), compact.to_string()),
+        meanwhile
+    );
+    marked?;
+    assert!(
+        matches!(written, Ok(SwapWrite::Written { .. })),
+        "{written:?}"
+    );
+    let kept: Value = serde_json::from_str(&read().await?.ok_or("no record")?.json)?;
+    assert!(kept["compacted"].is_null() && !kept["contract"].is_null());
+    assert_eq!(kept["unfunded"], json!(true));
+    assert_eq!(kept["disputed"], json!(true));
+    assert_eq!(kept["uploaded"], json!(true));
+    Ok(())
+}
+
+#[test]
+fn test_swap_record_stale_compaction_that_conflicts_keeps_the_mark() {
+    run(Backend::Scripted, stale_compaction_goes_again);
+}
+
 /// Compacts `record`, final since then.
 fn compacted(record: &mut Value) {
     let hashed = |text: &Value| {

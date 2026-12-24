@@ -702,6 +702,9 @@ pub(crate) async fn write_record(
         // So is one over conflicting copies: they are gone once it lands, also where the
         // current one is a live write. A compacted copy proves its end by itself.
         let compacted = stored.as_ref().is_some_and(|s| s.compacted.is_some());
+        if funds && compacted {
+            return Err(own_failure(SWAP_NOT_FUNDABLE));
+        }
         let settles = !compacted
             && stored.is_some()
             && (rebuilds_disputed || held.as_ref().is_some_and(may_lack));
@@ -736,8 +739,11 @@ pub(crate) async fn write_record(
                     member: member.into(),
                 });
             }
-        } else if let Some(stored) = stored.as_ref().filter(|_| rebuilds && compacted) {
-            // The other device's copy is final: it only gains what this one holds.
+        } else if let Some(stored) = stored
+            .as_ref()
+            .filter(|_| compacted && (rebuilds || mine.compacted.is_none()))
+        {
+            // The stored copy is final: it only gains what this one, older or rebuilt, holds.
             let mut kept = stored.clone();
             if let Some(member) = replace_whole(&mine, &mut kept, stored.uploaded) {
                 return Ok(SwapWrite::Conflict {
@@ -757,7 +763,7 @@ pub(crate) async fn write_record(
                 mine.final_at = None;
                 base.paykit = base.paykit.filter(names_attempt);
             }
-            if settles || marked && merges && base.paykit.is_none() {
+            if settles || rebuilds || marked && merges && base.paykit.is_none() {
                 mine.paykit = mine.paykit.filter(names_attempt);
             }
             // Every write runs the Section 6 rules: set-once members, flags that
@@ -937,7 +943,7 @@ fn fence_of(
         return Err(WalletError::invalid("contract"));
     }
     // A compacted record is past every deadline: its owner saw a late lockup.
-    if stored.is_some_and(|stored| stored.compacted.is_some()) {
+    if mine.compacted.is_some() {
         return Ok(None);
     }
     // A recovery may bring a lockup seen on chain, but nobody funds a recovered contract.

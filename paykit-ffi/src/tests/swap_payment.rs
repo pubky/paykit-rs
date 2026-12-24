@@ -1842,6 +1842,18 @@ fn test_swap_write_record_rebuilt_contract_stands_as_another_device_uploaded_it(
         assert_eq!(kept.recovered, stored.recovered);
         assert!(kept.uploaded);
         assert_eq!(kept.observed.funding_txid.as_deref(), Some(TXID));
+
+        // The user's mark that it pays no request isn't taken from the other store.
+        let listed = json!({"recovered": true, "paykit": null});
+        buyer
+            .put(|record| *record = with(record.clone(), listed))
+            .await?;
+        let unpaid = json!({"recovered": true, "paykit": {"attempt_id": null}});
+        let mine = with(serde_json::to_value(buyer.read().await?)?, unpaid);
+        let written = buyer.wallet.swap_write_record(None, mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert!(buyer.read().await?.paykit.is_none());
         Ok(())
     });
 }
@@ -1885,6 +1897,51 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
             assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
             assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
         }
+        // Nor does a write built on what another device compacted meanwhile change it, and nothing
+        // funds it.
+        let before = with(held.clone(), json!({"disputed": true, "uploaded": true}));
+        let mine = with(before.clone(), json!({"user_resolved": true}));
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(before.to_string()), mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        for evidence in [
+            json!({"observed": {"funding_txid": TXID, "claim_txid": null}}),
+            json!({"funding_started": true}),
+        ] {
+            let read: SwapRecord = serde_json::from_value(held.clone())?;
+            let mine: SwapRecord = serde_json::from_value(with(held.clone(), evidence))?;
+            let written = buyer
+                .wallet
+                .with_wallet(move |app| {
+                    Box::pin(
+                        async move { crate::swap::write_record(app, Some(read), mine, true).await },
+                    )
+                })
+                .await;
+            assert!(needs_user(written, "swap_not_fundable"));
+            assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        }
+        // A final record takes a late lockup with its compaction too.
+        let ended = json!({"unfunded": true, "final_at": compact["final_at"]});
+        let ended = with(held.clone(), ended);
+        let stored = ended.clone();
+        buyer.put(|record| *record = stored).await?;
+        let late = with(
+            compact.clone(),
+            json!({"unfunded": true, "uploaded": false,
+                "observed": {"funding_txid": TXID}}),
+        );
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(ended.to_string()), late.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, late);
+        let stored = compact.clone();
+        buyer.put(|record| *record = stored).await?;
         let written = buyer
             .write(|record| record["observed"]["funding_txid"] = json!(TXID))
             .await?;
