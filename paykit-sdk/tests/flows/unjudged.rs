@@ -824,3 +824,47 @@ async fn test_unjudged_stored_cancellation_of_the_wallets_own_sale_holds_nothing
     let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
+
+#[tokio::test]
+async fn test_unjudged_stored_cancellation_that_can_stop_nothing_holds_nothing() {
+    // Bob's app that only pays cancels what he bought from another own app of alice's, with
+    // and without a label, which the wallet holds no record of; and his app selling as
+    // `books` names a request of his shop's, which it can't cancel (Paykit spec 3.4).
+    for (app, label, held) in [
+        ("buyer", None, false),
+        ("buyer", Some("books"), false),
+        ("books", None, true),
+    ] {
+        let case = format!("{app} {label:?}");
+        let mut s = Setup::new().await;
+        let (request, _) = s.one_time("1").await;
+        let (other, _) = s.one_time("2").await;
+        if app == "books" {
+            Box::pin(s.w.labelled_shop(app, app)).await;
+        } else {
+            let scopes = AppScopes::new().pay().build().unwrap();
+            Box::pin(s.w.join(&s.w.bob, app, scopes)).await;
+        }
+        let body = paykit_lib::bodies::RequestReply {
+            reason: None,
+            label: label.map(|label| paykit_lib::Label::parse(label).unwrap()),
+        };
+        s.w.inject(
+            &s.w.bob,
+            app,
+            &s.w.alice,
+            &[s.wallet.app_id()],
+            "paykit.payment_request_cancellation",
+            vec![if held { other.request_hash } else { [7; 32] }],
+            body.to_body().unwrap(),
+        );
+        s.store_unjudged().await;
+        let error = s.under_allowance(&request).await.unwrap_err();
+        assert!(refused_unjudged(&error), "{case}: {error:?}");
+        let mut s = s
+            .reload_changed(|entry| entry["reason"] = json!("Refused"))
+            .await;
+        let paid = s.under_allowance(&request).await.unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}: {paid:?}");
+    }
+}

@@ -8,11 +8,12 @@
 //! scripted backend only, with and without the payee's receipts.
 
 use paykit_lib::allowances::AllowanceTerms;
-use paykit_sdk::{AppScopes, PayOutcome, PaykitConfig};
+use paykit_sdk::rail::Behaviour;
+use paykit_sdk::{AppScopes, PayOutcome, PaykitConfig, RequestRef};
 use pubky_dispatch_client::app::UserConfirmed;
 
-use crate::calls::{CallKind, Callee};
-use crate::lab::{on_scripted_backend, Lab, Parties};
+use crate::calls::{Call, CallKind, Callee};
+use crate::lab::{on_scripted_backend, Checkout, Lab, Parties};
 use crate::report::{rounds, Action};
 use crate::scenarios::{invoice, read_all};
 use crate::TestResult;
@@ -54,7 +55,8 @@ struct Before {
     claim_reads: usize,
 }
 
-async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
+/// A wallet and a shop with one Allowance the wallet executes, and its record's key.
+async fn granted(lab: &Lab) -> TestResult<(Checkout, [u8; 32])> {
     let parties = Parties {
         admit: true,
         wallet: AppScopes::new()
@@ -93,7 +95,76 @@ async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
     Box::pin(read_all(wallet)).await?;
     let key = proposed.record;
     Box::pin(wallet.resume_allowance_executor(&key)).await?;
+    Ok((checkout, key))
+}
 
+/// A request of the shop's the wallet has read.
+async fn requested(lab: &Lab, checkout: &mut Checkout, reference: &str) -> TestResult<RequestRef> {
+    let draft = invoice("0.0003", reference, &format!("lnbc-{reference}"))?
+        .with_proposal_expires_at_ms(lab.world.now_ms() + 7 * 86_400_000);
+    let payer = checkout.wallet.identity();
+    let sent = Box::pin(checkout.shop.send_request(payer, draft)).await?;
+    Box::pin(checkout.wallet.receive(None)).await?;
+    Ok(sent.request.ok_or("the request was not recorded")?)
+}
+
+/// Each failed payment an Allowance's ledger lists costs a later payment the one read of its
+/// claim and the one of its payer record that the reservation's full read makes (Paykit spec
+/// 8.3, `failed` releases), and a receive nothing.
+#[tokio::test]
+async fn test_request_counts_allowance_failures_cost_one_full_read_a_payment() -> TestResult {
+    on_scripted_backend(with_failures).await
+}
+
+async fn with_failures(lab: &Lab) -> TestResult {
+    let (mut checkout, key) = Box::pin(granted(lab)).await?;
+    // The first payment under a grant costs more than those after it: it isn't compared.
+    let first = Box::pin(requested(lab, &mut checkout, "first")).await?;
+    let paid = Box::pin(checkout.wallet.pay_under_allowance(&first, &key)).await;
+    assert!(matches!(paid.outcome?, PayOutcome::Paid { .. }));
+    let mut seen = Vec::new();
+    for (round, failures) in [0, 1, 2].into_iter().enumerate() {
+        for failure in 0..failures {
+            let reference = format!("failed-{round}-{failure}");
+            let request = Box::pin(requested(lab, &mut checkout, &reference)).await?;
+            lab.fake_rail.next(Behaviour::Refuse);
+            let failed = Box::pin(checkout.wallet.pay_under_allowance(&request, &key)).await;
+            assert!(matches!(failed.outcome?, PayOutcome::Failed { .. }));
+        }
+        let request = Box::pin(requested(lab, &mut checkout, &format!("paid-{round}"))).await?;
+        // The claim of the last payment made is read once more, by the next full read: here,
+        // so that no round counts it.
+        Box::pin(checkout.wallet.reconcile_allowance(&key)).await?;
+        let wallet = &mut checkout.wallet;
+        let (_, _, received) = Box::pin(
+            lab.measure_unfiled(&PAY, async { Ok(Box::pin(wallet.receive(None)).await?) }),
+        )
+        .await?;
+        let (outcome, _, paid) = Box::pin(lab.measure_unfiled(&PAY, async {
+            Ok(Box::pin(wallet.pay_under_allowance(&request, &key))
+                .await
+                .outcome?)
+        }))
+        .await?;
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+        let requests = |calls: &[Call]| {
+            let net = calls.iter().filter(|c| matches!(c.kind, CallKind::Net(_)));
+            net.count()
+        };
+        seen.push((requests(&received), requests(&paid)));
+    }
+    println!("after 0, 1 and 3 failures, a receive and a payment: {seen:?}");
+    let [(receive, none), (receive_one, one), (receive_three, three)] = seen[..] else {
+        return Err("three rounds".into());
+    };
+    assert_eq!((receive_one, receive_three), (receive, receive), "{seen:?}");
+    assert_eq!((one - none, three - none), (2, 6), "{seen:?}");
+    Ok(())
+}
+
+async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
+    let (mut checkout, key) = Box::pin(granted(lab)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
     let mut seen = Vec::new();
     for payment in 0..PAYMENTS {
         let reference = format!("auto-{payment}");

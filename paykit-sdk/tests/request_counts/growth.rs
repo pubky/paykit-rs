@@ -311,7 +311,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -320,7 +320,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -329,7 +329,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [32, 46],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
@@ -339,11 +339,11 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
         action: "pay_request_warm",
         axis: Axis::Journal,
         store_calls: [115, 115],
-        entries: [55, 83],
+        entries: [52, 66],
         families: &["p/paykit/j/"],
-        reason: "an ordinary one-time payment reads the whole payment journal \
-                 (`p/paykit/j/`), again for this app's earlier attempts of the obligation \
-                 its claim doesn't list (Paykit spec 7.1)",
+        reason: "an ordinary one-time payment lists the whole payment journal \
+                 (`p/paykit/j/`) once, for this app's earlier attempts of its obligation \
+                 (Paykit spec 7.1): the journal is keyed by attempt",
         tracking: Some(JOURNAL_ISSUE),
     },
 ];
@@ -354,8 +354,7 @@ async fn test_request_counts_growth_with_history_matches_observed() -> TestResul
 }
 
 #[tokio::test]
-async fn test_request_counts_restored_allowance_reads_payer_history_once_per_reconciliation(
-) -> TestResult {
+async fn test_request_counts_restored_allowance_reads_settled_payer_history_once() -> TestResult {
     on_scripted_backend(restored_allowance_payer_history).await
 }
 
@@ -643,10 +642,12 @@ async fn allowance_payer_history(lab: &Lab, kept: bool) -> TestResult {
         (&second.1, second.2, second.3),
         "independent reconciliations disagreed"
     );
+    // The first reconciliation follows the ledger from the backup, so it reads the settled
+    // entry's payer record once. The later ones are like any other executor's.
     assert_eq!(
         (first.0, second.0),
-        (1, 1),
-        "each reconciliation must freshly read the payer record exactly once"
+        (1, 0),
+        "only the first reconciliation after a restore reads the settled payer record"
     );
     Ok(())
 }
@@ -863,6 +864,55 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
     .await?;
     costs.push(Cost::of(&LOAD, &span, &calls)?);
     Ok(costs)
+}
+
+/// The payments the wallet made before each count of its full journal checks.
+const PAST_PAYMENTS: [usize; 2] = [5, 50];
+
+/// The journal entries an action checked in full, its messages' signatures included
+/// ([`paykit_sdk::Paykit::journal_checks`]): as many however many payments the wallet made
+/// before. Counted as calls of the check, which no request or store call shows.
+#[tokio::test]
+async fn test_request_counts_full_journal_checks_do_not_grow_with_payments() -> TestResult {
+    on_scripted_backend(full_journal_checks).await
+}
+
+async fn full_journal_checks(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let mut made = 0;
+    let mut counts = Vec::new();
+    for past in PAST_PAYMENTS {
+        while made < past {
+            let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+            Box::pin(paid(wallet, &request)).await?;
+            made += 1;
+        }
+        let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+        let start = wallet.journal_checks();
+        Box::pin(paid(wallet, &request)).await?;
+        made += 1;
+        let pay_request = wallet.journal_checks() - start;
+        // The first list of a handle verifies every entry it shows, later ones what changed.
+        Box::pin(wallet.payments()).await?;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.payments()).await?;
+        let payments = wallet.journal_checks() - start;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.resume_payments()).await?;
+        let resume_payments = wallet.journal_checks() - start;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.requests()).await?;
+        let requests = wallet.journal_checks() - start;
+        counts.push([
+            ("pay_request", pay_request),
+            ("payments", payments),
+            ("resume_payments", resume_payments),
+            ("requests", requests),
+        ]);
+    }
+    assert_eq!(counts[0], counts[1], "after {PAST_PAYMENTS:?} payments");
+    Ok(())
 }
 
 /// `values` at N and at 8N.

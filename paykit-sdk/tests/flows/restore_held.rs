@@ -697,7 +697,7 @@ fn paid_proof(outcome: PayOutcome) -> (AttemptId, String) {
 }
 
 /// Alice pays bob's request; the backup carries the finished payment's queued proof.
-async fn carried_proof(
+pub(super) async fn carried_proof(
     w: &World,
 ) -> (
     Paykit,

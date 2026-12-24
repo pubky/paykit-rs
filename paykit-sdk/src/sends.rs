@@ -77,7 +77,9 @@ impl Paykit {
     ///
     /// It lists no more contacts than may be asked at once
     /// ([`PEERS_ASKED_AT_ONCE`](pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE)), so the host
-    /// calls it again once one of them is done.
+    /// calls it again once one of them is done. A host about to stop goes on until nothing is
+    /// listed: a sender still to be looked up ([`PeerWork::looks_up`]) may be waiting for a
+    /// place.
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         self.app.work_due()
@@ -102,33 +104,44 @@ impl Paykit {
     /// A Rust host gives each contact a task, which holds the wallet only for the steps:
     ///
     /// ```no_run
-    /// use paykit_sdk::Paykit;
-    /// use std::sync::Arc;
+    /// use paykit_sdk::{Paykit, PeerWork};
+    /// use std::{future::Future, pin::Pin, sync::Arc};
     /// use tokio::sync::Mutex;
     ///
-    /// // After every call on the wallet, and when one of these tasks ends.
-    /// async fn send(wallet: &Arc<Mutex<Paykit>>) {
-    ///     let due = wallet.lock().await.work_due();
-    ///     for work in due {
-    ///         let wallet = Arc::clone(wallet);
-    ///         tokio::spawn(async move {
-    ///             let mut answer = None;
-    ///             loop {
-    ///                 let step = wallet.lock().await.peer_step(&work, answer).await;
-    ///                 // On an error the messages stay queued for the next flush.
-    ///                 let Ok(Some(ask)) = step else { break };
-    ///                 // Without the wallet: a contact that can't be reached takes seconds.
-    ///                 answer = Some(ask.ask().await);
-    ///             }
-    ///         });
+    /// type Wallet = Arc<Mutex<Paykit>>;
+    ///
+    /// // After every call on the wallet, each step included: one may make room for others.
+    /// fn start(wallet: &Wallet, app: &Paykit) {
+    ///     for work in app.work_due() {
+    ///         tokio::spawn(ask(Arc::clone(wallet), work));
     ///     }
+    /// }
+    ///
+    /// fn ask(wallet: Wallet, work: PeerWork) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    ///     Box::pin(async move {
+    ///         let mut answer = None;
+    ///         loop {
+    ///             let step = {
+    ///                 let mut app = wallet.lock().await;
+    ///                 let step = app.peer_step(&work, answer).await;
+    ///                 start(&wallet, &app);
+    ///                 step
+    ///             };
+    ///             // On an error the messages stay queued for the next flush.
+    ///             let Ok(Some(ask)) = step else { break };
+    ///             // Without the wallet: a contact that can't be reached takes seconds.
+    ///             answer = Some(ask.ask().await);
+    ///         }
+    ///     })
     /// }
     /// ```
     ///
     /// # Errors
     ///
     /// A refusal of the wallet as a whole, a store failure or an alarm. The messages stay
-    /// queued and go with the next flush. A failed try is no error.
+    /// queued and go with the next flush. A failed try is no error. A refusal by Paykit's rules,
+    /// such as that of a certificate it doesn't take, stops the messages only: a sender is
+    /// looked up all the same, since what waits for them may be another protocol's.
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
@@ -174,6 +187,10 @@ impl Paykit {
         work: &PeerWork,
         answer: Option<PeerAnswer>,
     ) -> Result<Option<PeerAsk>> {
+        if work.looks_up() {
+            // Nothing is sent, and what waits for the contact may be another protocol's.
+            return Ok(self.app.peer_step(work, answer).await?);
+        }
         self.refresh_own()?;
         self.require_first_read()?;
         let _delivery = self.delivery_operation();

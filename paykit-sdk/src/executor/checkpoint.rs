@@ -37,12 +37,14 @@ pub(crate) struct ExecutorCheckpoint {
     /// The user's confirmed resumes of the Allowance after a restore (Paykit spec 8.3,
     /// Resuming on confirmation). Absent in a checkpoint never resumed.
     pub(crate) resumed: Option<ConfirmedResume>,
-    /// Resumed since the last restore under Resuming the same executor: a read took the
-    /// wallet's complete history and verified the ledger's continuation from this checkpoint,
-    /// with no confirmation held (Paykit spec 8.3). Read only to say whether a resume
-    /// confirmation is needed ([`crate::AllowanceView::resume_needed`]). It holds only while
-    /// a read still verifies that: every restore clears it, and so does a read that no longer
-    /// establishes the ledger, in its own commit. Absent means not.
+    /// Reconciled in full since the last restore: a read took the wallet's complete history,
+    /// every entry's claim included, and verified the ledger's continuation from this
+    /// checkpoint (Paykit spec 8.3, Resuming the same executor). With no confirmation held it
+    /// says that none is needed ([`crate::AllowanceView::resume_needed`]); beside a resume
+    /// confirmed since the restore, only that later reads may skip settled entries
+    /// ([`Self::read_in_full`]). It holds only while a read still verifies that: every restore
+    /// clears it, and so does a read that no longer establishes the ledger, in its own commit.
+    /// Absent means not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) same_executor: bool,
 }
@@ -477,6 +479,15 @@ impl ExecutorCheckpoint {
         !self.restored
             || self.same_executor
             || self.resumed.as_ref().is_some_and(|resumed| resumed.current)
+    }
+
+    /// Whether every entry of the ledger was reconciled with its claim since the last restore,
+    /// so that a read may leave a settled one's claim unread: never restored, or one full read
+    /// on the wallet's complete history ended well since (Paykit spec 8.3, Resuming the same
+    /// executor). A resume the user confirmed isn't enough: without a complete history no
+    /// entry was read for it, and beside one its own read must take every entry first.
+    pub(super) fn read_in_full(&self) -> bool {
+        !self.restored || self.same_executor
     }
 
     /// Whether this copy's grant applied before `generation`, so that a grant confirmed in it

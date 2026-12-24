@@ -30,6 +30,7 @@ use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, Outcome};
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::Condition;
 
@@ -888,6 +889,53 @@ async fn test_subscription_record_unread_and_the_failed_write_too_waits_for_a_re
 }
 
 #[tokio::test]
+async fn test_subscription_deny_list_unread_before_paying_a_period_by_hand_fails_the_attempt() {
+    // The deny copy turns ten minutes old once the attempt is made, and the read of the list
+    // before the payment starts fails: the attempt is written failed and the user's next try
+    // pays once. When that write fails too, a resume makes it (Paykit spec 8.1).
+    for ops_too in [false, true] {
+        let mut s = subscribed().await;
+        s.wallet.allow_list().await.unwrap();
+        s.w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS - 1);
+        let (clock, dispatch) = (s.w.clock.clone(), s.w.alice.dispatch().clone());
+        s.stages.on_stage("attempted", move || {
+            clock.advance_ms(1);
+            for path in ["/allow"].into_iter().chain(ops_too.then_some("/ops")) {
+                dispatch.fail_next(Fault::Unreachable {
+                    path: path.into(),
+                    after: 0,
+                });
+            }
+        });
+        let failed = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+        let failed = refusal(&failed.unwrap_err());
+        if ops_too {
+            assert!(
+                matches!(failed, Refusal::DispatchUnavailable(_)),
+                "{failed:?}"
+            );
+            let again = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+            assert_eq!(refusal(&again.unwrap_err()), Refusal::PaymentInProgress);
+            s.wallet.resume_payments().await.unwrap();
+        } else {
+            assert!(
+                matches!(&failed, Refusal::AttemptFailed(why)
+                    if matches!(**why, Refusal::DispatchUnavailable(_))),
+                "{failed:?}"
+            );
+        }
+        assert_eq!(all_pay_calls(&s.w), 0);
+        assert_eq!(
+            outcome(&mut s.wallet, &s.request, january()).await,
+            Outcome::Failed
+        );
+        let paid = By::Hand.pay(&mut s.wallet, &s.request, january()).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        assert_eq!(all_pay_calls(&s.w), 1);
+    }
+}
+
+#[tokio::test]
 async fn test_subscription_record_unread_leaves_a_staged_attempt_waiting() {
     // The host's commit is made, and the read before the payment starts fails: the attempt
     // waits, its commit kept, and is funded once the Dispatch answers.
@@ -1563,6 +1611,49 @@ async fn test_subscription_cancellation_made_again_by_the_user_while_its_batch_s
     s.is_cancelled(&s.wallet).await;
     assert_eq!(request_puts(&s.w, &s.wallet, &s.request).len(), writes + 1);
     s.shop_is_told(false).await;
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_made_again_waits_for_no_stranger() {
+    // Carol's request waits unread and no Homeserver answers when the user cancels again. The
+    // first batch applies, is refused over the phone's write, or gets no answer once more:
+    // the call ends as it does without her, asks for nothing of hers and leaves her request to
+    // the next receive.
+    for (phone_writes, answered) in [(false, true), (true, true), (false, false)] {
+        let mut s = subscribed().await;
+        let carol = s.w.carol_id();
+        s.wallet.app_mut().invite(&carol).await.unwrap();
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut stranger = s.w.join(&s.w.carol, "shop", scopes).await;
+        s.cancels_with_no_answer().await;
+        let batch = batch_of(&s.wallet).await;
+        let now = s.w.clock.now_ms();
+        let waiting = request_from(&mut stranger, s.w.alice_id(), draft("1", now)).await;
+        if phone_writes {
+            s.phone_writes().await;
+        }
+        if !answered {
+            s.unreachable();
+        }
+        let asked = s.w.homeserver.identity_reads(&carol);
+        s.reads.after_read(&pubky_id(&carol), || ());
+        s.w.homeserver.set_down(true);
+        let again = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+        s.w.homeserver.set_down(false);
+        assert_eq!(s.w.homeserver.identity_reads(&carol), asked);
+        assert!(!s.reads.fired());
+        assert!(s.wallet.request(&waiting).await.is_err());
+        if answered {
+            assert_eq!(refusal(&again), Refusal::Cancelled);
+            s.is_cancelled(&s.wallet).await;
+        } else {
+            assert_eq!(again.kept_batch(), batch, "{again:?}");
+            assert_eq!(batch_of(&s.wallet).await, batch);
+        }
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.wallet.request(&waiting).await.unwrap();
+    }
 }
 
 #[tokio::test]

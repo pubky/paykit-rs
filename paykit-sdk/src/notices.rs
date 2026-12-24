@@ -1513,9 +1513,9 @@ impl Paykit {
     pub(crate) async fn drop_notice(
         &mut self,
         kind: NoticeKind,
-        entry: &JournalEntry,
+        attempt: &AttemptId,
     ) -> Result<()> {
-        let key = key::notice(&entry.attempt()?, kind);
+        let key = key::notice(attempt, kind);
         if self.kept_notice(&key).await?.is_some() {
             self.local_delete(&key).await?;
         }

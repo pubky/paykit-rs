@@ -11,7 +11,10 @@ use crate::{
     MessageDelivery, WalletError,
 };
 use paykit_sdk::Paykit;
-use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
+use pubky_dispatch_client::{
+    app::{PeerWork, DEFAULT_CALL_BUDGET_MS},
+    transport::BoxFuture,
+};
 use std::{
     collections::{BTreeSet, HashSet},
     future::Future,
@@ -20,6 +23,7 @@ use std::{
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
+    time::Instant,
 };
 
 /// What a call that sent one message answers.
@@ -42,14 +46,23 @@ pub(crate) struct Senders {
 struct Open {
     /// The work whose task hasn't made its first step yet: until then it is listed as due.
     starting: HashSet<PeerWork>,
-    /// The tasks, each of which leaves its sender when it ends, however it ends.
-    tasks: Vec<watch::Receiver<()>>,
+    tasks: Vec<Task>,
     /// The messages somebody waits for, who is told once none of them is still to be tried.
     waits: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
 }
 
-fn is_running(task: &watch::Receiver<()>) -> bool {
-    task.has_changed().is_ok()
+/// A task of a wallet.
+struct Task {
+    /// Loses its sender when the task ends, however it ends.
+    ended: watch::Receiver<()>,
+    /// Whether a received message waits for its look-up.
+    looks_up: bool,
+}
+
+impl Task {
+    fn is_running(&self) -> bool {
+        self.ended.has_changed().is_ok()
+    }
 }
 
 /// The swap requests of one flush, a task for each provider.
@@ -88,7 +101,7 @@ impl Senders {
             if self.open().starting.insert(work.clone()) {
                 let senders = self.clone();
                 // The worker runs on the runtime, so there is one.
-                let _ = self.spawn(async move { senders.ask(work).await });
+                let _ = self.spawn(work.looks_up(), async move { senders.ask(work).await });
             }
         }
         let mut open = self.open();
@@ -112,7 +125,7 @@ impl Senders {
                 })
             });
             let Ok(Some(ask)) = step.await else { return };
-            let Ok(asking) = self.spawn(ask.ask()) else {
+            let Ok(asking) = self.spawn(false, ask.ask()) else {
                 return;
             };
             match asking.await {
@@ -139,7 +152,8 @@ impl Senders {
         let mut tasks = Vec::new();
         for provider in swap_requests::providers(app).await? {
             let senders = self.clone();
-            tasks.push(self.spawn(async move { senders.send_swap_requests_to(provider).await })?);
+            let sent = async move { senders.send_swap_requests_to(provider).await };
+            tasks.push(self.spawn(false, sent)?);
         }
         Ok(SwapRequests(tasks))
     }
@@ -181,12 +195,28 @@ impl Senders {
         }
     }
 
-    /// Wait until the tasks there are now have ended, not those that start meanwhile.
+    /// Wait until the tasks there are now have ended. Of those that start meanwhile, only the
+    /// look-ups that received messages wait for count: each that ends makes room for the next.
+    /// It waits for no further ones once the time of a call's sends is over.
     pub(crate) async fn finish_all(&self) {
-        let tasks = self.open().tasks.clone();
-        for mut ended in tasks {
-            while ended.changed().await.is_ok() {}
+        let began = Instant::now();
+        let mut tasks = self.running(|_| true);
+        while !tasks.is_empty() {
+            for mut ended in tasks {
+                while ended.changed().await.is_ok() {}
+            }
+            let over = began.elapsed().as_millis() >= u128::from(DEFAULT_CALL_BUDGET_MS);
+            tasks = self.running(|task| task.looks_up && !over);
         }
+    }
+
+    fn running(&self, which: impl Fn(&Task) -> bool) -> Vec<watch::Receiver<()>> {
+        let open = self.open();
+        let tasks = open
+            .tasks
+            .iter()
+            .filter(|task| task.is_running() && which(task));
+        tasks.map(|task| task.ended.clone()).collect()
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -204,8 +234,12 @@ impl Senders {
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
-    /// Run `work` in a task until the wallet closes.
-    fn spawn<F>(&self, work: F) -> Result<JoinHandle<Option<F::Output>>, WalletError>
+    /// Run `work` in a task until the wallet closes ([`Task`]).
+    fn spawn<F>(
+        &self,
+        looks_up: bool,
+        work: F,
+    ) -> Result<JoinHandle<Option<F::Output>>, WalletError>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -213,8 +247,8 @@ impl Senders {
         let (end, ended) = watch::channel(());
         {
             let mut open = self.open();
-            open.tasks.retain(is_running);
-            open.tasks.push(ended);
+            open.tasks.retain(Task::is_running);
+            open.tasks.push(Task { ended, looks_up });
         }
         let mut closing = self.closing.clone();
         runtime::spawn(async move {

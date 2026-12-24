@@ -302,8 +302,9 @@ impl NativeWallet {
     /// No other call and no message to another recipient waits for that. Only this call does:
     /// when it returns, every message queued before it was tried, every send of the wallet under
     /// way by then has ended, those of earlier calls such as a payment's proof included, and so
-    /// has every look-up a received message waits for. So call it before the app goes to the
-    /// background or shuts the wallet down. The sends go on for a host that stops waiting.
+    /// has every look-up a received message waits for, those that had to wait for a place
+    /// included unless 20 seconds went by. So call it before the app goes to the background or
+    /// shuts the wallet down. The sends go on for a host that stops waiting.
     pub async fn flush(&self) -> Result<(), WalletError> {
         let senders = self.senders.clone();
         let turn = self.with_wallet(move |app| {

@@ -250,6 +250,36 @@ async fn test_certificate_renewal_paykit_refuses_holds_entries_and_refuses_calls
     assert_eq!(wallet.certificate_refused(), None);
 }
 
+/// Under a certificate Paykit refuses, a sender is looked up all the same: the message may be
+/// another protocol's of the app.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    wallet.receive(None).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    wallet.send_apart(true);
+    w.clock.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS);
+    request_to(&w, me);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 1);
+    let reads = w.homeserver.identity_reads(&w.bob_id());
+    wallet.send_now().await.unwrap();
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads + 1);
+    let report = wallet.receive(None).await.unwrap().report;
+    assert_eq!(report.senders_awaited, 0);
+    assert!(report
+        .events
+        .iter()
+        .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
 #[tokio::test]
 async fn test_certificate_renewal_with_more_than_its_scopes_need_taken() {
     // What a later signer may add, a permission and a scope this version doesn't know, holds
