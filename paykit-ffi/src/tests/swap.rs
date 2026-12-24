@@ -2563,7 +2563,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
                         reason: PeerReason::Reply,
                     });
                     let refused = app.app_mut().submit_batch(batch).await;
-                    crate::swap_requests::send_requests(app).await?;
+                    crate::swap_requests::send_requests(app, |_| true).await?;
                     Ok(refused)
                 })
             })
@@ -2941,18 +2941,34 @@ fn test_swap_request_left_unheld_is_held_before_a_finish() {
 }
 
 /// One request's grant doesn't fit the store, then the store fails as another is held again: the
-/// flush returns the first error.
+/// flush returns the first error, and a third provider, which has to be looked up, still gets its
+/// turn.
 #[test]
 fn test_swap_flush_returns_its_first_error() {
     run(Backend::Scripted, async |world: &World| {
         let root = tempfile::tempdir()?;
-        let providers = ["provider", "other-provider"];
+        let providers = ["provider", "other-provider", "third-provider"];
         let (wallet, sent) =
             asking_on_a_failing_store(world, root.path(), &providers, |store, _| {
                 store.refuse_puts_as_too_large_once(b"opq/");
                 store.fail_put_once(b"outheld/");
             })
             .await?;
+        // Two providers are looked up already, so the flush sends to both in one turn.
+        for provider in &providers[..2] {
+            signer::serving(world, provider).await?;
+            let provider = world.identity(provider)?.public();
+            let turn = wallet.with_wallet(move |app| {
+                Box::pin(async move {
+                    let app = app.app_mut();
+                    let lookup = app.recipient_lookup(&provider).await?;
+                    let copy = lookup.expect("never looked up").read().await;
+                    let _held = app.take_recipient(copy).await?;
+                    Ok(())
+                })
+            });
+            turn.await?;
+        }
         let error = wallet.flush().await.expect_err("both failed");
         let WalletError::Storage { failure } = error else {
             return Err(error.into());
@@ -2963,6 +2979,7 @@ fn test_swap_flush_returns_its_first_error() {
         );
         assert!(waits(&wallet, &sent[0]).await?);
         assert_eq!(tries(&wallet, &sent[1]).await?, 1);
+        assert_eq!(tries(&wallet, &sent[2]).await?, 1);
         wallet.shutdown().await?;
         Ok(())
     });
@@ -2976,10 +2993,13 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
         let (wallet, _) = wallet(world, "asker", true).await?;
         let mut sent = Vec::new();
         for provider in ["provider", "other-provider", "third-provider"] {
+            signer::serving(world, provider).await?;
             let provider = pubky_id(&world.identity(provider)?.public());
             sent.push(wallet.swap_request_status(provider, QID.into()).await?);
             world.advance_ms(1_000);
         }
+        // Each provider is looked up and tried once: from now on they share a flush's budget.
+        wallet.flush().await?;
         let clock = world.clock().clone();
         world.distort(move |request, _| {
             if request.method == "POST" && request.url().contains("/ops") {
@@ -2992,8 +3012,8 @@ fn test_swap_flush_stops_at_its_time_budget_and_goes_on_next_time() {
             for sent in &sent {
                 all.push(tries(&wallet, &sent.msg_id).await?);
             }
-            assert_eq!(all.iter().sum::<u64>(), tried, "{all:?}");
-            assert!(all.iter().all(|n| *n <= tried.div_ceil(3)), "{all:?}");
+            assert_eq!(all.iter().sum::<u64>(), 3 + tried, "{all:?}");
+            assert!(all.iter().all(|n| *n <= 1 + tried.div_ceil(3)), "{all:?}");
         }
         Ok(())
     });
@@ -3156,7 +3176,7 @@ fn test_swap_restored_request_half_settled_is_settled_again() {
                         swap.release_restore_hold(PROTOCOL, id, ReplyGrantOnRelease::Withheld)
                             .await?;
                     }
-                    crate::swap_requests::send_requests(app).await
+                    crate::swap_requests::send_requests(app, |_| true).await
                 })
             })
             .await?;

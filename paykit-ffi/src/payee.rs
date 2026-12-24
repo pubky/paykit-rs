@@ -339,6 +339,12 @@ impl From<sdk::SentRequest> for SentRequest {
     }
 }
 
+impl crate::senders::Sent for SentRequest {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 /// The status established by the messages in the payee's activity record (Paykit wire 5.3).
 #[derive(Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PayeeStatus {
@@ -810,7 +816,7 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
         })
         .await

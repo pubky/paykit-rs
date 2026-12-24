@@ -4,6 +4,7 @@ use super::{
     method::Account,
     periods::{receive, Wallets},
     refusal::categorized,
+    signer::serving,
     statement::reopen_faulty,
     swap::QID,
     wallet::{enrolled_payer, enrolled_wallet, host, run},
@@ -18,6 +19,7 @@ use pubky_dispatch_client::{
     store::Fault,
     transport::{BoxFuture, Request, Response, Transport, TransportError},
 };
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::UserConfirmed;
 use std::{
@@ -178,6 +180,65 @@ fn test_removed_app_is_told_by_a_contact_change_before_any_receive() {
     run(Backend::Service, block_first);
 }
 
+/// The reply grant of a queued swap request is the first thing the Dispatch refuses the app. The
+/// flush tells the removal and looks no other provider up, and the wallet signs nothing more.
+async fn flush_first(world: &World, looks_up_another: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        swap: true,
+        ..Default::default()
+    };
+    let (host, wallet, id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    Box::pin(receive(&wallet)).await?;
+    // The provider refuses the request, which waits on with its `identity.json` read.
+    serving(world, "provider").await?;
+    let provider = pubky_id(&world.identity("provider")?.public());
+    wallet.swap_request_status(provider, QID.into()).await?;
+    wallet.flush().await?;
+    let another = world.identity("another-provider")?.public();
+    if looks_up_another {
+        let another = pubky_id(&another);
+        wallet.swap_request_status(another, QID.into()).await?;
+    }
+    let app_id = fixed(id.clone(), "app id")?;
+    Box::pin(signer.revoke(app_id, None, UserConfirmed::shown_and_confirmed())).await?;
+
+    let flushed = wallet.flush().await;
+    assert_eq!(world.files().identity_reads(&another), 0);
+    told(flushed, "needs_user", "app_removed");
+    let sign = async |wallet: &NativeWallet| {
+        let fields = vec![vec![1]];
+        let signed = wallet.sign_statement("example/v1/link".into(), fields);
+        told(signed.await, "needs_user", "app_removed");
+    };
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    let wallet = host.load(id).await?;
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_removed_app_is_told_by_a_flush_of_swap_requests() {
+    run(Backend::Scripted, async |world: &World| {
+        flush_first(world, false).await
+    });
+    run(Backend::Service, async |world: &World| {
+        flush_first(world, false).await
+    });
+}
+
+#[test]
+fn test_removed_app_looks_up_no_provider() {
+    run(Backend::Scripted, async |world: &World| {
+        flush_first(world, true).await
+    });
+}
+
 /// The wallet's way out, which counts what it sends and can be cut.
 struct Line {
     inner: Arc<dyn Transport>,
@@ -222,7 +283,7 @@ fn code<T>(result: Result<T, WalletError>) -> Option<String> {
 
 /// Every call here needs the approval, and a removed app is refused it as removed.
 async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
-    let provider = pubky_dispatch_core::enc::pubky_id(&peer);
+    let provider = pubky_id(&peer);
     let relay = || WalletPushRelay {
         origin: "https://relay.example".into(),
         platform: PushPlatform::Fcm,
@@ -438,6 +499,7 @@ async fn payment_answers_removed(world: &World, payment: Payment) -> TestResult 
             }];
             let buyer = w.payer.identity().await?;
             w.seller.publish_list_to(buyer, list).await?;
+            while w.seller.flush().await? {}
             Box::pin(receive(&w.payer)).await?;
         }
         Payment::Request | Payment::UnderAllowance => {}
@@ -532,7 +594,7 @@ async fn tidies_up(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     Box::pin(receive(&wallet)).await?;
     let provider = world.identity("provider")?.public();
-    let provider = pubky_dispatch_core::enc::pubky_id(&provider);
+    let provider = pubky_id(&provider);
     let asked = wallet.swap_request_status(provider, QID.into()).await?;
     let id = fixed(id, "app id")?;
     Box::pin(signer.revoke(id, None, UserConfirmed::shown_and_confirmed())).await?;

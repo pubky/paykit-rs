@@ -2,11 +2,11 @@
 //! contact: it is offered in one signed version of one contact's list (Paykit spec 8.4,
 //! "Reusable and single-use endpoints").
 
-use crate::common::{endpoint, FailNextKeep, World, HOUR_MS};
+use crate::common::{endpoint, receive_and_send, FailNextKeep, World, HOUR_MS};
 use crate::publishing::{
     ask_shop, give_up_withdrawal, list_notices, lists_signed_to, offered, pays, published,
-    request_list, reusable, target, two_recipients, unknown_list, unknown_shown, version,
-    Endpoints, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
+    request_list, reusable, send_list_request, target, two_recipients, unknown_list, unknown_shown,
+    version, Endpoints, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
 };
 use paykit_lib::bodies::{ListEndpoint, PrivatePaymentList, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, Refusal, UserConfirmed};
@@ -150,7 +150,9 @@ async fn test_single_use_list_is_not_signed_again_for_a_request_its_expiry_or_a_
         assert_eq!(payloads_signed_to(&shop, &payer).await, signed);
     }
     wallet.receive(None).await.unwrap();
-    request_list(&mut wallet, &mut shop, publisher, Some(version(1))).await;
+    // A receive alone, as a flush would drop the client's copy of a list this old.
+    let id = send_list_request(&mut wallet, &shop, publisher, Some(version(1))).await;
+    assert!(shop.receive(None).await.unwrap().applied.contains(&id));
     assert_eq!(payloads_signed_to(&shop, &payer).await, signed);
     // Another set goes at once, though the counterparty asked before.
     shop.publish_list_to(payer, reserved("lno1second"))
@@ -265,11 +267,11 @@ async fn test_single_use_list_is_withdrawn_and_an_undelivered_withdrawal_goes_ag
         .unwrap();
     buyer.receive(None).await.unwrap();
     give_up_withdrawal(&mut shop, payer).await;
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     // The first withdrawal never arrived, so an hour later another goes: only the endpoints
     // are signed once.
     w.clock.advance_ms(HOUR_MS);
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert_eq!(
         lists_signed_to(&shop, &payer).await.last(),
         Some(&(version(3), Vec::new(), true))
@@ -468,9 +470,9 @@ async fn test_single_use_list_is_withdrawn_not_signed_again_after_a_restore_from
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     ask_shop(&w, &restored, Some(version(2)));
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     // Neither set comes back: the payer gets an empty list until the host sets a new one.
     assert_eq!(
         lists_signed_to(&restored, &payer).await,
@@ -486,7 +488,7 @@ async fn test_single_use_list_is_withdrawn_not_signed_again_after_a_restore_from
     assert!(pays(&w, &mut buyer).await);
     // The restored shop's set is single-use too: one payment uses it up.
     assert!(!pays(&w, &mut buyer).await);
-    restored.receive(None).await.unwrap();
+    receive_and_send(&mut restored).await;
     buyer.receive(None).await.unwrap();
     assert!(!pays(&w, &mut buyer).await);
     assert_eq!(
@@ -551,10 +553,10 @@ async fn test_single_use_list_of_unknown_delivery_asks_nothing_while_its_replace
         .unwrap_err();
     assert!(list_notices(&shop).await.is_empty());
     interrupt();
-    shop.receive(None).await.unwrap();
+    receive_and_send(&mut shop).await;
     assert!(list_notices(&shop).await.is_empty());
     for _ in 0..2 {
-        shop.receive(None).await.unwrap();
+        receive_and_send(&mut shop).await;
     }
     assert!(list_notices(&shop).await.is_empty());
     buyer.receive(None).await.unwrap();
