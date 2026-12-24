@@ -572,9 +572,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::RecordUnreadable,
         },
         RefusalKind::HeldForUser {
-            reason: HeldForUserKind::AllowanceNotResumed,
-        },
-        RefusalKind::HeldForUser {
             reason: HeldForUserKind::AllowanceNotResumedAfterRestore,
         },
         RefusalKind::HeldForUser {
@@ -1101,7 +1098,6 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::CancellationOrderUnknown
             | HeldForUserKind::PublicationConflict
             | HeldForUserKind::RecordUnreadable
-            | HeldForUserKind::AllowanceNotResumed
             | HeldForUserKind::AllowanceNotResumedAfterRestore
             | HeldForUserKind::AllowanceExecutionHeld
             | HeldForUserKind::AttemptCheck
