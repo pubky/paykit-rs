@@ -411,7 +411,8 @@ impl From<sdk::StoppedBy> for StoppedBy {
 }
 
 /// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3), or,
-/// on the payer's side, a period attempted with no record yet that may be paid.
+/// on the payer's side, a period attempted with no record the app can read that is or may be
+/// paid.
 #[derive(uniffi::Record)]
 pub struct PeriodView {
     /// The period record key (Paykit wire 5.3). `verify_payment` and `confirm_payment` take

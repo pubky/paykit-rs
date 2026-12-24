@@ -18,7 +18,10 @@ use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, request_from, store, World};
 use crate::finish_reconcile::{finish_after_refusals, restore_on};
 use crate::local_state::held_json;
-use crate::period_payments::{by_policy, by_user, january, monthly, subscribed_to};
+use crate::period_payments::{
+    by_policy, by_user, january, monthly, natural_target, pays_february, period_natural,
+    period_record, request_record, subscribed_to,
+};
 
 /// What is paid: a one-time request, or the first Billing Period of a subscription.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,4 +687,142 @@ async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
     let options = PayOptions::default();
     let shown = Asked::Once.preview(&mut wallet, &request, options).await;
     assert!(shown.is_ok(), "{shown:?}");
+}
+
+#[tokio::test]
+async fn test_status_period_in_doubt_shown_though_no_record_listed_it() {
+    // The backup holds an attempt whose batch never reached the Dispatch, so no record lists
+    // its period and no claim shows it. The method shows its payment running, and the user
+    // ends it as failed: only the finished journal entry names the period in doubt (Paykit
+    // spec 7.2, "What a restore loses").
+    let w = World::new();
+    let asked = Asked::PeriodByPolicy;
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = asked.request(&w, &mut shop, &mut wallet).await;
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+    let _ = asked
+        .pay(&mut wallet, &request, PayOptions::default())
+        .await;
+    let first = wallet.payments().await.unwrap()[0].attempt_id;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    w.rail.report_lookup_pending(&first);
+
+    let mut wallet = restore_on(&w, &backup, store()).await;
+    finish_after_refusals(&w, &mut wallet).await;
+    crate::paid_after_failure::user_resolved_failed(&mut wallet, first).await;
+    let record = request_record(&w, &wallet, &request).await;
+    assert!(record.attempted_periods.is_empty(), "{record:?}");
+    let shown = agreed(asked, &mut wallet, &request).await.unwrap();
+    assert_eq!(shown.pending_at_method, [first]);
+}
+
+#[tokio::test]
+async fn test_status_period_in_doubt_whose_record_does_not_read_shown() {
+    // The user ended the period's payment as failed while the method still ran it, and the
+    // next period's attempt dropped it from the subscription's record. Another own app then
+    // wrote the period's record with a value that doesn't read, the only one a restore on
+    // another device reads: this app's own state still shows it in doubt (Paykit spec 7.1,
+    // 7.2, 8.2).
+    let w = World::new();
+    let asked = Asked::PeriodByPolicy;
+    let (mut wallet, request, first) = handed_off(&w, asked, store()).await;
+    wallet.resume_payments().await.unwrap();
+    crate::paid_after_failure::user_resolved_failed(&mut wallet, first).await;
+    pays_february(&w, &mut wallet, &request).await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    let target = natural_target(&period_natural(&request, january()));
+    let unread = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+    phone.app_mut().read_record(&target).await.unwrap();
+    crate::periods::writes_value(&mut phone, &target, &unread).await;
+
+    let mut wallet = restore_on(&w, &backup, store()).await;
+    finish_after_refusals(&w, &mut wallet).await;
+    let record = period_record(&w, &wallet, &request, january()).await;
+    assert!(record.is_none(), "{record:?}");
+    assert_eq!(
+        asked.listed(&wallet, &request).await,
+        RequestStatus::MayBePaid
+    );
+    let options = PayOptions::default;
+    let preview = asked.preview(&mut wallet, &request, options()).await;
+    let again = asked.pay(&mut wallet, &request, options()).await;
+    assert!(preview.is_err() && again.is_err(), "{preview:?}, {again:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+/// The list shows the payment made, and the preview and the payment refuse another.
+async fn says_paid(asked: Asked, wallet: &mut Paykit, request: &RequestRef) {
+    let listed = asked.listed(wallet, request).await;
+    let options = PayOptions::default;
+    let shown = asked.preview(wallet, request, options()).await;
+    let again = asked.pay(wallet, request, options()).await;
+    let refused = |refusal: Option<&Refusal>| refusal == Some(&Refusal::AlreadyPaid);
+    assert!(
+        listed == RequestStatus::Paid
+            && refused(shown.as_ref().err().and_then(|e| e.refusal()))
+            && refused(again.as_ref().err().and_then(|e| e.refusal())),
+        "{asked:?}: listed {listed:?}, preview {shown:?}, payment {again:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_status_finished_payment_of_a_lost_claim_paid() {
+    // The payment outlived a provider loss, and its record lost the proof to another write
+    // since. Where the wallet still held its claim, the recovery took it to the new service
+    // and the outcome settled it there. Where it held none, no mark of a settled claim is
+    // kept, and only the journal entry, finished with the method's proof, shows the payment:
+    // it isn't made again, also where the method had shown it running before (Paykit spec 7.1,
+    // No new attempt once paid).
+    use crate::provider_loss::{declare_loss, follow_loss, kept_loss};
+    for asked in BOTH {
+        for (claim_held, running_first) in [(true, true), (false, false), (false, true)] {
+            let w = World::new();
+            let storage = Arc::new(ForgetfulStore::default());
+            let kept = Arc::clone(&storage) as Arc<dyn StateStore>;
+            let (mut wallet, request, first) = handed_off(&w, asked, kept).await;
+            if running_first {
+                wallet.resume_payments().await.unwrap();
+            }
+            // The record as it is before the payment is made.
+            let record = match asked {
+                Asked::Once => record_of(&request),
+                _ => natural_target(&period_natural(&request, january())),
+            };
+            let key = wallet.app().record_key(&record).unwrap();
+            let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
+            let unpaid = held.content.value().unwrap().to_vec();
+            let obligation = wallet.payments().await.unwrap()[0].obligation;
+            if !claim_held {
+                storage.forget_claim(&obligation);
+            }
+            w.clock.advance_ms(60_000);
+            declare_loss(&w);
+            w.rail.settle(&first, true);
+            follow_loss(&mut wallet).await;
+            let payment = wallet.payments().await.unwrap().remove(0);
+            assert_eq!(payment.stage, paykit_sdk::Stage::Finished);
+            assert!(payment.paid_by_method && !payment.restored);
+            let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&obligation));
+            let marked = crate::paid_after_failure::holds(&wallet, &mark).await;
+            assert_eq!(marked, claim_held, "{asked:?}");
+            crate::allowances::write_record(&mut wallet, &record, Some(&unpaid)).await;
+            let loss = kept_loss(&wallet).await;
+            wallet
+                .confirm_not_paid_before_loss(&obligation, &loss, UserConfirmed::new())
+                .await
+                .unwrap();
+            says_paid(asked, &mut wallet, &request).await;
+            assert_eq!(w.rail.all_executions().len(), 1, "{asked:?}");
+        }
+    }
 }

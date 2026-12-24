@@ -570,8 +570,8 @@ pub struct RequestView {
     /// automatically; the user does, with no confirmation for the hold.
     pub manual_only: bool,
     /// A recurring request's period records this app holds, in period order, as its copy
-    /// shows them, and each period attempted with no record yet that may be paid
-    /// ([`PeriodView::may_be_paid`]): for display.
+    /// shows them, and each period attempted with no record the app can read that is or may be
+    /// paid ([`PeriodView::paid`], [`PeriodView::may_be_paid`]): for display.
     pub periods: Vec<PeriodView>,
 }
 
@@ -856,6 +856,9 @@ struct OwnPayments {
     /// ([`crate::journal::AttemptFacts::running_doubt`]), each with its obligation and whether
     /// a finished journal entry holds it.
     running: Vec<([u8; 16], [u8; 32], bool)>,
+    /// The starts of the Billing Periods the journal's entries pay, open or finished, by the
+    /// payee and the request.
+    periods: std::collections::HashMap<([u8; 32], [u8; 32]), Vec<u64>>,
 }
 
 /// The request in a record, with its body.
@@ -2733,28 +2736,23 @@ impl Paykit {
         for period in &mut periods {
             period.allowance = paid_under.get(&period.record).copied().flatten();
         }
-        // A period with no record the app can read is shown while it is or may be paid: the
-        // request record lists it from its attempt on (Paykit spec 8.2).
-        let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
+        // A period with no record the app can read is shown while it is or may be paid. The
+        // request record lists it from its attempt on, until another period's attempt finds its
+        // claim with no open one (Paykit spec 8.2, "Attempted periods"). The journal names each
+        // this app attempted, also one whose batch never reached the Dispatch.
+        let starts = periods.iter().map(|p| p.billing_period.start_secs());
+        let recorded: std::collections::HashSet<u64> = starts.collect();
         let mut attempted = record.attempted_periods.clone();
-        // A restored attempt may have no batch at the Dispatch: only its journal entry then
-        // names the period (Paykit spec 7.2, "What a restore loses").
-        for entry in &self.own_payments(reads).await?.open {
-            if !entry.restored || entry.payee != payee || entry.request_hash()? != Some(hash) {
-                continue;
-            }
-            if let Some(period) = entry.period()? {
-                attempted.push(period.start_secs());
-            }
-        }
+        let journaled = &self.own_payments(reads).await?.periods;
+        attempted.extend(journaled.get(&(payee, hash)).into_iter().flatten());
+        attempted.retain(|start| !recorded.contains(start));
         attempted.sort_unstable();
         attempted.dedup();
-        for start in &attempted {
+        for start in attempted {
             let recurrence = request.recurrence.as_ref();
-            let period = recurrence.and_then(|r| r.by_start_secs(*start).ok().flatten());
-            let target = ActivityTarget::payer(natural_key::period_record(&payee, &hash, *start));
-            let key = self.activity_key(&target)?;
-            if let Some(period) = period.filter(|_| !recorded.contains(&key)) {
+            if let Some(period) = recurrence.and_then(|r| r.by_start_secs(start).ok().flatten()) {
+                let natural = natural_key::period_record(&payee, &hash, start);
+                let key = self.activity_key(&ActivityTarget::payer(natural))?;
                 periods.push(PeriodView::unrecorded(key, period.into()));
             }
         }
@@ -2767,7 +2765,9 @@ impl Paykit {
             period.paid = status == Some(RequestStatus::Paid);
             period.may_be_paid = status == Some(RequestStatus::MayBePaid);
         }
-        periods.retain(|p| p.paid || p.may_be_paid || recorded.contains(&p.record));
+        periods.retain(|p| {
+            p.paid || p.may_be_paid || recorded.contains(&p.billing_period.start_secs())
+        });
         periods.sort_by_key(|period| period.billing_period.starts_at);
         let mut status = self
             .request_status(record, request, &payee, &hash, reads)
@@ -3021,6 +3021,16 @@ impl Paykit {
             let obligation = pubky_dispatch_core::enc::unb64_array::<32>(&key);
             paid.insert(obligation.map_err(|_| PaykitError::corrupt())?);
         }
+        let mut periods = std::collections::HashMap::<_, Vec<u64>>::new();
+        for (entry, _) in &journal {
+            let Some(period) = entry.period()? else {
+                continue;
+            };
+            if let Some(hash) = entry.request_hash()? {
+                let starts = periods.entry((entry.payee, hash)).or_default();
+                starts.push(period.start_secs());
+            }
+        }
         let mut running = Vec::new();
         let journaled = journal.iter().map(|(entry, facts)| (Some(entry), facts));
         for (entry, facts) in journaled.chain(loose.iter().map(|facts| (None, facts))) {
@@ -3040,6 +3050,7 @@ impl Paykit {
             open,
             paid,
             running,
+            periods,
         })
     }
 

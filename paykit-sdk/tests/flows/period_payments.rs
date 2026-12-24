@@ -169,7 +169,7 @@ fn early() -> PayOptions {
 }
 
 /// The payer's record target at `natural`.
-fn natural_target(natural: &[u8]) -> RecordTarget {
+pub(crate) fn natural_target(natural: &[u8]) -> RecordTarget {
     let collection = Collection::PayerActivity;
     RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.policy(None)),
@@ -177,7 +177,7 @@ fn natural_target(natural: &[u8]) -> RecordTarget {
     )
 }
 
-fn period_natural(request: &RequestRef, period: PeriodRef) -> Vec<u8> {
+pub(crate) fn period_natural(request: &RequestRef, period: PeriodRef) -> Vec<u8> {
     natural_key::period_record(&request.payee, &request.request_hash, period.start_secs())
 }
 
@@ -1508,31 +1508,61 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
 #[tokio::test]
 async fn test_period_payments_paid_period_whose_record_does_not_read_is_shown() {
     // Another own app wrote the paid period's record with a value that doesn't read, and a
-    // restore on another device reads only that one. The subscription's record still lists the
-    // period, and this app's own state shows its payment: it is shown paid, never left out as
-    // one nobody paid (Paykit spec 7.1, 7.2, 8.2).
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
-    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
-    assert!(matches!(paid.unwrap(), PayOutcome::Paid { .. }));
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    phone.receive(None).await.unwrap();
-    let target = natural_target(&period_natural(&request, january()));
-    let unread = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    crate::periods::writes_value(&mut phone, &target, &unread).await;
-    let wallet = restored(&w, &backup).await;
-    let read = period_record(&w, &wallet, &request, january()).await;
-    assert!(read.is_none(), "{read:?}");
+    // restore on another device reads only that one. This app's own state shows the payment:
+    // the period is shown paid, never left out as one nobody paid, also once the attempt on
+    // the next period dropped it from the subscription's record (Paykit spec 7.1, 7.2, 8.2).
+    for next_paid in [false, true] {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet("wallet").await;
+        let mut phone = w.wallet("phone").await;
+        let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        assert!(matches!(paid.unwrap(), PayOutcome::Paid { .. }));
+        if next_paid {
+            pays_february(&w, &mut wallet, &request).await;
+        }
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        phone.receive(None).await.unwrap();
+        let target = natural_target(&period_natural(&request, january()));
+        let unread = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+        phone.app_mut().read_record(&target).await.unwrap();
+        crate::periods::writes_value(&mut phone, &target, &unread).await;
+        let mut wallet = restored(&w, &backup).await;
+        let read = period_record(&w, &wallet, &request, january()).await;
+        assert!(read.is_none(), "{read:?}");
 
-    let shown = wallet.request(&request).await.unwrap().periods;
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    assert_eq!(shown[0].billing_period, january());
-    assert!(shown[0].paid && !shown[0].may_be_paid, "{shown:?}");
+        let shown = wallet.request(&request).await.unwrap().periods;
+        let of_january: Vec<_> = shown
+            .iter()
+            .filter(|period| period.billing_period == january())
+            .collect();
+        let [period] = of_january.as_slice() else {
+            panic!("next paid {next_paid}: {shown:?}");
+        };
+        assert!(period.paid && !period.may_be_paid, "{period:?}");
+        assert_eq!(shown.len(), if next_paid { 2 } else { 1 }, "{shown:?}");
+        crate::finish_reconcile::finish_after_refusals(&w, &mut wallet).await;
+        let options = PayOptions::default;
+        wallet
+            .period_destination_preview(&request, &january(), options())
+            .await
+            .unwrap_err();
+        by_user(&mut wallet, &request, january(), options())
+            .await
+            .unwrap_err();
+        assert_eq!(w.rail.all_pay_calls().len(), shown.len());
+    }
+}
+
+/// `wallet` pays February ahead of its start: January, whose claim has no open attempt, is no
+/// longer listed in the subscription's record (Paykit spec 8.2, "Attempted periods").
+pub(crate) async fn pays_february(w: &World, wallet: &mut Paykit, request: &RequestRef) {
+    let paid = by_user(wallet, request, february(), early()).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    let record = request_record(w, wallet, request).await;
+    assert_eq!(record.attempted_periods, [february().start_secs()]);
 }
 
 #[tokio::test]

@@ -722,9 +722,11 @@ impl AttemptFacts {
     /// Keep what the method's history showed of this attempt's payment on `obligation`: the
     /// doubt of one it showed running (`running`), or that a doubt kept is settled, as it then
     /// showed the handoff failed ([`AttemptFacts::running_seen`]). No doubt is kept beside a
-    /// proof.
-    pub(crate) fn see_running(&mut self, obligation: &[u8; 32], running: bool) {
+    /// proof. A doubt kept on another obligation is a corrupt store, as two copies of it are
+    /// ([`AttemptFacts::merged`]).
+    pub(crate) fn see_running(&mut self, obligation: &[u8; 32], running: bool) -> Result<()> {
         match &mut self.running_seen {
+            Some(seen) if seen.obligation != *obligation => return Err(PaykitError::corrupt()),
             Some(seen) => seen.settled = !running,
             None if running && self.proof.is_none() => {
                 self.running_seen = Some(RunningSeen {
@@ -734,6 +736,7 @@ impl AttemptFacts {
             }
             None => {}
         }
+        Ok(())
     }
 
     /// The obligation these facts leave in doubt: the method showed the payment running, and
@@ -1825,12 +1828,13 @@ impl JournalEntry {
 
     /// Whether this entry alone shows its obligation paid, whatever the claim shows (Paykit spec
     /// 7.1, No new attempt once paid; 7.2, "What a restore loses"): the user said that a
-    /// restored handoff no claim shows was paid, or a restored entry holds the method's proof,
-    /// whether or not its outcome is written yet. One of this installation whose outcome is
-    /// still to be written is its payment in progress, and one it wrote is shown by the claim
-    /// it settled, as is the user's word on an attempt its claim shows.
+    /// restored handoff no claim shows was paid, or the entry holds the method's proof. Its
+    /// outcome may have settled no claim, as one written after a provider loss, so the entry
+    /// counts by itself once finished, and a restored one also while its outcome is still to
+    /// be written. One of this installation whose outcome is still to be written is its
+    /// payment in progress.
     pub(crate) fn shows_paid(&self) -> bool {
-        self.user_paid || self.restored && self.rail_proof.is_some()
+        self.user_paid || self.rail_proof.is_some() && (self.restored || !self.open())
     }
 
     /// Whether the entry is an active payment that blocks another attempt. A definitive
@@ -2955,23 +2959,36 @@ pub(crate) mod tests {
     fn test_journal_facts_running_seen_settled_and_raised_again() {
         let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
         let mut facts = AttemptFacts::of(&attempt);
-        facts.see_running(&[3; 32], false);
+        facts.see_running(&[3; 32], false).unwrap();
         assert_eq!(facts.running_seen, None);
-        facts.see_running(&[3; 32], true);
+        facts.see_running(&[3; 32], true).unwrap();
         assert_eq!(facts.running_doubt(), Some([3; 32]));
         let raised = facts.clone();
-        facts.see_running(&[3; 32], false);
+        facts.see_running(&[3; 32], false).unwrap();
         assert_eq!(facts.running_doubt(), None);
         assert!(facts.running_seen.is_some());
         assert!(raised.grows_to(&facts) && facts.grows_to(&raised));
-        facts.see_running(&[3; 32], true);
+        facts.see_running(&[3; 32], true).unwrap();
         assert_eq!(facts, raised);
         let mut proved = AttemptFacts {
             proof: Some(serde_json::Map::new()),
             ..AttemptFacts::of(&attempt)
         };
-        proved.see_running(&[3; 32], true);
+        proved.see_running(&[3; 32], true).unwrap();
         assert_eq!(proved.running_seen, None);
+    }
+
+    /// The doubt kept is of one obligation: what the history shows of another is a corrupt
+    /// store, and leaves the doubt as it is.
+    #[test]
+    fn test_journal_facts_running_seen_of_another_obligation_refused() {
+        let mut facts = AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([7; 16]));
+        facts.see_running(&[3; 32], true).unwrap();
+        let kept = facts.clone();
+        for running in [true, false] {
+            facts.see_running(&[4; 32], running).unwrap_err();
+            assert_eq!(facts, kept);
+        }
     }
 
     /// An in-place restore keeps a doubt settled only as each copy that holds it says.
@@ -2980,9 +2997,9 @@ pub(crate) mod tests {
         let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
         let none = AttemptFacts::of(&attempt);
         let mut raised = none.clone();
-        raised.see_running(&[3; 32], true);
+        raised.see_running(&[3; 32], true).unwrap();
         let mut settled = raised.clone();
-        settled.see_running(&[3; 32], false);
+        settled.see_running(&[3; 32], false).unwrap();
         for (backup, kept, doubt) in [
             (&settled, &settled, None),
             (&settled, &none, None),

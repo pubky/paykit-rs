@@ -4477,7 +4477,7 @@ impl Paykit {
             let (_, next) = facts.get_mut(attempt).ok_or_else(PaykitError::corrupt)?;
             next.history_listed |= on_claim;
             if running {
-                next.see_running(obligation, true);
+                next.see_running(obligation, true)?;
             }
         }
         let mut changed = false;
@@ -4809,15 +4809,14 @@ impl Paykit {
 
     /// The attempts a restore left unresolved for the obligation, which make it "may be
     /// paid" (Paykit spec 7.2); an open entry of this app's otherwise is a payment in
-    /// progress. A restored handoff the user resolved as paid with no claim to write it on,
-    /// and one the method reported paid whose outcome isn't written yet, are
+    /// progress. An entry that shows the obligation paid ([`JournalEntry::shows_paid`]) is
     /// [`Refusal::AlreadyPaid`].
     pub(crate) async fn restored_attempts(&self, obligation: &[u8; 32]) -> Result<Vec<AttemptId>> {
         let mut restored = Vec::new();
         for entry in self.journal_for_obligation(obligation).await? {
-            // The user said a restored handoff no claim showed was paid, or it holds the
-            // method's proof: its obligation is paid, as a `done` on its claim would show
-            // (Paykit spec 7.2, 8.4).
+            // The user said a restored handoff no claim showed was paid, or the entry holds
+            // the method's proof: its obligation is paid, as a `done` on its claim would show
+            // (Paykit spec 7.1, 7.2, 8.4).
             if entry.shows_paid() {
                 return Err(Refusal::AlreadyPaid.into());
             }
@@ -9990,7 +9989,7 @@ impl Paykit {
         let held = held.unwrap_or_else(|| AttemptFacts::of(attempt));
         let mut next = held.clone();
         if let Some(running) = doubt {
-            next.see_running(obligation, running);
+            next.see_running(obligation, running)?;
         }
         // Kept only for an entry on this claim: a listing of the same attempt ID on another
         // claim, as an account-wide history could give, is no word of this entry's handoff.
