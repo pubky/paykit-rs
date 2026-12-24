@@ -629,8 +629,8 @@ pub struct PaymentDoubt {
     /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). Or the occurrence is old, its
     /// record isn't here, records of finished payments were moved to the user's Homeserver,
     /// maybe this one's among them, and the service no longer has to hold its claim (Paykit
-    /// spec 6.1, "Not here"). No automatic
-    /// payment runs; a user can still confirm paying by hand over this doubt.
+    /// spec 6.1, "Not here"). No automatic payment runs; a user can still confirm paying by
+    /// hand over this doubt.
     pub unverified_history: bool,
 }
 
@@ -2220,6 +2220,10 @@ enum OutcomeRecord {
     Compared(Condition),
     /// None: the record already holds what the outcome places.
     Unchanged,
+    /// None: the record of a payment made isn't here, and its file may hold more than this
+    /// app does. The app keeps the proof in its own state alone (Paykit spec 6.1, "A late
+    /// message or payment").
+    NotHere,
     /// The record can't be updated now: the outcome waits.
     Held,
     /// The record is divergent and the user hasn't confirmed it: the outcome waits.
@@ -7934,12 +7938,14 @@ impl Paykit {
         }
         self.release_acceptance(entry, None).await?;
         let held = self.app.shared_record(&key).await?;
-        let write = match held.as_ref().map(|r| (r, &r.content)) {
-            Some((held, RecordContent::Value(value))) => {
-                let Some(record) = activity::read(Some(value), &own, ActivitySide::Payer) else {
+        // A copy over a delete is one that is gone (Paykit spec 6.1, "Joining").
+        let here = held.as_ref().filter(|held| !held.deleted);
+        let write = match here.map(|r| &r.content) {
+            Some(RecordContent::Value(value)) => {
+                let Some(mut record) = activity::read(Some(value), &own, ActivitySide::Payer)
+                else {
                     return Ok(());
                 };
-                let mut record = crate::history::over_a_delete(record, held);
                 if self.place_acceptance(&mut record, entry)? {
                     let value = record.to_json()?;
                     Some(
@@ -7951,8 +7957,8 @@ impl Paykit {
                     None
                 }
             }
-            Some((_, RecordContent::Unreadable(_))) => return Ok(()),
-            None | Some((_, RecordContent::Deleted)) => None,
+            Some(RecordContent::Unreadable(_)) => return Ok(()),
+            None | Some(RecordContent::Deleted) => None,
         };
         let mut finished = entry.clone();
         let ask = entry.may_have_handed_off()
@@ -8547,9 +8553,10 @@ impl Paykit {
     /// entry. After `409 conflict` the claim and the record are read again and the batch is
     /// built again on them, unless the journal shows an earlier batch applied meanwhile.
     ///
-    /// `done` never goes without the record's update: an absent or deleted record is
-    /// rebuilt from the journal ([`Paykit::outcome_record`]), and one whose value doesn't
-    /// read holds the outcome ([`Written::Held`]) unless `overwrite`, the user's repair.
+    /// `done` never goes without the record's update: an absent record is rebuilt from the
+    /// journal ([`Paykit::outcome_record`]), and one whose value doesn't read holds the outcome
+    /// ([`Written::Held`]) unless `overwrite`, the user's repair. Only a record that was moved,
+    /// or may have been, is left as it is.
     pub(crate) async fn write_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -8673,6 +8680,15 @@ impl Paykit {
                     None
                 }
                 OutcomeRecord::Unchanged => None,
+                OutcomeRecord::NotHere => {
+                    // With no record to show it, the app keeps the obligation paid for good,
+                    // not only for as long as its journal holds the entry (Paykit spec 7.1, No
+                    // new attempt once paid).
+                    let source = crate::journal::PaidSource::MethodProof;
+                    self.saw_paid(&attempt_id, entry.obligation, source, entry.deadline)
+                        .await?;
+                    None
+                }
                 OutcomeRecord::Held => {
                     if !entry.record_held {
                         entry.record_held = true;
@@ -8881,12 +8897,13 @@ impl Paykit {
     /// without a deadline the record is what stops a second payment once the claim's
     /// tombstone has gone:
     ///
-    /// - **absent or deleted:** the record is rebuilt from the journal, the request kept
-    ///   with the entry, or a payment without a request's own members, with the acceptance
-    ///   and the proof, and written as a create (`{0, 0}`, which the Dispatch refuses if a
-    ///   record is there by then). A delete isn't a write that drops a role (Paykit wire
-    ///   5.3, "Seen roles"); a reader that saw a role the rebuilt record lacks, such as a
-    ///   receipt, ignores and flags it, and keeps what it saw.
+    /// - **deleted, or absent and maybe moved** ([`Paykit::payment_record_moved`]):
+    ///   [`OutcomeRecord::NotHere`]. Its file may hold more than this app does, so nothing is
+    ///   written.
+    /// - **absent otherwise:** the record is rebuilt from the journal, the request kept with the
+    ///   entry, or a payment without a request's own members, with the acceptance and the
+    ///   proof, and written as a create (`{0, 0}`, which the Dispatch refuses if a record is
+    ///   there by then).
     /// - **a value that doesn't read,** such as one a faulty own app wrote, or one sealed at
     ///   an epoch whose key the app lacks: [`OutcomeRecord::Held`]. Overwriting it unasked
     ///   could drop a role another own app wrote that this one can't see, and every reader
@@ -8906,12 +8923,17 @@ impl Paykit {
     ) -> Result<OutcomeRecord> {
         let key = self.activity_key(target)?;
         let held = self.app.shared_record(&key).await?;
-        if crate::records::activity_base_changed(held.as_ref())
-            || (entry.billing_period.is_some()
-                && held
-                    .as_ref()
-                    .is_some_and(|r| r.content == RecordContent::Deleted))
+        if self
+            .payment_record_moved(entry, target, held.as_ref())
+            .await?
         {
+            return Ok(if paid {
+                OutcomeRecord::NotHere
+            } else {
+                OutcomeRecord::Unchanged
+            });
+        }
+        if crate::records::activity_base_changed(held.as_ref()) {
             return Ok(if paid {
                 OutcomeRecord::Held
             } else {
@@ -8941,8 +8963,8 @@ impl Paykit {
                 return Ok(OutcomeRecord::Unchanged);
             }
         }
-        let read = match held.as_ref().map(|r| &r.content) {
-            None | Some(RecordContent::Deleted) => None,
+        let read = match held.as_ref() {
+            None => None,
             Some(_) => match self.read_activity(target, held.as_ref()) {
                 Some(record) => Some(record),
                 None if paid && overwrite => None,

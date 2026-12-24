@@ -1019,7 +1019,7 @@ impl Paykit {
 /// `attempted_periods` with `start` added (Paykit spec 8.2, "Attempted periods"): the listed
 /// periods in `finished`, whose claims have no open attempt, dropped, the list ascending,
 /// each start once. `None` when 16 would stay listed besides it: no attempt on another
-/// period then. A listed `start` needs no write; the caller doesn't ask.
+/// period then.
 pub(crate) fn attempted_with(listed: &[u64], start: u64, finished: &[u64]) -> Option<Vec<u64>> {
     let mut list: Vec<u64> = listed
         .iter()
@@ -2098,11 +2098,11 @@ impl Paykit {
         if record.attempted_periods.contains(&start) && !self.kept_over_a_delete(target).await? {
             return Ok(None);
         }
-        let mut next = record.clone();
-        next.attempted_periods.retain(|period| *period != start);
-        let (finished, conditions) = self.finished_periods(&next, request).await?;
-        next.attempted_periods = attempted_with(&next.attempted_periods, start, &finished)
+        let (finished, conditions) = self.finished_periods(record, request).await?;
+        let list = attempted_with(&record.attempted_periods, start, &finished)
             .ok_or(Refusal::AttemptedPeriodsFull)?;
+        let mut next = record.clone();
+        next.attempted_periods = list;
         Ok(Some(
             self.app
                 .record_op(&target.record_target(), Some(&next.to_json()?), conditions)

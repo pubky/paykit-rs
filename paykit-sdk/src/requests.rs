@@ -2909,6 +2909,16 @@ impl Paykit {
         {
             status = RequestStatus::Cancelled;
         }
+        // An old request opened again over the place of a record that may have been moved, or
+        // one deleted, with no claim left to tell (Paykit spec 6.1, "Not here").
+        if matches!(status, RequestStatus::Open | RequestStatus::Expired)
+            && !request.is_recurring()
+            && self
+                .occurrence_may_be_moved(stored, None, !record.manual_only, Initiator::User)
+                .await?
+        {
+            status = RequestStatus::MayBePaid;
+        }
         // Whether the request is still open, taken before the status is overlaid for display
         // with a restore's hold, a block or a divergent record: none of them ends the request,
         // and the block floor holds an open one whatever its status shows.
@@ -3256,16 +3266,6 @@ impl Paykit {
             .await?
         {
             return Ok(status);
-        }
-        // An old request opened again over the place of a record that may have been moved, with
-        // no claim left to tell (Paykit spec 6.1, "Not here").
-        if let Some(stored) = request_message {
-            if self
-                .occurrence_may_be_moved(stored, None, !record.manual_only, Initiator::User)
-                .await?
-            {
-                return Ok(RequestStatus::MayBePaid);
-            }
         }
         // Expired once the deadline is at or before the highest service time verified (Paykit
         // spec 7.1): a one-time request's attempt deadline.

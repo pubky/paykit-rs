@@ -64,6 +64,7 @@ use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PaykitError, Refusal, Result};
+use crate::history::Absent;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::state::{self, key};
@@ -525,7 +526,8 @@ pub(crate) struct FloorVerdict {
 /// recorded loss and `identity.json`'s `recovery_from` whose residual window
 /// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
 /// `list` is past; and that the list's record can't have been moved
-/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"). Note: a clean backup
+/// ([`crate::history::step_absent`]; Paykit spec 6.1, "Not here"), or that the app read its
+/// delete, over which a newer list is written ("A copy over a delete"). Note: a clean backup
 /// restore without a chain gap or provider loss still has continuous history (`Paykit spec 6,
 /// "First creation"`), so we check `cx.chain_gap()` rather than `cx.reconcile_mode()`. An alarm
 /// needs no check: the client runs no step while one stands, and the read that ends one goes on
@@ -537,7 +539,7 @@ pub(crate) fn continuous_history_for_list_in_cx(
 ) -> std::result::Result<bool, crate::receive::Fail> {
     let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
     let absent = crate::history::step_absent(cx, &target, list.message().created_at_ms)?;
-    if cx.chain_gap() || absent.may_be_moved() {
+    if cx.chain_gap() || absent == Absent::MayBeMoved {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -727,7 +729,8 @@ impl Paykit {
     /// and either no provider loss or `list`'s inbox acceptance is at or after
     /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
     /// plus the clock tolerance; and that the list's record can't have been moved
-    /// ([`Paykit::may_be_moved`]; Paykit spec 6.1, "Not here").
+    /// ([`Paykit::absent`]; Paykit spec 6.1, "Not here"), or that the app read its delete, over
+    /// which a newer list is written ("A copy over a delete").
     pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
         if self.app.alarm().is_some() || self.chain_gap() {
             return Ok(false);
@@ -738,7 +741,8 @@ impl Paykit {
             return Ok(false);
         }
         let target = crate::records::list_target(&list.sender(), &list.message().from.app_id);
-        if self.may_be_moved(&target, list, None).await? {
+        let absent = self.absent(&target, list.message().created_at_ms).await?;
+        if absent == Absent::MayBeMoved {
             return Ok(false);
         }
         match self.loss_state().await? {

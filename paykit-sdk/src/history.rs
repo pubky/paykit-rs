@@ -30,6 +30,7 @@ use pubky_dispatch_core::ident::Policy;
 use crate::activity::{self, ActivityTarget};
 use crate::error::{PaykitError, Result};
 use crate::hold::RecordSide;
+use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
 use crate::receive::Fail;
 
@@ -198,14 +199,12 @@ fn never_moved(held_cursor: Option<u64>, stored: &StoredMessage, seq: u64, date:
 }
 
 /// The date of what the record `stored` goes into is about (Paykit spec 6.1): the signed
-/// `created_at` of a request or a Private Payment List, or the date of the Billing Period
-/// `stored` names, of `request`, the request it is about. `None` for a message that names no
-/// period: what it is about is dated by its request, whose record is here.
+/// `created_at` of a request, or the date of the Billing Period `stored` names, of `request`,
+/// the request it is about. `None` for a message that names no period: what it is about is
+/// dated by its request, whose record is here.
 fn subject_date(stored: &StoredMessage, request: Option<&StoredMessage>) -> Result<Option<u64>> {
     let period = match stored.body() {
-        Body::PaymentRequest(_) | Body::PrivatePaymentList(_) => {
-            return Ok(Some(stored.message().created_at_ms));
-        }
+        Body::PaymentRequest(_) => return Ok(Some(stored.message().created_at_ms)),
         Body::PaymentPeriodDetails(details) => Some(details.billing_period),
         body => body.billing_period().copied(),
     };
@@ -245,6 +244,12 @@ impl Paykit {
     /// place of a moved one: that is how an app opens the record of an old request sent again.
     /// A payment by hand sets the mark too, so an occurrence one left unpaid counts as not
     /// here as well, which is the safe side. So does a copy over a delete ([`over_a_delete`]).
+    ///
+    /// A recurring request decides for its Billing Periods, whatever their own records, dates
+    /// and deadlines: the copy of a request whose delete the app read may lack a cancellation.
+    /// Any other request that may have been moved needs no look here. An automatic payment is
+    /// refused by its `manual_only`, and by hand it counts as here once accepted, before which
+    /// no period is paid.
     pub(crate) async fn occurrence_may_be_moved(
         &self,
         request: &StoredMessage,
@@ -252,19 +257,23 @@ impl Paykit {
         from_the_start: bool,
         by: Initiator,
     ) -> Result<bool> {
+        if period.is_some()
+            && self
+                .kept_over_a_delete(&occurrence_target(request, None))
+                .await?
+        {
+            return Ok(true);
+        }
         if from_the_start {
             return Ok(false);
         }
         let Body::PaymentRequest(body) = request.body() else {
             return Err(PaykitError::corrupt());
         };
-        let (date, named) = match &period {
-            None => (request.message().created_at_ms, None),
-            Some(period) => (
-                billing_period_date(body, period)?,
-                Some(body.named_period(period)?),
-            ),
-        };
+        let date = occurrence_date(request, period)?;
+        let named = period
+            .map(|period| body.named_period(&period))
+            .transpose()?;
         let target = occurrence_target(request, period);
         let absent = self.absent(&target.record_target(), date).await?;
         let deadline = body.attempt_deadline(named.as_ref())?;
@@ -289,6 +298,38 @@ impl Paykit {
             .await
     }
 
+    /// Whether the record `held` at `target`, of the payment `entry` this app made, was moved, or
+    /// may have been: over a delete, or with none held once records of its side were moved and
+    /// its subject is old. The outcome of the payment then writes nothing into it (Paykit spec
+    /// 6.1, "A late message or payment"). A payment without a request has no date of its own;
+    /// its record was written no earlier than its entry, and no record moves before 30 days
+    /// after its last write (Paykit wire 5.11).
+    pub(crate) async fn payment_record_moved(
+        &self,
+        entry: &JournalEntry,
+        target: &ActivityTarget,
+        held: Option<&SharedRecord>,
+    ) -> Result<bool> {
+        if let Some(held) = held {
+            return Ok(read_deleted(held));
+        }
+        let date = match &entry.request {
+            None => entry.journaled_at_ms,
+            Some(kept) => occurrence_date(&kept.stored(&self.identity())?, entry.period()?)?,
+        };
+        Ok(old(date, self.now(), self.service_time()) && self.side_moved(target).await?)
+    }
+
+    /// Whether records of the side of `target` were moved, by the history record in a copy of
+    /// that side that lacks none.
+    async fn side_moved(&self, target: &ActivityTarget) -> Result<bool> {
+        let Some((history, side)) = history_of(&self.identity(), &target.record_target()) else {
+            return Ok(false);
+        };
+        let history = self.app.record_key(&history)?;
+        Ok(self.app.shared_record(&history).await?.is_some() && !self.side_unlisted(side).await?)
+    }
+
     /// Whether the payment without a request at `target`, a payee's record that isn't here, was
     /// credited and its record moved: records of its side were moved, and a mark this app has
     /// seen credits its settlement `id` to it (Paykit spec 6.1, "Not here"). It has no date:
@@ -298,14 +339,7 @@ impl Paykit {
         id: &[u8],
         target: &ActivityTarget,
     ) -> Result<bool> {
-        let Some((history, side)) = history_of(&self.identity(), &target.record_target()) else {
-            return Ok(false);
-        };
-        let history = self.app.record_key(&history)?;
-        if self.app.shared_record(&history).await?.is_none() || self.side_unlisted(side).await? {
-            return Ok(false);
-        }
-        self.marked_as_credited(id, target).await
+        Ok(self.side_moved(target).await? && self.marked_as_credited(id, target).await?)
     }
 
     /// Whether what the app holds at `target` is a copy it keeps over a delete. An attempt by
@@ -348,6 +382,17 @@ impl Paykit {
         self.may_be_moved(&target.record_target(), stored, request)
             .await
     }
+}
+
+/// The date of the one-time `request`, or of its Billing Period `period` (Paykit spec 6.1).
+fn occurrence_date(request: &StoredMessage, period: Option<PeriodRef>) -> Result<u64> {
+    let Body::PaymentRequest(body) = request.body() else {
+        return Err(PaykitError::corrupt());
+    };
+    Ok(match period {
+        None => request.message().created_at_ms,
+        Some(period) => billing_period_date(body, &period)?,
+    })
 }
 
 /// The payer's record of the one-time `request`, or of its Billing Period `period`.
@@ -407,6 +452,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_history_absent_may_be_moved_while_the_records_are_not_listed() {
+        use pubky_dispatch_client::clock::Clock;
+
         // Before its first listing the app's copy may lack the history record.
         let w = crate::testkit::Dispatches::new();
         let scopes = crate::AppScopes::new().pay().build().unwrap();
