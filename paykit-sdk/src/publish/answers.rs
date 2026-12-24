@@ -280,6 +280,8 @@ impl Answers {
             hash: issue.hash,
             first,
         });
+        // The counterparty holds this version, no earlier one instead.
+        self.drop_proofs(issue);
         Ok(true)
     }
 
@@ -1122,7 +1124,6 @@ pub(super) mod tests {
         assert_eq!(kept(&answers), [2, 4, 5]);
         // Once the newest arrived, the counterparty holds that one.
         assert!(answers.observe(&list, DAY, true).unwrap());
-        answers.drop_proofs(&list);
         assert_eq!(kept(&answers), [2, 5]);
     }
 
