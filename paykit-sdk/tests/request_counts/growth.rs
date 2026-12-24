@@ -311,7 +311,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -320,7 +320,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -329,7 +329,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [209, 209],
+        store_calls: [210, 210],
         entries: [32, 46],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
@@ -338,7 +338,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [114, 114],
+        store_calls: [115, 115],
         entries: [52, 66],
         families: &["p/paykit/j/"],
         reason: "an ordinary one-time payment lists the whole payment journal \
@@ -354,8 +354,7 @@ async fn test_request_counts_growth_with_history_matches_observed() -> TestResul
 }
 
 #[tokio::test]
-async fn test_request_counts_restored_allowance_reads_payer_history_once_per_reconciliation(
-) -> TestResult {
+async fn test_request_counts_restored_allowance_reads_settled_payer_history_once() -> TestResult {
     on_scripted_backend(restored_allowance_payer_history).await
 }
 
@@ -643,10 +642,12 @@ async fn allowance_payer_history(lab: &Lab, kept: bool) -> TestResult {
         (&second.1, second.2, second.3),
         "independent reconciliations disagreed"
     );
+    // The first reconciliation follows the ledger from the backup, so it reads the settled
+    // entry's payer record once. The later ones are like any other executor's.
     assert_eq!(
         (first.0, second.0),
-        (1, 1),
-        "each reconciliation must freshly read the payer record exactly once"
+        (1, 0),
+        "only the first reconciliation after a restore reads the settled payer record"
     );
     Ok(())
 }

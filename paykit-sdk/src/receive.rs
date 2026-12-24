@@ -338,7 +338,7 @@ pub(crate) fn effect(
                 ActivityTarget::payer(natural_key::request_record(&sender, &request));
             let label = stored.body().label();
             let sender_scopes = stored.cert().scopes();
-            let stop = pay && label.is_none() && paykit_lib::scopes::acts_as_payee(sender_scopes);
+            let stop = pay && crate::requests::payee_cancels(stored);
             let reply = writes_payee_label(&scopes, label)
                 && paykit_lib::kinds::may_send(
                     paykit_lib::Kind::PaymentRequestCancellation,
