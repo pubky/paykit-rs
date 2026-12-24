@@ -1081,20 +1081,24 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     let report = soon(Box::pin(wallet.receive())).await?;
     assert_eq!(report.senders_awaited as usize, sent.len());
     homes.asked(PLACES).await;
-    let flushing = flush(&wallet);
-    // The first ones answer, and the last two begin.
+    let first = wallet.senders.under_way();
+    assert_eq!(first.len(), PLACES);
+    // The first look asks for its turn, before the one of the next call; at the second look it
+    // had that turn, and waits for the first ones.
+    let mut flushing = Box::pin(wallet.flush());
+    assert!(!ended(&mut flushing).await);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!ended(&mut flushing).await);
+    // They answer and end, and the last two begin.
     homes.gate.add_permits(PLACES);
+    for mut task in first {
+        while soon(task.changed()).await.is_ok() {}
+    }
     homes.asked(sent.len()).await;
-    let gate = {
-        let homes = homes.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            homes.gate.close();
-        })
-    };
-    assert!(!soon(flushing).await??);
+    assert!(!ended(&mut flushing).await, "it waits for the last two");
+    homes.gate.close();
+    assert!(!soon(flushing).await?);
     assert_eq!(homes.waiting.load(Ordering::SeqCst), 0, "none is left out");
-    gate.await?;
     let mut applied = BTreeSet::new();
     loop {
         let report = soon(Box::pin(wallet.receive())).await?;

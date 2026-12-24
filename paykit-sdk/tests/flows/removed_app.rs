@@ -7,9 +7,9 @@ use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
 use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
-    RequestStatus,
+    RequestStatus, SendStep,
 };
-use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
+use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -718,4 +718,33 @@ async fn test_removed_app_is_told_by_the_receive_the_removal_falls_into() {
         assert_removed(wallet.receive(None).await);
     }
     assert!(told > 1, "{told}");
+}
+
+/// A look-up that a received message waits for ends with the app's removal: one that comes
+/// after it asks no Homeserver, and the answer to one from before is not taken.
+#[tokio::test]
+async fn test_removed_app_looks_up_no_sender() {
+    for asked in [false, true] {
+        let w = World::new();
+        let mut wallet = wallet_on(&w, "wallet", store()).await;
+        let mut shop = w.shop().await;
+        wallet.send_apart();
+        w.clock.advance_ms(DOC_CACHE_MS);
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let report = wallet.receive(None).await.unwrap().report;
+        assert_eq!(report.senders_awaited, 1);
+        let mut sending = crate::senders::sending(&mut wallet);
+        if asked {
+            let SendStep::Ask(ask) = wallet.send_step(sending).await.unwrap() else {
+                panic!("bob is looked up first");
+            };
+            sending = ask.ask().await;
+        }
+        let reads = w.homeserver.identity_reads(&w.bob_id());
+        remove(&w, wallet.app_id());
+        assert!(wallet.confirm_removed().await.unwrap());
+        assert_removed(wallet.send_step(sending).await);
+        assert!(wallet.take_sendings().is_empty());
+        assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    }
 }

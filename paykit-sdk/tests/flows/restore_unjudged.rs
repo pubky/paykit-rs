@@ -20,14 +20,14 @@ use crate::senders::finish;
 /// What waits for bob to be looked up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Waits {
-    /// The receipt of alice's payment.
+    /// The receipt of alice's payment, which her restored wallet finds settled.
     Receipt,
     /// The cancellation of the request she paid.
     Cancellation,
 }
 
-/// Alice's wallet restored from a backup with a payment to bob left open, his message about it
-/// on her feed, and his copy too old to judge it by.
+/// Alice's wallet restored from a backup in which a payment to bob was left open, his message
+/// about it on her feed, and his copy too old to judge it by.
 struct Restored {
     w: World,
     wallet: Paykit,
@@ -138,6 +138,11 @@ impl Restored {
         self.wallet.request(&self.request).await.unwrap().status
     }
 
+    async fn has_receipt(&self) -> bool {
+        let request = self.wallet.request(&self.request).await.unwrap();
+        request.receipt.is_some()
+    }
+
     /// The payment left open stays as it is: nothing repeats it, and none goes by hand.
     async fn assert_not_paid_again(&mut self, calls: usize) {
         Box::pin(self.wallet.resume_payments()).await.unwrap();
@@ -150,8 +155,7 @@ impl Restored {
         assert_eq!(self.w.rail.all_pay_calls().len(), calls);
     }
 
-    /// Bob's message counted: the receipt shows the request paid, the cancellation shows it
-    /// cancelled.
+    /// Bob's message counted: the request holds the receipt, or shows as cancelled.
     async fn assert_judged(&mut self, waits: Waits) {
         let bob = self.w.bob_id();
         assert!(!self
@@ -160,10 +164,9 @@ impl Restored {
             .has_undecided_from(&bob)
             .await
             .unwrap());
-        let status = self.status().await;
         match waits {
-            Waits::Receipt => assert_eq!(status, RequestStatus::Paid),
-            Waits::Cancellation => assert_eq!(status, RequestStatus::Cancelled),
+            Waits::Receipt => assert!(self.has_receipt().await),
+            Waits::Cancellation => assert_eq!(self.status().await, RequestStatus::Cancelled),
         }
     }
 }
@@ -182,6 +185,7 @@ async fn test_restore_unjudged_message_is_judged_before_the_reconciliation_ends(
         finish(&mut r.wallet, answered).await;
         assert_eq!(r.finish().await, ReconcileFinish::Later, "{waits:?}");
         assert!(r.is_woken().await);
+        assert!(!r.has_receipt().await);
         r.receive().await;
         done(r.finish().await);
         assert!(!r.wallet.app().reconcile_mode());
@@ -192,7 +196,7 @@ async fn test_restore_unjudged_message_is_judged_before_the_reconciliation_ends(
 
 /// Bob's Homeserver doesn't answer. The end of that one look-up has the wallet read again at
 /// once, and the restore goes on, whether the look-up failed before the host asked for the end
-/// or after. The payment left open stays in doubt. Nothing automatic goes to him, and carol is
+/// or after. A payment left open stays in doubt, and no receipt shows. Nothing automatic goes to him, and carol is
 /// paid. Once he answers, his message counts.
 #[tokio::test]
 async fn test_restore_unjudged_sender_who_does_not_answer_holds_and_settles_nothing() {
@@ -219,6 +223,7 @@ async fn test_restore_unjudged_sender_who_does_not_answer_holds_and_settles_noth
                 matches!(status, RequestStatus::MayBePaid | RequestStatus::Paid),
                 "{case}: {status:?}"
             );
+            assert!(!r.has_receipt().await, "{case}");
             r.assert_not_paid_again(1).await;
 
             let [bobs, carols] = r.plans;
