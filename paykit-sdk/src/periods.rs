@@ -625,10 +625,6 @@ impl Paykit {
             }
             RecordRead::Fresh(held) => held,
             RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                record: Some(copy),
-            } if copy.deleted => copy,
-            RecordRead::Kept {
                 reason: reason @ (KeptReason::Unreachable(_) | KeptReason::Inconclusive),
                 ..
             } => return Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
@@ -2085,7 +2081,8 @@ impl Paykit {
     /// (Paykit spec 8.2): the period added at the record's next version, and every listed
     /// period whose claim, read now, has no open attempt dropped, each with a `claim_step`
     /// condition at the step read, so an attempt on it meanwhile fails the batch. `None` for
-    /// a period listed already, whose attempt writes no record.
+    /// a period listed already, whose attempt writes no record, unless the app keeps only its
+    /// copy over the record's delete: it writes that back (Paykit spec 6.1).
     ///
     /// # Errors
     ///
@@ -2098,14 +2095,14 @@ impl Paykit {
         request: &RequestRef,
         start: u64,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
-        if record.attempted_periods.contains(&start) {
+        if record.attempted_periods.contains(&start) && !self.kept_over_a_delete(target).await? {
             return Ok(None);
         }
-        let (finished, conditions) = self.finished_periods(record, request).await?;
-        let list = attempted_with(&record.attempted_periods, start, &finished)
-            .ok_or(Refusal::AttemptedPeriodsFull)?;
         let mut next = record.clone();
-        next.attempted_periods = list;
+        next.attempted_periods.retain(|period| *period != start);
+        let (finished, conditions) = self.finished_periods(&next, request).await?;
+        next.attempted_periods = attempted_with(&next.attempted_periods, start, &finished)
+            .ok_or(Refusal::AttemptedPeriodsFull)?;
         Ok(Some(
             self.app
                 .record_op(&target.record_target(), Some(&next.to_json()?), conditions)

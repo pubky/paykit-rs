@@ -405,6 +405,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_history_absent_may_be_moved_while_the_records_are_not_listed() {
+        // Before its first listing the app's copy may lack the history record.
+        let w = crate::testkit::Dispatches::new();
+        let scopes = crate::AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+        let request = natural_key::request_record(&[2; 32], &[3; 32]);
+        let target = ActivityTarget::payer(request).record_target();
+        let old = w.clock.now_ms() - paykit_lib::history::MOVED_AFTER_MS;
+        assert!(wallet.side_unlisted(RecordSide::Payer).await.unwrap());
+        for (date, absent) in [(old, Absent::MayBeMoved), (old + 60_000, Absent::New)] {
+            assert_eq!(wallet.absent(&target, date).await.unwrap(), absent);
+        }
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+        }
+        assert!(!wallet.side_unlisted(RecordSide::Payer).await.unwrap());
+        assert_eq!(wallet.absent(&target, old).await.unwrap(), Absent::New);
+    }
+
     #[test]
     fn test_history_record_of_each_side_and_label() {
         let label = Label::parse("shop1").unwrap();

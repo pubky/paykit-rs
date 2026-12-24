@@ -2044,11 +2044,7 @@ fn payer_reply(
             // payer held; one dropped as never processed shows nothing (Paykit spec 9). It is
             // judged when the proof is taken: a kept proof evicted later for room leaves the
             // evidence, which was genuine.
-            // One the app keeps over a delete takes no message now either
-            // ([`kept_over_a_delete`]).
-            if held_request(cx, &target)?
-                && (held_bound(cx, &target)?.is_none() || kept_over_a_delete(cx, &target)?)
-            {
+            if held_request(cx, &target)? && held_bound(cx, &target)?.is_none() {
                 if admits_new_state(cx, &sender, scopes, stored)? {
                     keep_reply(cx, &target, stored, position)?;
                     crate::publish::answers::note_proof(cx, stored, proof)?;

@@ -5135,8 +5135,10 @@ impl Paykit {
             crate::loss::LossDoubt::Unverified { real } => (real, true),
         };
         // Its record may have been moved to the Homeserver with the payment in it, and the
-        // claim, judged above, can't tell any more (Paykit spec 6.1, "Not here").
-        let may_be_moved = self.payment_may_be_moved(request, period, by).await?;
+        // claim, judged above, can't tell any more (Paykit spec 6.1, "Not here"). Past its
+        // deadline it isn't paid at all, so there is no doubt to ask the user about.
+        let may_be_moved = !self.deadline_passed(deadline)
+            && self.payment_may_be_moved(request, period, by).await?;
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.map(|v| v.step),
@@ -7101,9 +7103,14 @@ impl Paykit {
         };
         if let Some(original) = &mut create {
             if on_record.is_some() {
-                let (fresh, _) = on_heap(|| self.fresh_request_stamped(&record)).await?;
-                if !matches!(fresh, crate::requests::Fresh::Held(ref value) if value.to_json()? == original.to_json()?)
-                {
+                let unchanged = match on_heap(|| self.fresh_request(&record)).await? {
+                    Fresh::Held(now) => now.to_json()? == original.to_json()?,
+                    // Still deleted at the Dispatch: the attempt writes the app's copy back
+                    // (Paykit spec 6.1, "A copy over a delete").
+                    Fresh::Missing => self.kept_over_a_delete(&record).await?,
+                    Fresh::Unreadable => false,
+                };
+                if !unchanged {
                     return Err(PaykitError::Conflict(
                         "the request changed while planning its payment".into(),
                     ));
