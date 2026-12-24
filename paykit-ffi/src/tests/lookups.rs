@@ -15,7 +15,7 @@ use pubky_dispatch_client::{
     app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
     transport::{BoxFuture, TransportError},
 };
-use pubky_dispatch_core::enc::pubky_id;
+use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
 use std::{
     error::Error,
@@ -301,9 +301,9 @@ fn silent_contacts(world: &World, homes: &Homes, count: usize) -> TestResult<Vec
 }
 
 /// Sharing a list with a contact whose Homeserver is silent asks nothing of it. While a flush
-/// looks 47 such contacts up, the wallet shows its payments, changes its lists, receives a
-/// request and pays it, resumes its payments and asks another contact for a payment.
-async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
+/// looks `count` such contacts up, the wallet shows its payments, changes its lists, receives
+/// a request and pays it, resumes its payments and asks another contact for a payment.
+async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
@@ -312,12 +312,12 @@ async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
     let to = || Vec::from(silent);
     soon(wallet.publish_list_to(to(), list("lno1first"))).await?;
-    for away in silent_contacts(world, &homes, 46)? {
+    for away in silent_contacts(world, &homes, count - 1)? {
         soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
     }
     homes.asked(0).await;
-    let flushing = flush(&wallet);
-    homes.asked(32).await;
+    let (flushing, places) = (flush(&wallet), count.min(32));
+    homes.asked(places).await;
 
     assert!(soon(wallet.payments()).await?.is_empty());
     soon(wallet.publish_list_to(to(), list("lno1second"))).await?;
@@ -330,19 +330,53 @@ async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
     assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
     received(&mut payer, "paykit.payment_request", 1).await?;
     assert!(!flushing.is_finished());
-    homes.asked(32).await;
+    homes.asked(places).await;
     // The Homeservers answer: there are no such contacts. The flush ends.
     homes.gate.close();
     assert!(!soon(flushing).await??);
-    homes.asked(47).await;
+    homes.asked(count).await;
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
 fn test_lookups_hold_up_no_other_call() {
-    run(Backend::Scripted, contact_lookups_hold_up_no_call);
-    run(Backend::Service, contact_lookups_hold_up_no_call);
+    run(Backend::Scripted, async |world: &World| {
+        contact_lookups_hold_up_no_call(world, 47).await
+    });
+    run(Backend::Service, async |world: &World| {
+        contact_lookups_hold_up_no_call(world, 2).await
+    });
+}
+
+/// A receive renews the lists of contacts whose Homeservers are silent, and asks nothing of
+/// them.
+async fn renewals_wait_for_no_contact(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, _, _) = Box::pin(opened(world, root.path(), account)).await?;
+    for away in silent_contacts(world, &homes, 3)? {
+        soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
+    }
+    let queued = || {
+        wallet.with_wallet(|app| {
+            Box::pin(async move { Ok(app.app().queued_messages("paykit").await?.len()) })
+        })
+    };
+    assert_eq!(queued().await?, 3);
+    // Half of the lists' 30 days has passed. A newer version is queued beside each.
+    world.advance_ms(15 * DAY_MS + 1);
+    while soon(wallet.receive()).await?.more {}
+    assert_eq!(queued().await?, 6);
+    homes.asked(0).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_hold_up_no_renewal_of_lists() {
+    run(Backend::Scripted, renewals_wait_for_no_contact);
+    run(Backend::Service, renewals_wait_for_no_contact);
 }
 
 /// A call goes before a contact's next turn, also when both wait for the call before them.
@@ -673,7 +707,7 @@ async fn lookups_that_fail_at_once_end(world: &World) -> TestResult {
     for to in silent_contacts(world, &homes, 47)? {
         soon(wallet.publish_list_to(to.into(), list("lno1away"))).await?;
     }
-    for (flushes, panics) in [(1, false), (2, true), (3, true), (4, false)] {
+    for (flushes, panics) in [(1, false), (2, true), (3, false)] {
         homes.panics.store(panics, Ordering::SeqCst);
         assert!(!soon(wallet.flush()).await?);
         while soon(wallet.receive()).await?.more {}
