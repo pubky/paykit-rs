@@ -52,9 +52,10 @@ use paykit_lib::{
     PaymentEndpointPayload, Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, ClaimRead, DispatchCopy, Initiator, KeptBatch,
-    KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, ClaimRead, DispatchCopy,
+    Initiator, KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
+    RecordContent, Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -4849,8 +4850,8 @@ impl Paykit {
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
     /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says that this service held the claim SETTLED where the proof kept is still a lost
-    /// one's: the view kept names no service ([`Paykit::settled_before_a_loss`]).
+    /// it says, once a restore dropped the client's evidence, that this service held the claim
+    /// SETTLED where the proof kept is still a lost one's ([`Paykit::settled_before_a_loss`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -4917,32 +4918,25 @@ impl Paykit {
 
     /// Whether the SETTLED claim `kept` shows is known to come from a service lost since, so
     /// that a FREE view of it isn't a rollback by the service followed now, which never held
-    /// it (Dispatch spec 10.1, 12.6). Only a proof says where a claim was seen: one signed
-    /// before the history the app follows now began ([`Paykit::history_start`]), with nothing
-    /// kept beyond what that proof shows, and no later sighting in the obligation's `mark`,
-    /// which counts the proof's. A view or a mark without a proof names no service, so it may
-    /// be the followed one's, and its loss of the claim still raises the alarm.
+    /// it (Dispatch spec 10.1, 12.6): the service that showed the view is lost, and a proof of
+    /// its own shows the claim settled. Without a proof the loss of the claim raises the alarm.
+    ///
+    /// The obligation's `mark` can still know more than the client's evidence, which a restore
+    /// doesn't keep. After one the app may read the lost service again, before it follows the
+    /// loss, though it had seen the claim SETTLED at the next one: a FREE view there is that
+    /// one's rollback. So no sighting in the mark may be of the history the app follows now
+    /// ([`Paykit::history_start`]).
     async fn settled_before_a_loss(
         &self,
-        kept: Option<&pubky_dispatch_client::app::ClaimEvidence>,
+        kept: Option<&ClaimEvidence>,
         mark: crate::state::SettledObligation,
     ) -> Result<bool> {
-        let Some(kept) = kept else {
+        if !kept.is_some_and(|kept| kept.view_lost && kept.settled_proof.is_some()) {
             return Ok(false);
-        };
-        let Some(proof) = kept
-            .settled_proof
-            .as_ref()
-            .and_then(|proof| pubky_dispatch_core::chain::TransitionProof::peek(proof).ok())
-        else {
-            return Ok(false);
-        };
-        let shown = ClaimView::from_value(&proof.body().state).ok();
-        Ok(shown.as_ref() == Some(&kept.view)
-            && self
-                .history_start()
-                .await?
-                .is_some_and(|start| mark.settled_at_generation.is_some_and(|seen| seen < start)))
+        }
+        let start = self.history_start().await?;
+        let seen = mark.settled_at_generation;
+        Ok(start.is_some_and(|start| seen.is_some_and(|seen| seen < start)))
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
