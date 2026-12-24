@@ -563,16 +563,28 @@ async fn test_unrequested_later_list_record_with_another_list_at_its_version_fla
 #[tokio::test]
 async fn test_unrequested_later_list_record_dropping_a_used_mark_flagged() {
     let w = World::new();
-    let (before, flagged, after) = written_by_the_phone(&w, move |w, value| {
-        // A newer list, but the single-use mark seen dropped: a newer list doesn't reset
-        // `used` (Paykit wire 5.4).
-        let newer = phone_list_version().next().unwrap();
-        value["list"] = stored_list(w, newer, "bc1qnewer");
+    let (before, flagged, after) = written_by_the_phone(&w, move |_, value| {
+        // The same list, but the single-use mark seen of it dropped (Paykit wire 5.4).
         value["used"] = serde_json::json!([]);
     })
     .await;
     assert_eq!(flagged.len(), 1, "{flagged:?}");
     assert_eq!(after, before, "the write was taken");
+}
+
+#[tokio::test]
+async fn test_unrequested_newer_list_record_without_the_older_lists_mark_taken() {
+    let w = World::new();
+    let (before, flagged, after) = written_by_the_phone(&w, move |w, value| {
+        // The marks go with their list: a newer one carries none over (Paykit wire 5.4).
+        let newer = phone_list_version().next().unwrap();
+        value["list"] = stored_list(w, newer, "bc1qnewer");
+        value["used"] = serde_json::json!([]);
+    })
+    .await;
+    assert!(flagged.is_empty(), "{flagged:?}");
+    assert_ne!(after["list"], before["list"]);
+    assert_eq!(after["used"], serde_json::json!([]));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -930,11 +942,12 @@ pub(crate) fn store_bundle_at(
 }
 
 #[tokio::test]
-async fn test_unrequested_list_over_a_value_awaiting_its_epoch_key_keeps_single_use_marks() {
+async fn test_unrequested_list_over_a_value_awaiting_its_epoch_key_placed_once_it_opens() {
     // The wallet paid the single-use endpoint, marked used in the record. The data epoch
     // rotates; the phone gets the new key and writes the record again, sealed at the new
     // epoch, which the wallet holds unopened for now. A newer list is held. Once the
-    // wallet's key comes, late, the record opens and the list is placed with the mark.
+    // wallet's key comes, late, the record opens and the list is placed over the older one,
+    // whose mark goes with it (Paykit wire 5.4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
@@ -997,12 +1010,12 @@ async fn test_unrequested_list_over_a_value_awaiting_its_epoch_key_keeps_single_
         .await;
     wallet.receive(None).await.unwrap();
     assert!(wallet.held_lists().await.unwrap().is_empty());
-    // The key comes late: the record opens with its mark, and the list is placed on it.
+    // The key comes late: the record opens, and the list is placed on it.
     store_bundle(&w, wallet.app_id(), &wallet.app().cert().clone());
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     let (_, value) = list_record(&wallet, &w).await;
-    assert_eq!(value["used"].as_array().unwrap().len(), 1, "{value}");
+    assert_eq!(value["used"], serde_json::json!([]), "{value}");
     assert_eq!(value["msg_ids"].as_array().unwrap().len(), 2, "{value}");
     assert!(wallet.held_lists().await.unwrap().is_empty());
 }
@@ -1196,7 +1209,7 @@ async fn test_unrequested_list_above_the_payees_generation_not_paid() {
 async fn test_unrequested_single_use_endpoint_used_consumes_the_whole_version() {
     // Paying one single-use endpoint of a list version consumes that version: neither its
     // other single-use endpoint nor its reusable one is paid, and the payee is asked for a
-    // newer list. A mark at an older version consumes nothing of the newer one (Paykit wire
+    // newer list. A mark goes with its list and consumes nothing of a newer one (Paykit wire
     // 5.4, spec 8.4).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -1263,8 +1276,8 @@ async fn test_unrequested_single_use_endpoint_used_consumes_the_whole_version() 
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.all_executions().len(), 2);
     let used = used_entries(&wallet, &w).await;
-    assert_eq!(used.len(), 2, "{used:?}");
-    assert_eq!(used[1]["version"], serde_json::to_value(second).unwrap());
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0]["version"], serde_json::to_value(second).unwrap());
 }
 
 #[tokio::test]
@@ -1452,8 +1465,7 @@ async fn test_unrequested_marks_kept_through_a_fresh_restore() {
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
     let mut shop = w.shop().await;
-    // The wallet pays the first list's single-use endpoint, and the phone a newer list's:
-    // the wallet reads both marks.
+    // The phone pays the list's single-use endpoint, and the wallet reads the mark.
     w.list_to_alice(
         &mut shop,
         &[wallet.app_id(), phone.app_id()],
@@ -1461,22 +1473,8 @@ async fn test_unrequested_marks_kept_through_a_fresh_restore() {
     )
     .await;
     wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    let (_, marked) = list_record(&wallet, &w).await;
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), phone.app_id()],
-        list_version(1, 2),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
+    let target = shop_list_target(&w, &shop);
     let paid = phone
         .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
         .await
@@ -1484,21 +1482,20 @@ async fn test_unrequested_marks_kept_through_a_fresh_restore() {
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     wallet.receive(None).await.unwrap();
-    let (_, both) = list_record(&wallet, &w).await;
-    assert_eq!(both["used"].as_array().unwrap().len(), 2, "{both}");
+    let (_, marked) = list_record(&wallet, &w).await;
+    assert_eq!(marked["used"].as_array().unwrap().len(), 1, "{marked}");
     // Restored onto a fresh store, the wallet keeps what it saw of the record (Dispatch spec
-    // 12.4): a newly joined app's write of the newer list with the first mark only drops a
-    // mark it saw, so it isn't taken, and the paid endpoint isn't paid again (Paykit wire
-    // 5.4, "Seen lists").
+    // 12.4): a newly joined app's write of the same list without the mark isn't taken, and
+    // the paid endpoint isn't paid again (Paykit wire 5.4, "Seen lists").
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
     restored.receive(None).await.unwrap();
-    let mut first_only = both.clone();
-    first_only["used"] = marked["used"].clone();
+    let mut unmarked = marked.clone();
+    unmarked["used"] = serde_json::json!([]);
     let mut tablet = w.wallet("tablet").await;
     tablet.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut tablet, &target, Some(&first_only)).await;
+    put_list_record(&mut tablet, &target, Some(&unmarked)).await;
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().flagged_writes().await.unwrap().len(), 1);
     let again = restored
@@ -1509,7 +1506,7 @@ async fn test_unrequested_marks_kept_through_a_fresh_restore() {
         !matches!(again, Ok(PayOutcome::Paid { .. })),
         "the paid single-use endpoint was paid again: {again:?}"
     );
-    assert_eq!(w.rail.all_executions().len(), 2);
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 /// `app` writes `value`, or a delete, at the `payment_lists` record `target`, outside the

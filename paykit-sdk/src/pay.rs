@@ -2483,6 +2483,21 @@ pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> 
     !restored || declaration.history_survives_restore
 }
 
+/// Whether the method's history still answers for `entry`'s handoff at the device clock `now`:
+/// it keeps one, for the entry's age ([`retained`]), and it vouches for the entry
+/// ([`history_vouches`]). Only then does a resume still ask about a finished handoff. A
+/// receive that leaves the question to the resume also needs to know when the handoff was,
+/// where the method declares a retention ([`JournalEntry::handoff_journaled_at`]).
+pub(crate) fn history_covers(
+    declaration: &RailDeclaration,
+    entry: &JournalEntry,
+    now: u64,
+) -> bool {
+    declaration.history
+        && retained(declaration.history_retention_ms, entry.journaled_at_ms, now)
+        && history_vouches(declaration, entry.restored_for_history())
+}
+
 /// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
 /// the method gave, and whether it was its own answer to the handoff
 /// ([`crate::Rail::handoff_answer`]) or one read from its history ([`crate::Rail::payment_by`]).
@@ -3030,7 +3045,8 @@ impl Paykit {
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] waits for the user to
     /// confirm a resume, or to end the Allowance where none is offered
     /// ([`Paykit::allowance_resume`]); [`Refusal::NotNow`] waits for a later read or answer,
-    /// such as an unblock of the counterparty.
+    /// such as the receive that judges a message of the payee waiting until then (Paykit spec
+    /// 8.1) or an unblock of the counterparty.
     pub async fn pay_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3291,6 +3307,9 @@ impl Paykit {
             let floor = self.shared_floor().await?;
             if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
                 return Err(AutomaticHold::Floor(floor).refusal().into());
+            }
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
         }
         // Held after a restore: paid only once the user has seen the payee may have
@@ -10672,13 +10691,7 @@ impl Paykit {
                 continue;
             }
             worked = true;
-            let kept = declaration.history
-                && retained(
-                    declaration.history_retention_ms,
-                    entry.journaled_at_ms,
-                    self.now(),
-                )
-                && history_vouches(&declaration, entry.restored_for_history());
+            let kept = history_covers(&declaration, &entry, self.now());
             // The method's own answer to the handoff, such as a late `pay` answer a binding
             // keeps, needs no history: a `Paid` one is taken past the window too, so the
             // payment is journaled with its proof before the question is let go (Paykit spec
@@ -10930,10 +10943,12 @@ impl Paykit {
     }
 
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer
-    /// be paid (Paykit spec 8.1): this app keeps a stop for it, or the request record the
-    /// Dispatch holds, read again, shows it cancelled or rejected, or isn't there (a `404`
-    /// included, whatever copy this app keeps) or doesn't read as the request, a newer write
-    /// this app refused included, so nothing shows it still open; or the request is held
+    /// be paid (Paykit spec 8.1): a message of the payee waits to be judged
+    /// ([`Paykit::unjudged_message`]), or this app keeps a stop for the request, or the
+    /// request record the Dispatch holds, read again, shows it cancelled or rejected, or
+    /// isn't there (a `404` included, whatever copy this app keeps) or doesn't read as the
+    /// request, a newer write this app refused included, so nothing shows it still open; or
+    /// the request is held
     /// after a restore or a `missed` item until the user confirms it (Paykit spec 7.2,
     /// [`Paykit::confirm_possibly_cancelled`]); or the record holds `manual_only` for an
     /// attempt the user did not start, or the request is a one-time one dated before the
@@ -10950,6 +10965,11 @@ impl Paykit {
         // An earlier-generation handoff is never repeated after a provider loss
         // (Paykit spec 7.3).
         if self.handed_off_before_loss(entry).await? {
+            return Ok(true);
+        }
+        // A repeat is an automatic payment, whoever started the attempt: none while a message
+        // of the payee waits to be judged (Paykit spec 8.1, "Messages not judged yet").
+        if self.unjudged_message(&entry.payee).await?.is_some() {
             return Ok(true);
         }
         // A repeat is an automatic payment: none while its request record or its list's
@@ -11238,6 +11258,9 @@ impl Paykit {
     /// - A first handoff that ends a wait reads its records with the rest of the wait's
     ///   judgment ([`Paykit::wait_ended`]).
     ///
+    /// An automatic handoff to a payee whose message waits to be judged is held before those
+    /// reads ([`Paykit::unjudged_message`]): none of them judges such a message.
+    ///
     /// A block, a cancellation, a rejection, an end or a raise of the floor that another own
     /// app applies after its read is too late for this payment (Paykit spec 14).
     ///
@@ -11270,6 +11293,9 @@ impl Paykit {
         }
         let mut deny_list_at = None;
         if automatic {
+            if self.unjudged_message(&entry.payee).await?.is_some() {
+                return Ok(HOLD);
+            }
             let held = on_heap(|| self.read_allowance_for_handoff(entry, kind)).await;
             if let Some(stop) = allowance_stop(kind, held)? {
                 return Ok(Some(stop));
@@ -11857,9 +11883,31 @@ impl Paykit {
             .await
     }
 
+    /// The refusal of every automatic payment to `payee`, a repeat included, and of an
+    /// acceptance under an Allowance, while a message that names them as its sender waits before
+    /// this app has judged it (Paykit spec 8.1, "Messages not judged yet"; 8.2): on its feed, for
+    /// whatever reason; stored because its sender couldn't be checked, or not readable; or their
+    /// cancellation or `allowance_end`, stored for whatever reason before this app keeps its
+    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. What the user starts never
+    /// asks.
+    ///
+    /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
+    /// once the message is judged or no longer stored. A sender not verified yet may be named
+    /// falsely, which delays what is automatic to the payee until then, and does no more.
+    pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
+        let waits =
+            self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await?;
+        Ok(
+            waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                "Paykit spec 8.1: a message from the payee waits to be judged",
+            ))),
+        )
+    }
+
     /// The last checks before the payment method's call, after a first handoff's `Paying` is
     /// journaled (Paykit spec 7.2 step 1, "Handoff window"): the judgment of the payer's
-    /// records as the pass left them held ([`Paykit::judge_handoff`]) and
+    /// records as the pass left them held ([`Paykit::judge_handoff`]), for an automatic handoff
+    /// whether a message of the payee waits to be judged ([`Paykit::unjudged_message`]), and
     /// [`Paykit::final_gates`], with no request. A first payment to a message-carried
     /// destination can use a late Dispatch confirmation of the exact signed seller identity
     /// already checked. Taking it awaits storage, so both are judged again. A public endpoint
@@ -11882,6 +11930,11 @@ impl Paykit {
                 Some(FinalCheck::AgedCopy) => true,
                 Some(stop) => return Ok(stop),
             };
+            // Asked from the app's own state at this last check too, whatever the pass found
+            // (Paykit spec 8.1, "Messages not judged yet").
+            if by == Initiator::Automatic && self.unjudged_message(&entry.payee).await?.is_some() {
+                return Ok(FinalCheck::Hold);
+            }
             // Whether the Dispatch's answer confirms the document checked, and whether it learned
             // anything at all: once finished, the answer carries the status of the newest
             // lookup, which can hide a copy this one read, and a lookup that failed can still
@@ -14493,16 +14546,8 @@ mod judged_plan_tests {
         w: Dispatches,
     }
 
-    async fn requested(schedule: Option<Recurrence>) -> Requested {
-        let w = Dispatches::new();
-        let pay = || AppScopes::new().pay().build().unwrap();
-        let mut wallet = Box::pin(w.join(&w.alice, "wallet", pay())).await;
-        let phone = Box::pin(w.join(&w.alice, "phone", pay())).await;
-        let scopes = AppScopes::new().request().build().unwrap();
-        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
-        let rail = Arc::new(FakeRail::with_clock(w.clock.clone()));
-        wallet.rail = rail.clone();
-        wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    /// A request for 1 btc, recurring with a `schedule`.
+    fn draft(schedule: Option<Recurrence>) -> RequestDraft {
         let mut endpoints = BTreeMap::new();
         endpoints.insert(
             PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
@@ -14519,7 +14564,20 @@ mod judged_plan_tests {
         if let Some(schedule) = schedule {
             draft = draft.with_recurrence(schedule);
         }
-        let sent = Box::pin(shop.send_request(wallet.identity(), draft))
+        draft
+    }
+
+    async fn requested(schedule: Option<Recurrence>) -> Requested {
+        let w = Dispatches::new();
+        let pay = || AppScopes::new().pay().build().unwrap();
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", pay())).await;
+        let phone = Box::pin(w.join(&w.alice, "phone", pay())).await;
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
+        let rail = Arc::new(FakeRail::with_clock(w.clock.clone()));
+        wallet.rail = rail.clone();
+        wallet.app_mut().invite(&shop.identity()).await.unwrap();
+        let sent = Box::pin(shop.send_request(wallet.identity(), draft(schedule)))
             .await
             .unwrap();
         let request = sent.request.unwrap();
@@ -14603,92 +14661,147 @@ mod judged_plan_tests {
         }
     }
 
+    /// An automatic payment of an hour bob asks for, one second before that hour ends, taken
+    /// through the pass of reads to its journaled `Paying`.
+    struct Paying {
+        r: Requested,
+        hour: PeriodRef,
+        entry: JournalEntry,
+        payee: PeerIdentity,
+        kind: Handoff,
+    }
+
+    impl Paying {
+        const BY: Initiator = Initiator::Automatic;
+
+        async fn new() -> Self {
+            let rule = AnchoredRule::new(START_MS, 1, Unit::Hour).unwrap();
+            let schedule = Recurrence::new(rule, START_MS, None).unwrap();
+            let hour = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+            let mut r = Box::pin(requested(Some(schedule))).await;
+            r.wallet.accept_subscription(&r.request).await.unwrap();
+            r.w.clock.set_ms(hour.ends_at - 1_000);
+            // Its copy of the deny list is read, and its read before the handoff then fails: the
+            // attempt is held before `Paying`.
+            r.wallet.deny_list_now().await.unwrap();
+            r.w.alice.dispatch().fail_next(Fault::Error {
+                path: "/allow".into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+            let price = crate::PeriodPrice::RequestedAmount;
+            let held = Box::pin(r.wallet.pay_period_automatically(&r.request, &hour, price)).await;
+            let held = held.outcome.unwrap();
+            assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+            let entry = r.wallet.journal_entry(&held.attempt_id()).await;
+            let mut entry = entry.unwrap().unwrap();
+            assert_eq!(entry.stage, Stage::Attempted);
+
+            let by = Self::BY;
+            let claim = r.wallet.app.read_claim(&entry.obligation).await.unwrap();
+            let carrier = entry.kept_carrier(&r.wallet.identity()).unwrap();
+            let view = claim.unwrap().view;
+            let payee = Box::pin(
+                r.wallet
+                    .pay_gate(&mut entry, &carrier, &view, by, None, false),
+            );
+            let Ok(payee) = payee.await.unwrap() else {
+                panic!("the pay gate holds");
+            };
+            let now = r.w.clock.now_ms();
+            let kind = Handoff::First {
+                answered: Answered {
+                    opened_at_ms: now,
+                    wall_ms: now,
+                    at: web_time::Instant::now(),
+                },
+                blocked_confirmed: false,
+                renewed: None,
+                confirmed_for: None,
+            };
+            let checked = Box::pin(
+                r.wallet
+                    .final_payment_check(&mut entry, payee, by, None, kind),
+            );
+            let (check, payee) = checked.await.unwrap();
+            assert_eq!(check, FinalCheck::Pay);
+            r.wallet.set_stage(&mut entry, Stage::Paying).await.unwrap();
+            Self {
+                r,
+                hour,
+                entry,
+                payee,
+                kind,
+            }
+        }
+
+        async fn fence(&mut self) -> FinalCheck {
+            let payee = self.payee.clone();
+            let wallet = &mut self.r.wallet;
+            let fence = wallet.payment_fence(&self.entry, payee, Self::BY, None, self.kind);
+            Box::pin(fence).await.unwrap()
+        }
+
+        /// What the payment returns once the last check `stopped` it, and the stage its attempt
+        /// is left at. The method was never called.
+        async fn end(mut self, stopped: FinalCheck) -> (Result<PayOutcome>, Stage) {
+            let flags = (false, false, None, Vec::new());
+            let wallet = &mut self.r.wallet;
+            let ended = wallet.stopped_before_the_call(self.entry, self.kind, stopped, flags);
+            let ended = Box::pin(ended).await;
+            assert!(self.r.rail.all_pay_calls().is_empty());
+            let payment = self.r.wallet.payments().await.unwrap().remove(0);
+            (ended, payment.stage)
+        }
+    }
+
     #[tokio::test]
     async fn test_pay_period_window_ended_by_service_time_after_the_reads_fails_the_attempt() {
         // The judgment after `Paying` takes the highest service time verified by then: an
         // answer verified since the reads shows the hour's automatic window ended, and the
         // attempt is written `failed`, the method not called (Paykit spec 8.2). The device
         // clock alone past that end shows nothing.
-        let rule = AnchoredRule::new(START_MS, 1, Unit::Hour).unwrap();
-        let schedule = Recurrence::new(rule, START_MS, None).unwrap();
-        let hour = PeriodRef::from(schedule.periods(1).unwrap()[0]);
-        let mut r = Box::pin(requested(Some(schedule))).await;
-        r.wallet.accept_subscription(&r.request).await.unwrap();
-        r.w.clock.set_ms(hour.ends_at - 1_000);
-        // Its copy of the deny list is read, and its read before the handoff then fails: the
-        // attempt is held before `Paying`.
-        r.wallet.deny_list_now().await.unwrap();
-        r.w.alice.dispatch().fail_next(Fault::Error {
-            path: "/allow".into(),
-            code: ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        });
-        let price = crate::PeriodPrice::RequestedAmount;
-        let held = Box::pin(r.wallet.pay_period_automatically(&r.request, &hour, price)).await;
-        let held = held.outcome.unwrap();
-        assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
-        let entry = r.wallet.journal_entry(&held.attempt_id()).await;
-        let mut entry = entry.unwrap().unwrap();
-        assert_eq!(entry.stage, Stage::Attempted);
-
-        let by = Initiator::Automatic;
-        let claim = r.wallet.app.read_claim(&entry.obligation).await.unwrap();
-        let carrier = entry.kept_carrier(&r.wallet.identity()).unwrap();
-        let view = claim.unwrap().view;
-        let payee = Box::pin(
-            r.wallet
-                .pay_gate(&mut entry, &carrier, &view, by, None, false),
-        );
-        let Ok(payee) = payee.await.unwrap() else {
-            panic!("the pay gate holds");
-        };
-        let now = r.w.clock.now_ms();
-        let kind = Handoff::First {
-            answered: Answered {
-                opened_at_ms: now,
-                wall_ms: now,
-                at: web_time::Instant::now(),
-            },
-            blocked_confirmed: false,
-            renewed: None,
-            confirmed_for: None,
-        };
-        let checked = Box::pin(
-            r.wallet
-                .final_payment_check(&mut entry, payee, by, None, kind),
-        );
-        let (check, payee) = checked.await.unwrap();
-        assert_eq!(check, FinalCheck::Pay);
-        r.wallet.set_stage(&mut entry, Stage::Paying).await.unwrap();
-
-        r.w.clock.set_ms(hour.ends_at + 1_000);
-        let fence = Box::pin(
-            r.wallet
-                .payment_fence(&entry, payee.clone(), by, None, kind),
-        );
-        assert_eq!(fence.await.unwrap(), FinalCheck::Pay);
-        r.wallet.deny_list_now().await.unwrap();
-        assert!(r.wallet.service_time() >= Some(hour.ends_at));
-        let fence = Box::pin(r.wallet.payment_fence(&entry, payee, by, None, kind));
-        let stopped = fence.await.unwrap();
+        let mut p = Box::pin(Paying::new()).await;
+        p.r.w.clock.set_ms(p.hour.ends_at + 1_000);
+        assert_eq!(p.fence().await, FinalCheck::Pay);
+        p.r.wallet.deny_list_now().await.unwrap();
+        assert!(p.r.wallet.service_time() >= Some(p.hour.ends_at));
+        let stopped = p.fence().await;
         assert!(
             matches!(stopped, FinalCheck::Refused(Refusal::NotAutomatic(_))),
             "{stopped:?}"
         );
-        let staged_flags = (false, false, None, Vec::new());
-        let ended = Box::pin(
-            r.wallet
-                .stopped_before_the_call(entry, kind, stopped, staged_flags),
-        )
-        .await;
+        let (ended, stage) = p.end(stopped).await;
         assert!(
             matches!(&ended, Err(PaykitError::Refused(Refusal::AttemptFailed(why)))
                 if matches!(**why, Refusal::NotAutomatic(_))),
             "{ended:?}"
         );
-        let payment = r.wallet.payments().await.unwrap().remove(0);
-        assert_eq!(payment.stage, Stage::Finished);
-        assert!(r.rail.all_pay_calls().is_empty());
+        assert_eq!(stage, Stage::Finished);
+    }
+
+    #[tokio::test]
+    async fn test_pay_period_message_waiting_at_the_last_check_holds_the_handoff() {
+        // A message of bob's new app comes once `Paying` is journaled, and waits as no
+        // Homeserver shows that app: the last check holds the handoff, whatever the pass found
+        // before (Paykit spec 8.1, "Messages not judged yet").
+        let mut p = Box::pin(Paying::new()).await;
+        let scopes = AppScopes::new().request().build().unwrap();
+        let mut till = Box::pin(p.r.w.join(&p.r.w.bob, "till", scopes)).await;
+        assert_eq!(p.fence().await, FinalCheck::Pay);
+        let sent = till.send_request(p.r.wallet.identity(), draft(None));
+        Box::pin(sent).await.unwrap();
+        p.r.w.homeserver.set_down(true);
+        Box::pin(p.r.wallet.receive(None)).await.unwrap();
+        p.r.w.homeserver.set_down(false);
+        let bob = p.r.request.payee;
+        assert!(p.r.wallet.app.has_undecided_from(&bob).await.unwrap());
+
+        let stopped = p.fence().await;
+        assert_eq!(stopped, FinalCheck::Hold);
+        let (held, stage) = p.end(stopped).await;
+        assert!(matches!(held, Ok(PayOutcome::Pending { .. })), "{held:?}");
+        assert_eq!(stage, Stage::Attempted);
     }
 
     #[tokio::test]

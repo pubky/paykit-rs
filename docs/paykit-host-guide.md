@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/b129688a5fd8515971aa1cfcff8a955f7dbf2a8a/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/0794d2ffdbec19827ee0f41831b3d4697c68b635/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1124,7 +1124,9 @@ the subscription.
 The host schedules payments and records the user's recurring-payment policy. Accepting a
 subscription schedules no payment. To fund it from an Allowance, its approving payer wallet
 calls `accept_subscription_under_allowance` with the request and its permanent Allowance
-handle. For each eligible occurrence, call `pay_period_under_allowance` with that request
+handle. While a message from the payee waits to be judged, that call answers `NotNow`
+(`read_again`): call `receive`, then accept again; the user can accept meanwhile (Paykit spec
+8.2). For each eligible occurrence, call `pay_period_under_allowance` with that request
 and its exact Billing Period. The wallet checks the pinned Allowance, available budget and
 payment method before it pays. A rate-priced endpoint requires a different funding decision.
 The protocol lets the user move a subscription's future Billing Periods to another accepted
@@ -1188,6 +1190,16 @@ authorized quote through `PayOptions::with_rate_authorized`.
 The SDK checks the automatic payment window, the request and period records, and the
 usual payment restrictions again before handoff. A missed period remains available for
 `pay_period` when its other payment conditions hold.
+
+While a message from the payee waits to be judged, such as when their Homeserver couldn't be
+reached during `receive`, no automatic payment goes to them, by policy or under an Allowance:
+the message may be their cancellation (Paykit spec 8.1). The same holds while their
+cancellation or `allowance_end` is stored locally because it couldn't be processed yet, until
+the SDK keeps its stop, and while a stored message of theirs can't be read. The call answers
+`NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
+Ask the user nothing: call `receive`, then make the payment again. `resume_payments` likewise
+repeats no payment to them meanwhile, also none the user started, and reports it `Uncertain`.
+Payments to others go on, and so does a payment the user starts.
 
 ### Cancelling a subscription
 
@@ -1358,7 +1370,7 @@ After a stop during the call, or `maybe_sent`:
 
 ### Crediting a payment exactly once
 
-Which payment-method output a proof names is the integrator's to check: Paykit names no payment method and checks no method's outputs. The wallet's `Rail::verify` checks the evidence and returns the time it dates the payment. `Rail::settlement_id` returns the identifier of the settlement the proof pays, 1 to 1,024 bytes. For example, a Bitcoin method could check the transaction and output a proof names, and return them as the settlement ID.
+Which payment-method output a proof names is the integrator's to check: Paykit names no payment method and checks no method's outputs. The wallet's `Rail::verify` checks the evidence and returns the time it dates the payment. `Rail::settlement_id` returns the identifier of the settlement the proof pays, 1 to 1,024 bytes. For Bitcoin and USDT, return exactly the identifier their documents define: for an on-chain Bitcoin payment the byte `01` and the output script, for a Lightning payment the payment hash ([Bitcoin payment proofs](../specs/bitcoin-payment-proofs.md#the-settlement-id)), and for USDT the one in [USDT payment proofs](../specs/usdt-payment-proofs.md#the-settlement-id). All of the payee's apps find a settlement's mark by this identifier. Two apps that name the same settlement differently, or one app that names it differently after an update, could credit it twice.
 
 `Paykit::confirm_payment` credits a payment by storing its signed receipt, the settlement the receipt is for and the settlement's mark in one batch. The record and the mark are shared by the payee's own apps: once either is visible, no other credit of the settlement is made, whether for another request, a Billing Period or a payment without a request. This holds whatever the payment method can say then of the earlier proof. A repeat for the same occurrence returns its existing receipt. A provider loss can hide an earlier mark from the app deciding. When the SDK can't tell whether the settlement was already credited, it refuses with `Refusal::MaybeCredited`; when the settlement's bucket is full, or the Dispatch refuses the bucket for its size, with `Refusal::SettlementBucketFull`. While the bucket can't be read for now, it refuses with `Refusal::DispatchUnavailable` instead, unless a mark it holds already decides: no confirmation credits the payment then, and the same call decides again once the Dispatch answers. A quota refusal of the bucket leaves the receipt's batch kept instead, as "Selling with a request" says. No confirmation credits it by hand: while the quota is still full, a call with `with_unmarked_credit_confirmed` fails with the Dispatch's quota error and sends nothing new, and once room has freed, the kept batch applies first and the call returns its original receipt. For `MaybeCredited` and `SettlementBucketFull`, a wallet shows the payment as received but unconfirmed and asks nothing. Only a shop operator should credit it by hand. Show the operator the risk and retry with `Paykit::confirm_payment_with` only after explicit confirmation. Use `with_maybe_credited_confirmed` for the first refusal and `with_unmarked_credit_confirmed` for the second. Keep each confirmation for the same record. A credit can need both when the bucket is full and an earlier credit can't be ruled out. The first is still refused when the app takes no current bucket from the Dispatch's answer, or when a bucket seen before is gone with no provider loss to explain it. A credit without a mark can duplicate a credit made elsewhere.
 
@@ -1552,7 +1564,7 @@ The call answers within `limitMs`, and never takes longer than 5 seconds, also w
 - `TakenOver`: another copy of the app took over ("When another copy of this app takes over"), whether the wallet already knew it or this call found it out. Only this device's keys and state are gone. The other device goes on under the same App ID, so a backup you keep for that App ID is the other device's: leave it. Never tell the user to remove the app here, since that would cut the other device off.
 - `Pending`: it isn't known to have left, for example because the device is offline. Show no error. Another copy may have taken over without this one knowing, so leave the backup here too. The app may stay listed as one of the identity's apps until the user removes it in the app that manages their Pubky identity.
 
-`Left` is also the answer when the app's certificate had expired, though the app wasn't taken off the list of the identity's apps then: it stays there until the user removes it. A copy of the app on another device can go on after a renewal, so if there may be one, keep the backup.
+`Pending` is also the answer when the app's certificate had expired, since the Dispatch takes no leave then, and for a wallet that was just restored from a backup and signs out before its first `receive`: it took nothing over yet, so the device the backup came from goes on.
 
 Whatever it answered, an error included, the wallet does nothing any more: it is closed, its store is released, and its other calls, a `feedWait` that is still waiting included, answer `Closed`, except `appId` and `identity`, which still answer. Finish the sign-out at once: let go of the wallet, then delete its store and the app's keys. To let go of it, call `close()` in Kotlin and `uniffiDestroy()` in React Native, and drop the last reference in Swift. A call your app was already given, such as `pay`, runs to its own end, and Paykit no longer uses its answer. The leave doesn't stop a call of the `WalletHost`, such as `resumeAppApprovals`: let one that is running answer, which it does within its own limits, before you delete the store, since that holds the signer's records too.
 
@@ -1906,7 +1918,7 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | End of an accepted Allowance | Released while the Allowance record holds it, judged as an end the app made unless the user's origin is known. For a conflicted Allowance it is withdrawn with no notice: an end is never sent for one. When the record no longer shows it and the Allowance is still open, it is withdrawn with `StopNotRecorded`, whose `stop` names the Allowance's record, and the user may end that Allowance again. |
 | Payment proof | Released while the payer's record holds it and no receipt for its attempt. With a receipt recorded it is withdrawn and nothing is owed. When the record holds neither, it is withdrawn and told as every withdrawal is, as `DeliveryUnknown` or, never tried, as `MessageUndelivered`: reconcile the payment with the payee. |
 | One-time or recurring Payment Request | Withdrawn. Show the original first. If the payer never answered, the user may authorize a new request. |
-| Period details | Withdrawn. The payee may issue new details for an open period, within its limit of eight. The payer may ask for the originals by re-send request. |
+| Period details | Withdrawn. The payee may issue new details for an open period. The payer may ask for the originals by re-send request. |
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
 | Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |
@@ -2085,7 +2097,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `record_renewal_refused` | `NotNowReason::RecordRenewalRefused` | `RetryLater` | The app refused the renewed certificate its signer issued last, so its own record can't change until the signer's next renewal. Only the record waits: payments, messages and `receive` go on, except after a restore whose first read waits too ("Publish a public endpoint"). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it. The user has nothing to do: keep the edit, and make it again after a `receive` that takes a later renewal (`AccountEvent.CertificateTaken`). A `receive` alone doesn't end it. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
-| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed: `receive`, then call again. |
+| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed, or a message from the payee waits to be judged before an automatic payment, or an acceptance under an Allowance: `receive`, then call again. |
 | `earlier_write_unresolved` | `NotNowReason::EarlierWriteUnresolved` | `RetryLater` | Call again once the earlier write is answered, after `receive`. |
 | `pending_proposals_full` | `HeldForUserReason::PendingProposalsFull` | `NeedsUser` | Eight of this wallet's Allowance proposals to the counterparty are pending: show them; one answered makes room, and a conflicted one counts until the user discards or withdraws it. |
 | `allowance_ledger_full` | `HeldForUserReason::AllowanceLedgerFull` | `NeedsUser` | The Allowance ledger has no room for this payment: show it; earlier payments' outcomes resolving may make room, or not. The user may pay by hand. |

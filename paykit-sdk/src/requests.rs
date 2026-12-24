@@ -832,6 +832,13 @@ impl std::fmt::Debug for PayeeActivity {
     }
 }
 
+/// Whether the cancellation `message` can be a payee's, which stops a payment of this identity:
+/// it names no label, and its app sells. Any other is a payer's, of a request this identity
+/// sent (Paykit spec 3.3, 3.4).
+pub(crate) fn payee_cancels(message: &StoredMessage) -> bool {
+    message.body().label().is_none() && paykit_lib::scopes::acts_as_payee(message.cert().scopes())
+}
+
 /// Whether `stop`, a payee's cancellation kept as the stop for the payer's request record that
 /// `record` reads as, stops that request (Paykit spec 3.4, 8.1): the one rule of every reader
 /// of a kept stop, the attempts, the request's view, the period details' window and the later
@@ -2606,7 +2613,7 @@ impl Paykit {
     /// Every cancellation kept as a stop of the request record at `target`, by its key, each
     /// read bound to its key, as a restore reads it (`state::Stored`): one that fails it is a
     /// corrupt store, never no stop.
-    async fn kept_stop_copies(
+    pub(crate) async fn kept_stop_copies(
         &self,
         target: &ActivityTarget,
     ) -> Result<std::collections::BTreeMap<String, (ReceivedAt, StoredMessage)>> {
@@ -3744,7 +3751,10 @@ impl Paykit {
     /// As [`Paykit::accept_subscription`]. A missing grant, a held request or terms that
     /// do not cover the request refuse automatic acceptance. So does a request that may be an
     /// old one sent again after a restore or a `missed` item ([`Refusal::NotAutomatic`]; Paykit
-    /// spec 7.2): the user may accept it by hand.
+    /// spec 7.2): the user may accept it by hand. While a message from the payee waits to be
+    /// judged, which may be their cancellation or `allowance_end`,
+    /// [`crate::NotNowReason::ReadAgain`], with nothing written: receive, then call again
+    /// (Paykit spec 8.1, "Messages not judged yet"; 8.2). The user may accept meanwhile.
     pub async fn accept_subscription_under_allowance(
         &mut self,
         request: &RequestRef,
@@ -3866,6 +3876,11 @@ impl Paykit {
             }
             if self.pause_at(&request_key).await?.blocks_automatic() {
                 return Err(crate::pay::AutomaticHold::Paused.refusal().into());
+            }
+            // An acceptance under an Allowance waits as a payment under it does (Paykit spec
+            // 8.2). Only a receive changes the answer, and none runs before the batch.
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
             let conditions = self.app.record_condition(&request_key).await?;
             let reservation = on_heap(|| self.allowance_reservation(key, &request.payee)).await?;
