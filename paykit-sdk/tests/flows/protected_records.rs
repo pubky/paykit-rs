@@ -174,7 +174,7 @@ impl Transport for StripProofTransport {
 
 /// Another own app, holding `target`'s write scope and none of this version's rules, submits a
 /// proved delete (`record.put` with sealed empty plaintext) of it at its current version.
-async fn inject_proved_delete(
+pub(crate) async fn inject_proved_delete(
     signer: &TestSigner,
     reader: &Paykit,
     target: &RecordTarget,
@@ -292,7 +292,7 @@ async fn assert_protected_record_guards(
         .expect("verified value before delete")
         .to_vec();
 
-    // Local delete APIs are refused up front by `PaykitProtocol::delete_forbidden`.
+    // The records leave the Dispatch only through their history (`PaykitProtocol::history_of`).
     assert!(matches!(
         wallet
             .app_mut()

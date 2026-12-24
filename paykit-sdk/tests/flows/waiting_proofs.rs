@@ -599,19 +599,6 @@ async fn fill_bucket(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptI
     .await;
 }
 
-/// The settlement ID the fake rail names for `attempt`'s payment.
-async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
-    let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
-        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
-            .await
-            .unwrap()
-    else {
-        panic!("not paid")
-    };
-    paykit_sdk::rail::Rail::settlement_id(&*w.rail, &endpoint("btc-lightning-bolt12"), &paid.proof)
-        .unwrap()
-}
-
 /// Mark `attempt`'s payment without a request as credited in the shop's settlement bucket, as
 /// the own app that credited it does.
 pub(crate) async fn mark_credited(w: &World, shop: &mut Paykit, attempt: paykit_lib::AttemptId) {

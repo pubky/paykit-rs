@@ -1,15 +1,15 @@
 //! A record that isn't at the Dispatch in an account whose finished payments were moved to the
 //! Homeserver (Paykit spec 6.1, "Not here"; Paykit wire 5.11). Its old payments are never made
-//! automatically, and by hand over the doubt that they may already be paid once their claim
-//! can't tell any more; its payee opens no second record of an old Billing Period or of a
+//! automatically, and by hand over the doubt that they may already be paid, unless a deadline
+//! shows that their record never moved; its payee opens no second record of an old Billing Period or of a
 //! credited payment. An account that moved none goes on as ever.
 
+use paykit_lib::bodies::PaymentDeadline;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_lib::history::{CLAIM_KEPT_MS, MOVED_AFTER_MS};
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef,
-    RequestStatus,
+    PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
@@ -42,12 +42,12 @@ pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
 
 /// Bob's request of `draft` to alice, without an end, signed now by his shop and not
 /// delivered.
-fn signed(w: &World, draft: RequestDraft) -> (MessagePlaintext, RequestRef) {
+pub(crate) fn signed(w: &World, draft: RequestDraft) -> (MessagePlaintext, RequestRef) {
     let body = paykit_lib::bodies::PaymentRequest {
         amount: draft.amount,
         payment_reference: draft.payment_reference,
         proposal_expires_at: None,
-        payment_deadline: None,
+        payment_deadline: draft.payment_deadline_ms.map(PaymentDeadline::At),
         recurrence: draft.recurrence,
         destination: draft.destination,
         per_period_endpoints: false,
@@ -74,7 +74,7 @@ fn signed(w: &World, draft: RequestDraft) -> (MessagePlaintext, RequestRef) {
 /// Alice's wallet and bob's shop, and his request of `draft`, which her inbox accepts only
 /// `after_ms` later, as a copy sent again; `moved` whether records of hers were moved. The
 /// wallet hasn't read it.
-async fn sent_again(
+pub(crate) async fn sent_again(
     w: &World,
     draft: RequestDraft,
     after_ms: u64,
@@ -92,54 +92,32 @@ async fn sent_again(
     (wallet, shop, request)
 }
 
-/// Go on to `at_ms`, more than a certificate's life ahead of the start, with the certificates
-/// of alice's `wallet` and bob's `shop` renewed on the way.
-async fn go_on_to(w: &World, wallet: &mut Paykit, shop: &mut Paykit, at_ms: u64) {
-    w.clock.advance_ms(200 * DAY_MS);
-    let payer = AppScopes::new().pay().build().unwrap();
-    let payee = AppScopes::new().request().build().unwrap();
-    for (signer, name, app, scopes) in [
-        (&w.alice, "wallet", &mut *wallet, &payer),
-        (&w.bob, "shop", &mut *shop, &payee),
-    ] {
-        let old = app.app().cert().clone();
-        let renewed = crate::certificate::renew_for(w, signer, name, app.app_id(), scopes, 1_000);
-        app.receive(None).await.unwrap();
-        crate::certificate::list_for(signer, app.app_id(), &old, &renewed);
-        app.receive(None).await.unwrap();
-        assert_eq!(app.app().cert().hash(), renewed.hash());
-    }
-    w.clock.set_ms(at_ms);
-    crate::common::finish_listing(wallet).await;
-    crate::common::finish_listing(shop).await;
-}
-
 /// The one-time draft these tests request.
-fn one_time(w: &World) -> RequestDraft {
+pub(crate) fn one_time(w: &World) -> RequestDraft {
     draft("1", w.clock.now_ms())
 }
 
-type Paid = paykit_sdk::Result<PayOutcome>;
+pub(crate) type Paid = paykit_sdk::Result<PayOutcome>;
 
-async fn pay(wallet: &mut Paykit, request: &RequestRef, options: PayOptions) -> Paid {
+pub(crate) async fn pay(wallet: &mut Paykit, request: &RequestRef, options: PayOptions) -> Paid {
     Box::pin(wallet.pay_request(request, options)).await.outcome
 }
 
-fn is_paid(paid: &Paid) -> bool {
+pub(crate) fn is_paid(paid: &Paid) -> bool {
     matches!(paid, Ok(PayOutcome::Paid { .. }))
 }
 
-/// The occurrences these tests judge by the claim: whether records were moved, how long after
-/// the request was made, and whether its user is told that it may already be paid.
-const BY_THE_CLAIM: [(bool, u64, bool); 3] = [
-    (true, CLAIM_KEPT_MS, true),
-    (true, CLAIM_KEPT_MS - 1, false),
-    (false, CLAIM_KEPT_MS, false),
-];
+/// The doubt that the record of what alice pays was moved with a payment in it, and nothing
+/// else, which `paid` was refused for.
+pub(crate) fn moved_doubt(paid: &Paid) -> PayOptions {
+    let doubt = doubt_of(paid);
+    assert!(doubt.unverified_history && doubt.before_loss.is_none());
+    PayOptions::default().with_may_be_paid_confirmed(doubt)
+}
 
 #[tokio::test]
-async fn test_not_here_old_request_is_opened_for_payment_by_hand_only() {
-    for (moved, after_ms, manual_only) in [
+async fn test_not_here_old_request_is_paid_only_by_hand_over_the_doubt() {
+    for (moved, after_ms, doubtful) in [
         (true, MOVED_AFTER_MS, true),
         (true, MOVED_AFTER_MS - 1, false),
         (false, 2 * MOVED_AFTER_MS, false),
@@ -148,53 +126,80 @@ async fn test_not_here_old_request_is_opened_for_payment_by_hand_only() {
         let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), after_ms, moved).await;
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
-        assert_eq!(shown.status, RequestStatus::Open);
-        assert_eq!(shown.manual_only, manual_only, "{moved} {after_ms}");
-        // By hand its claim decides: the service holds none, so nobody attempted it.
-        let paid = pay(&mut wallet, &request, PayOptions::default()).await;
-        assert!(is_paid(&paid), "{paid:?}");
-    }
-}
-
-#[tokio::test]
-async fn test_not_here_old_request_is_paid_over_the_doubt_once_no_claim_can_tell() {
-    for (moved, at, doubtful) in BY_THE_CLAIM {
-        let w = World::new();
-        let (mut wallet, mut shop, request) =
-            sent_again(&w, one_time(&w), MOVED_AFTER_MS, moved).await;
-        wallet.receive(None).await.unwrap();
-        let created = as_listed(&wallet, &request).await.created_at_ms;
-        go_on_to(&w, &mut wallet, &mut shop, created + at).await;
-        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.manual_only, doubtful, "{moved} {after_ms}");
         let mut paid = pay(&mut wallet, &request, PayOptions::default()).await;
         if doubtful {
             assert_eq!(shown.status, RequestStatus::MayBePaid);
-            let doubt = doubt_of(&paid);
-            assert!(doubt.unverified_history && doubt.before_loss.is_none());
-            let over = PayOptions::default().with_may_be_paid_confirmed(doubt);
-            paid = pay(&mut wallet, &request, over).await;
+            paid = pay(&mut wallet, &request, moved_doubt(&paid)).await;
         } else {
-            assert_eq!(shown.status, RequestStatus::Open, "{moved} {at}");
+            assert_eq!(shown.status, RequestStatus::Open, "{moved} {after_ms}");
         }
-        assert!(is_paid(&paid), "{moved} {at}: {paid:?}");
+        assert!(is_paid(&paid), "{moved} {after_ms}: {paid:?}");
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status, RequestStatus::Paid);
     }
 }
 
 #[tokio::test]
+async fn test_not_here_old_request_with_a_deadline_is_left_to_its_claim() {
+    // No record moves before 30 days after its deadline. So the user pays it with no warning
+    // while it can be paid, and it is shown as expired until its record may have been moved.
+    for pays in [true, false] {
+        let w = World::new();
+        let deadline = w.clock.now_ms() + 2 * MOVED_AFTER_MS;
+        // An attempt still goes in the last millisecond before it.
+        let draft = one_time(&w).with_payment_deadline_ms(deadline - 1);
+        let (mut wallet, _shop, request) = sent_again(&w, draft, MOVED_AFTER_MS, true).await;
+        wallet.receive(None).await.unwrap();
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Open);
+        assert!(shown.manual_only);
+        if pays {
+            let paid = pay(&mut wallet, &request, PayOptions::default()).await;
+            assert!(is_paid(&paid), "{paid:?}");
+            continue;
+        }
+        for (late, status) in [
+            (MOVED_AFTER_MS - 1, RequestStatus::Expired),
+            (MOVED_AFTER_MS, RequestStatus::MayBePaid),
+        ] {
+            w.clock.set_ms(deadline + late);
+            wallet.receive(None).await.unwrap();
+            assert_eq!(as_listed(&wallet, &request).await.status, status);
+            let refused = pay(&mut wallet, &request, PayOptions::default()).await;
+            let refused = refused.as_ref().err().and_then(PaykitError::refusal);
+            assert_eq!(refused, Some(&Refusal::DeadlinePassed));
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_not_here_a_request_that_grew_old_here_is_paid_as_ever() {
-    // Read in time, so its record was there from the start, whatever was moved since.
-    let w = World::new();
-    let (mut wallet, mut shop, request) = sent_again(&w, one_time(&w), 0, true).await;
-    wallet.receive(None).await.unwrap();
-    let created = as_listed(&wallet, &request).await.created_at_ms;
-    go_on_to(&w, &mut wallet, &mut shop, created + CLAIM_KEPT_MS).await;
-    let shown = as_listed(&wallet, &request).await;
-    assert_eq!(shown.status, RequestStatus::Open);
-    assert!(!shown.manual_only);
-    let paid = pay(&mut wallet, &request, PayOptions::default()).await;
-    assert!(is_paid(&paid), "{paid:?}");
+    // Read in time, so its record was there from the start, whatever was moved since. With
+    // `manual_only` it could as well have been opened over the place of a moved one.
+    for manual_only in [false, true] {
+        let w = World::new();
+        let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), 0, true).await;
+        wallet.receive(None).await.unwrap();
+        if manual_only {
+            let mut record = request_record(&w, &wallet, &request).await;
+            record.manual_only = true;
+            let natural = natural_key::request_record(&request.payee, &request.request_hash);
+            write_payer_record(&mut wallet, &natural, &record).await;
+        }
+        let shown = as_listed(&wallet, &request).await;
+        assert_eq!(shown.status, RequestStatus::Open);
+        w.clock.advance_ms(MOVED_AFTER_MS);
+        let shown = as_listed(&wallet, &request).await;
+        let mut paid = pay(&mut wallet, &request, PayOptions::default()).await;
+        if manual_only {
+            assert_eq!(shown.status, RequestStatus::MayBePaid);
+            paid = pay(&mut wallet, &request, moved_doubt(&paid)).await;
+        } else {
+            assert_eq!(shown.status, RequestStatus::Open);
+        }
+        assert!(is_paid(&paid), "{manual_only}: {paid:?}");
+    }
 }
 
 #[tokio::test]
@@ -227,11 +232,15 @@ async fn test_not_here_old_request_paid_before_is_refused_by_its_claim() {
 #[tokio::test]
 async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
     // Its first read can't write the record, so it is stored and written by a later one: shown
-    // the same before, and opened with the same mark.
-    for moved in [true, false] {
+    // the same before, and opened with the same mark, also where it came in time. The app's
+    // cursor has passed it by then.
+    for (moved, in_time) in [(true, false), (true, true), (false, false)] {
         let w = World::new();
-        let (mut wallet, _shop, request) =
-            sent_again(&w, one_time(&w), MOVED_AFTER_MS, moved).await;
+        let after_ms = if in_time { 0 } else { MOVED_AFTER_MS };
+        let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), after_ms, moved).await;
+        if in_time {
+            w.clock.advance_ms(MOVED_AFTER_MS);
+        }
         refuse_writes(&w.alice, 2);
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
@@ -239,10 +248,24 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
         assert_eq!(shown.manual_only, moved);
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
-        assert_eq!(shown.status, RequestStatus::Open);
+        assert_eq!(shown.status == RequestStatus::MayBePaid, moved);
         let record = request_record(&w, &wallet, &request).await;
         assert_eq!(record.manual_only, moved);
     }
+}
+
+#[tokio::test]
+async fn test_not_here_request_read_late_is_paid_as_ever() {
+    // It came a millisecond before it was old, and the app reads it a month later, on day 62,
+    // in March: had another app moved its record, the delete would still be there.
+    let w = World::new();
+    let (mut wallet, _shop, request) = sent_again(&w, monthly(), MOVED_AFTER_MS - 1, true).await;
+    w.clock.advance_ms(32 * DAY_MS + 1);
+    wallet.receive(None).await.unwrap();
+    assert!(!as_listed(&wallet, &request).await.manual_only);
+    wallet.accept_subscription(&request).await.unwrap();
+    let paid = by_policy(&mut wallet, &request, march()).await;
+    assert!(is_paid(&paid), "{paid:?}");
 }
 
 #[tokio::test]
@@ -258,6 +281,9 @@ async fn test_not_here_old_subscription_is_never_paid_automatically() {
         if moved {
             let refused = paid.as_ref().err().and_then(PaykitError::refusal);
             assert!(matches!(refused, Some(Refusal::ManualOnly)), "{paid:?}");
+            // By hand its period goes by its own date.
+            let paid = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
+            assert!(is_paid(&paid), "{paid:?}");
         } else {
             assert!(is_paid(&paid), "{paid:?}");
         }
@@ -267,9 +293,19 @@ async fn test_not_here_old_subscription_is_never_paid_automatically() {
 /// Alice's subscription of day 0, on day 75, in March: January's date is more than 30 days
 /// back, February's 16. `payer` and `payee`: whether records of that side were moved.
 async fn on_day_75(w: &World, payer: bool, payee: bool) -> (Paykit, Paykit, RequestRef, [u8; 32]) {
+    on_day_75_of(w, monthly(), payer, payee).await
+}
+
+/// [`on_day_75`] for the subscription of `draft`.
+async fn on_day_75_of(
+    w: &World,
+    draft: RequestDraft,
+    payer: bool,
+    payee: bool,
+) -> (Paykit, Paykit, RequestRef, [u8; 32]) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let (request, sale) = subscribed_to(w, &mut shop, &mut wallet, monthly()).await;
+    let (request, sale) = subscribed_to(w, &mut shop, &mut wallet, draft).await;
     if payer {
         moved_some(&mut wallet, Collection::PayerHistory).await;
     }
@@ -284,53 +320,52 @@ async fn on_day_75(w: &World, payer: bool, payee: bool) -> (Paykit, Paykit, Requ
 
 #[tokio::test]
 async fn test_not_here_later_periods_are_paid_as_ever() {
-    // The age of the subscription's request decides nothing for a period, and by hand the
-    // claim of an old one still decides.
+    // The age of the subscription's request decides nothing for a period.
     let w = World::new();
     let (mut wallet, _shop, request, _) = on_day_75(&w, true, false).await;
     let paid = by_policy(&mut wallet, &request, march()).await;
     assert!(is_paid(&paid), "{paid:?}");
-    for period in [january(), february()] {
-        let paid = by_user(&mut wallet, &request, period, PayOptions::default()).await;
-        assert!(is_paid(&paid), "{paid:?}");
-    }
+    let paid = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
+    assert!(is_paid(&paid), "{paid:?}");
 }
 
-/// Alice's subscription of day 0 in January, `at` after its request was made; `moved` whether
-/// records of hers were moved.
-async fn long_after(w: &World, at: u64, moved: bool) -> (Paykit, RequestRef) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let (request, _) = subscribed_to(w, &mut shop, &mut wallet, monthly()).await;
-    if moved {
-        moved_some(&mut wallet, Collection::PayerHistory).await;
+/// The subscriptions whose January these tests judge on day 75: whether records of the payer's
+/// were moved, whether January's deadline is still ahead, and whether it may already be paid.
+const OLD_JANUARY: [(bool, bool, bool); 3] = [
+    (true, false, true),
+    (true, true, false),
+    (false, false, false),
+];
+
+fn old_january(deadline_ahead: bool) -> RequestDraft {
+    if deadline_ahead {
+        monthly().with_period_deadline_s(80 * DAY_MS / 1000)
+    } else {
+        monthly()
     }
-    let created = as_listed(&wallet, &request).await.created_at_ms;
-    go_on_to(w, &mut wallet, &mut shop, created + at).await;
-    (wallet, request)
 }
 
 #[tokio::test]
-async fn test_not_here_old_period_is_paid_over_the_doubt_once_no_claim_can_tell() {
-    for (moved, at, doubtful) in BY_THE_CLAIM {
+async fn test_not_here_old_period_is_paid_over_the_doubt() {
+    for (moved, deadline_ahead, doubtful) in OLD_JANUARY {
         let w = World::new();
-        let (mut wallet, request) = long_after(&w, at, moved).await;
+        let draft = old_january(deadline_ahead);
+        let (mut wallet, _shop, request, _) = on_day_75_of(&w, draft, moved, false).await;
         let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
         if doubtful {
-            let doubt = doubt_of(&paid);
-            assert!(doubt.unverified_history && doubt.before_loss.is_none());
-            let over = PayOptions::default().with_may_be_paid_confirmed(doubt);
+            let over = moved_doubt(&paid);
             paid = by_user(&mut wallet, &request, january(), over).await;
         }
-        assert!(is_paid(&paid), "{moved} {at}: {paid:?}");
+        assert!(is_paid(&paid), "{moved} {deadline_ahead}: {paid:?}");
     }
 }
 
 #[tokio::test]
 async fn test_not_here_old_attempted_period_is_shown_as_maybe_paid() {
-    for (moved, at, doubtful) in BY_THE_CLAIM {
+    for (moved, deadline_ahead, doubtful) in OLD_JANUARY {
         let w = World::new();
-        let (mut wallet, request) = long_after(&w, at, moved).await;
+        let draft = old_january(deadline_ahead);
+        let (mut wallet, _shop, request, _) = on_day_75_of(&w, draft, moved, false).await;
         // Another own app attempted January; its record isn't here.
         let mut record = request_record(&w, &wallet, &request).await;
         record.attempted_periods = vec![january().start_secs()];
@@ -339,7 +374,7 @@ async fn test_not_here_old_attempted_period_is_shown_as_maybe_paid() {
         let shown = as_listed(&wallet, &request).await;
         let maybe: Vec<_> = shown.periods.iter().map(|p| p.may_be_paid).collect();
         let expected = if doubtful { vec![true] } else { vec![] };
-        assert_eq!(maybe, expected, "{moved} {at}");
+        assert_eq!(maybe, expected, "{moved} {deadline_ahead}");
     }
 }
 
@@ -361,7 +396,11 @@ async fn test_not_here_details_of_an_old_period_open_it_for_payment_by_hand() {
         wallet.receive(None).await.unwrap();
         let record = period_record(&w, &wallet, &request, january()).await;
         assert_eq!(record.unwrap().manual_only, moved, "{later}");
-        let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        let mut paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+        if moved {
+            let over = moved_doubt(&paid);
+            paid = by_user(&mut wallet, &request, january(), over).await;
+        }
         assert!(is_paid(&paid), "{paid:?}");
     }
 }
