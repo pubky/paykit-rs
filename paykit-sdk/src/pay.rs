@@ -4813,18 +4813,14 @@ impl Paykit {
     pub(crate) async fn restored_attempts(&self, obligation: &[u8; 32]) -> Result<Vec<AttemptId>> {
         let mut restored = Vec::new();
         for entry in self.journal_for_obligation(obligation).await? {
-            // The user said a restored handoff no claim showed was paid: its obligation is
-            // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
-            if entry.user_paid {
+            // The user said a restored handoff no claim showed was paid, or it holds the
+            // method's proof: its obligation is paid, as a `done` on its claim would show
+            // (Paykit spec 7.2, 8.4).
+            if entry.shows_paid() {
                 return Err(Refusal::AlreadyPaid.into());
             }
             if !entry.open() {
                 continue;
-            }
-            // A restored handoff the method reported paid holds its proof: paid, whether or
-            // not its outcome is written yet (Paykit spec 7.2).
-            if entry.restored && entry.rail_proof.is_some() {
-                return Err(Refusal::AlreadyPaid.into());
             }
             if !entry.restored {
                 return Err(Refusal::PaymentInProgress.into());

@@ -845,8 +845,8 @@ pub(crate) struct ListReads {
 
 /// What this app keeps of its payments, for [`ListReads`].
 struct OwnPayments {
-    /// The journal entries still open, and those that show their payment made.
-    entries: Vec<crate::journal::JournalEntry>,
+    /// The journal entries still open.
+    open: Vec<crate::journal::JournalEntry>,
     /// The obligations paid whatever their claim shows (Paykit spec 7.1, No new attempt once
     /// paid): by an entry of this app ([`crate::journal::JournalEntry::shows_paid`]), a strong
     /// sighting of an attempt's payment ([`crate::journal::PaidSource::is_strong`]), or the
@@ -2740,7 +2740,7 @@ impl Paykit {
         let mut attempted = record.attempted_periods.clone();
         // A restored attempt may have no batch at the Dispatch: only its journal entry then
         // names the period (Paykit spec 7.2, "What a restore loses").
-        for entry in &self.own_payments(reads).await?.entries {
+        for entry in &self.own_payments(reads).await?.open {
             if !entry.restored || entry.payee != payee || entry.request_hash()? != Some(hash) {
                 continue;
             }
@@ -3035,10 +3035,10 @@ impl Paykit {
                 running.push((attempt.to_bytes(), doubt, finished));
             }
         }
-        let mut entries: Vec<_> = journal.into_iter().map(|(entry, _)| entry).collect();
-        entries.retain(|entry| entry.open() || entry.shows_paid());
+        let mut open: Vec<_> = journal.into_iter().map(|(entry, _)| entry).collect();
+        open.retain(crate::journal::JournalEntry::open);
         Ok(OwnPayments {
-            entries,
+            open,
             paid,
             running,
         })
@@ -3058,7 +3058,7 @@ impl Paykit {
         let open: Vec<&crate::journal::JournalEntry> = self
             .own_payments(reads)
             .await?
-            .entries
+            .open
             .iter()
             .filter(|e| &e.obligation == obligation)
             .collect();

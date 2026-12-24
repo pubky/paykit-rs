@@ -8,7 +8,7 @@ use std::sync::Arc;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AttemptId, PayOptions, PayOutcome, Paykit, PaymentDoubt, Rail, Refusal, RequestRef,
-    RequestStatus, ShownDestination,
+    RequestStatus, ShownDestination, UserConfirmed,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
@@ -18,13 +18,16 @@ use crate::allowance_executor::ForgetfulStore;
 use crate::common::{draft, request_from, store, World};
 use crate::finish_reconcile::{finish_after_refusals, restore_on};
 use crate::local_state::held_json;
-use crate::period_payments::{by_user, january, monthly, subscribed_to};
+use crate::period_payments::{by_policy, by_user, january, monthly, subscribed_to};
 
 /// What is paid: a one-time request, or the first Billing Period of a subscription.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Once,
     Period,
+    /// The Billing Period, paid automatically: only the subscription's record names it before
+    /// its proof is written (Paykit spec 8.2).
+    PeriodByPolicy,
 }
 
 const BOTH: [Asked; 2] = [Asked::Once, Asked::Period];
@@ -37,7 +40,7 @@ impl Asked {
         shop: &mut Paykit,
         wallet: &mut Paykit,
     ) -> RequestRef {
-        if self == Self::Period {
+        if self != Self::Once {
             return subscribed_to(w, shop, wallet, monthly()).await.0;
         }
         let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -54,6 +57,7 @@ impl Asked {
         match self {
             Self::Once => app.pay_request(request, options).await.outcome,
             Self::Period => by_user(app, request, january(), options).await,
+            Self::PeriodByPolicy => by_policy(app, request, january()).await,
         }
     }
 
@@ -65,7 +69,7 @@ impl Asked {
     ) -> paykit_sdk::Result<Vec<ShownDestination>> {
         match self {
             Self::Once => app.request_destination_preview(request, options).await,
-            Self::Period => {
+            Self::Period | Self::PeriodByPolicy => {
                 app.period_destination_preview(request, &january(), options)
                     .await
             }
@@ -151,7 +155,7 @@ async fn test_status_after_restore_payment_with_its_proof_listed_paid() {
     // The payment was made and journaled with its proof, and its outcome couldn't be written.
     // The restored store holds no view of the claim, whose open attempt came before the
     // backup's place in the feed, and the record holds no proof: the journal alone shows it.
-    for asked in BOTH {
+    for asked in [Asked::Once, Asked::Period, Asked::PeriodByPolicy] {
         for in_place in [true, false] {
             let w = World::new();
             let storage: Arc<dyn StateStore> = store();
@@ -197,6 +201,42 @@ async fn test_status_after_restore_payment_with_its_proof_listed_paid() {
             assert_eq!(w.rail.all_pay_calls().len(), 1, "{case}");
         }
     }
+}
+
+#[tokio::test]
+async fn test_status_after_restore_payment_with_its_proof_paid_though_cancelled_since() {
+    // The payee cancels the request while the outcome isn't written: the payment made counts,
+    // as over a claim shown SETTLED (Paykit spec 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = Asked::Once.request(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let first = Asked::Once.pay(&mut wallet, &request, PayOptions::default());
+    let first = first.await.unwrap().attempt_id();
+    w.rail.settle(&first, true);
+    w.router.remove(w.alice.origin());
+    let made = wallet.resume_payments().await.unwrap().remove(0);
+    assert!(
+        matches!(made, PayOutcome::PaidOutcomeUnwritten { .. }),
+        "{made:?}"
+    );
+    w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let sent = shop.payee_activity().await.unwrap()[0].record;
+    shop.cancel_sent_request(&sent, None).await.unwrap();
+
+    let mut wallet = restore_on(&w, &backup, store()).await;
+    wallet.receive(None).await.unwrap();
+    let record = wallet.request(&request).await.unwrap().record;
+    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+    let held: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    assert!(!held["cancellation"].is_null(), "{held}");
+    assert_eq!(
+        Asked::Once.listed(&wallet, &request).await,
+        RequestStatus::Paid
+    );
 }
 
 #[tokio::test]
@@ -602,4 +642,47 @@ async fn test_status_running_doubt_of_an_attempt_no_claim_lists() {
     let options = PayOptions::default();
     let shown = Asked::Once.preview(&mut wallet, &request, options).await;
     assert_eq!(doubt(shown).pending_at_method, [first]);
+}
+
+#[tokio::test]
+async fn test_status_running_doubt_of_an_attempt_no_entry_holds() {
+    // The attempt came after the backup, so no entry holds it: the reconciliation found its
+    // payment running, and the user then ended it as failed. It is in doubt while its claim
+    // lists it, and nothing reads the doubt once it doesn't.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = Asked::Once.request(&w, &mut shop, &mut wallet).await;
+    let backup = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let first = Asked::Once.pay(&mut wallet, &request, PayOptions::default());
+    let first = first.await.unwrap().attempt_id();
+    drop(wallet);
+
+    let storage = Arc::new(ForgetfulStore::default());
+    let mut wallet = restore_on(&w, &backup, Arc::clone(&storage) as Arc<dyn StateStore>).await;
+    wallet.receive(None).await.unwrap();
+    let report = crate::finish_reconcile::finished(&mut wallet).await;
+    let obligation = report.doubtful[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert!(wallet.payments().await.unwrap().is_empty());
+    let shown = agreed(Asked::Once, &mut wallet, &request).await.unwrap();
+    assert_eq!(shown.pending_at_method, [first]);
+
+    storage.forget_claim(&obligation);
+    assert_eq!(
+        Asked::Once.listed(&wallet, &request).await,
+        RequestStatus::Open
+    );
+    let options = PayOptions::default();
+    let shown = Asked::Once.preview(&mut wallet, &request, options).await;
+    assert!(shown.is_ok(), "{shown:?}");
 }
