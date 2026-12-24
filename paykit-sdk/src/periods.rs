@@ -51,7 +51,7 @@ use crate::pay::{
 };
 use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
-use crate::records::{conflict, KeptMessage};
+use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
     accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
     refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
@@ -111,9 +111,12 @@ pub struct PeriodView {
     /// where the period's claim is SETTLED or this app keeps that it was paid, as a one-time
     /// request shows with [`crate::RequestStatus::Paid`] (Paykit spec 7.1).
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
-    /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
-    /// 7.3). Never set on the payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or
+    /// may still be: an own app's attempt is open, or its outcome isn't known, as a one-time
+    /// request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2, 7.3). It
+    /// stays set after a cancellation until the attempt's outcome (Paykit spec 8.2,
+    /// "Ending"), and for a `failed` attempt of another own app, whose own payment method
+    /// alone answers for it (Paykit spec 7.1). Never set on the payee's side.
     pub may_be_paid: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
@@ -427,8 +430,8 @@ pub(crate) enum Window {
 ///
 /// - **A subscription running:** only for a request the payer accepted, as v0.1 holds
 ///   details before acceptance invalid, and that neither side rejected or cancelled, nor
-///   is `stopped` by a payee's cancellation the app keeps and hasn't placed yet (Paykit
-///   spec 8.1, the kept-copy stop): a subscription that runs no more has no periods to pay.
+///   is `stopped` by a cancellation the app keeps and hasn't placed yet
+///   ([`crate::Paykit::kept_stop`]): a subscription that runs no more has no periods to pay.
 /// - **A period that takes details** on `t`, the highest service time verified
 ///   ([`takes_details`]). So a payee can make the payer hold period records only for
 ///   periods it may still pay.
@@ -953,7 +956,15 @@ impl Paykit {
                 )?,
             )?;
             match self
-                .send_with_record(signed, &into, Role::PeriodDetails, Vec::new(), vec![kept])
+                .send_with_record(
+                    signed,
+                    &into,
+                    Role::PeriodDetails,
+                    WrittenWith {
+                        local: vec![kept],
+                        ..WrittenWith::default()
+                    },
+                )
                 .await
             {
                 Ok(_) => break msg_id,
@@ -1111,6 +1122,7 @@ impl Paykit {
                 || !accepted(&record)
                 || !held.authenticated
                 || held.written_at_ms.is_none()
+                || self.own_cancellation_kept(target).await?
                 || self
                     .kept_stop_message(target)
                     .await?
@@ -1407,6 +1419,7 @@ impl Paykit {
         } else {
             self.payer_request(request).await?
         };
+        let judged = self.judged_record(&target).await?;
         let (stored, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let (stored, body) = (stored.clone(), body.clone());
         if !body.is_recurring() {
@@ -1428,8 +1441,8 @@ impl Paykit {
         if rejected(&record) {
             return Err(Refusal::Rejected.into());
         }
-        // A cancellation either side recorded, or a payee's the app keeps, stops every
-        // period (Paykit spec 8.2, "Ending").
+        // A cancellation either side recorded, or one the app keeps, stops every period
+        // (Paykit spec 8.2, "Ending").
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
@@ -1866,7 +1879,7 @@ impl Paykit {
             step,
             reserve,
             create: None,
-            on_record: true,
+            on_record: Some(judged),
             allowance: funding,
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,

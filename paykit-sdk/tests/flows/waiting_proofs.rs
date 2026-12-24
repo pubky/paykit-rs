@@ -1581,7 +1581,17 @@ async fn receives_in(stop: Stop, opens: bool) -> Vec<String> {
                 path: "/ops".into(),
             });
             let kept = shop.unblock(&w.carol_id()).await.unwrap_err();
-            assert!(kept.kept_batch().is_some(), "{kept}");
+            assert!(
+                matches!(
+                    kept.refusal(),
+                    Some(paykit_sdk::Refusal::NotNow(
+                        paykit_sdk::NotNowReason::FloorUnreadable
+                    ))
+                ),
+                "{kept}"
+            );
+            let marker = shop.app().protocol_get("paykit", b"fb").await;
+            assert!(marker.unwrap().is_some());
         }
         Stop::CertificateExpired => {
             // The Dispatch answers the next write that the certificate expired; its renewal

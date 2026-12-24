@@ -427,9 +427,11 @@ pub struct PeriodView {
     /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
     /// request's `Paid` (Paykit spec 7.1).
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made
-    /// (Paykit spec 7.2, 7.3). Show it as a one-time request's `MayBePaid`. Never set on the
-    /// payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or may
+    /// still be: one is being made, by this wallet or another own one, or its outcome isn't
+    /// known (Paykit spec 7.2, 7.3). Show it as a status, also on a cancelled subscription,
+    /// where it stays set until the payment's outcome (Paykit spec 8.2, "Ending"). Never set
+    /// on the payee's side.
     pub may_be_paid: bool,
     /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
     pub credited: bool,

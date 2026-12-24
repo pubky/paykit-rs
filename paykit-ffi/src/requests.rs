@@ -523,8 +523,19 @@ impl NativeWallet {
     /// It ends a subscription, or a request already accepted, which `reject_request` refuses.
     /// A request not yet answered isn't refused either, but it then shows `Cancelled`: to
     /// dismiss one, call `reject_request`. It fails with `rejected`, `cancelled` or
-    /// `already_paid` once the request is so, and with `payment_in_progress` or
-    /// `may_be_paid_reconcile` while a payment of it is being made or its outcome is unknown.
+    /// `already_paid` once the request is so. A one-time request's also fails with
+    /// `payment_in_progress` or `may_be_paid_reconcile` while a payment of it is being made or
+    /// its outcome is unknown.
+    ///
+    /// A subscription's goes also while a payment of one of its Billing Periods is being made
+    /// or its outcome is unknown, and no payment of a period starts after it (Paykit spec 8.2,
+    /// "Ending"). Show each period whose `may_be_paid` is set as one that may still be paid,
+    /// as a status, and ask the user nothing: a payment already handed to the method goes on
+    /// to its outcome, and its proof counts. When the call fails with a kept batch, don't
+    /// call it again: the subscription shows `Cancelled`, this app starts no payment of it,
+    /// and `receive` or `resume_payments` finishes the cancellation. The same holds when the
+    /// app ends during the call, or the store can't tell whether it kept the cancellation,
+    /// and the subscription then shows `Cancelled`.
     pub async fn cancel_request(
         &self,
         id: RequestId,
