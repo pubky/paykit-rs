@@ -1,5 +1,6 @@
 //! Same-executor accounting after a device restore (Paykit spec 8.3).
 
+mod after_loss;
 mod approval;
 mod believed;
 mod checkpoint;
@@ -32,6 +33,12 @@ use paykit_lib::allowances::{usage, AllowanceTerms, AttemptEvidence, ClaimState,
 use paykit_lib::AttemptId;
 
 use crate::rail::{AllowanceHandoff, Rail, RailOutcome};
+
+/// This installation can't establish the Allowance's usage on its own: its user confirms a
+/// resume where one is offered, or ends it (Paykit spec 8.3).
+fn not_resumed() -> crate::Refusal {
+    crate::Refusal::HeldForUser(crate::HeldForUserReason::AllowanceNotResumedAfterRestore)
+}
 
 /// The proposal must belong to the Allower's surviving history as of the grant.
 pub(crate) fn in_grant_history(
