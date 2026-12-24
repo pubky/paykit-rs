@@ -848,6 +848,30 @@ fn test_lookups_that_fail_at_once_end() {
     run(Backend::Scripted, lookups_that_fail_at_once_end);
 }
 
+/// The App ID and the identity are read once, when the wallet opens: both answer while a call
+/// holds the wallet's worker, and after a shutdown.
+async fn own_ids_wait_for_nothing(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    let ids = async || -> TestResult<(Vec<u8>, Vec<u8>)> {
+        Ok((soon(wallet.app_id()).await?, soon(wallet.identity()).await?))
+    };
+    // Lending the SDK value holds the worker, as a long call does.
+    let (own, held) = wallet
+        .lend(async |app| ((app.app_id().into(), app.identity().into()), ids().await))
+        .await?;
+    assert_eq!(held?, own);
+    wallet.shutdown().await?;
+    assert_eq!(ids().await?, own);
+    Ok(())
+}
+
+#[test]
+fn test_lookups_own_ids_wait_for_nothing() {
+    run(Backend::Scripted, own_ids_wait_for_nothing);
+}
+
 /// A flush whose host stops waiting leaves the sends going, one for each contact. They end with
 /// the wallet that shuts down or leaves.
 async fn lookups_end_with_the_wallet(world: &World) -> TestResult {
@@ -862,7 +886,8 @@ async fn lookups_end_with_the_wallet(world: &World) -> TestResult {
     assert!(flushing.await.unwrap_err().is_cancelled());
     // The next flush waits for the same lookup.
     let flushing = flush(&wallet);
-    let app_id = soon(wallet.app_id()).await?;
+    let app_id = wallet.app_id().await?;
+    soon(wallet.payments()).await?;
     homes.asked(1).await;
     assert!(!flushing.is_finished());
     soon(wallet.shutdown()).await?;
