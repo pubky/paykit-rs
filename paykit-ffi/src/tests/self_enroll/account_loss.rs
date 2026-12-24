@@ -1549,6 +1549,52 @@ fn test_start_account_again_names_an_app_it_could_not_remove_yet() {
     run(Backend::Service, names_an_app_it_could_not_remove_yet);
 }
 
+/// The start that revokes the wallet stops at its delivery, and the next call reaches the
+/// Dispatch at once or only when it sends the delivery once more. Its answer names the wallet
+/// either way, also where the version that removes it waits for the signer's next run.
+async fn names_an_app_a_stopped_start_revoked(world: &World) -> TestResult {
+    let names = ["at once", "once more"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (_own, wallet, _) = joined(world, &id).await?;
+        let app = wallet.app_id().await?;
+        world.files().remove(id.public(), SIGNER_BACKUP_PATH);
+        lose(world, &id, false).await?;
+        let phone = Installation::new(world, &id)?;
+        let start = async || phone.start(None, ORIGIN, Some(loss(FIRST))).await;
+        world.unreachable("PUT", "/identity");
+        let stopped = start().await;
+        assert!(
+            stopped.is_err() && world.faults_left() == 0,
+            "{case}: {stopped:?}"
+        );
+        if case == "once more" {
+            world.unreachable("PUT", "/identity");
+        }
+        let first = start().await?;
+        assert_eq!(world.faults_left(), 0, "{case}");
+        let listed = async || {
+            let held = at_dispatch(world, &id).await?;
+            TestResult::Ok(held.listed_cert(&fixed(app.clone(), "app id")?).is_some())
+        };
+        assert_eq!(listed().await?, case == "once more", "{case}");
+        assert_eq!(first.cut_off, std::slice::from_ref(&app), "{case}");
+        phone.at_start().await?;
+        assert!(!listed().await?, "{case}");
+        let [_, backup] = published(world, &id).await?;
+        assert!(backup.is_some(), "{case}");
+        let read = wallet.receive().await;
+        assert_eq!(code(&read).as_deref(), Some("app_removed"), "{case}");
+        wallet.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_names_an_app_a_stopped_start_revoked() {
+    run(Backend::Scripted, names_an_app_a_stopped_start_revoked);
+    run(Backend::Service, names_an_app_a_stopped_start_revoked);
+}
+
 /// The start that stopped is taken by the Dispatch, which loses it again before it takes the
 /// next version, the one that removes the wallet whose certificate is gone. The same call makes
 /// another start at once, over the version it has just signed. So it does where it had restored
@@ -1599,9 +1645,7 @@ async fn past_a_loss_met_on_the_way(world: &World) -> TestResult {
         let told = Some(loss(FIRST));
         let first = phone.start(saved.as_deref(), ORIGIN, told).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
-        // The first call had revoked it already, where it stopped at a start.
-        let named = first.cut_off == [app];
-        assert_eq!(named, case == "a restore", "{case}: {:?}", first.cut_off);
+        assert_eq!(first.cut_off, [app], "{case}");
         started(world, &id, 3, &first.signer_id).await?;
         let read = wallet.receive().await;
         assert_eq!(code(&read).as_deref(), Some("app_removed"), "{case}");

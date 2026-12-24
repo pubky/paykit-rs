@@ -233,6 +233,9 @@ struct Held {
     service_keys: BTreeSet<[u8; 32]>,
     /// The installation this device's signer records are of, where they read.
     install: Option<[u8; 16]>,
+    /// The apps these records list without their certificate. A start that stopped had revoked
+    /// them already, so the survey no longer shows that their certificate wasn't found.
+    unheld: Vec<[u8; 16]>,
     /// Whether these records hold a start its Dispatch hasn't taken.
     pending: bool,
     /// Whether these records don't read, so that a start replaces them.
@@ -276,7 +279,7 @@ impl StartAgain {
         // made for one.
         let needed = lost.is_some() || held.pending;
         let later = matches!(lost, Some(Lost::Generation(lost)) if survey.generation > lost);
-        let mut cut_off = unfound(&survey);
+        let mut cut_off = disconnected(&held, &survey);
         if held.pending || later || !needed {
             if let Some(done) = self.finish(&held, &survey, lost, needed).await? {
                 return Ok(done);
@@ -285,8 +288,9 @@ impl StartAgain {
             // The next start is built on what is there now. This call may have signed another
             // version meanwhile, which no longer lists the apps it cut off. Another installation
             // may have taken over, and is then the one that signs.
-            survey = self.look().await?.1;
-            cut_off.extend(unfound(&survey));
+            let (now, next) = self.look().await?;
+            cut_off.extend(disconnected(&now, &next));
+            survey = next;
         } else if self.loss.is_some() {
             // The copies can be older than what the Dispatch took last. Without a loss given it
             // was asked already.
@@ -369,12 +373,15 @@ impl StartAgain {
             .map(|records| records.identity_doc().clone());
 
         let (mut stored, mut begun, mut first) = (None, None, None);
-        let (mut install, mut unreadable) = (None, false);
+        let (mut install, mut unheld, mut unreadable) = (None, Vec::new(), false);
         match Signer::open(self.env.clone(), keyring_of(&self.secret)?).await {
             Ok(signer) => {
                 stored = signer.identity_doc().ok().flatten();
                 first = stored_origin(&signer).ok().flatten();
                 install = Some(signer.install_id());
+                let apps = signer.apps().unwrap_or_default().into_iter();
+                let listed = apps.filter(|app| app.listed_cert.is_some() && app.cert.is_none());
+                unheld = listed.map(|app| app.app_id).collect();
                 if let SignerStatus::Recovering { origin }
                 | SignerStatus::RecoveryRefused { origin } = signer.status()
                 {
@@ -431,6 +438,7 @@ impl StartAgain {
             shown,
             service_keys,
             install,
+            unheld,
             pending,
             unreadable,
         })
@@ -603,7 +611,7 @@ impl StartAgain {
             return Ok(None);
         }
         let mut cut_off = finished.cut_off;
-        cut_off.extend(unfound(survey));
+        cut_off.extend(disconnected(held, survey));
         let answer = self.answer(finished.signer, cut_off, finished.records_replaced);
         Ok(Some(answer.await))
     }
@@ -766,12 +774,14 @@ fn has_copy(survey: &KeyRecoverySurvey) -> bool {
     survey.kind != KeyRecoveryKind::ProviderLoss { lost: None }
 }
 
-/// The apps that a start built on `survey` disconnects: no copy of their certificate was found.
-fn unfound(survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
+/// The apps that a start built on `survey` disconnects, or that the one these records hold did:
+/// no copy of their certificate was found.
+fn disconnected(held: &Held, survey: &KeyRecoverySurvey) -> Vec<[u8; 16]> {
     let unfound = |(app, fate): &([u8; 16], AppFate)| {
         matches!(fate, AppFate::CertificateNotFound).then_some(*app)
     };
-    survey.apps.iter().filter_map(unfound).collect()
+    let unfound = survey.apps.iter().filter_map(unfound);
+    unfound.chain(held.unheld.iter().copied()).collect()
 }
 
 /// Whether `generation` is one that the start in progress in this device's records leaves behind.
