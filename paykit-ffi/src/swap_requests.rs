@@ -727,7 +727,8 @@ async fn shows_need(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, Wa
 enum Claim {
     /// No attempt on it is open or of unknown outcome.
     Quiet,
-    /// An attempt is, so a claim may have been broadcast ("Record before revealing").
+    /// An attempt is, or its view may hide one, so a claim may have been broadcast ("Record
+    /// before revealing").
     MaybeSpent,
     /// The spend has 6 confirmations ("One driver").
     Done,
@@ -751,7 +752,7 @@ async fn claim_now(
     let doubt = app.app().claim_doubt(&key).await?.unwrap_or_default();
     let unresolved = |view: &ClaimView| {
         let open = |a: &AttemptView| matches!(a.outcome, Outcome::Open | Outcome::Unknown);
-        view.attempts.iter().any(open)
+        view.divergent || view.next_possibly_duplicate || view.attempts.iter().any(open)
     };
     // An entry a removed app wrote once it was distrusted proves neither an end nor a failure
     // (Dispatch spec 12.2 step 3).
