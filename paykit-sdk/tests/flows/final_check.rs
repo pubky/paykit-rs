@@ -4703,6 +4703,30 @@ async fn test_final_check_payee_copy_aged_read_again_still_listing_the_app_is_pa
     paid_once(&w, &outcome);
 }
 
+/// From its attempt's first write on, a payment run in turns goes on to its end in that turn,
+/// whatever it reads again: one that stopped would be run anew beside its own attempt (Paykit
+/// spec 7.2).
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_after_the_first_write_ends_no_turn() {
+    for at_paying in [false, true] {
+        let w = Arc::new(World::new());
+        let (store, reads, mut wallet, request) = aging_wallet(&w, None, async |_| {}).await;
+        let hook = aging_commit(&w, &store, reads, false, |_, _| {});
+        if at_paying {
+            store.on_paying(hook);
+        } else {
+            store.on_acceptance_journaled(hook);
+        }
+        let paying = wallet.payee_turn(paykit_sdk::PayeeLookUp::default(), move |app| {
+            Box::pin(async move { app.pay_request(&request, PayOptions::default()).await })
+        });
+        let paykit_sdk::PayeeTurn::Done(paid) = paying.await else {
+            panic!("the payment stopped after its first write");
+        };
+        paid_once(&w, &paid.outcome);
+    }
+}
+
 /// As [`copy_aging_mid_pay`], the read again of bob's identity.json taking the attempt past
 /// its pre-handoff budget: the second pass's checks refuse it, and nothing is paid (Dispatch
 /// spec 10.2).
