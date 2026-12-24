@@ -1225,6 +1225,10 @@ impl Paykit {
     /// to that contact's Dispatch. Don't call it for every queued message: the flushes try
     /// those.
     ///
+    /// It is for a message's first delivery. A re-send goes only while the copy of the deny
+    /// list is fresh, and nothing reads that list for this call: with an old copy the re-send
+    /// waits for the next [`Paykit::flush`] (Paykit spec 8.1).
+    ///
     /// Nothing is sent of a message accepted or failed already, or one whose batch the client
     /// still keeps, and the call answers so. A message held, such as one to a contact blocked
     /// since, stays queued (Paykit spec 8.1, "Messages already queued"). `None` is as for

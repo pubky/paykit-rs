@@ -9,7 +9,7 @@ use crate::common::{
 use crate::publishing::contacts_shop;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PeerAnswer, PeerAsk, PeerWork,
-    RequestRef, ResendSelection,
+    RequestRef, ResendSelection, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -819,6 +819,56 @@ async fn test_retry_delivery_sends_nothing_of_a_failed_or_unknown_message() {
     assert_eq!(shop.retry_delivery(&unknown).await.unwrap(), None);
     assert!(shop.messages_to_send().is_empty() && shop.work_due().is_empty());
     assert_eq!(w.router.log()[from..], [""; 0]);
+}
+
+/// A message whose batch waits for the own Dispatch isn't queued yet: the call says so, and
+/// notes nothing. The batch goes with a later flush, and the message after it.
+#[tokio::test]
+async fn test_retry_delivery_answers_that_a_message_is_still_kept() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    shop.receive(None).await.unwrap();
+    w.router.remove(BOB_ORIGIN);
+    let asked_at = draft("1", w.clock.now_ms());
+    let sent = shop.send_request(wallet.identity(), asked_at).await;
+    let sent = sent.unwrap();
+    let kept = matches!(sent.delivery, MessageDelivery::Kept { .. });
+    assert!(kept, "{:?}", sent.delivery);
+    let from = w.router.log().len();
+    let answer = shop.retry_delivery(&sent.msg_id).await.unwrap();
+    assert_eq!(answer, Some(sent.delivery));
+    assert!(shop.messages_to_send().is_empty() && shop.work_due().is_empty());
+    assert_eq!(asked(&w, from, ALICE_ORIGIN), 0);
+
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(received(&mut wallet).await, [sent.msg_id]);
+}
+
+/// A re-send goes only while the copy of the deny list is fresh, and `retry_delivery` doesn't
+/// have it read: with an old copy the re-send waits for the next flush (Paykit spec 8.1).
+#[tokio::test]
+async fn test_retry_delivery_leaves_a_resend_to_the_flush_while_the_deny_copy_is_old() {
+    let w = World::new();
+    let (mut shop, wallet) = apart(&w).await;
+    let id = queue(&w, &mut shop, wallet.identity(), "1").await;
+    shop.send_now().await.unwrap();
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    shop.app_mut().resend(&id).await.unwrap();
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let from = w.router.log().len();
+    shop.retry_delivery(&id).await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/inbox"), 0);
+    assert_eq!(asked(&w, from, "/allow"), 0);
+    shop.flush().await.unwrap();
+    shop.send_now().await.unwrap();
+    assert_eq!(asked(&w, from, "/inbox"), 1);
 }
 
 /// A block recorded since the message was queued, by this app or by another own app, keeps it
