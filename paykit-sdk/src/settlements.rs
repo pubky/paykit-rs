@@ -106,8 +106,8 @@ impl Paykit {
         // divergent bucket: a settlement marked anywhere is credited, whatever the user
         // confirms (Paykit spec 8.1 step 4; Paykit wire 5.7, Reading).
         let seen = self.known_marks(number, &key).await?;
-        let version = match &read {
-            RecordRead::Fresh(record) => Some(record.version),
+        let held = match &read {
+            RecordRead::Fresh(record) => Some(record),
             _ => None,
         };
         let current = match &read {
@@ -186,8 +186,7 @@ impl Paykit {
                 }
                 self.raise_settlement_notice(SettlementSubject::Tag(tag), payer)
                     .await?;
-                if !consent.maybe_credited || version.is_none() || decision == CreditDecision::Lost
-                {
+                if !consent.maybe_credited || held.is_none() || decision == CreditDecision::Lost {
                     return Err(Refusal::MaybeCredited.into());
                 }
                 None
@@ -201,9 +200,9 @@ impl Paykit {
                 version: RecordVersion::NONE,
             }],
             _ => {
-                let conditions = match version {
-                    Some(version) => {
-                        bucket_conditions(key, version, self.app.record_condition(&key).await?)
+                let conditions = match held {
+                    Some(held) => {
+                        bucket_conditions(key, held, self.app.record_condition(&key).await?)
                     }
                     None => Err(Refusal::MaybeCredited.into()),
                 };
@@ -391,18 +390,28 @@ fn refused_record_key(cause: &AppError) -> bool {
     }) if current.get("limit").and_then(serde_json::Value::as_str) == Some("record_keys"))
 }
 
-/// The put and a receipt-only write both compare the version that supplied the
-/// decision. A recovered write also compares its physical application.
+/// The put and a receipt-only write both compare the write `held` that supplied the decision:
+/// by its version or, for one taken from a recovery upload, by its exact application. That
+/// alone names the write: the service can hold it at a lower version than the one its
+/// original proof gave this app (Paykit wire 5.7; Dispatch wire 6.3, 7.4.14), and the put
+/// builds on the service's.
 pub(crate) fn bucket_conditions(
     key: [u8; 32],
-    version: RecordVersion,
+    held: &SharedRecord,
     current: Condition,
 ) -> Result<Vec<Condition>> {
+    let version = held.version;
     let expected = Condition::RecordVersion { key, version };
     match current {
         Condition::RecordVersion { .. } if current == expected => Ok(vec![expected]),
         Condition::RecordCurrent { key: actual, .. } if actual == key && !version.is_none() => {
-            Ok(vec![expected, current])
+            // Over a write the app refused or didn't take, the condition names that write, not
+            // the one decided on: the version stays beside it.
+            if held.flagged || held.not_taken {
+                Ok(vec![expected, current])
+            } else {
+                Ok(vec![current])
+            }
         }
         _ => Err(Refusal::MaybeCredited.into()),
     }
@@ -413,6 +422,7 @@ mod tests {
     use super::*;
     use paykit_lib::derive::natural_key;
     use paykit_lib::records::{SeenMarks, SettlementMark};
+    use pubky_dispatch_client::app::RecordContent;
     use pubky_dispatch_core::ident::NamingKey;
     use pubky_dispatch_core::shared::ApplicationRef;
 
@@ -426,6 +436,7 @@ mod tests {
                 message: String::new(),
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             })
         };
         assert!(refused_record_key(&answer(
@@ -481,6 +492,21 @@ mod tests {
         let number = settlement_bucket(&tag);
         let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
+        let held = |version| SharedRecord {
+            key,
+            collection: Collection::Settlements.name().to_owned(),
+            policy: Collection::Settlements.fixed_policy(),
+            version,
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: None,
+            content: RecordContent::Deleted,
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        };
         let kind = OccurrenceKind::OneTimeRequest;
         let requests = [[1; 32], [2; 32]]
             .map(|hash| occurrence_tag(&naming, &natural_key::request_record(&[3; 32], &hash)));
@@ -526,7 +552,7 @@ mod tests {
                 panic!("second request is eligible before either is applied")
             };
             assert_ne!(first, second);
-            let receipt_conditions = bucket_conditions(key, version, compare).unwrap();
+            let receipt_conditions = bucket_conditions(key, &held(version), compare).unwrap();
             assert_eq!(receipt_conditions, [compare]);
             let application = |v: RecordVersion| ApplicationRef {
                 generation: v.generation,
@@ -550,7 +576,7 @@ mod tests {
             ));
             assert!(bucket_conditions(
                 key,
-                version,
+                &held(version),
                 Condition::RecordVersion { key, version: next }
             )
             .is_err());
@@ -581,9 +607,21 @@ mod tests {
                 deleted: false,
             };
             assert_eq!(
-                bucket_conditions(key, next, restored).unwrap(),
-                [Condition::RecordVersion { key, version: next }, restored]
+                bucket_conditions(key, &held(next), restored).unwrap(),
+                [restored]
             );
+            // The application of a write the app refused isn't the one decided on.
+            for (flagged, not_taken) in [(true, false), (false, true)] {
+                let refused = SharedRecord {
+                    flagged,
+                    not_taken,
+                    ..held(next)
+                };
+                assert_eq!(
+                    bucket_conditions(key, &refused, restored).unwrap(),
+                    [Condition::RecordVersion { key, version: next }, restored]
+                );
+            }
         }
     }
 }

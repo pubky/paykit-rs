@@ -98,11 +98,12 @@ pub enum Refusal {
     /// is shown and may pay over: paying anyway carries it back
     /// ([`crate::PayOptions::with_may_be_paid_confirmed`]), and only that same doubt is
     /// passed. `None` for a reason no confirmation passes, such as a pinned deadline other
-    /// than the app's own, a claim that doesn't show this app's attempt open, another own
-    /// app's orphaned open attempt, which is reconciled first, or a Billing Period with
-    /// incomplete payment history after payer-provider loss. Once that orphaned attempt is
+    /// than the app's own, a claim that doesn't show this app's attempt open, or another own
+    /// app's orphaned open attempt, which is reconciled first. Once that orphaned attempt is
     /// reconciled as not paid, a request past its deadline is then refused
-    /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains.
+    /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains. `None` too
+    /// where the payment method showed an earlier payment running only after the claim was
+    /// read: the next preview or payment carries that doubt.
     #[error("may already be paid: {reason}")]
     MayBePaid {
         /// The rule that makes it doubtful.
@@ -239,7 +240,8 @@ pub enum Refusal {
     #[error("no endpoint the payment method pays: {0}")]
     UnsupportedEndpoint(String),
     /// No usable Private Payment List from the payee: none held, or each one expired, of a
-    /// version used up by a single-use endpoint of it reserved, or of a generation above the
+    /// version used up by a single-use endpoint of it reserved (but for this app's own definite
+    /// failures, Paykit spec 8.4, "After a definite failure"), or of a generation above the
     /// payee's verified `identity.json` (Paykit spec 8.4, "No usable list"; Paykit wire
     /// 4.13); also when lists in use offer only endpoints the payment method, the conversion
     /// terms, the caller's endpoint or a request's accepted identifiers leave unusable,
@@ -518,6 +520,16 @@ impl PaykitError {
         }
     }
 
+    /// This error of a step made before the call's own batch, without the batch it names, if
+    /// any: that one isn't the call's ([`PaykitError::kept_batch`]). It stays kept, and goes
+    /// by itself.
+    pub(crate) fn of_an_earlier_step(self) -> Self {
+        match self {
+            Self::Client(AppError::Kept { error, .. }) => Self::Client(*error),
+            other => other,
+        }
+    }
+
     /// The refusal, when a rule of Paykit refused the call.
     pub fn refusal(&self) -> Option<&Refusal> {
         match self {
@@ -591,6 +603,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         }));
         assert_eq!(error.code(), Some(ErrorCode::Conflict));
         assert_eq!(PaykitError::from(Refusal::Rejected).code(), None);
@@ -622,6 +635,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         });
         assert!(!PaykitError::from(moved).is_wait());
         assert!(!PaykitError::from(Refusal::Rejected).is_wait());

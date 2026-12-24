@@ -94,7 +94,7 @@ impl ApprovedOpening {
 
         let pending =
             allowance_record_target(Collection::AllowanceProposals, &source.counterparty, &id);
-        let selected = AppliedRecord::selected_proposal(app, &pending, &source.selected, purpose)?;
+        let selected = AppliedRecord::retained_for(app, &pending, &source.selected, purpose)?;
         let pending_key = app.record_key(&pending).ok()?;
         let placed =
             PendingAllowanceRecord::bind(&selected.value, &own, app.naming_key(), &pending_key)

@@ -1598,6 +1598,84 @@ async fn test_one_time_attempt_kept_unsent_stays_recorded_through_a_resume() {
 }
 
 #[tokio::test]
+async fn test_one_time_attempt_repeat_answered_with_an_unknown_code_is_never_taken_as_unpaid() {
+    // The attempt's batch was applied and its answer lost, and its repeat is refused with a code
+    // the client doesn't know, which tells nothing of the first send (Dispatch wire 7.6): the
+    // attempt stays as it was, nothing is written over it and a second payment doesn't start.
+    // Once the batch is answered, the resume finds the attempt open with no payment started
+    // and writes `failed`, and the user pays once.
+    for status in [403, 409] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let unknown_code = || pubky_dispatch_client::testing::Fault::UnknownCode {
+            path: "/ops".into(),
+            status,
+            code: "a_later_code".into(),
+            retry_after: None,
+        };
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+                path: "/ops".into(),
+            });
+        let lost = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        let batch_id = lost.kept_batch().expect("the attempt's batch is kept");
+        w.alice.dispatch().fail_next(unknown_code());
+        w.alice.dispatch().fail_next(unknown_code());
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(
+            wallet.payments().await.unwrap()[0].stage,
+            paykit_sdk::Stage::Recorded,
+            "{status}"
+        );
+        assert!(
+            matches!(
+                wallet.app().kept_batch(batch_id).await.unwrap(),
+                Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
+            ),
+            "{status}"
+        );
+        let held = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome;
+        assert!(
+            matches!(
+                held,
+                Err(paykit_sdk::PaykitError::Refused(
+                    paykit_sdk::Refusal::PaymentInProgress
+                ))
+            ),
+            "{status}: {held:?}"
+        );
+        assert!(w.rail.all_executions().is_empty(), "{status}");
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Failed { .. }]),
+            "{status}: {resumed:?}"
+        );
+        assert!(w.rail.all_executions().is_empty(), "{status}");
+        let paid = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(
+            matches!(paid, PayOutcome::Paid { .. }),
+            "{status}: {paid:?}"
+        );
+        assert_eq!(w.rail.all_executions().len(), 1, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn test_one_time_request_kept_then_refused_reads_as_failed() {
     // The request's batch is kept, then refused for good when it is sent again: the
     // request never went out, and reads as failed, not as one delivered and forgotten.

@@ -1835,10 +1835,13 @@ impl Paykit {
     /// ([`Paykit::write_with_floor`]): a `409 conflict` is retried once on the floor read
     /// again, so a competing writer that wins the first write doesn't fail the unblock. An
     /// unanswered write, or a conflict after the retry, returns directly: the sender stays
-    /// denied, and the next user call starts from the current list.
+    /// denied, and the next user call starts from the current list. The batch of an unanswered
+    /// one isn't the unblock's, which the user still has to ask for again ([`raise_kept`]).
     pub(crate) async fn apply_floor_before_unblock(&mut self) -> Result<()> {
         let to_ms = self.unblock_floor()?;
-        self.write_with_floor(to_ms, Tx::default()).await
+        self.write_with_floor(to_ms, Tx::default())
+            .await
+            .map_err(raise_kept)
     }
 
     /// At a receive, once its reads are done: write the floor again while it needs rewriting
@@ -2131,7 +2134,10 @@ pub(crate) fn unreadable_floor() -> crate::error::PaykitError {
 }
 
 /// Report an unavailable floor for retryable service failures. Preserve definite refusals,
-/// conflicts, kept batch identities and errors that require action by the host.
+/// conflicts, kept batch identities and errors that require action by the host. An answer with
+/// a code the client doesn't know is final for nothing, whatever its status (Dispatch wire 7.6):
+/// the floor counts as unavailable, so the raise stays owed, holding what waits for it, and a
+/// read of the lists goes on.
 pub(crate) fn floor_write_error(error: crate::error::PaykitError) -> crate::error::PaykitError {
     use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
     use pubky_dispatch_core::http::Retry;
@@ -2180,6 +2186,23 @@ pub(crate) fn is_raise_unwritten(error: &crate::error::PaykitError) -> bool {
 pub(crate) fn is_raise_left_owed(error: &crate::error::PaykitError) -> bool {
     is_raise_unwritten(error)
         || (error.code() == Some(ErrorCode::Conflict) && error.kept_batch().is_none())
+}
+
+/// The error of a read of the lists whose raise got no answer: the client keeps the raise's
+/// batch, which isn't the batch of the call the lists were read for, so it isn't named to the
+/// caller ([`crate::error::PaykitError::kept_batch`]). It reads as the floor does until that
+/// batch settles ([`Paykit::floor_write_is_kept`]): not readable now, the copy of the deny list
+/// not known, so what it decides waits. A wallet-wide stop stays the error; so does any error
+/// that names no batch.
+pub(crate) fn raise_kept(error: crate::error::PaykitError) -> crate::error::PaykitError {
+    if error.kept_batch().is_none() {
+        return error;
+    }
+    let error = error.of_an_earlier_step();
+    if crate::pay::stops_resume(&error) {
+        return error;
+    }
+    unreadable_floor()
 }
 
 #[cfg(test)]
@@ -3074,6 +3097,7 @@ mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             },
         )
     }
@@ -3127,6 +3151,7 @@ mod tests {
     #[test]
     fn test_floor_raise_left_owed_after_a_conflict_with_nothing_kept() {
         use pubky_dispatch_client::app::AppError;
+        use pubky_dispatch_client::error::StoreError;
         // A conflict after the retry leaves the raise owed and the read of the lists going;
         // a batch the client kept goes at the next write or read, so the read waits for it.
         let conflict = floor_write_error(client(answered(ErrorCode::Conflict)));
@@ -3137,6 +3162,24 @@ mod tests {
         }));
         assert_eq!(kept.code(), Some(ErrorCode::Conflict));
         assert!(!is_raise_left_owed(&kept));
+        // Told to the caller of the read as a floor not readable now, never as its own batch;
+        // a store failure or a stop of the app stays itself, the batch not named either.
+        assert!(is_unreadable_floor(&raise_kept(kept)));
+        for stop in [
+            AppError::Store(StoreError::Unavailable),
+            answered(ErrorCode::NotCurrent),
+        ] {
+            let told = raise_kept(client(AppError::Kept {
+                batch_id: [7; 16],
+                error: Box::new(stop),
+            }));
+            assert!(!is_unreadable_floor(&told), "{told}");
+            assert_eq!(told.kept_batch(), None);
+        }
+        assert_eq!(
+            raise_kept(client(answered(ErrorCode::Conflict))).code(),
+            Some(ErrorCode::Conflict)
+        );
         assert!(is_raise_left_owed(&unreadable_floor()));
         assert!(!is_raise_left_owed(&floor_write_error(client(answered(
             ErrorCode::PermissionMissing
@@ -3158,6 +3201,31 @@ mod tests {
             not_now,
         ] {
             assert!(is_unreadable_floor(&floor_write_error(client(error))));
+        }
+    }
+
+    #[test]
+    fn test_floor_write_error_unknown_code_leaves_the_raise_owed() {
+        use pubky_dispatch_client::app::AppError;
+        // Final for nothing, whatever its status (Dispatch wire 7.6): the raise stays owed and
+        // the read of the lists goes on. A batch the client kept stays the call's own.
+        for status in [400, 403, 404, 409, 429, 503] {
+            let unknown = || {
+                AppError::Dispatch(pubky_dispatch_client::error::ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after: None,
+                })
+            };
+            let error = floor_write_error(client(unknown()));
+            assert!(is_unreadable_floor(&error), "{status}: {error}");
+            assert!(is_raise_left_owed(&error), "{status}: {error}");
+            let kept = floor_write_error(client(AppError::Kept {
+                batch_id: [7; 16],
+                error: Box::new(unknown()),
+            }));
+            assert_eq!(kept.kept_batch(), Some([7; 16]), "{status}");
+            assert!(!is_unreadable_floor(&kept), "{status}");
         }
     }
 

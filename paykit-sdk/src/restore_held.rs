@@ -303,9 +303,11 @@ impl Paykit {
         if let Err(error) = listed {
             crate::pay::unless_stop(error)?;
         }
-        // The client's flush of a held message can write its record job at the own Dispatch,
-        // and an answer there can take a renewed certificate, under which the client signs
-        // the app record (Dispatch spec 3.2, 4.2). So a change of it held aside is told first
+        // The flush of a held message goes through the client's send path, where an answer of
+        // the own Dispatch can take a renewed certificate, under which the client signs the
+        // app record (Dispatch spec 3.2, 4.2). A held message isn't sent, but every call into
+        // that path comes after the telling, so no change there can sign the app record
+        // around it. So a change of it held aside is told first
         // (`Paykit::held_change_settled_before_read`), and while it can't be, no held message
         // is flushed in this pass: those past their window are still withdrawn, which is
         // local, and the others are flushed by the pass after the telling; the outbox flush of

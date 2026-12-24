@@ -9,8 +9,8 @@ use super::{
 use crate::{
     fixture_relay::sign_in_url, read_app_request, self_enroll::map_signer_error, AppPermission,
     AppReviewView, AppScope, AppStandingView, GrantPathView, NativeWallet, PathAccessKind,
-    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, WalletEnrollment, WalletError,
-    WalletHost, WalletScopes, WalletStore,
+    SelfEnrollmentApproval, StorageError, StoreEntry, StoreWrite, TakenLabel, WalletEnrollment,
+    WalletError, WalletHost, WalletScopes, WalletStore,
 };
 use pubky_dispatch_client::{
     app::HomeserverWriter,
@@ -79,6 +79,13 @@ fn asking(
         &[],
         [sign_in; 32],
     )?)
+}
+
+/// The request of the identity's shop `name`, which receives payments under a label of that name.
+fn shop(world: &World, id: &TestIdentity, name: &str, sign_in: u8) -> TestResult<Asking> {
+    let label = format!("paykit_request:{name}");
+    let scopes = [&label, "paykit_settlements", "paykit_contacts"];
+    asking(world, id, name, &scopes, sign_in)
 }
 
 /// The link of a request, naming no identity and proposing no origin.
@@ -700,7 +707,7 @@ async fn revocation_finishes_a_step_in_its_way(world: &World) -> TestResult {
     let app_id = books.keys.app_id_bytes();
     approve(world, &own.host, &own.id, &books).await?;
     // Another app's approval is cut off before its version reaches the Dispatch.
-    let films = asking(world, &own.id, "films", LABELLED, 22)?;
+    let films = shop(world, &own.id, "films", 22)?;
     world.unreachable("PUT", "/identity");
     assert!(approve(world, &own.host, &own.id, &films).await.is_err());
 
@@ -898,6 +905,30 @@ fn test_app_approval_answers_a_failed_release() {
 #[test]
 fn test_app_request_hash_is_the_one_its_approval_names() {
     run(Backend::Scripted, request_hash_is_the_approved_one);
+}
+
+/// A taken selling label is named with the app that holds it, as data only: the error's own text
+/// leaves out what the app asked for. No other scope is refused this way.
+#[test]
+fn test_app_approval_names_a_taken_label_and_its_app() {
+    let taken = |scope: &str| {
+        map_signer_error(SignerError::Refused(Refusal::ScopeTaken {
+            scope: scope.into(),
+            app_id: [6; 16],
+        }))
+    };
+    let error = taken("paykit_request:books");
+    let WalletError::Permanent { failure } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(failure.code(), "label_taken");
+    let (label, app_id) = ("books".to_owned(), vec![6; 16]);
+    assert!(failure.taken_label() == Some(TakenLabel { label, app_id }));
+    let text = format!("{error} {error:?} {}", failure.context());
+    assert!(!text.contains("books"), "{text}");
+    for scope in ["paykit_request", "notes"] {
+        assert!(matches!(taken(scope), WalletError::ApprovalRefused));
+    }
 }
 
 /// A request read from its link alone, with no identity key and no signer.

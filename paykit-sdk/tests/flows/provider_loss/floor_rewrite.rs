@@ -761,7 +761,7 @@ async fn request_in_the_window(
 }
 
 /// An Allowance `payer` proposes to `shop`, which accepts it, and `payer` executes.
-async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32] {
+pub(super) async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32] {
     let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
         "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
         "per_payment_amount": null, "active_from": null, "expires_at": null,

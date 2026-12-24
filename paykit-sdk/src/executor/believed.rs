@@ -66,23 +66,33 @@ pub(super) fn believed_ledger(
                 )
     } else {
         shown.cert.holds_scope("paykit_allowance_execute")
-            && built_on(permanent_key, shown)
+            && built_on(permanent_key, &shown.op.body().conditions)
                 .and_then(|at| record.executor_at(&own, at).ok()?)
                 .is_some_and(|executor| shown.op.body().app_id == Some(executor))
     };
     written.then_some(ledger).ok_or(Doubt::NotAccepted)
 }
 
-/// The version of the Allowance record at `permanent_key` that `write` was conditioned on.
-fn built_on(permanent_key: &[u8; 32], write: &AppliedRecord) -> Option<RecordVersion> {
-    let conditions = &write.op.body().conditions;
-    conditions.iter().find_map(|condition| match condition {
-        Condition::RecordCurrent {
-            key,
-            revision,
-            deleted: false,
-        } if key == permanent_key => Some(RecordVersion::new(revision.generation, revision.seq)),
+/// The version of the Allowance record at `permanent_key` that a write on `conditions` names:
+/// its `record_version`, or without one the position its `record_current` names, which is the
+/// version unless a recovery upload brought that write (Paykit wire 5.4, The executor at a
+/// version).
+fn built_on(permanent_key: &[u8; 32], conditions: &[Condition]) -> Option<RecordVersion> {
+    let named = conditions.iter().find_map(|condition| match condition {
+        Condition::RecordVersion { key, version } if key == permanent_key => Some(*version),
         _ => None,
+    });
+    named.or_else(|| {
+        conditions.iter().find_map(|condition| match condition {
+            Condition::RecordCurrent {
+                key,
+                revision,
+                deleted: false,
+            } if key == permanent_key => {
+                Some(RecordVersion::new(revision.generation, revision.seq))
+            }
+            _ => None,
+        })
     })
 }
 
@@ -121,7 +131,8 @@ impl Paykit {
         let key = self.app.record_key(&permanent)?;
         // A copy of the Allowance record older than the one the ledger was built on can't say
         // who the executor was there.
-        if built_on(&key, &shown).is_some_and(|at| at > allowance.version()) {
+        let built_on = built_on(&key, &shown.op.body().conditions);
+        if built_on.is_some_and(|at| at > allowance.version()) {
             return Ok(None);
         }
         let own = self.identity();
@@ -164,5 +175,38 @@ impl Paykit {
             .0
             .get(&key)
             .and_then(|kept| AppliedRecord::current(&self.app, target, &held, kept)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_built_on_takes_the_version_named_before_an_uploads_position() {
+        // Over a write a recovery upload brought, the two differ (Paykit wire 5.4).
+        let allowance = [1; 32];
+        let current = |key| Condition::RecordCurrent {
+            key,
+            revision: ApplicationRef {
+                generation: 2,
+                seq: 9,
+                item_hash: [3; 32],
+            },
+            deleted: false,
+        };
+        let version = |key| Condition::RecordVersion {
+            key,
+            version: RecordVersion::new(1, 4),
+        };
+        for (conditions, named) in [
+            (vec![current(allowance), version(allowance)], Some((1, 4))),
+            (vec![version(allowance), current(allowance)], Some((1, 4))),
+            (vec![current(allowance), version([2; 32])], Some((2, 9))),
+            (vec![current([2; 32]), version([2; 32])], None),
+        ] {
+            let named = named.map(|(generation, version)| RecordVersion::new(generation, version));
+            assert_eq!(built_on(&allowance, &conditions), named);
+        }
     }
 }
