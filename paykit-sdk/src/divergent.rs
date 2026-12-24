@@ -107,8 +107,8 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    AppError, EventId, ReceiveContext, RecordContent, RecordTarget, Refusal as ClientRefusal,
-    SharedRecord, UserConfirmed,
+    AppError, EventId, Initiator, ReceiveContext, RecordContent, RecordTarget,
+    Refusal as ClientRefusal, SharedRecord, UserConfirmed,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::RecordVersion;
@@ -1433,6 +1433,20 @@ impl Paykit {
     pub(crate) async fn refuse_while_paused(&mut self, records: &[[u8; 32]]) -> Result<()> {
         self.refuse_where(records, Pause::blocks_by_hand, false)
             .await
+    }
+
+    /// Refused while any of `records` holds back a payment that `by` starts, naming those, for
+    /// the user to confirm ([`Refusal::Divergent`]). Each record's view is taken first.
+    pub(crate) async fn refuse_payment_over(
+        &mut self,
+        records: &[[u8; 32]],
+        by: Initiator,
+    ) -> Result<()> {
+        let gate = match by {
+            Initiator::User => Pause::blocks_by_hand,
+            _ => Pause::blocks_automatic,
+        };
+        self.refuse_where(records, gate, false).await
     }
 
     /// Refused while `gate` holds any of `records`, naming those, each shown for a credit
