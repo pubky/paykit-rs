@@ -2545,6 +2545,11 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
             paused.flush().await,
             Err(WalletError::Recovery { failure }) if failure.code == "paused"
         ));
+        // Nor does it ask a provider for anything.
+        assert!(matches!(
+            paused.clone().swap_offers(pubky_id(&provider)).await,
+            Err(WalletError::Recovery { failure }) if failure.code == "paused"
+        ));
         paused.shutdown().await?;
         copy.shutdown().await?;
         Ok(())

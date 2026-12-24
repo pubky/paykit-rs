@@ -501,6 +501,14 @@ fn test_swap_quote_not_offered_asks_nobody() {
             let code = failure(&wallet, &provider, reverse()).await?;
             assert_eq!(code, "swap_not_offered", "{change}");
         }
+        // An unknown network, and an app that takes no commit, aren't listed either.
+        let mut deaf = provider.body(world, &json!({}))?;
+        deaf.accepts.clear();
+        for body in [provider.body(world, &json!({"network": "liquid"}))?, deaf] {
+            provider.put(world, body)?;
+            let offers = wallet.clone().swap_offers(provider.id()).await?;
+            assert!(offers.offers.is_empty());
+        }
         // A record past its own expiry offers nothing.
         let mut expired = provider.body(world, &json!({}))?;
         expired.expires_at = Some(world.now_ms());

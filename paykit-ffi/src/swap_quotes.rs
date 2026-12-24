@@ -318,12 +318,12 @@ fn beside(dispatch: Option<DispatchLookup>) -> JoinSet<DispatchAnswer> {
 async fn may_ask_now(app: &mut Paykit) -> Result<(), WalletError> {
     app.app_mut().pending_duty_events().await?;
     runs_swap(app)?;
-    if app.app().reconcile_mode() {
-        return Err(reconciling());
+    // Nor one that is paused, stopped or waiting for a recovery, which comes first.
+    match app.app().may_attempt(false) {
+        Ok(()) => Ok(()),
+        Err(AppRefusal::NotNow(_)) if app.app().reconcile_mode() => Err(reconciling()),
+        Err(refused) => Err(AppError::Refused(refused).into()),
     }
-    // Not one that is paused, stopped or waiting for a recovery either.
-    app.app().may_attempt(false).map_err(AppError::Refused)?;
-    Ok(())
 }
 
 /// Whether `identity` wasn't read at this lookup, so that a check it fails is made again on a
@@ -668,7 +668,8 @@ impl NativeWallet {
     /// its Dispatch are read, as for any public app record (Dispatch spec 4.3).
     ///
     /// `RetryLater` (`swap_quote_unanswered`) when it found no offer and a record, or a current
-    /// `identity.json`, couldn't be read.
+    /// `identity.json`, couldn't be read. `Permanent` (`swap_provider_equivocated`) for a provider
+    /// seen signing two versions of one `identity.json`.
     pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
         crate::runtime::run_while_waited(move || async move {
             let provider = self.may_ask(provider).await?;
