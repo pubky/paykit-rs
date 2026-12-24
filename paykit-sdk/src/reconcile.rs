@@ -326,7 +326,9 @@ impl Paykit {
     /// journal's payments, resolve the own open attempts the payment method's history can,
     /// and report what stays doubtful. An own attempt the journal lacks that was marked `failed`
     /// has its proof sent too, once the method's own answer to its handoff says it was paid
-    /// ([`crate::Rail::handoff_answer`]). The app stays in reconcile mode until
+    /// ([`crate::Rail::handoff_answer`]). Of the messages queued it sends only those of these
+    /// payments, as [`Paykit::resume_payments`]; the re-send requests after a restore go with
+    /// the next [`Paykit::receive`]. The app stays in reconcile mode until
     /// [`Paykit::finish_reconcile`] ends it.
     ///
     /// # Errors
@@ -360,14 +362,13 @@ impl Paykit {
         }
         on_heap(|| self.repair_settlement_buckets()).await?;
         // After a restore, the counterparties of the open requests the records now show are
-        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2);
-        // what isn't sent now goes at the next receive. The hold read here also supplies the
-        // restore provenance below.
+        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2).
+        // Only queued: the next receive sends them, so the reconciliation waits for none of
+        // these counterparties. The hold read here also supplies the restore provenance below.
         let restore_hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
         if restore_hold.as_ref().is_some_and(RestoreHold::asks_due) {
             on_heap(|| self.queue_restore_asks()).await?;
         }
-        let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
         let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
@@ -1398,9 +1399,8 @@ impl Paykit {
             .await?
             .is_some_and(|hold| hold.asks_due());
         if asks_owed {
+            // Only queued: the next receive sends them.
             on_heap(|| self.queue_restore_asks()).await?;
-            // Queued: what isn't sent now goes at the next receive.
-            let _ = Box::pin(self.send_asks(&mut None)).await;
         }
         on_heap(|| self.drop_unbacked_left_out()).await
     }

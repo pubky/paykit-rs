@@ -5728,7 +5728,8 @@ async fn test_blocked_failed_time_read_not_made_again_in_the_call() {
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection]).await,
         vec![rejection]
     );
-    // So too for a resume, which flushes twice: one read of the time, which fails.
+    // So too for the flush after a resume, which sends no message: one read of the time,
+    // which fails.
     let w = World::new();
     let (mut wallet, _shop, request) = received(&w, PaykitConfig::default()).await;
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
@@ -5737,6 +5738,7 @@ async fn test_blocked_failed_time_read_not_made_again_in_the_call() {
     fail_list_read(&w);
     let before = w.router.log().len();
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(list_reads(&w.router.log(), before), 1);
     assert!(
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection])
@@ -5778,7 +5780,7 @@ async fn test_blocked_flush_reports_a_store_failure_listing_what_waits() {
 }
 
 #[tokio::test]
-async fn test_blocked_resume_reads_a_stale_copy_before_a_held_message() {
+async fn test_blocked_flush_after_a_resume_reads_a_stale_copy_before_a_held_message() {
     use paykit_lib::Kind;
 
     let w = World::new();
@@ -5786,10 +5788,11 @@ async fn test_blocked_resume_reads_a_stale_copy_before_a_held_message() {
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
     let rejection = wallet.reject_request(&request, None).await.unwrap();
     wallet.app_mut().release_queued(&w.bob_id()).await.unwrap();
-    // The copy of the lists is past its refresh interval: the resume reads it before the
-    // rejection can go, and it goes (Paykit spec 8.1, "Messages already queued").
+    // The copy of the lists is past its refresh interval: the flush after a resume reads it
+    // before the rejection can go, and it goes (Paykit spec 8.1, "Messages already queued").
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection]).await,
         vec![rejection]
