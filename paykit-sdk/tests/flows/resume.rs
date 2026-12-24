@@ -3091,7 +3091,7 @@ async fn test_resume_reports_a_method_refusal_whose_write_was_lost_as_failed() {
 #[tokio::test]
 async fn test_resume_keeps_the_methods_proof_over_a_replayed_resolution() {
     // The user's resolution of the second payment as failed timed out and is kept, and the
-    // resume's first flush can't send it either. The method's history then shows both
+    // resume's first try can't send it either. The method's history then shows both
     // payments made, and the next write sends the kept resolution ahead of it, whose journal
     // write replaces the second entry. The proof the method gave outlasts it: the payment
     // is reported paid with its proof queued, never paid without one.
@@ -3250,7 +3250,7 @@ async fn test_resume_keeps_the_methods_failure_over_a_replayed_resolution() {
 #[tokio::test]
 async fn test_resume_reports_a_payment_whose_outcome_another_entrys_write_sent() {
     // Both payments are made, and neither outcome write is answered: both batches are kept.
-    // At the next resume the first flush fails too, and the first payment's write sends
+    // At the next resume their first try fails too, and the first payment's write sends
     // both kept batches ahead of it, so the second entry is finished before its own turn.
     // It is still reported, once, as the journal holds it.
     let w = World::new();

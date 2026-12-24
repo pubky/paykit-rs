@@ -86,7 +86,8 @@ pub enum ConfirmedResolution {
 #[uniffi::export]
 impl NativeWallet {
     /// Reconcile the journal and claims against method history and shared records.
-    /// Return the outcomes and payments still in doubt (Paykit spec 7.3).
+    /// Return the outcomes and payments still in doubt (Paykit spec 7.3). As
+    /// [`Self::resume_payments`], it tries no message queued before it.
     pub async fn reconcile(&self) -> Result<WalletReconciliation, WalletError> {
         let flights = self.rail().flights().clone();
         self.with_wallet(move |app| {

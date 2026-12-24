@@ -1207,6 +1207,8 @@ Start a pass over the queue (Dispatch spec 11):
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
+When the app starts, returns to the foreground or gets its network back and `payments()` lists a payment that isn't finished, call `resumePayments` first and `flush` after it: the resume sends only the messages of the payments it finishes.
+
 A feed wait or a `receive` that brought nothing starts no pass: each pass looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the pass after that one.
 
 Each time, call `flush` again while it returns `true`, and let waiting calls go in between: one call can take its whole time budget, and many contacts may not be reachable. A pass tries each message once, so this ends after one pass, also with messages still queued because their recipient can't be reached. A message never tried goes before those tried earlier, also in a pass under way, so a new one waits for none that keeps failing. Messages to contacts that couldn't be reached at the last try go last, in calls of their own. The next `flush` starts a new pass. Swap requests don't count: each call tries them again, the least tried first, and one left when the time was up goes with a later call.
