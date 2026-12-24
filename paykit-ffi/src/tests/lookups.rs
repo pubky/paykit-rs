@@ -3,6 +3,7 @@
 
 use super::{
     method::Account,
+    signer::serving,
     wallet::{configured_host, configured_shop_seller, enrolled_wallet, joined, receive, run},
 };
 use crate::{
@@ -544,6 +545,33 @@ fn test_lookups_of_swap_providers_hold_up_no_call() {
     run(Backend::Service, provider_lookups_hold_up_no_call);
 }
 
+/// A call that works the outbox while a provider is looked up leaves the request its turn.
+async fn provider_request_keeps_its_turn(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, ..) = Box::pin(opened(world, root.path(), account)).await?;
+    serving(world, "provider").await?;
+    let provider = world.identity("provider")?.public();
+    homes.silence(world, provider);
+    let sent = wallet
+        .swap_request_list(pubky_id(&provider), None, None, false)
+        .await?;
+    let flushing = flush(&wallet);
+    homes.asked(1).await;
+    assert!(soon(wallet.resume_payments()).await?.is_empty());
+    assert!(!flushing.is_finished());
+    homes.gate.close();
+    soon(flushing).await??;
+    assert_eq!(tries(&wallet, sent.msg_id).await?, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_provider_request_keeps_its_turn_past_another_call() {
+    run(Backend::Scripted, provider_request_keeps_its_turn);
+}
+
 /// How many times the queued message `msg_id` was tried.
 async fn tries(wallet: &NativeWallet, msg_id: String) -> TestResult<u64> {
     match soon(wallet.message_delivery(msg_id)).await? {
@@ -705,8 +733,8 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
     // In line now, so it has its turn before the one that takes the lookup's answer.
     assert!(!ended(&mut paying).await);
     let paying = tokio::spawn(paying);
-    // It holds the wallet meanwhile.
-    let free = || tokio::time::timeout(Duration::from_millis(200), wallet.payments());
+    // It holds the wallet meanwhile, longer than a busy machine takes for a call.
+    let free = || tokio::time::timeout(Duration::from_secs(2), wallet.payments());
     while free().await.is_ok() {}
     assert!(!paying.is_finished());
     assert_eq!(tries.load(Ordering::SeqCst), 0);
