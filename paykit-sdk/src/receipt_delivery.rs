@@ -1,7 +1,7 @@
 //! An imported receipt batch can establish original delivery intent (Paykit spec 7.2).
 
 use paykit_lib::collections::Collection;
-use paykit_lib::records::{ActivitySide, StoredMessage};
+use paykit_lib::records::{ActivityRecord, ActivitySide, StoredMessage};
 use pubky_dispatch_client::app::{KeptOp, RecordRead, RecordTarget, SharedRecord};
 use pubky_dispatch_core::ops::{Condition, OpKind, SignedOp};
 use pubky_dispatch_core::records::{AppCert, IdentityDoc};
@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::activity::ActivityTarget;
 use crate::error::{PaykitError, Result};
 use crate::paykit::Paykit;
-use crate::receipts::{receipt_binding, ReceiptBinding};
+use crate::receipts::ReceiptBinding;
 use crate::state::StateKey;
+use crate::waiting::says_nothing;
 
 /// The client first writes the sixteen-byte ID. A verified answer for this exact write
 /// can replace the ID while delivery itself is still uncertain.
@@ -194,26 +195,30 @@ impl Paykit {
         &self,
         held: &SharedRecord,
     ) -> Result<Option<(ActivityTarget, StoredMessage)>> {
+        // A write taken from a recovery upload counts too, though this service proves neither
+        // its version nor its time: the receipt is only noted as possibly delivered, never
+        // sent (Paykit spec 7.2, "What a restore loses"; Dispatch wire 7.4.14).
+        let current = match self.app.record_condition(&held.key).await? {
+            Condition::RecordVersion { version, .. } => {
+                held.authenticated && version == held.version
+            }
+            Condition::RecordCurrent { deleted, .. } => !deleted,
+            _ => false,
+        };
         if held.collection != Collection::PayeeActivity.name()
-            || !held.authenticated
+            || !current
             || held.flagged
             || held.not_taken
             || held.doubtful
             || held.different_write_at_held_version
             || held.divergent
-            || self.app.record_condition(&held.key).await?
-                != (Condition::RecordVersion {
-                    key: held.key,
-                    version: held.version,
-                })
         {
             return Ok(None);
         }
         let Ok((target, activity)) = self.bound_payee_record(held) else {
             return Ok(None);
         };
-        let parent = self.payee_request_record(&target, &activity).await?;
-        if receipt_binding(&activity, parent.as_ref()) != ReceiptBinding::Verified {
+        if !self.receipt_verified(&target, &activity).await? {
             return Ok(None);
         }
         Ok(activity
@@ -223,6 +228,22 @@ impl Paykit {
                 stored.sender() == self.identity() && stored.cert().app_id() == self.app_id()
             })
             .map(|stored| (target, stored.clone())))
+    }
+
+    /// Whether `activity`, the payee record at `target`, holds a verified credit. While its
+    /// check is refused, as for a Billing Period whose request record is held flagged, not
+    /// taken or disputed, it says nothing: its marker waits, and the others go on
+    /// ([`says_nothing`]).
+    async fn receipt_verified(
+        &self,
+        target: &ActivityTarget,
+        activity: &ActivityRecord,
+    ) -> Result<bool> {
+        match self.verified_credit(target, activity).await {
+            Ok(binding) => Ok(binding == ReceiptBinding::Verified),
+            Err(error) if says_nothing(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn historical_receipt(
@@ -260,8 +281,7 @@ impl Paykit {
         ) else {
             return Ok(None);
         };
-        let parent = self.payee_request_record(target, &activity).await?;
-        if receipt_binding(&activity, parent.as_ref()) != ReceiptBinding::Verified {
+        if !self.receipt_verified(target, &activity).await? {
             return Ok(None);
         }
         Ok(activity.receipt)

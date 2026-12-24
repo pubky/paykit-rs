@@ -108,7 +108,7 @@ impl WalletHost {
     /// loss. Money, contacts and history stay. A payment from before the loss is made only by
     /// hand, after the user saw that it may already be paid. The first such payment of a
     /// subscription confirms it for its later periods. An Allowance from before the loss pays
-    /// nothing: the user sets up a new one.
+    /// nothing until the user resumes it once; one that offers no resume is set up anew.
     ///
     /// The call goes on when the host stops waiting for it. The host's `WalletHomeserver`
     /// session and the identity secret are as for `WalletHost::restore_own_signer`.

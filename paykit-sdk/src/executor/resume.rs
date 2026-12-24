@@ -7,16 +7,21 @@
 //! (`needs_resume_confirmation`).
 //! [`Paykit::allowance_resume`] reads what would be confirmed, or why nothing is offered;
 //! [`Paykit::confirm_allowance_resume`] reads everything again and takes the confirmation only
-//! if nothing it binds changed. Ending the Allowance and authorizing a new one stays possible
-//! throughout.
+//! if nothing it binds changed. After a provider loss the same two calls resume an executor
+//! that still holds its own state ([`super::after_loss`]). Ending the Allowance and
+//! authorizing a new one stays possible throughout.
 
-use paykit_lib::allowances::{check_successor, resume_usage, unsettled_attempts, Usage};
+use paykit_lib::allowances::{
+    check_successor, resume_usage, unsettled_attempts, AllowanceTerms, LimitPeriod, Usage,
+};
+use paykit_lib::records::GrantEntry;
 use paykit_lib::{AllowanceId, Body};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::shared::ApplicationRef;
 
+use super::after_loss::LossResume;
 use super::believed::believed_ledger;
 use super::checkpoint::{
     ledger_target, needs_resume_confirmation, ExecutorCheckpoint, ExecutorHistory,
@@ -26,8 +31,8 @@ use crate::allowances::allowance_target;
 use crate::state::{key, Tx};
 use crate::{AllowanceRole, AllowanceStatus, Paykit, Refusal, Result};
 
-/// Whether this app can resume an Allowance after a restore on its user's confirmation
-/// ([`Paykit::allowance_resume`]).
+/// Whether this app can resume an Allowance after a restore or a provider loss on its user's
+/// confirmation ([`Paykit::allowance_resume`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AllowanceResume {
@@ -44,7 +49,8 @@ pub enum AllowanceResume {
 pub struct AllowanceResumeOffer {
     /// The Allowance record's key.
     pub record: [u8; 32],
-    /// The usage the confirmation accepts: the ledger's, with every attempt it lists that
+    /// The usage the confirmation accepts: the ledger's, or after a provider loss that of
+    /// this app's own state and the service's ledger together, with every attempt listed that
     /// isn't `done` counted spent in the lifetime amount and in the periods of its own `at`,
     /// and every `totals.failed` item in the lifetime amount. Each of those attempts is
     /// counted spent for good once confirmed, and its obligation is never paid
@@ -75,6 +81,44 @@ pub struct AllowanceResumeToken {
     /// The start of the period each anchored period limit's figure is for, in order; `None`
     /// for a rolling one, whose figure changes as its entries leave the window.
     periods: Vec<Option<u64>>,
+}
+
+impl AllowanceResumeToken {
+    /// The token of figures given at service time `at`, from the Allowance record's write
+    /// `allowance`, whose last grant entry is `entry`, and the ledger's write `ledger`, in the
+    /// own `generation`.
+    pub(super) fn new(
+        (allowance, entry): (ApplicationRef, &GrantEntry),
+        ledger: ApplicationRef,
+        generation: u64,
+        terms: &AllowanceTerms,
+        at: u64,
+    ) -> Self {
+        let mut grant_entry = entry.grant.sig.to_vec();
+        grant_entry.extend(entry.built_on.generation.to_be_bytes());
+        grant_entry.extend(entry.built_on.version.to_be_bytes());
+        Self {
+            allowance,
+            ledger,
+            grant_entry: hash(&grant_entry),
+            generation,
+            periods: terms
+                .period_limits
+                .iter()
+                .map(|limit| match &limit.period {
+                    LimitPeriod::Anchored(anchored) => {
+                        anchored.rule().containing(at).ok().map(|p| p.starts_at)
+                    }
+                    LimitPeriod::Rolling { .. } => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// The Allowance record write the figures were read with.
+    pub(super) fn allowance(&self) -> ApplicationRef {
+        self.allowance
+    }
 }
 
 /// Why no resume is offered (Paykit spec 8.3, Resuming on confirmation). The user can
@@ -114,12 +158,14 @@ pub enum ResumeUnavailable {
          authorize a new one"
     )]
     GrantChanged,
-    /// A provider loss came since the backup's ledger, judged on the own `identity.json`
-    /// read fresh: the user ends the Allowance and authorizes a new one (Paykit spec 8.3,
-    /// When complete usage is lost).
+    /// A provider loss came, judged on the own `identity.json` read fresh, and this copy can't
+    /// tell what was spent before it: it was restored and not resumed before the loss, or the
+    /// Allowance was resumed since by another copy of this app, or after the backup this one
+    /// was restored from. The user ends the Allowance and authorizes a new one (Paykit spec
+    /// 8.3, When complete usage is lost).
     #[error(
-        "Paykit spec 8.3: a provider loss came since the backup's ledger: end the Allowance \
-         and authorize a new one"
+        "Paykit spec 8.3: a provider loss came and this copy's ledger can't stand for what was \
+         spent before it: end the Allowance and authorize a new one"
     )]
     ProviderLoss,
     /// A recovery notice stands (Pubky Dispatch spec, Section 12.6): the signer resolves it
@@ -195,8 +241,16 @@ pub enum ResumeOutcome {
 /// between its two reads refuse it for now.
 const RESUME_READS: usize = 3;
 
-/// What a confirmation keeps, read with the offer.
-struct Prepared {
+/// What a confirmation does, read with the offer.
+enum Prepared {
+    /// After a restore: a local commit.
+    Local(Box<KeptResume>),
+    /// After a provider loss: the grant and the ledger written again.
+    AfterLoss(Box<LossResume>),
+}
+
+/// What a confirmation after a restore keeps, read with the offer.
+struct KeptResume {
     checkpoint: ExecutorCheckpoint,
     /// The ledger writes this installation prepared that the ledger shown resolves
     /// ([`super::preparation::AppliedProposals::suffixes`]): the confirmation deletes them in
@@ -215,10 +269,10 @@ struct Prepared {
 }
 
 impl Paykit {
-    /// Whether this app, restored from a backup, can resume automatic payment under the
-    /// Allowance at `record` on its user's confirmation, with the figures to show (Paykit
-    /// spec 8.3, Resuming on confirmation). It reads the own `identity.json`, the Allowance
-    /// record and its ledger afresh.
+    /// Whether this app, restored from a backup, or after a provider loss, can resume automatic
+    /// payment under the Allowance at `record` on its user's confirmation, with the figures to
+    /// show (Paykit spec 8.3, Resuming on confirmation, After provider loss). It reads the own
+    /// `identity.json`, the Allowance record and its ledger afresh.
     ///
     /// Beside a complete history, the read of the checkpoint a confirmation would keep, which
     /// judges as every later read does, keeps nothing. The call as a whole writes only what
@@ -254,6 +308,12 @@ impl Paykit {
     /// their obligations named paid, so a payment by hand finds them (Paykit spec 7.1, No new
     /// attempt once paid). It writes no ledger and settles no attempt.
     ///
+    /// After a provider loss it writes instead: this app's grant at the current generation and
+    /// the ledger of the figures shown, in one batch over the exact writes shown. Automatic
+    /// payment goes on for requests that come after the loss; one from before it stays paid by
+    /// hand (Paykit spec 7.3, 8.3 After provider loss). Where the answer is lost, the call with
+    /// the same `offer` again gives it.
+    ///
     /// The confirmation is a local commit bound to the grant entry, the ledger version and
     /// the service time of its last read, the ledger read at the same signed head as the
     /// Allowance record. A change landing after that read, such as an end, a ledger write by
@@ -285,14 +345,40 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         let (now, prepared) = Box::pin(self.settled_resume_read(&offer.record)).await?;
-        let (AllowanceResume::Offered(shown), Some(prepared)) = (&now, prepared) else {
-            return Ok(ResumeOutcome::Changed(now));
-        };
-        // The user confirmed the figures shown, for their periods: any difference, the
-        // figures included, refuses it with what stands now, read at one head.
-        if **shown != *offer {
-            return Ok(ResumeOutcome::Changed(now));
+        match (&now, prepared) {
+            // The user confirmed the figures shown, for their periods: any difference, the
+            // figures included, refuses it with what stands now, read at one head.
+            (AllowanceResume::Offered(shown), Some(prepared)) if **shown == *offer => {
+                match prepared {
+                    Prepared::Local(kept) => self.keep_resume(offer, *kept).await?,
+                    Prepared::AfterLoss(resume) => {
+                        if !Box::pin(self.write_loss_resume(offer, *resume)).await? {
+                            let now = Box::pin(self.settled_resume_read(&offer.record)).await?.0;
+                            return Ok(ResumeOutcome::Changed(now));
+                        }
+                    }
+                }
+            }
+            // This very confirmation applied before, its answer lost: the read landed it.
+            (AllowanceResume::NotOffered(ResumeUnavailable::NotHeld), _)
+                if Box::pin(self.loss_resume_applied(offer)).await? => {}
+            _ => return Ok(ResumeOutcome::Changed(now)),
         }
+        // The Allowance's own hold after a restore that isn't clean, or a `missed` item:
+        // lifted on the same confirmation, with every check of the executor's confirmation,
+        // once the resume is kept, since those checks read the usage it gives.
+        if offer.confirms_allowance {
+            Box::pin(self.apply_executor_grant(&offer.record, Some(&offer.hold))).await?;
+        }
+        Ok(ResumeOutcome::Resumed)
+    }
+
+    /// Keep what the confirmation of `offer` after a restore keeps, in one local commit.
+    async fn keep_resume(
+        &mut self,
+        offer: &AllowanceResumeOffer,
+        prepared: KeptResume,
+    ) -> Result<()> {
         let mut tx = Tx::default();
         for suffix in &prepared.applied {
             tx.delete(&format!("{}{suffix}", key::LEDGER_PROPOSALS));
@@ -305,28 +391,24 @@ impl Paykit {
         // What the read of that checkpoint saw paid, which it kept nothing of, is kept with it.
         self.stage_kept_reads(&mut tx, &prepared.sightings, &prepared.listed)
             .await?;
-        self.local_commit(tx).await?;
-        // The Allowance's own hold after a restore that isn't clean: lifted on the same
-        // confirmation, with every check of the executor's confirmation, once the resume is
-        // kept, since those checks read the usage it gives.
-        if offer.confirms_allowance {
-            Box::pin(self.apply_executor_grant(&offer.record, Some(&offer.hold))).await?;
-        }
-        Ok(ResumeOutcome::Resumed)
+        self.local_commit(tx).await
     }
 
     /// Whether this app executes the Allowance `view` shows and was restored without a
-    /// resume confirmed since, with a method that can resume it ([`resume_possible`]):
-    /// [`crate::AllowanceView::resume_needed`], from local state and the method's declaration
-    /// alone.
+    /// resume confirmed since, or a provider loss came since its grant and it still holds its
+    /// own state for the grant in force, with a method that can resume it
+    /// ([`resume_possible`]): [`crate::AllowanceView::resume_needed`], from local state and the
+    /// method's declaration alone.
     pub(crate) async fn resume_needed(&self, view: &crate::AllowanceView) -> Result<bool> {
         // No history is read here: the wallet's last answer in this session says whether it
         // gives a complete history; before one, a method that declares a complete history
         // surviving a restore is taken to give one.
+        // After a provider loss only the lookups answer.
         let declaration = self.rail.declaration();
-        let complete = self
-            .complete_history_answer
-            .unwrap_or_else(|| super::declares_complete_history(&declaration));
+        let complete = !view.granted_before_loss
+            && self
+                .complete_history_answer
+                .unwrap_or_else(|| super::declares_complete_history(&declaration));
         if !resume_possible(&declaration, complete) {
             return Ok(false);
         }
@@ -339,20 +421,36 @@ impl Paykit {
         {
             return Ok(false);
         }
-        // Resuming the same executor, kept by the read that verified it, holds only while
-        // the wallet gives a complete history (`wallet_history`).
-        Ok(self
+        let Some(history) = self
             .local_get::<ExecutorHistory>(&key::executor_checkpoint(&view.record))
             .await?
-            .is_some_and(|history| {
-                history.0.iter().any(|c| {
-                    // Locally, a resume confirmed since the restore, or Resuming the same
-                    // executor kept by the read that verified it, still continues.
-                    let continues =
-                        c.same_executor || c.resumed.as_ref().is_some_and(|r| r.current);
-                    needs_resume_confirmation(c, complete, continues)
-                })
-            }))
+        else {
+            return Ok(false);
+        };
+        if view.granted_before_loss {
+            return Box::pin(self.loss_resume_needed(view, &history)).await;
+        }
+        // Another copy of this app was resumed after a loss, so this one is offered none.
+        if history.lost(&self.app) {
+            return Ok(false);
+        }
+        // No complete history is used under an Allowance resumed after a loss
+        // ([`super::checkpoint::AcceptedLedger::granted_again`]).
+        if !resume_possible(&declaration, false)
+            && Box::pin(self.held_allowance(&view.record))
+                .await?
+                .is_some_and(|held| held.grants.len() > 1)
+        {
+            return Ok(false);
+        }
+        // Resuming the same executor, kept by the read that verified it, holds only while
+        // the wallet gives a complete history (`wallet_history`).
+        Ok(history.0.iter().any(|c| {
+            // Locally, a resume confirmed since the restore, or Resuming the same
+            // executor kept by the read that verified it, still continues.
+            let continues = c.same_executor || c.resumed.as_ref().is_some_and(|r| r.current);
+            needs_resume_confirmation(c, complete, continues)
+        }))
     }
 
     /// [`Self::resume_read`] at one signed head: something written between the Allowance
@@ -414,23 +512,40 @@ impl Paykit {
         if self.app.recovery_required().is_some() {
             return no(Why::RecoveryNotice);
         }
-        let Some(history) = self
+        // An Allowance whose record isn't held yet has no view: this app's state is judged first.
+        let Some(mut history) = self
             .local_get::<ExecutorHistory>(&key::executor_checkpoint(record))
             .await?
         else {
             return no(Why::NoExecutorState);
         };
-        // A copy never restored needs nothing, whatever the history and the continuation.
-        if history
-            .0
-            .iter()
-            .all(|copy| !needs_resume_confirmation(copy, false, false))
+        let mut view = Box::pin(self.allowance_inner(record)).await?;
+        let mut lost = history.lost(&self.app);
+        if view.granted_before_loss || lost {
+            // A confirmation whose answer was lost lands first: the grant it wrote can be read
+            // back before the state its batch brings is kept here.
+            Box::pin(self.land_kept_grant(record)).await?;
+            let Some(landed) = self
+                .local_get::<ExecutorHistory>(&key::executor_checkpoint(record))
+                .await?
+            else {
+                return no(Why::NoExecutorState);
+            };
+            history = landed;
+            view = Box::pin(self.allowance_inner(record)).await?;
+            lost = history.lost(&self.app);
+        }
+        // A copy never restored needs nothing, whatever the history and the continuation, as
+        // long as no provider loss came since the grant it stands on.
+        if !view.granted_before_loss
+            && !lost
+            && history
+                .0
+                .iter()
+                .all(|copy| !needs_resume_confirmation(copy, false, false))
         {
             return no(Why::NotHeld);
         }
-        // Judged on the record and the own identity.json first: after a provider loss the
-        // grant of the lost generation may no longer verify at all.
-        let view = Box::pin(self.allowance_inner(record)).await?;
         // An app whose certificate no longer holds the execute scope can't pay under any
         // Allowance, so a confirmation would change nothing (Paykit spec 3.2).
         if view.role != Some(AllowanceRole::Allower)
@@ -440,6 +555,12 @@ impl Paykit {
             return no(Why::Inactive);
         }
         if view.granted_before_loss {
+            let (now, resume) = Box::pin(self.loss_resume_read(&view, &history)).await?;
+            let resume = resume.map(|resume| Prepared::AfterLoss(Box::new(resume)));
+            return Ok((now, resume, true));
+        }
+        // Granted again since, by another copy of this app or after the backup this one is of.
+        if lost {
             return no(Why::ProviderLoss);
         }
         let Some(opening) = Box::pin(self.approved_opening(record)).await? else {
@@ -452,10 +573,16 @@ impl Paykit {
         // Whether a confirmation is needed is `needs_resume_confirmation`'s answer alone, on
         // one read of the wallet's history: a complete history it supplies but can't read
         // offers none (Paykit spec 8.3, Resuming on confirmation).
-        let complete = match self.read_wallet_history().await {
-            Some(Some(complete)) => Some(complete),
-            None => return no(Why::HistoryUnreadable),
-            Some(None) => None,
+        let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
+            return no(Why::NoExecutorState);
+        };
+        let complete = if accepted.granted_again() {
+            None
+        } else {
+            match self.read_wallet_history().await {
+                Some(complete) => complete,
+                None => return no(Why::HistoryUnreadable),
+            }
         };
         let has_complete = complete.is_some();
         // With no confirmation held, whether the continuation verifies is what an ordinary
@@ -490,14 +617,6 @@ impl Paykit {
         if !resume_possible(&self.rail.declaration(), has_complete) {
             return no(Why::NoLastingLookups);
         }
-        let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
-            return no(Why::NoExecutorState);
-        };
-        // A provider loss since the backup's ledger, on the own identity.json just read.
-        let lost = self.app.own_identity().body().recovery_from;
-        if lost.is_some_and(|lost| lost >= accepted.application.revision.generation) {
-            return no(Why::ProviderLoss);
-        }
         let id = AllowanceId::parse(&checkpoint.allowance_id)?;
         let allow = allowance_target(&checkpoint.counterparty, &id);
         // Two reads, each dated by the signed head it was verified at: the Allowance record,
@@ -516,9 +635,6 @@ impl Paykit {
         if fresh.revision != accepted.grant.revision {
             return no(Why::GrantChanged);
         }
-        let mut grant_entry = entry.grant.sig.to_vec();
-        grant_entry.extend(entry.built_on.generation.to_be_bytes());
-        grant_entry.extend(entry.built_on.version.to_be_bytes());
         let led = ledger_target(&checkpoint.counterparty, &id);
         let ledger_key = self.app.record_key(&led)?;
         // The local compaction receipts, gathered before the last read: nothing but the
@@ -760,31 +876,22 @@ impl Paykit {
             usage,
             confirms_allowance: view.confirmation_needed,
             hold: view.hold,
-            token: AllowanceResumeToken {
-                allowance: fresh.revision,
-                ledger: current.revision,
-                grant_entry: hash(&grant_entry),
-                generation: self.app.own_identity().generation(),
-                periods: terms
-                    .period_limits
-                    .iter()
-                    .map(|limit| match &limit.period {
-                        paykit_lib::allowances::LimitPeriod::Anchored(anchored) => {
-                            anchored.rule().containing(at).ok().map(|p| p.starts_at)
-                        }
-                        paykit_lib::allowances::LimitPeriod::Rolling { .. } => None,
-                    })
-                    .collect(),
-            },
+            token: AllowanceResumeToken::new(
+                (fresh.revision, entry),
+                current.revision,
+                self.app.own_identity().generation(),
+                &terms,
+                at,
+            ),
         };
         Ok((
             AllowanceResume::Offered(Box::new(offer)),
-            Some(Prepared {
+            Some(Prepared::Local(Box::new(KeptResume {
                 checkpoint: kept_checkpoint,
                 applied: applied.suffixes,
                 sightings: unkept.sightings.into_values().collect(),
                 listed: unkept.listed,
-            }),
+            }))),
             settled,
         ))
     }
@@ -823,7 +930,7 @@ impl Paykit {
 /// executor). The one answer the resume read, which passes the history it read, and
 /// [`Paykit::resume_needed`] and the Allowance view, which pass what the method declares
 /// ([`super::declares_complete_history`]), take.
-fn resume_possible(declaration: &crate::rail::RailDeclaration, complete: bool) -> bool {
+pub(super) fn resume_possible(declaration: &crate::rail::RailDeclaration, complete: bool) -> bool {
     let lasting_lookups = declaration.history && declaration.history_retention_ms.is_none();
     lasting_lookups || complete
 }
@@ -846,7 +953,7 @@ pub async fn with_pause_before_last_resume_read<F: std::future::Future>(
 
 /// Wait here while a test holds the read ([`with_pause_before_last_resume_read`]).
 #[cfg(feature = "test-support")]
-async fn pause_point() {
+pub(super) async fn pause_point() {
     use std::sync::atomic::Ordering;
     let Ok(step) = PAUSE_BEFORE_LAST_RESUME_READ.try_with(std::sync::Arc::clone) else {
         return;

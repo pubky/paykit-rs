@@ -156,6 +156,15 @@ impl Parties {
     }
 
     async fn accept(&mut self) -> TestResult<Vec<u8>> {
+        let record = Box::pin(self.accept_ungranted()).await?;
+        self.payer.resume_allowance_executor(record.clone()).await?;
+        let view = self.payer.allowance(record.clone()).await?;
+        assert!(view.consented && view.executor_app_id == Some(self.payer.app_id().await?));
+        Ok(record)
+    }
+
+    /// An Allowance the payer accepted, before its executor's grant.
+    async fn accept_ungranted(&mut self) -> TestResult<Vec<u8>> {
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset": "btc", "per_payment_amount": {"minimum": "0.01", "maximum": "2.00"},
             "period_limits": [], "lifetime_amount_limit": "10.00", "active_from": null,
@@ -167,25 +176,28 @@ impl Parties {
             terms,
         ))
         .await?;
-        receive(&self.payer).await?;
-        let view = self
-            .payer
-            .allowances()
-            .await?
-            .entries
-            .into_iter()
-            .find(|v| v.allowance_id == proposal.allowance_id.as_str())
-            .ok_or("missing proposal")?;
+        // The first proposal after a provider loss is taken in one receive and shown by a
+        // later one.
+        let mut proposed = None;
+        for _ in 0..4 {
+            receive(&self.payer).await?;
+            let listed = self.payer.allowances().await?.entries;
+            proposed = listed
+                .into_iter()
+                .find(|v| v.allowance_id == proposal.allowance_id.as_str());
+            if proposed.is_some() {
+                break;
+            }
+        }
+        let view = proposed.ok_or("missing proposal")?;
         assert_eq!(view.role, Some(AllowanceRole::Allower));
         let record = view.record;
         self.payer
             .accept_executable_allowance(record.clone(), true)
             .await?;
-        self.payer.resume_allowance_executor(record.clone()).await?;
         Box::pin(receive_app(&mut self.shop)).await?;
         let view = self.payer.allowance(record.clone()).await?;
         assert_eq!(view.status, AllowanceStatus::Accepted);
-        assert!(view.consented && view.executor_app_id == Some(self.payer.app_id().await?));
         Ok(record)
     }
 
@@ -755,14 +767,14 @@ fn test_allowance_reservation_comes_back_on_another_apps_confirmed_failure() {
     run(Backend::Service, release);
 }
 
-/// The refusal after a provider loss names the repair the user makes: no retry clears it.
+/// The refusal that leads the user to a resume, or to ending the Allowance: no retry clears it.
 fn not_resumed<T>(result: Result<T, WalletError>) -> TestResult {
-    let failure = refusal(result, "needs_user", "allowance_not_resumed")?;
+    let failure = refusal(result, "needs_user", "allowance_not_resumed_after_restore")?;
     let refused = failure.refusal().ok_or("missing the typed refusal")?;
     assert!(matches!(
         refused.kind(),
         RefusalKind::HeldForUser {
-            reason: crate::HeldForUserKind::AllowanceNotResumed
+            reason: crate::HeldForUserKind::AllowanceNotResumedAfterRestore
         }
     ));
     Ok(())
@@ -788,15 +800,9 @@ async fn grant_count(wallet: &NativeWallet, record: &[u8]) -> TestResult<usize> 
         .await?
 }
 
-/// After a provider loss the user confirms the Allowance again and the regrant's reply is
-/// lost. The call again lands the kept regrant and builds no second one; the resume then
-/// answers that automatic payments under it don't resume in this version, as a typed
-/// refusal, the same every time (Paykit spec 8.3, "After provider loss").
-async fn regrant_lost(world: &World) -> TestResult {
-    let mut p = Box::pin(Parties::open(world)).await?;
-    let record = Box::pin(p.accept()).await?;
-    let before = grant_count(&p.payer, &record).await?;
-
+/// The buyer's service loses its data, the signer declares it, and `payer` has followed the
+/// loss to where a request sent now is one from after it (Paykit spec 7.3).
+async fn lose_service(world: &World, p: &mut Parties, payer: &NativeWallet) -> TestResult {
     let buyer = world.identity("buyer")?;
     let successor = "https://recovered-buyer.payments.test";
     world.advance_ms(11 * 60_000);
@@ -810,59 +816,178 @@ async fn regrant_lost(world: &World) -> TestResult {
     ))
     .await?;
     Box::pin(p.signer.end_staged_admission()).await?;
-    after_loss(&p.payer, opening.generation()).await?;
+    after_loss(payer, opening.generation()).await?;
     let shop = p.shop.identity();
-    p.payer
+    payer
         .lend(async move |app| app.app_mut().invite(&shop).await)
         .await??;
-    world.advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS + 1);
+    let window = payer
+        .lend(async |app| app.app().recovery_info().await)
+        .await??
+        .ok_or("missing the loss")?
+        .loss
+        .uncertain_until_ms;
+    let past = window
+        .checked_add(24 * 3_600_000)
+        .ok_or("clock overflow")?
+        .saturating_sub(world.now_ms());
+    world.advance_ms(past.max(pubky_dispatch_client::app::DOC_CACHE_MS + 1));
     Box::pin(receive_app(&mut p.shop)).await?;
+    receive(payer).await
+}
 
-    let view = p.payer.allowance(record.clone()).await?;
-    assert!(
-        view.confirmation_needed,
-        "the loss asks the user to confirm again"
-    );
+/// After a provider loss the Allowance waits for its user: the view shows a resume, and the
+/// grant and an automatic payment answer the same code, whatever is retried. The resume shows
+/// what was paid; its reply is lost, and the same confirmation given again is taken, with one
+/// grant written. Then a new request is paid automatically (Paykit spec 8.3, After provider
+/// loss).
+async fn resumed_after_loss(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let payer = p.payer.clone();
+    let record = Box::pin(p.accept()).await?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let paid = payer
+        .pay_under_allowance(request, record.clone(), None)
+        .await?;
+    assert!(matches!(decision(paid)?, PaymentOutcome::Paid { .. }));
+    let before = grant_count(&payer, &record).await?;
+    Box::pin(lose_service(world, &mut p, &payer)).await?;
+
+    let view = payer.allowance(record.clone()).await?;
+    assert!(view.resume_needed && !view.confirmation_needed);
+    not_resumed(payer.resume_allowance_executor(record.clone()).await)?;
+    let request = Box::pin(p.checkout("1.25")).await?;
+    let waiting = payer
+        .pay_under_allowance(request.clone(), record.clone(), None)
+        .await?;
+    not_resumed(decision(waiting))?;
+    assert_eq!(p.account.count(), 1);
+
+    let AllowanceResume::Offered { offer } = payer.allowance_resume(record.clone()).await? else {
+        return Err("expected a resume to confirm".into());
+    };
+    assert_eq!(offer.usage.lifetime, "1");
     world.lose_answer("POST", "/ops");
-    let lost = p
-        .payer
-        .confirm_allowance_executor(view.hold.clone(), true)
+    let lost = payer
+        .confirm_allowance_resume(offer.token.clone(), true)
         .await;
     let (case, _) = lost
         .err()
         .and_then(categorized)
-        .ok_or("the regrant's answer is lost")?;
+        .ok_or("the confirmation's answer is lost")?;
     assert_eq!(case, "outcome_unknown");
-    // The service applied it, and this app doesn't know yet.
-    assert_eq!(
-        grant_count(&p.payer, &record).await?,
-        before,
-        "the lost regrant isn't landed here yet"
-    );
-    // The call again sends the kept regrant first, so it lands here, once.
-    match p
-        .payer
-        .confirm_allowance_executor(view.hold.clone(), true)
-        .await
-    {
-        Ok(()) => {}
-        again => not_resumed(again)?,
-    }
-    assert_eq!(
-        grant_count(&p.payer, &record).await?,
-        before + 1,
-        "the call again lands the regrant"
-    );
-    // Automatic payments under it don't resume, and no retry changes that.
-    not_resumed(p.payer.resume_allowance_executor(record.clone()).await)?;
-    receive(&p.payer).await?;
-    assert_eq!(
-        grant_count(&p.payer, &record).await?,
-        before + 1,
-        "no retry builds another grant"
-    );
-    assert_eq!(p.account.count(), 0);
+    assert!(matches!(
+        payer.confirm_allowance_resume(offer.token, true).await?,
+        ResumeOutcome::Resumed
+    ));
+    assert_eq!(grant_count(&payer, &record).await?, before + 1);
+
+    let view = payer.allowance(record.clone()).await?;
+    assert!(!view.resume_needed && !view.confirmation_needed && view.consented);
+    payer.resume_allowance_executor(record.clone()).await?;
+    let paid = payer
+        .pay_under_allowance(request, record.clone(), None)
+        .await?;
+    assert!(matches!(decision(paid)?, PaymentOutcome::Paid { .. }));
+    assert_eq!(p.account.count(), 2);
+    let usage = payer
+        .reconcile_allowance(record)
+        .await?
+        .ok_or("missing verified ledger")?;
+    assert_eq!(usage.lifetime, "2.25");
+    payer.shutdown().await?;
+    Ok(())
+}
+
+/// A copy restored and not resumed before the loss gets no resume: the view shows none, the
+/// grant and an automatic payment still answer the code that leads to the user, and the
+/// resume's reason is final: the user ends the Allowance (Paykit spec 8.3, After provider
+/// loss).
+async fn not_offered_after_loss(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept()).await?;
+    let id = p.payer.app_id().await?;
+    let backup = p.payer.backup().await?;
     p.payer.shutdown().await?;
+    let directory = tempfile::tempdir()?;
+    let mut restoring = (*host(world, directory.path(), p.account.clone())).clone();
+    restoring.rail = Arc::new(p.account.rail_without_restored_history());
+    let restored = restoring.restore(id, backup).await?;
+    receive(&restored).await?;
+    super::reconcile::finish(&restored).await?;
+    assert!(restored.allowance(record.clone()).await?.resume_needed);
+    p.payer = restored.clone();
+    Box::pin(lose_service(world, &mut p, &restored)).await?;
+
+    let view = restored.allowance(record.clone()).await?;
+    assert!(!view.resume_needed && !view.confirmation_needed);
+    assert!(matches!(
+        restored.allowance_resume(record.clone()).await?,
+        AllowanceResume::NotOffered {
+            reason: ResumeUnavailable::ProviderLoss
+        }
+    ));
+    not_resumed(restored.resume_allowance_executor(record.clone()).await)?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let waiting = restored
+        .pay_under_allowance(request, record.clone(), None)
+        .await?;
+    not_resumed(decision(waiting))?;
+    assert_eq!(p.account.count(), 0);
+    restored.end_allowance(record.clone()).await?;
+    assert_eq!(
+        restored.allowance(record).await?.status,
+        AllowanceStatus::Ended
+    );
+    restored.shutdown().await?;
+    Ok(())
+}
+
+/// An Allowance accepted before the loss and never granted has nothing to resume: the view asks
+/// for no confirmation, and the grant and an automatic payment answer a permanent refusal, not
+/// the code that leads to a resume. The user ends it, and a new one pays automatically (Paykit
+/// spec 8.3, Acceptance).
+async fn never_granted_before_loss(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let payer = p.payer.clone();
+    let record = Box::pin(p.accept_ungranted()).await?;
+    assert!(payer
+        .allowance(record.clone())
+        .await?
+        .executor_app_id
+        .is_none());
+    Box::pin(lose_service(world, &mut p, &payer)).await?;
+
+    let view = payer.allowance(record.clone()).await?;
+    assert!(!view.resume_needed && !view.confirmation_needed);
+    refusal(
+        payer.resume_allowance_executor(record.clone()).await,
+        "permanent",
+        "not_automatic",
+    )?;
+    let request = Box::pin(p.checkout("1")).await?;
+    let refused = payer
+        .pay_under_allowance(request.clone(), record.clone(), None)
+        .await?;
+    refusal(decision(refused), "permanent", "not_automatic")?;
+    assert!(matches!(
+        payer.allowance_resume(record.clone()).await?,
+        AllowanceResume::NotOffered {
+            reason: ResumeUnavailable::NoExecutorState
+        }
+    ));
+    assert_eq!(p.account.count(), 0);
+
+    payer.end_allowance(record.clone()).await?;
+    assert_eq!(
+        payer.allowance(record).await?.status,
+        AllowanceStatus::Ended
+    );
+    let next = Box::pin(p.accept()).await?;
+    let paid = payer.pay_under_allowance(request, next, None).await?;
+    assert!(matches!(decision(paid)?, PaymentOutcome::Paid { .. }));
+    assert_eq!(p.account.count(), 1);
+    payer.shutdown().await?;
     Ok(())
 }
 
@@ -888,9 +1013,21 @@ async fn after_loss(wallet: &NativeWallet, generation: u64) -> TestResult {
 }
 
 #[test]
-fn test_allowance_regrant_after_a_lost_reply_answers_not_resumed() {
-    run(Backend::Scripted, regrant_lost);
-    run(Backend::Service, regrant_lost);
+fn test_allowance_after_a_provider_loss_resumes_on_one_confirmation() {
+    run(Backend::Scripted, resumed_after_loss);
+    run(Backend::Service, resumed_after_loss);
+}
+
+#[test]
+fn test_allowance_after_a_provider_loss_not_offered_answers_the_same_code() {
+    run(Backend::Scripted, not_offered_after_loss);
+    run(Backend::Service, not_offered_after_loss);
+}
+
+#[test]
+fn test_allowance_never_granted_before_a_provider_loss_is_not_automatic() {
+    run(Backend::Scripted, never_granted_before_loss);
+    run(Backend::Service, never_granted_before_loss);
 }
 
 const MISSING_LEDGER: &str =
