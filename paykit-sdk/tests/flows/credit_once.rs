@@ -346,6 +346,27 @@ async fn test_credit_once_credited_by_another_own_app_shows_its_receipt_once_the
     }
 }
 
+/// `app` credits `record` nothing, by hand either: its settlement's mark names it, and the
+/// record shows no receipt.
+async fn refused_as_unreadable(app: &mut Paykit, record: &[u8; 32]) {
+    for refused in [
+        app.verify_payment(record).await.map(|_| ()),
+        app.confirm_payment_with(record, all_confirmed())
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                refused.as_ref().map_err(PaykitError::refusal),
+                Err(Some(Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::RecordUnreadable(_)
+                )))
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_credit_once_credited_by_another_own_app_waits_for_the_key_of_its_record() {
     // The shop credits a request and writes its record again at a data epoch the till has no
@@ -424,15 +445,17 @@ async fn test_credit_once_credited_by_another_own_app_in_a_record_that_does_not_
 #[tokio::test]
 async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says_so() {
     // The settlement's mark names the request the shop credited, but its record is gone from
-    // the Dispatch, shows no receipt, or was written over by one no app takes. The till
+    // the Dispatch, shows no receipt, or was written over by one that isn't one of Paykit's or
+    // that no app takes. The till
     // credits it nothing more, and says that the credit is there and its receipt isn't. Once
     // the shop's receipt is back, the till shows it.
     enum Now {
         Gone,
         NoReceipt,
+        NotRead,
         NotTaken,
     }
-    for now in [Now::Gone, Now::NoReceipt, Now::NotTaken] {
+    for now in [Now::Gone, Now::NoReceipt, Now::NotRead, Now::NotTaken] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
@@ -449,21 +472,15 @@ async fn test_credit_once_credited_by_another_own_app_with_its_receipt_gone_says
             Now::NoReceipt => {
                 inject_raw_value(&w.bob, "shop", &mut shop, &target, &without).await;
             }
+            Now::NotRead => {
+                inject_raw_value(&w.bob, "shop", &mut shop, &target, br#"{"v":2}"#).await;
+            }
             Now::NotTaken => {
                 inject_value_sealed_at(&w.bob, "shop", &mut shop, &target, &without, &[7; 32])
                     .await;
             }
         }
-        let refused = till.verify_payment(&record).await.unwrap_err();
-        assert!(
-            matches!(
-                refused.refusal(),
-                Some(Refusal::HeldForUser(
-                    paykit_sdk::HeldForUserReason::RecordUnreadable(_)
-                ))
-            ),
-            "{refused:?}"
-        );
+        refused_as_unreadable(&mut till, &record).await;
         // What a Dispatch dropped without a loss comes back at another one only.
         if matches!(now, Now::Gone) {
             continue;
