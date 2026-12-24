@@ -3084,6 +3084,30 @@ impl Paykit {
         })
     }
 
+    /// The request record at `target` as the app holds it, with no read of the Dispatch, for a
+    /// payment by hand ([`Paykit::pays_on_the_held_request`]). [`Fresh::Held`] only while the
+    /// value held is that of the write the app last saw the Dispatch hold, so a condition on
+    /// the record names the value's own write: over a write the app refused or did not take,
+    /// a record it found gone, or a write taken from an upload, the value held shows nothing
+    /// of the request now, and is [`Fresh::Unreadable`].
+    pub(crate) async fn request_as_held(&self, target: &ActivityTarget) -> Result<Fresh> {
+        let key = self.activity_key(target)?;
+        let Some(held) = self.app.shared_record(&key).await? else {
+            return Ok(Fresh::Missing);
+        };
+        let own_write = Condition::RecordVersion {
+            key,
+            version: held.version,
+        };
+        if self.app.record_condition(&key).await? != own_write {
+            return Ok(Fresh::Unreadable);
+        }
+        Ok(match self.read_activity(target, Some(&held)) {
+            Some(record) => Fresh::Held(Box::new(record)),
+            None => Fresh::Unreadable,
+        })
+    }
+
     /// The refusal of an answer to a recurring request whose proposal expiry the highest
     /// service time verified has passed (Paykit spec 8.2), decided on the request record read
     /// again, never on a copy held: another own app may have accepted, rejected or
@@ -4051,7 +4075,8 @@ enum OtherCredit {
     CantTell,
 }
 
-/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]).
+/// The request record the Dispatch holds, read again ([`Paykit::fresh_request`]), or as the
+/// app holds it ([`Paykit::request_as_held`]).
 pub(crate) enum Fresh {
     /// It is there, reads, is bound to its key and holds the request.
     Held(Box<ActivityRecord>),

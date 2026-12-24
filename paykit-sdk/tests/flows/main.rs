@@ -27,6 +27,7 @@ mod extensions;
 mod final_check;
 mod finish_reconcile;
 mod held_back;
+mod held_request;
 mod hold_confirmation;
 mod labels;
 mod list_after_failure;
