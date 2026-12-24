@@ -1614,7 +1614,7 @@ A payment that was still open at the removal shows `MayBePaid` in the new wallet
 
 In a wallet that swaps, take the open swaps from `swapRecords()`, which still answers, and stop what would start one. Keep bumping a claim or refund already broadcast, which needs only the chain. Start neither from the removed wallet: it can no longer record a claim, and it may not learn that the provider already paid a submarine swap's invoice. The new wallet, which reads the same records, claims a reverse swap before its timeout, and refunds a submarine swap that was never paid after it. Say so when offering "Connect again" with a swap open. If no claim of a reverse swap was ever broadcast, its Lightning payment fails back; once one was, the provider can keep that payment and refund itself after the timeout, so the claim has to confirm. A submarine refund has no deadline (`specs/swap/spec.md` Section 9.2).
 
-After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. Write each record of its `swapRecords()` that the new wallet doesn't have with the new wallet's `swapWriteRecord`, as `specs/swap/spec.md` Section 9.2 says.
+After a provider loss, the removed wallet's store can hold the only copy of a swap. Keep that store until every swap in it is final. `specs/swap/spec.md` Section 9.2 has the new wallet rebuild each record it lacks from there, but the bindings have no call for that yet. Don't copy one with `swapWriteRecord`: it would read as a swap nobody funded, and its payment as failed. Show such a swap as open.
 
 The payee may never get a proof of a payment that was open at the removal. A payee whose payment method watches a single-use endpoint still sees that payment by itself.
 
