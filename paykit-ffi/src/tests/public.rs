@@ -1,6 +1,7 @@
 //! Public Payment Endpoints (Paykit spec 4) and outbox delivery (Dispatch spec 11).
 
 use super::{
+    finish_sends,
     method::Account,
     payee::refused,
     refusal::categorized,
@@ -563,6 +564,7 @@ async fn cancel_received_request(
     while Box::pin(payer.receive()).await?.more {}
     seller.app_mut().remove_reply(&buyer).await?;
     let msg_id = payer.cancel_request(request.into(), None).await?;
+    finish_sends(payer).await?;
     assert!(matches!(
         payer.message_delivery(msg_id.clone()).await?,
         Some(MessageDelivery::WaitingForAdmission { since_ms, tries })

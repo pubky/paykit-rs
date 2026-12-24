@@ -38,6 +38,12 @@ mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// Let `wallet` finish the sends of its calls, for the other side to read them.
+async fn finish_sends(wallet: &NativeWallet) -> Result<(), WalletError> {
+    while wallet.flush().await? {}
+    Ok(())
+}
+
 /// Further paths a wallet asks for beside its own record: files and folders it edits, and one
 /// file it only reads (Dispatch wire 3.9 step 3).
 const FURTHER_PATHS: &str = "/pub/pubky.app/profile.json:rw,/pub/pubky.app/blobs/:rw,\

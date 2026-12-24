@@ -151,6 +151,9 @@ impl Paykit {
         msg_id: &str,
     ) -> std::result::Result<Option<Delivery>, AppError> {
         self.require_first_read()?;
+        if self.senders.apart {
+            return self.send_later(msg_id).await;
+        }
         let _delivery = self.delivery_operation();
         self.service_time_for_delivery().await?;
         Box::pin(self.app.flush_message(msg_id)).await
@@ -168,7 +171,15 @@ impl Paykit {
         Box::pin(self.give_up_expired_held()).await?;
         let _delivery = self.delivery_operation();
         self.service_time_for_delivery().await?;
-        Ok(Box::pin(self.app.flush_outbox()).await?)
+        if !self.senders.apart {
+            return Ok(Box::pin(self.app.flush_outbox()).await?);
+        }
+        let busy = self.sending_apart_to();
+        let report = Box::pin(self.app.flush_outbox_apart(&busy)).await?;
+        for owed in &report.apart {
+            self.note_to_send(owed.clone());
+        }
+        Ok(report)
     }
 
     /// Before the client delivers, keep the highest verified service time as `sv` and make
@@ -203,12 +214,16 @@ impl Paykit {
         submitted
     }
 
-    pub(crate) async fn send_again(
-        &mut self,
-        msg_id: &str,
-    ) -> std::result::Result<Delivery, AppError> {
+    /// Send the message `msg_id` again (Dispatch spec 11), or queue it to be sent apart.
+    pub(crate) async fn send_again(&mut self, msg_id: &str) -> std::result::Result<(), AppError> {
         self.require_first_read()?;
-        Box::pin(self.app.resend(msg_id)).await
+        if self.senders.apart {
+            self.app.queue_again(msg_id).await?;
+            self.send_later(msg_id).await?;
+        } else {
+            Box::pin(self.app.resend(msg_id)).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn deny_at_dispatch(

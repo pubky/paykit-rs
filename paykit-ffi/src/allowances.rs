@@ -260,6 +260,12 @@ impl From<sdk::SentAllowance> for SentAllowance {
     }
 }
 
+impl crate::senders::Sent for SentAllowance {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 /// Where the Allowance stands according to its signed messages and local stops (Paykit spec 8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AllowanceStatus {
@@ -427,7 +433,7 @@ impl NativeWallet {
         let to = fixed(to, "to")?;
         let role = role.try_into()?;
         let terms = terms.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.propose_allowance(to, role, terms).await?.into()) })
         })
         .await
@@ -445,7 +451,7 @@ impl NativeWallet {
         let consent = confirmed(user_confirmed)?;
         let to = fixed(to, "to")?;
         let terms = terms.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .propose_executable_allowance(to, terms, consent)

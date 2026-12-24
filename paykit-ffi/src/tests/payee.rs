@@ -1,6 +1,7 @@
 //! The payee's requests and receipts through the bindings (Paykit spec 6, 8.1, 9).
 
 use super::{
+    finish_sends,
     method::{Account, PayerQuestion},
     refusal::categorized,
     signer,
@@ -495,6 +496,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
             .as_deref(),
         Some(receipt_id.as_str())
     );
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::Request(request)).await?;
     let [receipt] = received.as_slice() else {
@@ -521,6 +523,7 @@ async fn requests_and_receipts(world: &World) -> TestResult {
         )
         .await?;
     check_uuid_v4(&resend)?;
+    finish_sends(&wallet).await?;
     assert!(matches!(
         wallet.message_delivery(resend).await?,
         Some(MessageDelivery::Accepted { .. })
@@ -618,6 +621,7 @@ async fn cancellations(world: &World) -> TestResult {
         "permanent",
         "cancelled",
     )?;
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     assert!(payer
         .requests()
@@ -859,6 +863,7 @@ async fn stated_payers(world: &World) -> TestResult {
         .confirm_payment(sale.record.clone(), Some(details))
         .await?
         .ok_or("missing the receipt of the payment without a request")?;
+    finish_sends(&wallet).await?;
     Box::pin(receive(&mut payer)).await?;
     let received = payer.receipts(sdk::ReceiptsOf::All).await?;
     let [credit] = received.as_slice() else {

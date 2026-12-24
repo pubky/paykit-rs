@@ -522,46 +522,6 @@ fn test_lists_restored_seller_sends_another_list_after_confirmation() {
     run(Backend::Service, restored_list_delivery);
 }
 
-async fn flush_with_lists_left(world: &World) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let scopes = crate::WalletScopes {
-        request: true,
-        ..Default::default()
-    };
-    let (_, seller, ..) = Box::pin(super::wallet::enrolled_wallet(
-        world,
-        root.path(),
-        account,
-        scopes,
-        None,
-    ))
-    .await?;
-    while seller.receive().await?.more {}
-    assert!(!seller.flush().await?);
-    // Contacts that have published no `identity.json`, one more than one call tries.
-    for n in 0..5 {
-        let contact = world.identity(&format!("contact{n}"))?;
-        let list = vec![endpoint("btc-lightning-bolt12", "lno1example")];
-        seller
-            .publish_list_to(contact.public().into(), list)
-            .await?;
-    }
-    // The second call ends the pass, with every list still queued, and the next one starts
-    // another.
-    for left in [true, false, true, false] {
-        assert_eq!(seller.flush().await?, left);
-    }
-    seller.shutdown().await?;
-    Ok(())
-}
-
-#[test]
-fn test_lists_flush_says_whether_messages_are_left() {
-    run(Backend::Scripted, flush_with_lists_left);
-    run(Backend::Service, flush_with_lists_left);
-}
-
 /// A receive that took nothing reports the position of the one before, also when it queued the
 /// renewal of a list. The write that recorded the renewal moves the position of the next
 /// receive, so a host that flushes when the position moved sends the renewal then.

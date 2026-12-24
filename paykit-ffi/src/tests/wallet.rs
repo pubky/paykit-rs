@@ -1,4 +1,5 @@
 use super::{
+    finish_sends,
     method::{Account, HELD_PAY_LIMIT},
     signer,
     storage::DeviceStore,
@@ -533,6 +534,7 @@ async fn payment(
         .any(|p| &p.attempt_id == attempt && recorded_paid(p)));
     assert_eq!(account.count(), 1);
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Box::pin(finish_sends(&restored)).await?;
     Box::pin(receive(&mut seller)).await?;
     let activity = seller
         .payee_activity()
