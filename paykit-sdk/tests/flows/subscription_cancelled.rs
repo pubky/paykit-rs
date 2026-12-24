@@ -1190,8 +1190,12 @@ async fn cut_off_at_every_commit(held: bool, phone_writes: bool, resumes: bool) 
         StoreFault::StopBefore,
     ] {
         let mut n = 1;
+        // Each case runs as a task of its own: its poll starts from the runtime, not under
+        // the frames of the tests above it, which are large in a debug build.
         while let Some(at) =
-            Box::pin(cut_off_then_finished(stop(n), held, phone_writes, resumes)).await
+            tokio::spawn(cut_off_then_finished(stop(n), held, phone_writes, resumes))
+                .await
+                .unwrap()
         {
             found.insert(at);
             n += 1;

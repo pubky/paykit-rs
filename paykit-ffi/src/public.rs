@@ -299,8 +299,9 @@ impl NativeWallet {
     /// One call tries at most four of the messages. It returns true while messages are left that
     /// this pass over the queue hasn't tried: call it again at once, letting other calls go in
     /// between. A pass tries each message once, so calling while it is true ends after one pass,
-    /// also with messages still queued. Swap requests don't count: each call tries them again,
-    /// the least tried first, so a loop that waited for them might never end.
+    /// also with messages still queued. The call that ends the pass sends the swap requests, the
+    /// least tried first. They don't count in what it returns: each such call tries them again,
+    /// so a loop that waited for them might never end.
     ///
     /// The wallet looks a recipient up on its Homeserver before it sends, which takes seconds
     /// for one that can't be reached. No other call and no message to another recipient waits
@@ -310,42 +311,30 @@ impl NativeWallet {
     /// it before the app goes to the background or shuts the wallet down. The sends go on for a
     /// host that stops waiting.
     pub async fn flush(&self) -> Result<bool, WalletError> {
-        use crate::swap_requests::{providers, ready_outbox, send_requests};
-        let turn = self.with_wallet(|app| {
+        let senders = self.senders.clone();
+        let turn = self.with_wallet(move |app| {
             Box::pin(async move {
                 // Without `swap` the flush is all; a client that sends nothing says why.
-                let swap = ready_outbox(app).await?;
+                let swap = crate::swap_requests::ready_outbox(app).await?;
                 // It reads the lists when they are due, so a provider blocked on another own
                 // app is known before a grant, and sends a grant kept earlier again.
                 let more = app.flush().await?;
-                let mut lookups = Vec::new();
-                if swap {
-                    for provider in providers(app).await? {
-                        if let Some(lookup) = app.app_mut().recipient_lookup(&provider).await? {
-                            lookups.push((provider, lookup));
-                        }
-                    }
-                    let known = |to: &[u8; 32]| lookups.iter().all(|(provider, _)| provider != to);
-                    send_requests(app, false, known).await?;
-                }
-                Ok((more, lookups))
+                let swaps = if swap && !more {
+                    Some(senders.send_swap_requests(app).await?)
+                } else {
+                    None
+                };
+                Ok((more, swaps))
             })
         });
-        let (more, lookups) = turn.await?;
+        let (more, swaps) = turn.await?;
         if more {
             return Ok(true);
         }
-        let mut swaps = Vec::new();
-        for (provider, lookup) in lookups {
-            swaps.push(self.senders.send_swap_requests(provider, lookup)?);
-        }
         self.senders.finish_all().await;
-        let mut sent = Ok(());
-        for swap in swaps {
-            let ended = swap.await.ok().flatten();
-            sent = sent.and(ended.unwrap_or(Err(WalletError::Closed)));
+        if let Some(swaps) = swaps {
+            swaps.finish().await?;
         }
-        sent?;
         if *self.closing.borrow() {
             return Err(WalletError::Closed);
         }

@@ -115,7 +115,12 @@ and `publishesRecord` enabled (Paykit spec 3.3, 4, 7.2, 9, Dispatch spec 4.2).
 
 The one-time payment path uses these SDK calls. Keep the receive summary so
 the host can handle its duty events. List received requests and show the
-selected request's payee and amount. Call `pay_request` with
+selected request's payee and amount. To show or refresh one request already
+listed, call `request` with its reference instead of listing them all: it answers
+the same entry, and for a one-time request without reading the wallet's other
+request records. In the wallet bindings, `request` reads a one-time request and
+`recurring_request` a recurring one, and each fails with `not_found` for the
+other kind. Call `pay_request` with
 that request's opaque reference only after the user chooses to pay it.
 A cancellation that arrives during `pay_request` doesn't stop a payment already
 under way, so finish any slow work first and call `receive` just before paying
@@ -708,6 +713,18 @@ After durably recording or showing an outcome returned by `pay_*`, `resume_payme
 again unless a more conclusive outcome supersedes it (such as a payment found paid
 after an earlier open or failed outcome; Paykit spec 7.2).
 
+A host may show a payment as sent as soon as its own payment method reports it
+paid, before the `pay_*` call returns. Every answer of the call after that,
+`Paid`, `PaidUnreported`, `PaidOutcomeUnwritten`, `RecordHeld` or
+`RecordDivergent`, only says how far the payment's record is, and none takes the
+"sent" back. Neither does `Pending`: the call answers it when the method took
+longer than Paykit waits for it (30 seconds in the Kotlin and Swift bindings),
+when the store couldn't keep the proof, or when the proof isn't a JSON object
+Paykit can read. The attempt then stays open. An answer that came too late is
+recorded by the wallet itself. In the other cases, and after a restart, a resume
+asks the method for the payment by its attempt ID, so that lookup must report it
+paid too. The outcome comes through `payment_outcomes`.
+
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
 goes on only through `fund_staged_attempt`. That call reads the claim and the
 request record again and repeats every check before the method is called.
@@ -1073,8 +1090,8 @@ read or believed: show no amount then, not zero. It is for display;
 | `RequestStatus::Open` | Show the request and the current conditions for acting on it. |
 | `RequestStatus::BeingPaidHere` | Show the current payment attempt. |
 | `RequestStatus::BeingHandledByOtherWallet` | Show that another own wallet holds the attempt. Once that attempt is orphaned, the request shows `RequestStatus::MayBePaid` instead, and paying is refused `Refusal::MayBePaid` without a doubt (`may_be_paid_reconcile`). Once that attempt is reconciled as not paid, a request past its deadline is then refused `Refusal::DeadlinePassed`, after the user confirms any doubt that remains. |
-| `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. |
-| `RequestStatus::Paid` | Show it as paid based on the settlement or held payment proof. |
+| `RequestStatus::MayBePaid` | Show the doubt and follow the SDK's confirmation or reconciliation path. It includes the wallet's own payment that failed after the payment method had shown it running, until the method's history shows it failed: `Open` from then on, after a restore too. |
+| `RequestStatus::Paid` | Show it as paid, based on the settlement, the held payment proof, or the wallet's own record of the payment, which a restore brings back before the claim is read again. |
 | `RequestStatus::Rejected` | Show that the identity rejected the request. A payer's dismissal of a request is a rejection: record it with `reject_request` (`rejectRequest` in the bindings). It is recorded on the request, so it shows after a restore too. `cancel_request` ends a subscription or a request already accepted; on a request not yet answered it shows `RequestStatus::Cancelled` instead. |
 | `RequestStatus::Cancelled` | Show that the request was cancelled: `stopped_by` says by the payer or by the payee. While it is absent, show that the subscription is being cancelled: the user's cancellation isn't recorded yet. |
 | `RequestStatus::Expired` | Show that the unpaid proposal expired. |
@@ -1142,9 +1159,9 @@ so no message can name any of its periods: `periods` then returns an error, as d
 every time. `first` returns an error only when the first period is out of range, and `last`
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
-attempted before it has a record while it may be paid (`PeriodView::may_be_paid`).
-`may_be_paid` is set while a payment of the period is being made, by this wallet or
-another own one, and while its outcome isn't known.
+attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
+`PeriodView::may_be_paid`). `may_be_paid` is set while a payment of the period is being made,
+by this wallet or another own one, and while its outcome isn't known.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
@@ -1227,7 +1244,7 @@ the backup came from may have delivered it.
 
 ### Sending queued messages
 
-The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and it returns `true` while its pass over the queue has messages left that it hasn't tried. In the wallet bindings it tries Paykit's messages and the swap requests in turn, at most 20 seconds each. `receive` signs and queues what it owes, such as the renewal of a Private Payment List, and retries the batches it keeps, but `flush` sends the queued lists: a `receive` doesn't wait for contacts that can't be reached.
+The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the wallet bindings) makes one bounded delivery try: it reaches a few queued messages within a time budget, and it returns `true` while its pass over the queue has messages left that it hasn't tried. In the wallet bindings the call that ends the pass sends the swap requests too, at most 20 seconds for the messages and 20 for these. `receive` signs and queues what it owes, such as the renewal of a Private Payment List, and retries the batches it keeps, but `flush` sends the queued lists: a `receive` doesn't wait for contacts that can't be reached.
 
 Start a pass over the queue (Dispatch spec 11):
 
@@ -1242,7 +1259,7 @@ When the app starts, returns to the foreground or gets its network back and `pay
 
 A feed wait or a `receive` that brought nothing starts no pass: each pass looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the pass after that one.
 
-Each time, call `flush` again while it returns `true`, and let waiting calls go in between: one call can take its whole time budget, and many contacts may not be reachable. A pass tries each message once, so this ends after one pass, also with messages still queued because their recipient can't be reached. A message never tried goes before those tried earlier, also in a pass under way, so a new one waits for none that keeps failing. Messages to contacts that couldn't be reached at the last try go last, in calls of their own. The next `flush` starts a new pass. Swap requests don't count: each call tries them again, the least tried first, and one left when the time was up goes with a later call.
+Each time, call `flush` again while it returns `true`, and let waiting calls go in between: one call can take its whole time budget, and many contacts may not be reachable. A pass tries each message once, so this ends after one pass, also with messages still queued because their recipient can't be reached. A message never tried goes before those tried earlier, also in a pass under way, so a new one waits for none that keeps failing. Messages to contacts that couldn't be reached at the last try go last, in calls of their own. The next `flush` starts a new pass. Swap requests go with the call that ends the pass, the least tried first. They don't count in what it returns, and one left when the time was up goes with a later pass.
 
 In the wallet bindings, each contact's messages go on their own. A call that sends, such as a payment with its proof, queues its message and answers, and the wallet sends it right after. For that it may have to look the contact up on its Homeserver, which takes seconds for one that can't be reached: no other call and no message to another contact waits for it, so the host needs no queue of its own. Only two kinds of calls wait:
 

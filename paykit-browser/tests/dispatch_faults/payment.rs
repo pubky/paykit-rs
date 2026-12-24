@@ -179,8 +179,8 @@ async fn test_dispatch_faults_outcome_answer_lost_resumed_without_paying_again()
     // (`done`, the payer's record, the acceptance and the proof) is lost after the service
     // applied it. Money moved, so the call reports it paid with its outcome unwritten, never
     // an error a host would answer with a second payment. A resume sends the same batch
-    // again, which settles the outcome and sends the proof, paying nothing again (Paykit
-    // spec 7.2 steps 3 and 4).
+    // again, which settles the outcome and queues the proof, paying nothing again (Paykit
+    // spec 7.2 steps 3 and 4). The flush after it sends the proof.
     let (w, mut wallet, mut shop, request) = open_request().await;
     let ops = payer_ops(&w);
     let before = path_hits(&ops, Some("POST")).await;
@@ -206,5 +206,6 @@ async fn test_dispatch_faults_outcome_answer_lost_resumed_without_paying_again()
         wallet.request(&request).await.unwrap().status,
         RequestStatus::Paid
     );
+    wallet.flush().await.unwrap();
     one_sale(&mut shop, attempt_id).await;
 }
