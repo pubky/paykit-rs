@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-use futures_util::future::{join_all, select, Either, FutureExt};
+use futures_util::future::{join, join_all, maybe_done, select, FutureExt};
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::derive::natural_key;
 use paykit_lib::periods::PeriodRef;
@@ -251,34 +251,22 @@ impl Asks {
                     None => (None, Vec::new()),
                 };
                 let (apps, asks): (Vec<_>, Vec<_>) = asks.into_iter().unzip();
-                let reads = Box::pin(join_all(asks.into_iter().map(PeerAsk::ask)));
-                // The Dispatch's copy runs beside the records, then on until the grace ends
-                // (Dispatch spec 4.3, "No added latency").
+                let reads = join_all(asks.into_iter().map(PeerAsk::ask));
+                let mut reads = Box::pin(maybe_done(reads));
                 let waited = dispatch.is_some();
-                let reads = match dispatch {
-                    None => reads.await,
-                    Some(ask) => {
-                        // Polled first: the grace counts from the request, and a record counts
-                        // under the answer only if it was read no earlier
-                        // (`PublicRead::current`).
-                        let mut answer = Box::pin(ask.ask());
-                        if (&mut answer).now_or_never().is_some() {
-                            reads.await
-                        } else {
-                            let grace: BoxFuture<'static, ()> = match grace_ms {
-                                Some(ms) => timer.sleep(ms),
-                                None => Box::pin(std::future::pending()),
-                            };
-                            match select(answer, reads).await {
-                                Either::Left((_, reads)) => reads.await,
-                                Either::Right((reads, answer)) => {
-                                    select(answer, grace).await;
-                                    reads
-                                }
-                            }
-                        }
-                    }
-                };
+                if let Some(ask) = dispatch {
+                    let grace: BoxFuture<'static, ()> = match grace_ms {
+                        Some(ms) => timer.sleep(ms),
+                        None => Box::pin(std::future::pending()),
+                    };
+                    // The grace runs beside the records, and the Dispatch's copy until both
+                    // end (Dispatch spec 4.3, "No added latency"). The copy is polled first: a
+                    // record counts under the answer only if it was read no earlier
+                    // (`PublicRead::current`).
+                    select(Box::pin(ask.ask()), join(&mut reads, grace)).await;
+                }
+                (&mut reads).await;
+                let reads = reads.as_mut().take_output().unwrap_or_default();
                 let records =
                     under.map(|(of, observed)| RecordReads::new(of, observed, apps, &reads));
                 Came::Rest { waited, records }

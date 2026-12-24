@@ -198,8 +198,8 @@ struct ClockTimer(std::sync::Arc<pubky_dispatch_client::clock::TestClock>);
 
 impl crate::Timer for ClockTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.0.advance_ms(ms);
-        Box::pin(async {})
+        let clock = std::sync::Arc::clone(&self.0);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 

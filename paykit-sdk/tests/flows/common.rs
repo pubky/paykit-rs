@@ -442,15 +442,15 @@ pub struct World {
     pub competing: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
 }
 
-/// The host's timer in the tests: its sleep moves the test clock on and resolves at once.
+/// The host's timer in the tests: its sleep moves the test clock on and resolves once polled.
 pub struct TestTimer {
     pub clock: Arc<TestClock>,
 }
 
 impl paykit_sdk::Timer for TestTimer {
     fn sleep(&self, ms: u64) -> pubky_dispatch_client::transport::BoxFuture<'static, ()> {
-        self.clock.advance_ms(ms);
-        Box::pin(async {})
+        let clock = Arc::clone(&self.clock);
+        Box::pin(async move { clock.advance_ms(ms) })
     }
 }
 

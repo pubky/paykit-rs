@@ -667,6 +667,30 @@ async fn test_payee_turns_grace_is_waited_once() {
     assert_eq!(p.w.clock.now_ms(), waited);
 }
 
+/// The grace passes while bob's Homeserver still reads the records: they aren't followed by a
+/// wait of its own.
+#[tokio::test]
+async fn test_payee_turns_grace_runs_beside_the_records() {
+    let mut p = Payer::new().await;
+    let permits = p.servers.dispatch_gate.available_permits();
+    p.servers.dispatch_gate.forget_permits(permits);
+    let look_up = asking(p.public_turn(PayeeLookUp::default()).await)
+        .ask()
+        .await;
+    let ask = asking(p.public_turn(look_up).await);
+    let permits = p.servers.gate.available_permits();
+    p.servers.gate.forget_permits(permits);
+    let began = p.w.clock.now_ms();
+    let mut asking = Box::pin(ask.ask());
+    assert!((&mut asking).now_or_never().is_none());
+    assert_eq!(p.w.clock.now_ms(), began + IDENTITY_GRACE_MS);
+    p.servers.gate.add_permits(permits);
+    let look_up = asking.await;
+    assert_eq!(p.w.clock.now_ms(), began + IDENTITY_GRACE_MS);
+    let paid = done(p.public_turn(look_up).await);
+    paid_once(&p.w, &paid);
+}
+
 /// As above, and the Dispatch answers after the grace, before the paying turn, that the shop is
 /// removed: nothing is paid.
 #[tokio::test]
