@@ -588,7 +588,8 @@ The app that took its user's rejection, or cancellation of a one-time request, p
 - The request stays open and is shown as one paid only by hand. Its user can pay it or reject it again, and either one settles the kept answer once it is recorded.
 - An automatic attempt whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused over the claim, whether before its call ends or later, is never handed off and is written `failed`.
 - The same holds for the cancellation of a one-time request, and for the rejection of a recurring request, which the executor doesn't accept meanwhile.
-- A rejection refused before its call ends, with no automatic attempt of the app open on the request, keeps nothing: the user is told, and the request is paid automatically as before.
+- An automatic acceptance of a recurring request whose own batch had no answer yet, and which applies just before the rejection's batch goes, so that the rejection is refused, whether before its call ends or later, doesn't settle the rejection: the executor pays no Billing Period of it automatically until its user cancels the subscription. An acceptance by hand settles it.
+- A rejection refused before its call ends, with no automatic attempt or acceptance of the app's own ahead of it, keeps nothing: the user is told, and the request is paid automatically as before.
 
 ### Cancelling a subscription while a payment is under way
 
