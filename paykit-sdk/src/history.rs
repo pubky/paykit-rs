@@ -108,8 +108,8 @@ pub(crate) fn history_target(
 }
 
 /// The history of the records of `collection` under `policy`, a history record's own included
-/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of the role that reads
-/// it. `None` for records that never leave the Dispatch.
+/// (Dispatch spec 10.4; Paykit wire 5.11): its record, and the folder of its files, which lies
+/// in the one of the role that reads it. `None` for records that never leave the Dispatch.
 pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Option<History> {
     let collection = Collection::from_name(collection)?;
     let label = collection.policy_label(policy)?;
@@ -122,7 +122,7 @@ pub(crate) fn history(own: &[u8; 32], collection: &str, policy: &Policy) -> Opti
     };
     Some(History {
         record: history_target(own, history, label.as_ref()),
-        folder: role.homeserver_folder()?,
+        folder: format!("{}history/", role.homeserver_folder()?),
     })
 }
 
@@ -748,6 +748,25 @@ mod tests {
         let list = crate::records::list_target(&[2; 32], &[3; 16]);
         let (record, _) = history_of(&OWN, &list).unwrap();
         assert_eq!(record, history_target(&OWN, Collection::PayerHistory, None));
+    }
+
+    #[test]
+    fn test_history_files_lie_in_the_folder_of_the_side_and_label() {
+        let label = Label::parse("shop1").unwrap();
+        for (records, label, folder) in [
+            (Collection::PayerActivity, None, "payer/history/"),
+            (Collection::PaymentLists, None, "payer/history/"),
+            (Collection::PayeeActivity, None, "payee/history/"),
+            (
+                Collection::PayeeActivity,
+                Some(&label),
+                "payee/labels/shop1/history/",
+            ),
+        ] {
+            let policy = records.policy(label);
+            let history = history(&OWN, records.name(), &policy).unwrap();
+            assert_eq!(history.folder, format!("/priv/paykit/v1/{folder}"));
+        }
     }
 
     #[test]
