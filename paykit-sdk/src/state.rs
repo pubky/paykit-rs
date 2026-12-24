@@ -151,13 +151,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 8. A record of another version, such as
+/// The schema version of Paykit's local records: 9. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 8;
+pub(crate) const LOCAL_VERSION: u32 = 9;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -4477,7 +4477,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 8, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 9, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4526,7 +4526,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":8,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":9,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -5082,8 +5082,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":9,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":8,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":10,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -5094,8 +5094,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":7,"d":7}"#,
-            br#"{"v":9,"d":7}"#,
+            br#"{"v":8,"d":7}"#,
+            br#"{"v":10,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -5113,7 +5113,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_raw_batch_ids_and_damage_to_their_reads() {
         // Sixteen bytes that also read as an envelope of another version.
-        let id = br#"{"v":9,"d":1234}"#;
+        let id = br#"{"v":10,"d":123}"#;
         assert_eq!(id.len(), 16);
         let off = key::offline_batch(&AttemptId::from_bytes([5; 16]));
         assert!(!other_version_held([(off.as_bytes(), id.as_slice())]));
@@ -5148,12 +5148,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":8,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":9,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":7,"d":{"applied":1}}"#,
-                br#"{"v":9,"d":{"applied":1}}"#,
+                br#"{"v":8,"d":{"applied":1}}"#,
+                br#"{"v":10,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -5163,7 +5163,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_batch_ids_of_any_length_to_their_reads() {
         // Two IDs' worth of bytes that also read as an envelope of another version.
-        let ids = br#"{"v":9,"d":"abcdefghijklmnopqr"}"#;
+        let ids = br#"{"v":10,"d":"abcdefghijklmnopq"}"#;
         assert_eq!(ids.len(), 32);
         let publication = PublicationKey {
             recipient: [1; 32],
@@ -5210,7 +5210,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":8,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":9,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -5218,7 +5218,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":8}"#,
+            br#"{"v":9}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {
