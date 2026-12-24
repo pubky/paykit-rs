@@ -1885,6 +1885,12 @@ fn test_swap_write_record_rebuilt_contract_fills_a_record_with_none() {
             }
             let mine = with(held, seen);
             world.advance_ms(VALID_MS + FUND_MS);
+            // A live record's missing contract is evidence: none rebuilt fills it.
+            let live = bare.clone();
+            buyer.put(|record| *record = live).await?;
+            let refused = buyer.wallet.swap_write_record(None, mine.to_string());
+            assert!(invalid(refused.await));
+            assert!(buyer.read().await?.contract.is_none());
             for mark in [
                 json!({"uploaded": true}),
                 json!({"uploaded": true, "disputed": true}),

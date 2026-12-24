@@ -1643,7 +1643,7 @@ Take each record from the old store's `swapRecords()`, and compare it with what 
 
 - has no record of the swap;
 - has one with no contract, while the old store's holds the contract;
-- has one that lacks a txid in `observed` or the `preimage` the old store's holds;
+- has one that lacks what the old store's holds of these: a txid in `observed`, the `preimage`, the Paykit attempt in `paykit` (a record rebuilt from the provider's list has none), `unfunded` or `failed_back`;
 - has one that isn't `disputed`, while the old store reads its own as `divergent` or `disputed`.
 
 The write adds what the new wallet's record lacks and keeps what it holds. Change the old store's record first:
