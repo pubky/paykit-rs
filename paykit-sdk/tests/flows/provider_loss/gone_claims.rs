@@ -70,8 +70,7 @@ async fn paid_on_the_doubt_of_the_preview(w: &World, app: &mut Paykit, asked: &R
 #[tokio::test]
 async fn test_gone_claims_deleted_with_an_attempt_open_is_paid_once_confirmed() {
     // The phone pinned an early deadline and was done, which the wallet, closed meanwhile,
-    // never saw. Until it reads the claim, the attempt it keeps is orphaned by its age, and is
-    // reconciled first; the read finds the claim deleted.
+    // never saw. Its next read finds the claim deleted, with the attempt it keeps still open.
     let w = World::new();
     let mut phone = w.wallet("phone").await;
     let mut wallet = w.wallet("wallet").await;
@@ -130,9 +129,9 @@ async fn test_gone_claims_lost_with_an_attempt_open_is_paid_once_confirmed() {
 
 #[tokio::test]
 async fn test_gone_claims_own_payment_under_way_is_still_being_paid_here() {
-    // The wallet's own payment hangs when its service is lost. Until the wallet's upload brings
-    // the claim to the next one it is gone, and the payment is still under way, not in doubt
-    // (Paykit spec 7.1).
+    // The wallet's own payment hangs when its service is lost. Until the wallet reads the claim
+    // at the next one, the claim it keeps is gone, and the payment is still under way, not in
+    // doubt (Paykit spec 7.1).
     let w = World::new();
     let mut phone = w.wallet("phone").await;
     let mut wallet = w.wallet("wallet").await;

@@ -2445,7 +2445,7 @@ async fn granted_on_a_claim_started_anew(
 fn test_swap_claim_started_anew_keeps_the_doubt_of_the_attempt_before_it() {
     // The payment failed back, but the attempt the wallet last saw open may have broadcast a
     // claim, whatever the claim started anew shows: the swap still needs its provider (Section
-    // 6, `failed_back`, "Record before revealing"; Dispatch spec 12.6).
+    // 6, `failed_back`, "Record before revealing"; Dispatch spec 6.3).
     run(Backend::Scripted, async |world: &World| {
         assert!(granted_on_a_claim_started_anew(world, failed_back, false).await?);
         Ok(())
