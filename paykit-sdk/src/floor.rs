@@ -68,7 +68,7 @@ use std::sync::atomic::Ordering;
 
 use crate::activity;
 use crate::error::{Refusal, Result};
-use crate::hold::RecordSide;
+use crate::hold::{Listing, RecordSide};
 use crate::loss::LossBoundary;
 use crate::paykit::Paykit;
 use crate::state::{key, Tx};
@@ -1126,6 +1126,12 @@ impl Paykit {
     /// reads the Dispatch again, before every write, at a load, at each receive's end and
     /// before a backup.
     pub(crate) async fn keep_held_floor(&mut self) -> Result<()> {
+        self.keep_held_floor_listed(None).await
+    }
+
+    /// [`Paykit::keep_held_floor`] with `listing` as a receive read it, or read here when it
+    /// is needed.
+    pub(crate) async fn keep_held_floor_listed(&mut self, listing: Option<&Listing>) -> Result<()> {
         self.keep_added_app_loss().await?;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
         if let Some(held) = self.app.shared_record(&key).await? {
@@ -1139,7 +1145,10 @@ impl Paykit {
             self.floor_rewrite_due = lost.is_some();
             if self.holds("paykit_pay")
                 && self.app.alarm().is_none()
-                && !self.side_unlisted(RecordSide::Payer).await?
+                && !match listing {
+                    Some(listing) => listing.side_unlisted(RecordSide::Payer, self.app.cert()),
+                    None => self.side_unlisted(RecordSide::Payer).await?,
+                }
             {
                 // Listed and absent, at an app whose certificate reads the floor, after a
                 // floor seen live with no provider loss to explain it: the rollback alarm

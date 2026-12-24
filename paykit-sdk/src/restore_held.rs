@@ -12,6 +12,7 @@ use pubky_dispatch_core::message::Message;
 
 use crate::activity::{family, ActivityTarget, KeptSide, SideTag};
 use crate::heap::on_heap;
+use crate::hold::Listing;
 use crate::notices::{GivenUpOrigin, KeptNotice, StopSubject};
 use crate::protocol::BACKUP_NAME;
 use crate::records::KeptMessage;
@@ -258,14 +259,14 @@ impl Paykit {
     /// what that read can't yet show waits: more pages, a listing owed by Paykit's marks, a
     /// scope key not held. The client reports more work while it owes a listing by its own
     /// measure, such as an upload over its record marks, so `more` covers that one.
-    pub(crate) async fn held_decisions_open(&self, report: &ReceiveReport) -> Result<bool> {
-        Ok(!report.stopped
+    pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
+        !report.stopped
             && self.certificate_refused().is_none()
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more
-            && self.unlisted().await?.is_none()
-            && self.holds_scope_keys())
+            && listing.unlisted(self.app.cert()).is_none()
+            && self.holds_scope_keys()
     }
 
     /// Give up each held Paykit message past its deadline, telling the host, whatever the

@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::executor::HeldWrites;
 use crate::heap::on_heap;
-use crate::hold::RecordSide;
+use crate::hold::{Listing, RecordSide};
 use crate::paykit::Paykit;
 use crate::receive::{self, Fail};
 use crate::records::{conflict, KeptMessage};
@@ -3558,11 +3558,12 @@ impl Paykit {
     /// already only goes; one whose record isn't held, or doesn't hold the acceptance the
     /// end names yet, stays kept, 30 days from its acceptance, and longer while a stored
     /// message of the Allowance is kept to write; one that can't be written now stays for
-    /// the next run. Nothing runs while the copy of `allowances` may lack records.
-    pub(crate) async fn place_allowance_stops(&mut self) -> Result<()> {
+    /// the next run. Nothing runs while the copy of `allowances` may lack records, as
+    /// `listing` shows it.
+    pub(crate) async fn place_allowance_stops(&mut self, listing: &Listing) -> Result<()> {
         if !self.holds("paykit_allowance")
             || Box::pin(self.scope_keys_awaited()).await?.is_some()
-            || Box::pin(self.side_unlisted(RecordSide::Allowances)).await?
+            || listing.side_unlisted(RecordSide::Allowances, self.app.cert())
         {
             return Ok(());
         }
