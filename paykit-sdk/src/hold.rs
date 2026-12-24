@@ -1000,6 +1000,12 @@ impl Paykit {
         }))
     }
 
+    /// The bound of the `missed` items' hold, as the app keeps it: 0 without one.
+    pub(crate) async fn missed_bound(&self) -> Result<u64> {
+        let hold = self.local_get::<MissedHold>(key::MISSED_HOLD).await?;
+        Ok(hold.map_or(0, |hold| hold.bound_ms))
+    }
+
     /// Set the bounds still missing ([`Reach`]): of a restore's hold once its verdict isn't
     /// clean, of an earlier one its backup held, and of a `missed` item whose end isn't
     /// known (`mu`). Called at a receive whose read completed with a feed page of generation
@@ -1046,22 +1052,21 @@ impl Paykit {
             return Ok(());
         };
         let mut tx = Tx::default();
+        let mut missed_bound = None;
         if let Some(mut hold) = restored {
             hold.bound_by(verified);
             tx.put(key::RESTORE_HOLD, &hold)?;
         }
         if end_unknown {
-            let earlier = self
-                .local_get::<MissedHold>(key::MISSED_HOLD)
-                .await?
-                .map_or(0, |hold| hold.bound_ms);
-            tx.put(
-                key::MISSED_HOLD,
-                &MissedHold::bounded_by(earlier.max(verified)),
-            )?;
+            let bound = self.missed_bound().await?.max(verified);
+            tx.put(key::MISSED_HOLD, &MissedHold::bounded_by(bound))?;
+            missed_bound = Some(bound);
             tx.delete(key::MISSED_END_UNKNOWN);
         }
         self.local_commit(tx).await?;
+        if let Some(bound) = missed_bound {
+            self.protocol.keep_missed_bound(bound);
+        }
         self.hold_bound_owed = false;
         Ok(())
     }
