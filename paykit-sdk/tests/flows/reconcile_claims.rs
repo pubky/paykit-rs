@@ -333,6 +333,32 @@ async fn test_reconcile_claims_an_attempt_after_the_backup_is_found_and_not_paid
 }
 
 #[tokio::test]
+async fn test_reconcile_claims_read_again_after_its_outcome_leaves_no_doubt_of_a_loss() {
+    // An attempt from before a provider loss, on a claim rebuilt at the new service: the
+    // reconciliation that writes it `done` lists the request as in doubt no more, since it
+    // reads the claim again after the write (Paykit spec 7.3).
+    let w = World::new();
+    let (mut app, requests) = restored_before_an_attempt(&w, 1).await;
+    app.reconcile().await.unwrap();
+    declare_loss(&w);
+    follow_loss(&mut app).await;
+    let report = app.reconcile().await.unwrap();
+    let claim = claim_of(&app, &requests[0]);
+    assert!(
+        matches!(report.doubtful.as_slice(), [d] if d.obligation == claim && d.before_loss.is_some()),
+        "{report:?}"
+    );
+    let (attempt, _) = w.rail.all_pay_calls().pop_first().unwrap();
+    w.rail.settle(&attempt, true);
+    let report = app.reconcile().await.unwrap();
+    assert!(
+        matches!(report.resolved.as_slice(), [PayOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt),
+        "{report:?}"
+    );
+    assert!(report.doubtful.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
 async fn test_reconcile_claims_a_failed_read_holds_payments_and_the_next_call_succeeds() {
     // The list of claims fails, or a claim it shows unfinished does.
     for path in ["/claims", "/claims/"] {
