@@ -644,14 +644,14 @@ Every queued delivery and re-send is judged by the current per-message send rule
 
 ### Newly added contact
 
-When the user adds a contact in this app and no app of the contact can receive a Private Payment List from it, the app sends the contact one `resend_request`, tries it once, and nothing waits for it (Section 9).
+When the user adds a contact in this app, the app sends the contact one `resend_request`, tries it once, and nothing waits for it (Section 9).
 
 Required runtime cases:
 
 - The contact's app sent a request before the user added the contact, and this identity's Dispatch refused it. After the user adds the contact, the request arrives with the next sending pass of the contact's app, however long its retry would still have waited.
-- `accepted_from` and `accepted_until` of the ask are equal and are the app's service time. The contact's app sends nothing again that this identity's inbox had accepted before.
-- The contact's Dispatch refuses the ask, or doesn't answer: adding the contact succeeds all the same, and the ask is withdrawn after that one try.
-- An app of the contact can receive a Private Payment List from this app: no `resend_request` is sent for adding it.
+- The ask goes only once this identity's Dispatch has applied the addition. While the addition is kept without an answer, none is sent; an app that is closed before it learns of the answer sends none.
+- `accepted_from` and `accepted_until` of the ask are equal and are the service time of the answer to the addition. The contact's app sends nothing again that this identity's inbox had accepted before that time.
+- The contact's Dispatch refuses the ask, or doesn't answer: adding the contact succeeds all the same, and the ask is withdrawn after that one try. No possible delivery is recorded for it, the host is told of none, and nothing is reconciled after a restart or a restore (Section 9, Deliveries of unknown outcome).
 - The kept peers come from a restore, or another own app added the contact: this app sends none.
 - The deny list holds the contact, or the app doesn't know its copy yet: none is sent (Section 3.1, Outbound authorization).
 
