@@ -29,14 +29,24 @@ use crate::common::{
 /// Set (`on`) or clear the client's flag that the latest view of `record` shows it divergent,
 /// in the namespace of `app` on `store`.
 pub fn set_divergent(store: &Arc<dyn StateStore>, app: &Paykit, record: &[u8; 32], on: bool) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    set_divergent_for(store, &app.app_id(), record, on);
+}
+
+/// [`set_divergent`], in the namespace of the app `app_id`.
+pub(crate) fn set_divergent_for(
+    store: &Arc<dyn StateStore>,
+    app_id: &[u8; 16],
+    record: &[u8; 32],
+    on: bool,
+) {
+    let ns = pubky_dispatch_client::store::client_namespace(app_id);
     let key = format!("rcdiv/{}", pubky_dispatch_core::enc::b64(record));
     let mut batch = WriteBatch::new();
     if on {
         batch
-            .put(&ns, key.into_bytes(), br#"{"v":4,"d":null}"#.to_vec())
+            .put(&ns, key.into_bytes(), br#"{"v":5,"d":null}"#.to_vec())
             .unwrap();
-        needs_care(store, &app.app_id(), record);
+        needs_care(store, app_id, record);
     } else {
         batch.delete(&ns, key.into_bytes()).unwrap();
     }
@@ -69,7 +79,7 @@ pub(crate) fn needs_care(store: &Arc<dyn StateStore>, app_id: &[u8; 16], record:
             .unwrap()
     });
     let mut batch = WriteBatch::new();
-    let value = |d: serde_json::Value| serde_json::json!({ "v": 4, "d": d }).to_string();
+    let value = |d: serde_json::Value| serde_json::json!({ "v": 5, "d": d }).to_string();
     batch.put(&ns, row, value(().into()).into_bytes()).unwrap();
     batch
         .put(
@@ -3113,7 +3123,7 @@ mod durable_event {
             .dispatch()
             .make_divergent(UPLOADER, record, [1; 32])
             .unwrap();
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(
             wallet
                 .app()
@@ -3206,7 +3216,7 @@ mod durable_event {
             .dispatch()
             .make_divergent(UPLOADER, *record, [2; 32])
             .unwrap();
-        app.app_mut().receive(None).await.unwrap();
+        app.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(
             app.app()
                 .shared_record(record)

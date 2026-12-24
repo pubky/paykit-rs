@@ -3861,7 +3861,7 @@ async fn test_allowances_rejection_whose_proposal_ended_kept_while_a_batch_of_it
     let physical = pending_key(&wallet, &w.bob_id(), &id);
     let theirs = shop.allowances().await.unwrap()[0].record;
     let rejection = shop.reject_allowance(&theirs).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &rejection)).await);
     w.clock
         .advance_ms(paykit_sdk::KEPT_MESSAGE_MS + pubky_dispatch_core::records::DAY_MS);
@@ -3953,7 +3953,7 @@ async fn test_allowances_kept_acceptance_held_past_30_days_while_the_batch_of_it
     let physical = pending_key(&wallet, &w.bob_id(), &id);
     let theirs = shop.allowances().await.unwrap()[0].record;
     let acceptance = shop.accept_allowance(&theirs).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &acceptance)).await);
     let writes = w.record_writes(&w.alice, &physical);
     // Two days on, so the batch's first send comes after the acceptance's: the client keeps
@@ -4008,7 +4008,7 @@ async fn test_allowances_kept_rejection_held_while_the_batch_of_its_delete_is_ke
     let physical = pending_key(&wallet, &w.bob_id(), &id);
     let theirs = shop.allowances().await.unwrap()[0].record;
     let rejection = shop.reject_allowance(&theirs).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &rejection)).await);
     let writes = w.record_writes(&w.alice, &physical);
     fill_alices_account(&w);
@@ -4038,7 +4038,7 @@ async fn test_allowances_first_rejection_kept_past_30_days_while_its_delete_is_r
     let physical = pending_key(&wallet, &w.bob_id(), &id);
     let theirs = shop.allowances().await.unwrap()[0].record;
     let rejection = shop.reject_allowance(&theirs).await.unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &rejection)).await);
     let writes = w.record_writes(&w.alice, &physical);
     w.clock
@@ -4547,7 +4547,7 @@ async fn test_allowances_deferred_proposal_cannot_reopen_a_later_deleted_record(
         .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms())
         .await
         .unwrap();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &sent.msg_id)).await);
     sister.receive(None).await.unwrap();
     let active = sister.allowances().await.unwrap()[0].record;
@@ -5382,7 +5382,7 @@ async fn test_allowances_answer_dropped_for_the_bound_taken_again_from_a_resend_
                 .unwrap(),
         );
     }
-    shop.app_mut().receive(None).await.unwrap();
+    shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(
         shop.app()
             .protocol_scan("paykit", b"pr/")
@@ -6632,7 +6632,7 @@ async fn rejection_before_its_pending(
         proposer.app().delivery(&end).await.unwrap(),
         Some(pubky_dispatch_client::app::Delivery::Queued { .. })
     ));
-    proposer.app_mut().receive(None).await.unwrap();
+    proposer.app_mut().receive_and_look_up(None).await.unwrap();
     proposer.app_mut().flush_cursor().await.unwrap();
     *proposer = Box::pin(Paykit::restore(
         w.env(own, crate::common::store()),
@@ -6706,7 +6706,7 @@ async fn wallet_answer_dropped_then_recorded(
                 .unwrap(),
         );
     }
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(
         wallet
             .app()
@@ -7209,6 +7209,7 @@ async fn accepted_then_unreadable(
         &unreadable,
     ))
     .await;
+    crate::common::look_up(&mut phone, w.bob_id()).await;
     phone.receive(None).await.unwrap();
     assert_eq!(Box::pin(raw(&phone, &mine)).await, unreadable);
     (shop, phone, tool, theirs, mine, target, good)
@@ -10011,7 +10012,7 @@ async fn test_allowances_answer_over_a_held_record_never_dropped_for_the_bounds(
     );
     let physical = pending_key(&wallet, &w.bob_id(), &id);
     let writes = w.record_writes(&w.alice, &physical);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", SENT_FIRST)).await);
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
@@ -10067,7 +10068,7 @@ async fn ordered_stored_replies(full_retry_page: bool) {
         SENT_FIRST,
     );
     limited.limit_next_record(&physical);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let entries = wallet.app_mut().parked_entries().await.unwrap();
     assert_eq!(entries.len(), if full_retry_page { 17 } else { 1 });
     let mut original = None;
@@ -10103,7 +10104,7 @@ async fn ordered_stored_replies(full_retry_page: bool) {
         &id,
         SORTS_FIRST,
     );
-    let received = wallet.app_mut().receive(None).await.unwrap();
+    let received = wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(
         received.events.iter().any(
             |event| matches!(event,AppEvent::MessageReceived {msg_id,..} if msg_id == SORTS_FIRST)
@@ -10843,7 +10844,7 @@ async fn place_competing_proposal(change: PendingChange) {
     assert_eq!(msg_id, other.message().msg_id);
     shop.flush().await.unwrap();
     for app in [&mut wallet, &mut phone] {
-        let accepted = app.app_mut().receive(None).await.unwrap();
+        let accepted = app.app_mut().receive_and_look_up(None).await.unwrap();
         assert!(accepted
             .events
             .iter()
@@ -12354,7 +12355,7 @@ async fn accept_signed_proposal(
             &[shop.app_id()],
         )
         .unwrap();
-    let delivered = shop.app_mut().receive(None).await.unwrap();
+    let delivered = shop.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(delivered.events.iter().any(|e| matches!(e, AppEvent::MessageReceived { msg_id, .. } if msg_id == &offer.message().msg_id)));
     let mut reply = OutgoingMessage::new(
         world.alice_id(),
@@ -12408,7 +12409,7 @@ async fn test_pending_reply_stop_consumes_an_older_stored_answer_at_the_bound() 
     let at = w.clock.now_ms();
     deliver(&wallet, &shop, &first);
     store.limit_next_cursor_time();
-    let first_read = wallet.app_mut().receive(None).await.unwrap();
+    let first_read = wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(
         first_read.events.iter().any(|event| matches!(
             event,
@@ -12431,12 +12432,12 @@ async fn test_pending_reply_stop_consumes_an_older_stored_answer_at_the_bound() 
     // A stored entry is retried before the feed. Keep the earlier input stored
     // while the sixty-four later answers are first admitted.
     store.limit_next_cursor_time();
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     for id in &others {
         assert!(Box::pin(keeps(&wallet, b"pr/", id)).await, "{id}");
     }
     assert!(!Box::pin(keeps(&wallet, b"pr/", first.msg_id())).await);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(Box::pin(kept_under(&wallet, b"pr/")).await, bound);
     assert!(!Box::pin(keeps(&wallet, b"pr/", first.msg_id())).await);
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
@@ -12457,7 +12458,7 @@ async fn test_pending_reply_stop_consumes_an_older_stored_answer_at_the_bound() 
         .unwrap();
     Box::pin(write_record(&mut wallet, &target, Some(&pending))).await;
     deliver(&wallet, &shop, &first);
-    let read = wallet.app_mut().receive(None).await.unwrap();
+    let read = wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(
         read.events.iter().any(
             |e| matches!(e, AppEvent::MessageReceived {msg_id,..} if msg_id == first.msg_id())
@@ -12713,7 +12714,7 @@ async fn pending_replies_across_loss(another_loss: bool, journey: ReplyJourney) 
             last = signed.msg_id().to_owned();
         }
         for _ in 0..4 {
-            restored.app_mut().receive(None).await.unwrap();
+            restored.app_mut().receive_and_look_up(None).await.unwrap();
         }
         assert_eq!(
             Box::pin(kept_under(&restored, b"pr/")).await,
@@ -12755,7 +12756,7 @@ async fn pending_replies_across_loss(another_loss: bool, journey: ReplyJourney) 
             ))
             .await;
             for _ in 0..3 {
-                restored.app_mut().receive(None).await.unwrap();
+                restored.app_mut().receive_and_look_up(None).await.unwrap();
             }
             assert!(restored
                 .app_mut()
@@ -13417,7 +13418,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
             PendingReplyCase::DeletionSeen | PendingReplyCase::RestoreRetired
         );
         if seen {
-            wallet.app_mut().receive(None).await.unwrap();
+            wallet.app_mut().receive_and_look_up(None).await.unwrap();
             let r = wallet.app().shared_record(&key).await.unwrap().unwrap();
             assert!(r.authenticated && !r.not_taken && !r.doubtful);
             assert_eq!(
@@ -14136,7 +14137,9 @@ async fn carried_loss_withdrawal(keep_key: bool) {
         seller.message_delivery(&q).await.unwrap(),
         Some(paykit_sdk::MessageDelivery::Accepted { .. })
     ));
-    let read = Box::pin(payer.app_mut().receive(None)).await.unwrap();
+    let read = Box::pin(payer.app_mut().receive_and_look_up(None))
+        .await
+        .unwrap();
     assert!(
         read.events
             .iter()
@@ -14776,7 +14779,7 @@ async fn withdraw_before_receiving(case: WithdrawalCase) {
     if matches!(case, WithdrawalCase::Cold) {
         // Both signed messages are durable. Let the ordinary record creation apply and
         // interrupt the next service write before it answers.
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         w.alice
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
@@ -15424,7 +15427,7 @@ async fn replace_exempt_end(answer_first: bool) {
             "terms":terms().to_json().unwrap()
         }),
     );
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(Box::pin(keeps(&wallet, b"pr/", &owed)).await);
     // The earlier proposal still awaits placement at this wallet. A verified
     // retirement will let ordinary placement retire it before processing Q.
@@ -15449,7 +15452,7 @@ async fn replace_exempt_end(answer_first: bool) {
         w.clock.advance_ms(1);
         other.push(end_from(&w, &w.bob, "shop", &wallet, i));
     }
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(Box::pin(stops(&wallet)).await, bound + 1);
     assert!(wallet
         .app()
@@ -15479,7 +15482,7 @@ async fn replace_exempt_end(answer_first: bool) {
         w.clock.advance_ms(1);
         w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], m);
     }
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     assert_eq!(Box::pin(stops(&wallet)).await, bound + 1);
     let marks = wallet.app().protocol_scan("paykit", b"pd/").await.unwrap();
     assert_eq!(marks.len(), 1);
@@ -16505,7 +16508,7 @@ async fn test_pending_competing_proposal_retries_its_original_parked_entry_after
     wallet.app_mut().flush_cursor().await.unwrap();
     let second = competing_proposal(&w, &shop, &wallet, &id);
     storage.limit_next_record(&physical);
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let entries = wallet.app_mut().parked_entries().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].reason, ParkReason::StoreRejected);
@@ -16588,7 +16591,7 @@ async fn restored_competitor_without_original(full: bool) {
     let physical = wallet.app().record_key(&pending).unwrap();
     let second = competing_proposal(&w, &shop, &wallet, &id);
     let msg_id = &second.message().msg_id;
-    wallet.app_mut().receive(None).await.unwrap();
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
     let owed = wallet.app().protocol_scan("paykit", b"pc/").await.unwrap();
     assert_eq!(owed.len(), 1);
     assert!(owed[0]

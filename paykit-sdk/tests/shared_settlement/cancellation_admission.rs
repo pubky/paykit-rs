@@ -449,7 +449,7 @@ async fn fill_replies(
         );
     }
     for _ in 0..=count {
-        if !wallet.app_mut().receive(None).await?.more {
+        if !wallet.app_mut().receive_and_look_up(None).await?.more {
             break;
         }
     }

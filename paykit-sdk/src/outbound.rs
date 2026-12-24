@@ -34,6 +34,15 @@ impl Paykit {
         self.feed_reads.at(self.app.cursor().generation)
     }
 
+    /// Whether the last read showed every message on the feed that can be judged now: no sender
+    /// is still to be asked for the `identity.json` their message waits for, or being asked. The
+    /// message may be the receipt or the stop that a restored wallet has to know of before it
+    /// ends its reconciliation or decides what it held (Paykit spec 7.2, 7.3). A sender whose
+    /// request failed holds nothing, so none who can't be reached holds the wallet up.
+    pub(crate) fn senders_all_asked(&self) -> bool {
+        !self.app.awaits_first_answers()
+    }
+
     /// A restore in reconcile mode has no verdict until its identity-confirmed first page.
     /// A directory may settle the verdict while adopting an identity not yet confirmed
     /// on the Homeserver. A load repeats that unsettled read; the verdict alone is not enough.

@@ -22,15 +22,14 @@
 //! - **Applied before every automatic attempt:** no app pays a one-time request dated before
 //!   the floor plus the tolerance automatically, whatever its record holds. Read after the
 //!   app's read of the feed, the floor is at least every raise applied before an entry the
-//!   app took, so this one holds whatever the order of the apps' reads. And immediately
-//!   before each automatic handoff the record is read again from the Dispatch, with the deny
-//!   list and the request record, twice, and the handoff holds unless the second reads show
-//!   the very writes the first did (`Paykit::automatic_handoff_held`): a raise the app's
-//!   copy doesn't hold yet, applied before the attempt's commit, after it, or between those
-//!   reads, still holds the handoff. A first handoff journals `Paying` after one such
-//!   check, and makes it once more after that commit, with no await between the second
-//!   reads and the payment method's call (`Paykit::handoff`). A raise after the second
-//!   read of the floor is too late for that payment.
+//!   app took, so this one holds whatever the order of the apps' reads. And before each
+//!   automatic handoff the record is read once more from the Dispatch, after the attempt's
+//!   batch and before `Paying` is journaled, with the deny list and the request record
+//!   (`Paykit::read_for_handoff`): a raise the app's copy doesn't hold yet still holds the
+//!   handoff. Its answer is at no earlier position than the deny list's, or it is read again
+//!   (`Paykit::read_floor_since`), so an unblock is never taken without the raise written
+//!   before it. A raise applied after that read is too late for that payment (Paykit spec 14,
+//!   "Payment checks").
 //! - **Unknown holds:** while the floor can't be read (the payer's records not listed yet, a
 //!   value sealed under a key not held, or an unauthenticated delete with none seen before),
 //!   every one-time request counts as dated before it.
@@ -58,8 +57,8 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{BlockFloorRecord, StoredMessage};
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    AppEvent, EventId, KeptReason, OpBatch, RecordContent, RecordRead, RecordTarget, SharedRecord,
-    Unopened, EVENT_ID_LEN,
+    AppEvent, EventId, FeedPosition, KeptReason, OpBatch, RecordContent, RecordRead, RecordTarget,
+    SharedRecord, Unopened, EVENT_ID_LEN,
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
@@ -867,6 +866,14 @@ pub(crate) fn floor_applies(stored: &StoredMessage) -> bool {
     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring())
 }
 
+/// The floor record as the Dispatch holds it now ([`Paykit::floor_read_now`]).
+pub(crate) struct FloorRead {
+    /// The Dispatch's current write, `None` when it holds no record.
+    record: Option<SharedRecord>,
+    /// The position of the signed head the answer was verified at.
+    head: Option<FeedPosition>,
+}
+
 /// The floor as a list read takes it once for all its records ([`Paykit::floor_holds_with`]).
 pub(crate) struct FloorReads {
     shared: SharedFloor,
@@ -1407,8 +1414,7 @@ impl Paykit {
     /// Whether an own write of the floor settled `stored`'s record as dated before the floor
     /// (`fh/`, [`Paykit::settle_floor_checks`]): until the check after a read marks it
     /// `manual_only`, the note is what holds it from automatic payment. Every reader of the
-    /// floor's hold asks this ([`Paykit::floor_holds_with`], [`Paykit::floor_holds_read`],
-    /// the wait of an automatic attempt).
+    /// floor's hold asks this ([`Paykit::floor_holds_with`], the wait of an automatic attempt).
     pub(crate) async fn floor_settled(&self, stored: &StoredMessage) -> Result<bool> {
         if !floor_applies(stored) {
             return Ok(false);
@@ -1447,25 +1453,32 @@ impl Paykit {
     /// now shows the Dispatch's write: a read that fails or that the Dispatch refuses, a write the
     /// app refuses or that is no newer than the one it holds, or a `404` for a record the app
     /// holds; none of them counts as a floor that doesn't hold a request, and a copy this app
-    /// keeps is never taken for the Dispatch's. Read immediately before an automatic handoff
-    /// (module docs, "Applied before every automatic attempt"), as the deny list is read
-    /// again there (Paykit spec 8.1, How fresh the deny list is). What the read shows is kept
-    /// first ([`Paykit::keep_floor_view`]), its divergence included.
+    /// keeps is never taken for the Dispatch's. With it, the position of the signed head the
+    /// answer was verified at (Dispatch wire 6.7). Read before an automatic handoff (module
+    /// docs, "Applied before every automatic attempt"), as the deny list is read again there
+    /// (Paykit spec 8.1, How fresh the deny list is). What the read shows is kept first
+    /// ([`Paykit::keep_floor_view`]), its divergence included.
+    ///
+    /// The floor is permanent, so the Dispatch refuses every delete of it, and only a service
+    /// that breaks its own rules can show one. While an unauthenticated delete is what this app
+    /// read last, with no floor ever seen, the floor counts as unread and holds (Paykit wire
+    /// 5.6); a `404` after it gains such a service nothing over a `404` from the start, which an
+    /// app that never saw a floor takes as no floor.
     ///
     /// # Errors
     ///
     /// A store failure, the client's alarm, or the rollback alarm for a floor seen live that
     /// reads absent with no provider loss.
-    pub(crate) async fn floor_read_now(&mut self) -> Result<Option<Option<SharedRecord>>> {
+    pub(crate) async fn floor_read_now(&mut self) -> Result<Option<FloorRead>> {
         // A copy a failed or dropped read may have left is started again first.
         if self.floor_seen_unsettled {
             self.start_floor_seen().await?;
             self.floor_seen_unsettled = false;
         }
         self.keep_held_floor().await?;
-        let read = match self
+        let (read, head) = match self
             .app
-            .read_record_fresh(&floor_target(&self.identity()))
+            .read_record_fresh_with_head(&floor_target(&self.identity()))
             .await
         {
             Ok(read) => read,
@@ -1480,7 +1493,7 @@ impl Paykit {
                 return Err(stop);
             }
         }
-        Ok(match read {
+        let shown = match read {
             RecordRead::Fresh(record) => {
                 self.keep_floor_view(&record, true).await?;
                 Some(Some(record))
@@ -1528,31 +1541,38 @@ impl Paykit {
                 None
             }
             _ => None,
-        })
+        };
+        Ok(shown.map(|record| FloorRead { record, head }))
     }
 
-    /// Whether the floor as `read`, the record as [`Paykit::floor_read_now`] read it, withholds
-    /// an automatic handoff of `stored`, a one-time request: it can't be read or needs
-    /// rewriting, or, when `judge`, the request is dated before it, with the floor this app has
-    /// seen and a raise it owes ([`dated_before`]). It waits for no raise.
-    pub(crate) async fn floor_holds_read(
-        &self,
-        stored: &StoredMessage,
-        read: Option<&SharedRecord>,
-        judge: bool,
+    /// Read the floor for an automatic handoff, after the deny list, whose answer was verified
+    /// at `deny_list_at`, and whether this app then holds it as the Dispatch does, for
+    /// [`Paykit::floor_holds`] to judge. An app raises the floor before it unblocks a sender,
+    /// so a floor read from before the deny list's answer could miss the raise of an unblock
+    /// that answer shows: one at an earlier position, or at one this app can't compare, is
+    /// read again once, and then holds the handoff (Paykit spec 14, "Payment checks"; Dispatch
+    /// spec 8.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::floor_read_now`].
+    pub(crate) async fn read_floor_since(
+        &mut self,
+        deny_list_at: Option<FeedPosition>,
     ) -> Result<bool> {
-        if !floor_applies(stored) {
-            return Ok(false);
+        for _ in 0..2 {
+            let Some(read) = self.floor_read_now().await? else {
+                return Ok(false);
+            };
+            let order = read
+                .head
+                .zip(deny_list_at)
+                .and_then(|(floor, deny)| self.app.received_order(floor, deny));
+            if order.is_some_and(std::cmp::Ordering::is_ge) {
+                return Ok(true);
+            }
         }
-        if self.floor_settled(stored).await? {
-            return Ok(true);
-        }
-        let key = self.app.record_key(&floor_target(&self.identity()))?;
-        let shared = self.floor_of_read(&key, read).await?;
-        if !matches!(shared, SharedFloor::Known(_)) {
-            return Ok(true);
-        }
-        Ok(judge && dated_before(stored, shared, self.owed_floor().await?))
+        Ok(false)
     }
 
     /// Whether this app, holding `paykit_pay`, owes the floor's rewrite (module docs,
@@ -1583,7 +1603,7 @@ impl Paykit {
             return Ok((SharedFloor::Unknown(FloorUnknown::Unread), None));
         }
         let key = self.app.record_key(&floor_target(&self.identity()))?;
-        if let Some(read) = self.floor_read_now().await? {
+        if let Some(FloorRead { record: read, .. }) = self.floor_read_now().await? {
             // A write the app refused isn't the floor the Dispatch holds: its content is the
             // higher floor the app trusts.
             let at_dispatch = value(read.as_ref().filter(|held| !held.flagged));
@@ -2017,7 +2037,7 @@ impl Paykit {
     /// Settle, for an own write of the floor, the request records a read opened that still
     /// wait for their check against the floor (`fo/`): each one taken as dated before the
     /// floor has its note moved to `fh/`, which withholds its automatic handoff
-    /// ([`Paykit::floor_holds_read`]) until the next check marks it `manual_only`
+    /// ([`Paykit::floor_holds`]) until the next check marks it `manual_only`
     /// ([`Paykit::sweep_floor`]). Every own floor write builds its batch in
     /// [`Paykit::floor_batch`], which calls this first.
     ///
@@ -2208,6 +2228,7 @@ mod tests {
     /// The floor record as an app holds it: `content`, authenticated or not, divergent or not.
     fn held(content: RecordContent, authenticated: bool, divergent: bool) -> SharedRecord {
         SharedRecord {
+            deleted: false,
             key: [4; 32],
             collection: Collection::BlockFloor.name().into(),
             policy: Collection::BlockFloor.fixed_policy(),
@@ -2219,7 +2240,6 @@ mod tests {
             doubtful: false,
             flagged: false,
             not_taken: false,
-            deleted: false,
             different_write_at_held_version: false,
             divergent,
         }

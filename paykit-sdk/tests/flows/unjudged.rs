@@ -14,7 +14,9 @@ use pubky_dispatch_client::store::{client_namespace, StateStore, WriteBatch};
 use serde_json::{json, Value};
 
 use crate::allowance_executor::{first_grant_on, repeat_without_method_history};
-use crate::common::{day_window, draft, refuse_writes, request_from, FailingRecordReads, World};
+use crate::common::{
+    day_window, draft, look_up, refuse_writes, request_from, FailingRecordReads, World,
+};
 use crate::outcome_record::payer_record;
 use crate::period_payments::{by_policy, by_user, january, monthly, request_record};
 
@@ -69,6 +71,18 @@ impl Setup {
         self.w.homeserver.set_down(true);
         Box::pin(self.wallet.receive(None)).await.unwrap();
         self.w.homeserver.set_down(false);
+    }
+
+    /// The wallet of a host that sends apart reads its feed to the end past those 10 minutes,
+    /// and bob isn't looked up yet: the report counts him as awaited, and says neither `more`
+    /// nor `stopped`.
+    async fn receive_awaiting_bob(&mut self) {
+        self.wallet.send_apart();
+        self.w.clock.advance_ms(11 * 60_000);
+        let summary = Box::pin(self.wallet.receive(None)).await.unwrap();
+        let report = summary.report;
+        assert_eq!(report.senders_awaited, 1);
+        assert!(!report.more && !report.stopped);
     }
 
     /// The same past the client's bounded wait: what came is stored and the feed goes on
@@ -316,6 +330,27 @@ async fn test_unjudged_cancellation_holds_an_automatic_payment_until_it_is_recor
 }
 
 #[tokio::test]
+async fn test_unjudged_cancellation_holds_while_its_sender_is_still_to_be_looked_up() {
+    // Every Homeserver answers. The read came to the end of the feed, and bob's cancellation
+    // waits for his `identity.json`, which is asked for beside the wallet.
+    for pays in Pays::AUTOMATIC {
+        let mut s = Setup::new().await;
+        let (request, sale) = pays.request(&mut s).await;
+        s.cancel(&sale).await;
+        s.receive_awaiting_bob().await;
+        let error = pays.pay(&mut s, &request).await.unwrap_err();
+        assert!(refused_unjudged(&error), "{pays:?}: {error:?}");
+        assert!(s.nothing_paid().await);
+
+        look_up(&mut s.wallet, s.w.bob_id()).await;
+        s.receive().await;
+        let error = pays.pay(&mut s, &request).await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::Cancelled), "{pays:?}");
+        assert!(s.nothing_paid().await);
+    }
+}
+
+#[tokio::test]
 async fn test_unjudged_allowance_end_holds_an_automatic_payment_until_it_is_recorded() {
     for pays in [Pays::RequestUnderAllowance, Pays::PeriodUnderAllowance] {
         for reload in [false, true] {
@@ -428,10 +463,14 @@ async fn test_unjudged_cancellation_between_the_plan_and_the_last_check_holds_th
     let attempt = staged.attempt_id();
     s.cancel(&sale).await;
     s.receive_unjudged().await;
+    let from = s.w.router.log().len();
     let held = Box::pin(s.wallet.fund_staged_attempt(attempt))
         .await
         .unwrap();
     assert!(matches!(held, PayOutcome::Pending { .. }), "{held:?}");
+    // Held before the reads for the handoff, the deny list's among them.
+    let log = s.w.router.log();
+    assert!(!log[from..].iter().any(|line| line.contains("/allow")));
     let payments = s.wallet.payments().await.unwrap();
     assert_eq!(payments.len(), 1);
     assert_eq!(payments[0].stage, paykit_sdk::Stage::Attempted);

@@ -509,7 +509,7 @@ async fn test_notices_late_receipt_written_later_raised_by_an_own_app_from_its_k
     other.receive(None).await.unwrap();
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     // The client's own read first takes what is due at the Dispatch past the window.
-    other.app_mut().receive(None).await.unwrap();
+    other.app_mut().receive_and_look_up(None).await.unwrap();
     receipt(&mut shop).await;
     refuse_writes(&w, 2);
     other.receive(None).await.unwrap();
@@ -645,6 +645,7 @@ async fn test_notices_receipt_claim_read_never_passing_given_up_at_its_window() 
     );
     assert!(other.notices().await.unwrap().is_empty());
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
+    crate::common::look_up(&mut other, w.bob_id()).await;
     let mut notices = Vec::new();
     for _ in 0..3 {
         w.alice.dispatch().fail_next(Fault::Error {

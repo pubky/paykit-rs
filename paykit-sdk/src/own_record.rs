@@ -1571,6 +1571,7 @@ mod gate_tests {
         let mut after_gate = std::collections::BTreeSet::new();
         for (file, before) in calls_of(&[
             "self.app.receive(",
+            ".receive_and_look_up(",
             ".refresh_identity(",
             ".refresh_own_identity(",
             ".list_collection(",
@@ -1600,7 +1601,7 @@ mod gate_tests {
         let expected = std::collections::BTreeMap::from([
             ("hold.rs".to_owned(), 1),
             ("outbound.rs".to_owned(), 1),
-            ("paykit.rs".to_owned(), 2),
+            ("paykit.rs".to_owned(), 3),
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 2),

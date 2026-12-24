@@ -623,7 +623,7 @@ async fn test_senders_request_with_a_failed_lookup_held_reads_nothing_more() {
     let mut shop = contacts_shop(&w, store()).await;
     let to = nobody(&w, "away");
     let lookup = shop.app_mut().recipient_lookup(&to).await.unwrap().unwrap();
-    let copy = lookup.read().await;
+    let copy = lookup.ask().await;
     let held = shop.app_mut().take_recipient(copy).await.unwrap();
     let draft = draft("1", w.clock.now_ms());
     shop.send_request(to, draft.clone()).await.unwrap();
@@ -631,6 +631,89 @@ async fn test_senders_request_with_a_failed_lookup_held_reads_nothing_more() {
     drop(held);
     shop.send_request(to, draft).await.unwrap();
     assert!(w.homeserver.identity_reads(&to) > 1);
+}
+
+/// A receive waits for no sender: the sender's `Sending` looks them up, and the next receive
+/// brings the message. A failed look-up is made again only after another receive.
+#[tokio::test]
+async fn test_senders_sender_of_a_received_message_is_looked_up_apart() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    wallet.send_apart();
+    let (from, to) = (shop.identity(), wallet.identity());
+    let sent = queue(&w, &mut shop, to, "1").await;
+    finish_all(&mut shop).await;
+
+    let reads = w.homeserver.identity_reads(&from);
+    assert!(received(&mut wallet).await.is_empty());
+    assert_eq!(w.homeserver.identity_reads(&from), reads);
+    let ask = asking(&mut wallet).await;
+    w.homeserver.set_down(true);
+    let failed = ask.ask().await;
+    w.homeserver.set_down(false);
+    finish(&mut wallet, failed).await;
+    assert!(wallet.take_sendings().is_empty());
+
+    assert!(received(&mut wallet).await.is_empty());
+    let again = sending(&mut wallet);
+    assert!(again.unreached());
+    finish(&mut wallet, again).await;
+    assert_eq!(received(&mut wallet).await, [sent]);
+}
+
+/// A contact the last message couldn't reach writes, after the client forgot that failed read:
+/// they are looked up in a place of those who couldn't be reached, until they answer.
+#[tokio::test]
+async fn test_senders_look_up_of_a_sender_keeps_them_as_unreached() {
+    let w = World::new();
+    let (mut wallet, mut shop, _) = paid(&w).await;
+    let from = shop.identity();
+    // Neither the contact's Homeserver nor, for the two messages, their Dispatch answers.
+    for _ in 0..2 {
+        w.bob.dispatch().fail_next(Fault::Unanswered {
+            path: "/inbox".into(),
+            after: 0,
+        });
+    }
+    w.homeserver.set_down(true);
+    finish_all(&mut wallet).await;
+    w.homeserver.set_down(false);
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let other = nobody(&w, "other");
+    let lookup = wallet.app_mut().recipient_lookup(&other).await.unwrap();
+    let copy = lookup.unwrap().ask().await;
+    drop(wallet.app_mut().take_recipient(copy).await.unwrap());
+
+    queue_from(&w, &mut shop, wallet.identity()).await;
+    assert!(received(&mut wallet).await.is_empty());
+    let next = sending(&mut wallet);
+    assert!(next.to() == from && next.unreached());
+    finish(&mut wallet, next).await;
+    assert_eq!(received(&mut wallet).await.len(), 1);
+    // The two messages go in a turn of the contact's own, so they have answered.
+    w.clock.advance_ms(DOC_CACHE_MS);
+    wallet.flush().await.unwrap();
+    finish_all(&mut wallet).await;
+    assert!(wallet
+        .app()
+        .queued_messages("paykit")
+        .await
+        .unwrap()
+        .is_empty());
+    w.clock.advance_ms(DOC_CACHE_MS);
+    queue_from(&w, &mut shop, wallet.identity()).await;
+    assert!(received(&mut wallet).await.is_empty());
+    assert!(!sending(&mut wallet).unreached());
+}
+
+/// Send a request from the shop to `to`.
+async fn queue_from(w: &World, shop: &mut Paykit, to: [u8; 32]) {
+    let sent = shop.send_request(to, draft("3", w.clock.now_ms())).await;
+    let delivery = sent.unwrap().delivery;
+    assert!(
+        matches!(delivery, MessageDelivery::Accepted { .. }),
+        "{delivery:?}"
+    );
 }
 
 /// Twenty requests to a contact that hasn't added the shop yet: once their first minutes are

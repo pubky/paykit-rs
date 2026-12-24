@@ -1312,7 +1312,7 @@ async fn test_local_state_receive_same_version_hold_list_merges_missing_history(
     phone.app_mut().deny(&[6u8; 32]).await.unwrap();
     let mut saw_gap = false;
     for _ in 0..4 {
-        let report = wallet.app_mut().receive(None).await.unwrap();
+        let report = wallet.app_mut().receive_and_look_up(None).await.unwrap();
         if report
             .events
             .iter()

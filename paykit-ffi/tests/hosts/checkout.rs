@@ -1024,7 +1024,7 @@ async fn show_divergent(
         .ok_or(StoreError::Corrupt)?;
     let list = format!("rcare/{collection}");
     let row = format!("{list}/{name}");
-    let none = br#"{"v":4,"d":null}"#;
+    let none = br#"{"v":5,"d":null}"#;
     session
         .put(format!("rcdiv/{name}").as_bytes(), none.to_vec())
         .await?;
@@ -1039,7 +1039,7 @@ async fn show_divergent(
             .ok_or(StoreError::Corrupt)?,
     };
     session.put(row.as_bytes(), none.to_vec()).await?;
-    let count = serde_json::json!({ "v": 4, "d": count + 1 });
+    let count = serde_json::json!({ "v": 5, "d": count + 1 });
     session
         .put(list.as_bytes(), count.to_string().into_bytes())
         .await

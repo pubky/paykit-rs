@@ -400,7 +400,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
     let publisher = fixed(seller.identity().await?, "identity")?;
     let publisher_app = fixed(seller.app_id().await?, "app_id")?;
     Box::pin(payer.allow_connect(&publisher)).await?;
-    while seller.receive().await?.more {}
+    while seller.receive_and_look_up().await?.more {}
     let backup = seller.backup().await?;
     seller.shutdown().await?;
     let seller = Box::pin(crate::lists::restored_list_seller(
@@ -500,7 +500,7 @@ async fn restored_list_delivery(world: &World) -> TestResult {
         ))
         .await?;
     payer.retry_delivery(&id).await?;
-    while seller.receive().await?.more {}
+    while seller.receive_and_look_up().await?.more {}
     let waiting = seller.lists_waiting_for_endpoints().await?;
     assert_eq!(
         waiting,
@@ -538,9 +538,9 @@ async fn positions_of_receives(world: &World) -> TestResult {
     let list = vec![endpoint("btc-lightning-bolt12", "lno1example")];
     seller.publish_list_to(contact.into(), list).await?;
     while seller.flush().await? {}
-    while seller.receive().await?.more {}
+    while seller.receive_and_look_up().await?.more {}
     let next = async || {
-        let report = seller.receive().await?;
+        let report = seller.receive_and_look_up().await?;
         assert!(!report.more);
         Ok::<_, WalletError>((report.generation, report.sequence))
     };

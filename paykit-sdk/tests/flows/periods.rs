@@ -4813,7 +4813,7 @@ async fn details_dropped_for_the_bounds(
         inject_details(&w, &[wallet.app_id()], request.request_hash, off);
     }
     if blocked {
-        wallet.app_mut().receive(None).await.unwrap();
+        wallet.app_mut().receive_and_look_up(None).await.unwrap();
         wallet.block(&w.bob_id()).await.unwrap();
     }
     let dropped = more + 1 > paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER;

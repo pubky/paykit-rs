@@ -651,13 +651,15 @@ async fn test_credit_once_mark_of_a_later_kind_is_credited_elsewhere_and_kept() 
 
 /// A transport that keeps the first answer to a read at `path`, and gives it again for the
 /// next such read once `overtaken` is set, signed for it: an answer the write the app has
-/// read since overtook on its way (Dispatch spec 10.3).
+/// read since overtook on its way (Dispatch spec 10.3). While `rolled_back` is set it gives it
+/// for every such read, as a service gone back to that state.
 pub(crate) struct EarlierAnswer {
     inner: Arc<dyn Transport>,
     service_secret: [u8; 32],
     pub(crate) path: Mutex<Option<String>>,
     kept: Mutex<Option<Response>>,
     pub(crate) overtaken: AtomicBool,
+    pub(crate) rolled_back: AtomicBool,
 }
 
 impl EarlierAnswer {
@@ -670,6 +672,7 @@ impl EarlierAnswer {
             path: Mutex::new(None),
             kept: Mutex::new(None),
             overtaken: AtomicBool::new(false),
+            rolled_back: AtomicBool::new(false),
         })
     }
 }
@@ -688,7 +691,8 @@ impl Transport for EarlierAnswer {
                 *kept = Some(response.clone());
                 return Ok(response);
             };
-            if self.overtaken.swap(false, Ordering::SeqCst) {
+            let overtaken = self.overtaken.swap(false, Ordering::SeqCst);
+            if overtaken || self.rolled_back.load(Ordering::SeqCst) {
                 response.body = earlier.body.clone();
                 let head = earlier.header(header::HEAD).unwrap().to_owned();
                 let shown = response

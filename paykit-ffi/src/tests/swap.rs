@@ -19,7 +19,7 @@ use crate::{
     WalletEnrollment, WalletError, WalletEventData, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::app::{
-    App, AppConfig, AppError, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
+    App, AppConfig, AppError, ClaimOp, LocalWrite, MissedEntries, OpBatch, Outcome, Protocol,
     ReceiveContext, ReceivedMessage, RecordTarget, Refusal, ReplyGrantOnRelease, ResendNeeded,
     SharedRecord, StoreFailure, DOC_CACHE_MS,
 };
@@ -27,6 +27,7 @@ use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::Seeds;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::message::{Message, Sender};
@@ -876,7 +877,7 @@ async fn lost_after_asking(
 /// Runs the wallet's receive loop until its records are uploaded.
 async fn upload(wallet: &NativeWallet) {
     for _ in 0..8 {
-        let _ = Box::pin(wallet.receive()).await;
+        let _ = Box::pin(wallet.receive_and_look_up()).await;
     }
 }
 
@@ -945,7 +946,7 @@ async fn write_before_upload(world: &World) -> TestResult {
     ));
     // Its upload fails once: the wallet reads at the new Dispatch with its own copy.
     world.unreachable("POST", "/recovery/upload");
-    let _ = Box::pin(wallet.receive()).await;
+    let _ = Box::pin(wallet.receive_and_look_up()).await;
     let written = write_change(&wallet, provider, in_transit).await?;
     assert!(written.uploaded);
     Ok(())
@@ -1019,7 +1020,7 @@ async fn laptop_of(
         .await?;
     let laptop = Box::pin(host(world, root.path(), account).complete_enrollment(reference)).await?;
     signer.claim_delivered(&approved.request).await?;
-    laptop.receive().await?;
+    laptop.receive_and_look_up().await?;
     std::mem::forget(root);
     Ok(laptop)
 }
@@ -1069,7 +1070,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let owner = world.identity("buyer")?;
     let provider = world.identity("provider")?.public();
     let laptop = Box::pin(laptop_of(world, &mut signer)).await?;
-    wallet.receive().await?;
+    wallet.receive_and_look_up().await?;
     let record = record(&wallet, provider, owner.public(), world.now_ms()).await?;
     wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
@@ -1097,7 +1098,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         }
     })
     .await?;
-    laptop.receive().await?;
+    laptop.receive_and_look_up().await?;
     let read = || laptop.swap_read_record(pubky_id(&provider), QID.into());
     assert!(!read().await?.ok_or("no record")?.divergent);
     put_past_rules(&wallet, provider, |record| {
@@ -1787,7 +1788,7 @@ async fn restored_swap_wallet(
     for n in 1..=if gap { 6u8 } else { 0 } {
         let peer = world.identity(&format!("peer{n}"))?.public();
         phone.keep_peer(peer.into()).await?;
-        phone.receive().await?;
+        phone.receive_and_look_up().await?;
         world.advance_ms(1_000);
     }
     if gap {
@@ -1795,7 +1796,7 @@ async fn restored_swap_wallet(
         phone
             .keep_peer(world.identity("peer7")?.public().into())
             .await?;
-        phone.receive().await?;
+        phone.receive_and_look_up().await?;
     }
     // The wallet, idle since its last read, queues a swap commit and two requests and is
     // backed up: the backup's position lies behind the checkpoint, and nothing it holds is
@@ -2067,7 +2068,7 @@ fn test_swap_finishes_end_an_unverified_continuity() {
         ) {
             reads += 1;
             assert!(reads < 8, "Paykit's finish never ended its part");
-            restored.receive().await?;
+            restored.receive_and_look_up().await?;
         }
         assert!(restored.restore_state().await?.reconciling);
         assert!(matches!(
@@ -2323,6 +2324,11 @@ fn funded(record: &mut Value) {
     record["funding_started"] = json!(true);
 }
 
+fn failed_back(record: &mut Value) {
+    funded(record);
+    record["failed_back"] = json!(true);
+}
+
 /// A contract whose time to fund passed with no funding started.
 fn never_funded(record: &mut Value) {
     contract(record);
@@ -2338,6 +2344,125 @@ fn finished(record: &mut Value) {
 fn test_swap_finish_grants_again_only_for_a_swap_that_needs_the_provider() {
     run(Backend::Scripted, async |world: &World| {
         assert_eq!(settled_request(world, funded).await?, (true, true));
+        Ok(())
+    });
+}
+
+/// A swap whose record `change` edits, and its claim, which the phone attempts and the restored
+/// wallet reads, with the attempt open or, when `settled`, recorded done. The Dispatch then
+/// deletes the claim, and the phone starts it anew with an attempt that fails. Returns whether a
+/// request the wallet makes then, while it still reconciles, has the provider's grant written.
+async fn granted_on_a_claim_started_anew(
+    world: &World,
+    change: fn(&mut Value),
+    settled: bool,
+) -> Res<bool> {
+    let scopes = || WalletScopes {
+        pay: true,
+        swap: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (wallet, owner) = wallet_with(world, "driver", scopes(), true).await?;
+    let (phone, _) = wallet_with(world, "driver", scopes(), false).await?;
+    let provider = world.identity("provider")?.public();
+    let first = record(&wallet, provider, owner, world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), first, None)
+        .await?;
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?
+        .json;
+    let mut mine: Value = serde_json::from_str(&read)?;
+    change(&mut mine);
+    wallet
+        .swap_write_record(Some(read), mine.to_string())
+        .await?;
+    let app_id = wallet.app_id().await?;
+    let backup = wallet.backup().await?;
+    prune(&wallet, provider).await?;
+    wallet.shutdown().await?;
+    let dir = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(dir.path(), world.clock().clone()));
+    let restored_host = host(world, dir.path(), account);
+    let restored = restored_host.restore(app_id, backup).await?;
+    restored.receive().await?;
+
+    let input = collection::claim_input(&provider, &uuid_bytes(QID).ok_or("a quote ID")?);
+    let pinned = world.now_ms() + 60 * 60 * 1_000;
+    let write = |op: ClaimOp| OpBatch::new().op(op.kind());
+    let key = phone
+        .lend(async |app| -> Res<[u8; 32]> {
+            let key = app.app().blind(&input);
+            let app = app.app_mut();
+            app.submit_batch(write(ClaimOp::attempt(key, 0, [1; 16], 300, Some(pinned))))
+                .await?;
+            if settled {
+                let done = ClaimOp::done(key, 1, [1; 16], Basis::Owner, Some([2; 32]))?;
+                app.submit_batch(write(done)).await?;
+            }
+            Ok(key)
+        })
+        .await??;
+    let seen = restored
+        .lend(async |app| app.app_mut().read_claim(&key).await)
+        .await??;
+    assert_eq!(
+        seen.ok_or("no claim")?.view.status,
+        if settled {
+            ClaimStatus::Settled
+        } else {
+            ClaimStatus::Attempting
+        }
+    );
+    phone
+        .lend(async |app| -> TestResult {
+            if !settled {
+                let done = ClaimOp::done(key, 1, [1; 16], Basis::Owner, Some([2; 32]))?;
+                app.app_mut().submit_batch(write(done)).await?;
+            }
+            world.advance_ms(60 * 60 * 1_000 + RECONCILIATION_MS + 1_000);
+            assert!(app.app_mut().read_claim(&key).await?.is_none());
+            for op in [
+                ClaimOp::attempt(key, 0, [3; 16], 300, None),
+                ClaimOp::failed(key, 1, [3; 16]),
+            ] {
+                app.app_mut().submit_batch(write(op)).await?;
+            }
+            Ok(())
+        })
+        .await??;
+
+    let sent = restored
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
+    restored.flush().await?;
+    assert!(!waits(&restored, &sent.msg_id).await?);
+    let granted = reply_granted(&restored, provider).await?;
+    restored.shutdown().await?;
+    phone.shutdown().await?;
+    Ok(granted)
+}
+
+#[test]
+fn test_swap_claim_started_anew_keeps_the_doubt_of_the_attempt_before_it() {
+    // The payment failed back, but the attempt the wallet last saw open may have broadcast a
+    // claim, whatever the claim started anew shows: the swap still needs its provider (Section
+    // 6, `failed_back`, "Record before revealing"; Dispatch spec 6.3).
+    run(Backend::Scripted, async |world: &World| {
+        assert!(granted_on_a_claim_started_anew(world, failed_back, false).await?);
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_claim_started_anew_keeps_the_spend_seen_confirmed_before_it() {
+    // The wallet saw the lockup's spend confirmed: the swap needs its provider no more,
+    // whatever the claim started anew shows (Section 6, "One driver").
+    run(Backend::Scripted, async |world: &World| {
+        assert!(!granted_on_a_claim_started_anew(world, funded, true).await?);
         Ok(())
     });
 }
@@ -2490,7 +2615,7 @@ fn test_swap_wallet_stopped_with_a_queued_commit_still_loads() {
         ));
         // The signer declared the loss, so the read follows it and the alarm ends (Dispatch
         // spec 10.1), with the commit still queued until the records are uploaded.
-        stopped.receive().await?;
+        stopped.receive_and_look_up().await?;
         assert!(stopped.restore_state().await?.alarm.is_none());
         assert_eq!(swap_queue(&stopped).await?.1.len(), 1);
         stopped.shutdown().await?;
@@ -2534,9 +2659,9 @@ fn test_swap_wallet_paused_with_a_queued_commit_still_loads() {
             .await?;
         receive(&copy).await?;
         // It lists its records first, over more than one read.
-        let mut report = wallet.receive().await?;
+        let mut report = wallet.receive_and_look_up().await?;
         while report.more {
-            report = wallet.receive().await?;
+            report = wallet.receive_and_look_up().await?;
         }
         assert!(report.stopped);
         wallet.shutdown().await?;
@@ -2575,7 +2700,7 @@ fn test_swap_request_waits_while_the_client_owes_an_upload() {
             lost_after_asking(world, Some(contract), true).await?;
         let request = request.ok_or("no request")?;
         world.unreachable("POST", "/recovery/upload");
-        let _ = Box::pin(wallet.receive()).await;
+        let _ = Box::pin(wallet.receive_and_look_up()).await;
         let refused = wallet
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -3026,7 +3151,7 @@ fn test_swap_flush_returns_its_first_error() {
                 Box::pin(async move {
                     let app = app.app_mut();
                     let lookup = app.recipient_lookup(&provider).await?;
-                    let copy = lookup.expect("never looked up").read().await;
+                    let copy = lookup.expect("never looked up").ask().await;
                     let _held = app.take_recipient(copy).await?;
                     Ok(())
                 })

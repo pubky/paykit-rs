@@ -1202,7 +1202,7 @@ async fn test_mixed_protocols_foreign_drop_stays_with_its_owner() {
             .unwrap()
             .clone(),
     );
-    let report = app.app_mut().receive(None).await.unwrap();
+    let report = app.app_mut().receive_and_look_up(None).await.unwrap();
     assert!(report.events.iter().any(|e| matches!(
         e,
         AppEvent::Parked {
@@ -1212,8 +1212,8 @@ async fn test_mixed_protocols_foreign_drop_stays_with_its_owner() {
     )));
     w.clock
         .set_ms(w.clock.now_ms() + MAX_UNVERIFIED_AGE_MS + 86_400_000);
-    app.app_mut().receive(None).await.unwrap();
-    app.app_mut().receive(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
+    app.app_mut().receive_and_look_up(None).await.unwrap();
     let chat = app
         .app_mut()
         .unacknowledged_events_for("chat")

@@ -1158,7 +1158,7 @@ async fn receive_return_without_tombstone(
     let (mut payer, payer_store) = Box::pin(restore_without_cached_records(w, payer, rail)).await?;
     for _ in 0..8 {
         assert!(payer.app().shared_record(pending_key).await?.is_none());
-        let read = Box::pin(payer.app_mut().receive(None)).await?;
+        let read = Box::pin(payer.app_mut().receive_and_look_up(None)).await?;
         if read
             .events
             .iter()

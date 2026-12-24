@@ -950,6 +950,7 @@ impl Paykit {
         if self
             .executor_replies_pending(record, payee, &view.allowance_id, false)
             .await?
+            || self.executor_reply_stored(payee, false).await?
         {
             // A reply's mark can outlive its delivery: shown, not waited on.
             return Err(execution_held("a reply to the Allowance waits to be written").into());
@@ -976,9 +977,9 @@ impl Paykit {
     /// Whether a confirmed resume counted `entry`'s attempt, or another attempt of its
     /// obligation, spent: such an attempt is never handed off automatically again, by any
     /// kind of handoff, first, staged or repeated, and whatever the payment method declares
-    /// (Paykit spec 8.3, Resuming on confirmation). Read once from the app's own store, before
-    /// the reads every automatic handoff makes ([`Paykit::automatic_handoff_held`]); a
-    /// user's own payment by hand isn't held by it.
+    /// (Paykit spec 8.3, Resuming on confirmation). Read from the app's own store, for every
+    /// judgment of an automatic handoff ([`Paykit::judge_handoff`]); a user's own payment by
+    /// hand isn't held by it.
     pub(crate) async fn counted_by_a_resume(&self, entry: &JournalEntry) -> Result<bool> {
         let Some(under) = &entry.allowance else {
             return Ok(false);
@@ -1008,7 +1009,30 @@ impl Paykit {
         Ok(false)
     }
 
-    pub(crate) async fn executor_handoff_held(
+    /// The keys of the records of the Allowance `entry` was reserved under, and of its ledger:
+    /// none for a payment under no Allowance.
+    pub(crate) fn allowance_records(&self, entry: &JournalEntry) -> Result<Vec<[u8; 32]>> {
+        let Some(under) = &entry.allowance else {
+            return Ok(Vec::new());
+        };
+        let id = under.id()?;
+        Ok(vec![
+            self.app.record_key(&allowance_target(&entry.payee, &id))?,
+            self.app.record_key(&ledger_target(&entry.payee, &id))?,
+        ])
+    }
+
+    /// Read the Allowance `entry` was reserved under once for its handoff (Paykit spec 8.3,
+    /// "Executor"; 14, "Payment checks"), and whether the handoff is held already: a record
+    /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait
+    /// also reads the payment method's account inventory, which is judged here alone. What the
+    /// record then allows is [`Paykit::allowance_withholds`]'s to judge.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::allowance_withholds`], and [`Refusal::AlreadyPaid`] or
+    /// [`Refusal::NotAutomatic`] for an inventory that ends the wait; a wallet-wide stop.
+    pub(crate) async fn read_allowance_for_handoff(
         &mut self,
         entry: &JournalEntry,
         kind: Handoff,
@@ -1022,13 +1046,96 @@ impl Paykit {
         let id = under.id()?;
         let target = allowance_target(&entry.payee, &id);
         let key = self.app.record_key(&target)?;
-        let ledger_key = self.app.record_key(&ledger_target(&entry.payee, &id))?;
-        let (checked, _) = match self.current_executor_record(&target).await {
-            Ok(read) => read,
+        if let Err(error) = self.current_executor_record(&target).await {
+            crate::pay::unless_stop(error)?;
+            return Ok(true);
+        }
+        let repeat = matches!(kind, Handoff::Repeat { .. });
+        if repeat && Box::pin(self.approved_opening(&key)).await?.is_none() {
+            return Ok(true);
+        }
+        let renewed = matches!(
+            kind,
+            Handoff::First {
+                renewed: Some(_),
+                ..
+            }
+        );
+        if renewed && Box::pin(self.allowance_withholds(entry, kind)).await? {
+            return Ok(true);
+        }
+        // Only a receive or a retry changes the entries stored, and none runs before the call.
+        if self.executor_reply_stored(&entry.payee, repeat).await? {
+            return Ok(true);
+        }
+        if !renewed {
+            return Ok(false);
+        }
+        // A first handoff that ends a wait reads the account inventory as the attempt's
+        // opening did, through the same reservation: an earlier attempt of the obligation it
+        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
+        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
+        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
+        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(true),
             Err(error) => {
                 crate::pay::unless_stop(error)?;
                 return Ok(true);
             }
+        };
+        let reservation = AllowanceReservation { key, id, checked };
+        match reservation.refuse_seen_paid(self, &entry.obligation).await {
+            Ok(()) => {}
+            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                return Ok(true);
+            }
+        }
+        let own = entry.attempt()?;
+        if reservation
+            .refuse_pending_at_method(&entry.obligation, Some(&own))
+            .is_err()
+        {
+            return Ok(true);
+        }
+        match reservation.limits_hold_own(&own) {
+            Ok(()) => Ok(false),
+            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
+            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether the Allowance `entry` was reserved under withholds its handoff, judged with no
+    /// read on the record [`Paykit::read_allowance_for_handoff`] left held and on what this
+    /// app keeps of it (Paykit spec 8.3, "Executor").
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::AllowanceConflicted`] or [`Refusal::AllowanceEnded`] for a first handoff
+    /// that ends a wait, on a record that shows it; a store failure.
+    pub(crate) async fn allowance_withholds(
+        &self,
+        entry: &JournalEntry,
+        kind: Handoff,
+    ) -> Result<bool> {
+        let Some(under) = &entry.allowance else {
+            return Ok(false);
+        };
+        if !self.holds("paykit_allowance_execute") {
+            return Ok(true);
+        }
+        let id = under.id()?;
+        let target = allowance_target(&entry.payee, &id);
+        let key = self.app.record_key(&target)?;
+        let ledger_key = self.app.record_key(&ledger_target(&entry.payee, &id))?;
+        let Some(checked) = self.executor_record_as_read(&target).await? else {
+            return Ok(true);
         };
         let repeat = matches!(kind, Handoff::Repeat { .. });
         if repeat {
@@ -1041,7 +1148,7 @@ impl Paykit {
             else {
                 return Ok(true);
             };
-            let Some(opening) = Box::pin(self.approved_opening(&key)).await? else {
+            let Some(opening) = Box::pin(self.approved_opening_held(&key)).await? else {
                 return Ok(true);
             };
             let Some(original) = history
@@ -1101,65 +1208,17 @@ impl Paykit {
             }
             return Ok(true);
         }
-        if self.pause_at(&key).await?.blocks_automatic()
-            || self.pause_at(&ledger_key).await?.blocks_automatic()
+        Ok(self.pause_seen(&key).await?.blocks_automatic()
+            || self.pause_seen(&ledger_key).await?.blocks_automatic()
             || self
                 .executor_replies_pending(&key, &entry.payee, &id, repeat)
-                .await?
-        {
-            return Ok(true);
-        }
-        if !matches!(
-            kind,
-            Handoff::First {
-                renewed: Some(_),
-                ..
-            }
-        ) {
-            return Ok(false);
-        }
-        // A first handoff that ends a wait reads the account inventory as the attempt's
-        // opening did, through the same reservation: an earlier attempt of the obligation it
-        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
-        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
-        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
-        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
-            Ok(Some(checked)) => checked,
-            Ok(None) => return Ok(true),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                return Ok(true);
-            }
-        };
-        let reservation = AllowanceReservation { key, id, checked };
-        match reservation.refuse_seen_paid(self, &entry.obligation).await {
-            Ok(()) => {}
-            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                return Ok(true);
-            }
-        }
-        let own = entry.attempt()?;
-        if reservation
-            .refuse_pending_at_method(&entry.obligation, Some(&own))
-            .is_err()
-        {
-            return Ok(true);
-        }
-        match reservation.limits_hold_own(&own) {
-            Ok(()) => Ok(false),
-            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
-            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
-            Err(error) => {
-                crate::pay::unless_stop(error)?;
-                Ok(true)
-            }
-        }
+                .await?)
     }
 
+    /// Whether this app keeps a reply of `peer`'s to the Allowance `id` at `record` it hasn't
+    /// taken yet, which holds an executor; for a `repeat`, only one that ends it.
     async fn executor_replies_pending(
-        &mut self,
+        &self,
         record: &[u8; 32],
         peer: &[u8; 32],
         id: &AllowanceId,
@@ -1172,13 +1231,11 @@ impl Paykit {
         {
             return Ok(true);
         }
-        let holds =
-            |kind: Kind| !repeat || matches!(kind, Kind::AllowanceEnd | Kind::AllowanceRejection);
         for (_, value) in self
             .local_scan::<KeptMessage>(&key::kept_reply(peer, record, ""))
             .await?
         {
-            if holds(value.stored(&self.identity())?.body().kind()) {
+            if holds_executor(value.stored(&self.identity())?.body().kind(), repeat) {
                 return Ok(true);
             }
         }
@@ -1186,11 +1243,17 @@ impl Paykit {
         for (_, BoundNote { note, message }) in self.local_scan(&notes).await? {
             if !note.placed
                 && named_allowance(message.body()) == Some(id)
-                && holds(message.body().kind())
+                && holds_executor(message.body().kind(), repeat)
             {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// [`Paykit::executor_replies_pending`] for the entries the client stored and hasn't
+    /// admitted: one that doesn't read, or `peer`'s whose kind isn't told, holds too.
+    async fn executor_reply_stored(&mut self, peer: &[u8; 32], repeat: bool) -> Result<bool> {
         for info in self.app.parked_entries().await? {
             if !info.readable {
                 return Ok(true);
@@ -1207,7 +1270,7 @@ impl Paykit {
                         Kind::AllowanceEnd,
                     ]
                     .into_iter()
-                    .any(|kind| m.kind == kind.as_str() && holds(kind))
+                    .any(|kind| m.kind == kind.as_str() && holds_executor(kind, repeat))
                 })
             {
                 return Ok(true);
@@ -1215,6 +1278,12 @@ impl Paykit {
         }
         Ok(false)
     }
+}
+
+/// Whether a reply of `kind` not taken yet holds an executor's handoff: any reply to its
+/// Allowance, or, for a `repeat`, only one that ends it.
+fn holds_executor(kind: Kind, repeat: bool) -> bool {
+    !repeat || matches!(kind, Kind::AllowanceEnd | Kind::AllowanceRejection)
 }
 
 #[cfg(test)]

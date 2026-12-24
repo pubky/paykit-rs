@@ -6,11 +6,12 @@ use super::{
     wallet::{configured_host, configured_shop_seller, enrolled_wallet, joined, receive, run},
 };
 use crate::{
-    Amount, ListEndpoint, MessageDelivery, NativeWallet, PaymentDecision, PaymentOptions,
-    PaymentOutcome, PrivateListEndpoint, ReconciliationFinish, RequestDestination, RequestDraft,
-    RequestId, SentRequest, WalletError, WalletScopes,
+    wallet::current_app, Amount, FeedWake, ListEndpoint, MessageDelivery, NativeWallet,
+    PayeeStatus, PaymentDecision, PaymentOptions, PaymentOutcome, PrivateListEndpoint,
+    ReconciliationFinish, RequestDestination, RequestDraft, RequestId, SentRequest, WalletError,
+    WalletScopes,
 };
-use paykit_sdk::{AppScopes, Paykit, LISTS_REFRESH_MS};
+use paykit_sdk::{AppScopes, PayOutcome, Paykit, RequestRef, LISTS_REFRESH_MS};
 use pubky_dispatch_client::{
     app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
     transport::{BoxFuture, TransportError},
@@ -18,6 +19,7 @@ use pubky_dispatch_client::{
 use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
 use std::{
+    collections::BTreeSet,
     error::Error,
     future::{poll_fn, Future},
     panic::Location,
@@ -47,6 +49,8 @@ struct Homes {
     panics: AtomicBool,
     /// Whom the silent ones were asked for, in that order.
     asked: Mutex<Vec<[u8; 32]>>,
+    /// Whom a turn on the wallet's worker asked for.
+    asked_in_turns: Mutex<Vec<[u8; 32]>>,
     /// The reads under way at the silent ones.
     waiting: AtomicUsize,
     /// Lets one read through for each permit, and every one once it is closed.
@@ -68,6 +72,9 @@ impl HomeserverReader for Homes {
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if current_app().is_some() {
+            self.asked_in_turns.lock().unwrap().push(identity);
+        }
         Box::pin(async move {
             if self.silent.lock().unwrap().contains(&identity) {
                 self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -167,6 +174,7 @@ async fn opened_with(
         silent: Mutex::new(vec![silent]),
         panics: AtomicBool::new(false),
         asked: Mutex::default(),
+        asked_in_turns: Mutex::default(),
         waiting: AtomicUsize::new(0),
         gate: Semaphore::new(0),
     });
@@ -265,7 +273,15 @@ async fn requested(
 ) -> TestResult<RequestId> {
     let buyer = crate::fixed(wallet.identity().await?, "identity")?;
     let sent = Box::pin(seller.send_request(buyer, draft(reference).try_into()?)).await?;
-    while soon(Box::pin(wallet.receive())).await?.more {}
+    loop {
+        let report = soon(Box::pin(wallet.receive())).await?;
+        if report.applied.contains(&sent.msg_id) {
+            break;
+        }
+        if report.senders_awaited > 0 {
+            assert!(matches!(soon(wallet.feed_wait(25)).await?, FeedWake::Ready));
+        }
+    }
     Ok(sent.request.ok_or("missing request")?.into())
 }
 
@@ -330,6 +346,7 @@ async fn contact_lookups_hold_up_no_call(world: &World, count: usize) -> TestRes
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    Box::pin(requested(&mut seller, &wallet, "before")).await?;
 
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
     for away in silent_contacts(world, &homes, count)? {
@@ -680,12 +697,19 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
     soon(wallet.reject_request(earlier, None)).await?;
     homes.asked(1).await;
 
-    // The payment looks its payee up itself, and is answered.
-    homes.silent.lock().unwrap().clear();
+    // The payment waits for that lookup too, and asks for none of its own.
     let tries = tries_to(world, payee);
-    pay(wallet.clone(), request).await;
+    let mut paying = Box::pin(pay(wallet.clone(), request));
+    // In line now, so it has its turn before the one that takes the lookup's answer.
+    assert!(!ended(&mut paying).await);
+    let paying = tokio::spawn(paying);
+    // It holds the wallet meanwhile.
+    let free = || tokio::time::timeout(Duration::from_millis(200), wallet.payments());
+    while free().await.is_ok() {}
+    assert!(!paying.is_finished());
     assert_eq!(tries.load(Ordering::SeqCst), 0);
     homes.gate.close();
+    soon(paying).await?;
     // The rejection, the acceptance and the proof, each in one try.
     for _ in 0..2 {
         assert!(!soon(wallet.flush()).await?);
@@ -915,4 +939,208 @@ async fn lookups_end_with_the_wallet(world: &World) -> TestResult {
 fn test_lookups_end_with_the_wallet() {
     run(Backend::Scripted, lookups_end_with_the_wallet);
     run(Backend::Service, lookups_end_with_the_wallet);
+}
+
+/// The requests of `wallet` whose payment's proof arrived.
+async fn proven(wallet: &NativeWallet) -> TestResult<Vec<Vec<u8>>> {
+    let rows = wallet.payee_activity().await?.entries;
+    let proven = rows
+        .into_iter()
+        .filter(|row| row.status == PayeeStatus::ProofReceived);
+    Ok(proven.filter_map(|row| row.request_hash).collect())
+}
+
+/// Read the wallet's feed as a host does, until `count` payments are proven. It waits on the
+/// feed only while contacts are being looked up.
+async fn until_proven(wallet: &NativeWallet, count: usize) -> TestResult {
+    let read = async {
+        loop {
+            let report = Box::pin(wallet.receive()).await?;
+            if proven(wallet).await?.len() == count {
+                return Ok(());
+            }
+            if !report.more {
+                assert!(report.senders_awaited > 0, "nothing more to come");
+                assert!(matches!(wallet.feed_wait(25).await?, FeedWake::Ready));
+            }
+        }
+    };
+    soon(read).await
+}
+
+/// Eleven buyers pay a shop that has to look each of them up again, and the Homeserver of the
+/// first doesn't answer. The payments of the ten others arrive all the same, and the shop pays
+/// a request by hand meanwhile. Once the Homeserver answers, the wait for the feed ends and
+/// the last payment arrives. Nobody is asked twice.
+async fn silent_buyer_holds_up_no_other(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    let mut buyers = Vec::new();
+    for n in 0..11 {
+        let (name, scopes) = (format!("buyer-{n}"), AppScopes::new().pay());
+        let buyer = joined(world, &host, &name, scopes, Default::default());
+        let (buyer, mut app) = Box::pin(buyer).await?;
+        Box::pin(app.allow_connect(&own)).await?;
+        Box::pin(receive(&mut app)).await?;
+        wallet.allow_connect(buyer.public().into()).await?;
+        let sent = soon(wallet.send_request(buyer.public().into(), draft(&name))).await?;
+        Box::pin(receive(&mut app)).await?;
+        let request: RequestRef = sent.request.ok_or("no request")?.try_into()?;
+        buyers.push((app, request));
+    }
+    let by_hand = Box::pin(requested(&mut seller, &wallet, "by hand")).await?;
+    let silent = buyers[0].0.identity();
+    homes.silence(world, silent);
+    for (app, request) in &mut buyers {
+        let paid = Box::pin(app.pay_request(request, Default::default())).await;
+        assert!(matches!(paid.outcome?, PayOutcome::Paid { .. }));
+    }
+
+    until_proven(&wallet, 10).await?;
+    let last = buyers[0].1.request_hash.to_vec();
+    assert!(!proven(&wallet).await?.contains(&last));
+    homes.asked(1).await;
+    pay(wallet.clone(), by_hand).await;
+    assert_eq!(homes.waiting.load(Ordering::SeqCst), 1, "still silent");
+
+    homes.gate.close();
+    until_proven(&wallet, 11).await?;
+    homes.asked(1).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_a_silent_buyer_hold_up_no_other_payment() {
+    run(Backend::Scripted, silent_buyer_holds_up_no_other);
+    run(Backend::Service, silent_buyer_holds_up_no_other);
+}
+
+/// An app that a push woke for a moment: `flush` waits for the look-up its receive left, so the
+/// next receive has the message.
+async fn flush_waits_for_the_senders(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    homes.silence(world, seller.identity());
+    let sent = Box::pin(seller.send_request(own, draft("woken").try_into()?)).await?;
+    let report = soon(Box::pin(wallet.receive())).await?;
+    assert_eq!(report.senders_awaited, 1);
+    assert!(!report.applied.contains(&sent.msg_id));
+    let flushing = flush(&wallet);
+    homes.asked(1).await;
+    assert!(!flushing.is_finished());
+    homes.gate.close();
+    while soon(flush(&wallet)).await?? {}
+    let report = soon(Box::pin(wallet.receive())).await?;
+    assert_eq!(
+        (report.applied, report.senders_awaited),
+        (vec![sent.msg_id], 0)
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_senders_end_before_a_flush_does() {
+    run(Backend::Scripted, flush_waits_for_the_senders);
+    run(Backend::Service, flush_waits_for_the_senders);
+}
+
+/// More senders wrote than are looked up at once. One flush waits for them all, also for those
+/// whose look-up began only as another's ended.
+async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
+    const PLACES: usize = 32;
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    let mut sellers = Vec::new();
+    for n in 0..PLACES + 2 {
+        let (name, scopes) = (format!("seller-{n}"), AppScopes::new().request());
+        let seller = joined(world, &host, &name, scopes, Default::default());
+        let (seller, mut app) = Box::pin(seller).await?;
+        Box::pin(app.allow_connect(&own)).await?;
+        Box::pin(receive(&mut app)).await?;
+        wallet.allow_connect(seller.public().into()).await?;
+        sellers.push(app);
+    }
+    let silent = sellers.iter().map(Paykit::identity);
+    homes.silent.lock().unwrap().extend(silent);
+    world.advance_ms(DOC_CACHE_MS);
+    let mut sent = BTreeSet::new();
+    for seller in &mut sellers {
+        let draft = draft("many").try_into()?;
+        sent.insert(Box::pin(seller.send_request(own, draft)).await?.msg_id);
+    }
+    let report = soon(Box::pin(wallet.receive())).await?;
+    assert_eq!(report.senders_awaited as usize, sent.len());
+    homes.asked(PLACES).await;
+    let first = wallet.senders.under_way();
+    assert_eq!(first.len(), PLACES);
+    // The first look asks for its turn, before the one of the next call; at the second look it
+    // had that turn, and waits for the first ones.
+    let mut flushing = Box::pin(wallet.flush());
+    assert!(!ended(&mut flushing).await);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!ended(&mut flushing).await);
+    // They answer and end, and the last two begin.
+    homes.gate.add_permits(PLACES);
+    for mut task in first {
+        while soon(task.changed()).await.is_ok() {}
+    }
+    homes.asked(sent.len()).await;
+    assert!(!ended(&mut flushing).await, "it waits for the last two");
+    homes.gate.close();
+    assert!(!soon(flushing).await?);
+    assert_eq!(homes.waiting.load(Ordering::SeqCst), 0, "none is left out");
+    let mut applied = BTreeSet::new();
+    loop {
+        let report = soon(Box::pin(wallet.receive())).await?;
+        applied.extend(report.applied);
+        if !report.more {
+            break;
+        }
+    }
+    assert_eq!(applied, sent);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_of_more_senders_than_places_end_before_a_flush_does() {
+    run(
+        Backend::Scripted,
+        flush_waits_for_the_senders_past_the_places,
+    );
+}
+
+/// A turn that receives asks no other identity's Homeserver, neither for a sender new to the
+/// wallet nor for one whose copy aged.
+async fn receive_asks_no_other_homeserver(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    homes.asked_in_turns.lock().unwrap().clear();
+    for reference in ["new", "aged"] {
+        Box::pin(requested(&mut seller, &wallet, reference)).await?;
+        world.advance_ms(DOC_CACHE_MS);
+    }
+    let asked = homes.asked_in_turns.lock().unwrap().clone();
+    assert!(asked.iter().all(|asked| *asked == own));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_receive_asks_no_other_homeserver() {
+    run(Backend::Scripted, receive_asks_no_other_homeserver);
+    run(Backend::Service, receive_asks_no_other_homeserver);
 }
