@@ -803,14 +803,17 @@ async fn test_subscription_records_as_read_judged_again_after_the_payment_starts
                     pubky_dispatch_core::enc::b64(held.content.value().unwrap())
                 });
                 if turns == "stop kept" {
-                    let stop = serde_json::json!({ "v": 8, "d": {
+                    let ns = pubky_dispatch_client::store::client_namespace(&app_id);
+                    // The store's version, as the journal entry just written carries it.
+                    let journaled = disk.scan(&ns, b"p/paykit/j/", None, 1).unwrap().remove(0).1;
+                    let journaled: serde_json::Value = serde_json::from_slice(&journaled).unwrap();
+                    let stop = serde_json::json!({ "v": journaled["v"], "d": {
                         "payee": pubky_dispatch_core::enc::b64(&request.payee),
                         "request_hash": pubky_dispatch_core::enc::b64(&request.request_hash),
                         "reason": null,
                     }});
                     let at = format!("p/paykit/uc/{}", pubky_dispatch_core::enc::b64(&key));
                     let mut batch = pubky_dispatch_client::store::WriteBatch::new();
-                    let ns = pubky_dispatch_client::store::client_namespace(&app_id);
                     let stop = serde_json::to_vec(&stop).unwrap();
                     batch.put(&ns, at.into_bytes(), stop).unwrap();
                     return disk.commit(batch).unwrap();
