@@ -323,7 +323,8 @@ jobs:
   swift-host:
     name: Swift host
     runs-on: macos-26
-    timeout-minutes: 60
+    # Without a build cache, as after each Rust release, it takes about an hour.
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
