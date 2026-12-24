@@ -952,10 +952,9 @@ impl Paykit {
         }
         // Credited already, under a record that was moved since: one more proof of the payment
         // changes nothing, and nothing is kept of it (Paykit spec 6.1, "Not here").
-        let credited = !one.held
-            && self
-                .credited_then_moved(one.settlement.as_bytes(), &one.target)
-                .await?;
+        let credited = self
+            .credited_then_moved(one.settlement.as_bytes(), &one.target)
+            .await?;
         let says = if credited {
             None
         } else {

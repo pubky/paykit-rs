@@ -2057,17 +2057,16 @@ fn payer_reply(
             // 8.1, 9). A proof for a record the app holds nothing at opens no record by
             // arriving: it is new state, kept as a reply before its record, and opens the
             // record only once it may (Paykit spec 8.4, "Opened once verified";
-            // `Paykit::open_waiting_proofs`).
-            let evidence = match held {
-                Some(_) => {
-                    place(cx, &target, sender, role, stored, position, recovery_from)?;
-                    sender_admitted(cx, &sender, scopes)? == Some(true)
-                }
-                None if admits_new_state(cx, &sender, scopes, stored)? => {
-                    keep_reply(cx, &target, stored, position)?;
-                    true
-                }
-                None => false,
+            // `Paykit::open_waiting_proofs`). So is one for a copy over a delete, which nothing
+            // is written into (Paykit spec 6.1, "Joining").
+            let evidence = if held.is_some() && !kept_over_a_delete(cx, &target)? {
+                place(cx, &target, sender, role, stored, position, recovery_from)?;
+                sender_admitted(cx, &sender, scopes)? == Some(true)
+            } else if admits_new_state(cx, &sender, scopes, stored)? {
+                keep_reply(cx, &target, stored, position)?;
+                true
+            } else {
+                false
             };
             if evidence {
                 crate::publish::answers::note_proof(cx, stored, proof)?;

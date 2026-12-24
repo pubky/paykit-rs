@@ -346,16 +346,22 @@ impl Paykit {
         Ok(self.app.shared_record(&history).await?.is_some() && !self.side_unlisted(side).await?)
     }
 
-    /// Whether the payment without a request at `target`, a payee's record that isn't here, was
-    /// credited and its record moved: records of its side were moved, and a mark this app has
-    /// seen credits its settlement `id` to it (Paykit spec 6.1, "Not here"). It has no date:
-    /// the mark alone decides.
+    /// Whether the payment without a request at `target`, a payee's record, was credited and its
+    /// record moved: it is a copy over a delete, or isn't here while records of its side were
+    /// moved, and a mark this app has seen credits its settlement `id` to it (Paykit spec 6.1,
+    /// "Not here"). It has no date: the mark alone decides.
     pub(crate) async fn credited_then_moved(
         &self,
         id: &[u8],
         target: &ActivityTarget,
     ) -> Result<bool> {
-        Ok(self.side_moved(target).await? && self.marked_as_credited(id, target).await?)
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        let moved = match &held {
+            Some(held) if held.deleted => true,
+            held if crate::receive::holds_activity(held.as_ref()) => false,
+            _ => self.side_moved(target).await?,
+        };
+        Ok(moved && self.marked_as_credited(id, target).await?)
     }
 
     /// Whether what the app holds at `target` is a copy it keeps over a delete. An attempt by

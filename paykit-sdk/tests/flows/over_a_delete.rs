@@ -18,7 +18,7 @@ use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{as_listed, finish_listing, request_from, World};
+use crate::common::{as_listed, endpoint, finish_listing, request_from, World};
 use crate::not_here::{is_paid, moved_doubt, one_time, pay, sent_again, signed, Paid};
 use crate::paid_after_failure::{self, handed_off_with, holds, renew_all};
 use crate::period_payments::{
@@ -29,6 +29,7 @@ use crate::protected_records::inject_proved_delete;
 use crate::provider_loss::executions;
 use crate::publishing::pays;
 use crate::stored::kept;
+use crate::waiting_proofs::{paid, settlement_of};
 
 fn target(collection: Collection, natural: &[u8]) -> RecordTarget {
     RecordTarget::new(
@@ -160,8 +161,8 @@ async fn own_payment_found_paid(claim_gone: bool) {
     let paid = wallet.resume_payments().await.unwrap();
     assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
     shop.receive(None).await.unwrap();
-    let sale = shop.payee_activity().await.unwrap().remove(0);
-    assert_eq!(sale.status, PayeeStatus::ProofReceived);
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
     let journaled = holds(&wallet, &crate::local_state::journal(&attempt)).await;
     assert_eq!(journaled, !claim_gone);
     assert!(held(&wallet, &target).await.deleted);
@@ -391,6 +392,46 @@ async fn test_over_a_delete_payees_late_proof_waits() {
             let waiting = if recurring { 1 } else { 2 };
             assert_eq!(kept(&shop, "pr/").await.len(), waiting, "{recurring}");
             assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_over_a_delete_payee_writes_no_further_proof_of_a_payment() {
+    // One settlement, proved again under a new message. Nothing is kept of the proof once the
+    // app has seen the settlement's mark.
+    for credited in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let attempt = paid(&w, &mut wallet, &mut shop).await;
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        if credited {
+            assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+        }
+        let copy = shop.app().shared_record(&sale).await.unwrap().unwrap();
+        let copy = copy.content.value().unwrap();
+        let record = ActivityRecord::read(copy, &w.bob_id(), ActivitySide::Payee).unwrap();
+        let body = record.proof.unwrap().message().body.clone();
+        let on = endpoint("btc-lightning-bolt12");
+        let natural = natural_key::payee_payment_record(&on, &settlement_of(&w, attempt).await);
+        let target = moved_away(&w.bob, &mut shop, Collection::PayeeActivity, &natural).await;
+        let to = [shop.app_id()];
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &to,
+            "paykit.payment_proof",
+            vec![],
+            body,
+        );
+        for _ in 0..2 {
+            shop.receive(None).await.unwrap();
+            assert!(held(&shop, &target).await.deleted, "{credited}");
+            let waiting = kept(&shop, "pr/").await.len();
+            assert_eq!(waiting, usize::from(!credited));
         }
     }
 }

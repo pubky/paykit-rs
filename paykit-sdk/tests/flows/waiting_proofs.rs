@@ -4359,7 +4359,7 @@ async fn unreadable_at_its_settlement(
 }
 
 /// The settlement the method names for the payment of `attempt`.
-async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
+pub(crate) async fn settlement_of(w: &World, attempt: paykit_lib::AttemptId) -> Vec<u8> {
     let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
         paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
             .await
