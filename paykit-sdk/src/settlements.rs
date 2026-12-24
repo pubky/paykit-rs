@@ -426,6 +426,7 @@ mod tests {
                 message: String::new(),
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             })
         };
         assert!(refused_record_key(&answer(

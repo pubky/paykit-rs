@@ -438,6 +438,10 @@ fn unreached(error: &SignerError) -> bool {
         SignerError::Dispatch(
             ClientError::Dispatch { code, .. } | ClientError::BodyUnread { code, .. },
         ) => matches!(code.retry(), Retry::Yes),
+        // A code the pinned client doesn't know, by its status (Dispatch wire 7.6).
+        SignerError::Dispatch(answer @ ClientError::UnknownCode { .. }) => {
+            answer.retry() == Some(Retry::Yes)
+        }
         _ => false,
     }
 }
@@ -550,7 +554,9 @@ impl WalletHost {
     /// `InvalidInput`, field `sign-in link`, and one whose relay isn't public HTTPS is the same,
     /// field `sign-in link relay`. `ApprovalRefused` answers a request made to
     /// another identity, the wallet's own app, scopes that are unknown or break their
-    /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
+    /// protocol's rules, and an App ID removed earlier. `Permanent` with the code `label_taken`
+    /// answers a selling label another app of the identity holds, which
+    /// `WalletFailure::taken_label` names. `NotSigner` answers a device that
     /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
     /// behind, or no longer read or verify: call `WalletHost::restore_own_signer`, then this
     /// again. An unfinished enrollment, a restore that takes over from another installation, a
@@ -776,6 +782,7 @@ mod signer_state_tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after,
+            head_present: false,
         };
         for error in [
             SignerError::Homeserver(TransportError::Connect(String::new())),
@@ -796,6 +803,22 @@ mod signer_state_tests {
         ] {
             assert!(!unreached(&error), "{error}");
         }
+
+        // A code the client doesn't know, by its status (Dispatch wire 7.6).
+        let unknown_code = |status| {
+            SignerError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: Some(7),
+            })
+        };
+        for (status, waits) in [(403, false), (409, false), (429, false), (503, true)] {
+            assert_eq!(unreached(&unknown_code(status)), waits, "{status}");
+        }
+        assert!(matches!(
+            call_error(unknown_code(429)),
+            WalletError::RetryLater { failure } if failure.retry_after_ms == Some(7_000)
+        ));
 
         let limited = SignerError::Dispatch(answered(429, ErrorCode::RateLimited, Some(7)));
         assert!(!unreached(&limited));

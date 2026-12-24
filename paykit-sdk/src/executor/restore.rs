@@ -762,7 +762,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] for an executor restored
-    /// without a complete history until its user confirms a resume
+    /// without a complete history, or after a provider loss, until its user confirms a resume
     /// ([`Paykit::allowance_resume`]), or restored behind its own ledger. The stored or
     /// signed evidence cannot be read, the client raises a rollback alarm, or the service or
     /// storage operation fails. A successful reconciliation durably accepts the complete
@@ -866,6 +866,10 @@ impl Paykit {
             return Ok(None);
         };
         let mut checkpoint = Box::pin(self.finish_executor_grant(record, source, &opening)).await?;
+        // Before any read of the ledger: the one accepted is of a service that is gone.
+        if checkpoint.lost(&self.app) {
+            return Err(super::not_resumed().into());
+        }
         let read = Box::pin(self.restore_executor_ledger(
             record,
             &checkpoint,
@@ -1360,6 +1364,7 @@ impl Paykit {
         // is asked once (Paykit spec 8.3, Resuming the same executor).
         let history_read = match complete {
             Some(complete) => Some(Some(complete)),
+            None if accepted.granted_again() => Some(None),
             None => self.read_wallet_history().await,
         };
         let inventory = match history_read {

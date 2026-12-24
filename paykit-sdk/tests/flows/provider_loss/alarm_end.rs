@@ -476,7 +476,7 @@ async fn settled_in_fewer_steps(w: &World) -> (Paykit, Requested, Arc<EarlierAns
 }
 
 /// The service gives its earlier answer, which shows the claim of `asked` free. The phone
-/// still keeps the lost service's proof, but saw this one hold the claim settled too.
+/// keeps what this service showed it, the claim settled, in place of the lost one's view.
 async fn settled_then_free(
     w: &World,
     phone: &mut Paykit,
@@ -484,16 +484,18 @@ async fn settled_then_free(
     transport: &EarlierAnswer,
 ) {
     let kept = phone.app().claim_evidence(&asked.obligation).await.unwrap();
-    assert_eq!(kept.unwrap().view.step, 6);
+    let kept = kept.unwrap().view;
+    assert_eq!((kept.status, kept.step), (ClaimStatus::Settled, 5));
     transport.overtaken.store(true, Ordering::SeqCst);
     rolled_back(w, phone, asked).await;
 }
 
 #[tokio::test]
 async fn test_alarm_end_a_claim_settled_in_fewer_steps_at_the_next_service_raises_the_alarm() {
-    // A finished claim is read without its entries, so what the phone keeps stays the lost
-    // service's; but it saw this one hold the claim settled too, so its answer that shows it
-    // free is a rollback (Paykit spec 7.2, Kept proofs; Dispatch spec 10.1, 12.6).
+    // A claim's steps start anew at the next service, so the phone takes its view in place of
+    // the lost service's, though of an earlier step. It saw this one hold the claim settled,
+    // so its answer that shows it free is a rollback (Paykit spec 7.2, Kept proofs; Dispatch
+    // spec 10.1, 12.6).
     let w = World::new();
     let (mut phone, asked, transport) = settled_in_fewer_steps(&w).await;
     refused_as_paid(&w, &mut phone, &asked.request).await;
@@ -529,7 +531,6 @@ async fn rolled_back(w: &World, app: &mut Paykit, asked: &Requested) {
 }
 
 #[tokio::test]
-#[ignore = "waits for https://github.com/pubky/pubky-dispatch/issues/698"]
 async fn test_alarm_end_a_claim_missing_at_the_next_service_raises_no_alarm() {
     // No app makes the claim at the new service, which so shows none: it never held the
     // settled one, and the phone still refuses the request as already paid, with no alarm

@@ -31,6 +31,12 @@ pub(super) fn reserved_ledger(
 ) -> Result<Ledger> {
     let at = entry.at;
     ledger.entries.push(entry);
+    fitted(terms, ledger, at)
+}
+
+/// `ledger` as a write at service time `at` can hold it: entries old enough are moved to the
+/// totals where it is large, and one still too large is refused (Paykit wire 5.5).
+pub(super) fn fitted(terms: &AllowanceTerms, mut ledger: Ledger, at: u64) -> Result<Ledger> {
     let limit = 256 * 1024 - 4;
     let threshold = limit * 3 / 4;
     #[cfg(feature = "test-support")]

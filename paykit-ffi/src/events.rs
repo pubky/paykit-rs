@@ -963,28 +963,6 @@ project_event_families! {
             /// The record key.
             key: Vec<u8> => key.into(),
         },
-        /// A pending record operation was dropped.
-        RecordJobDropped {
-            /// The message ID.
-            msg_id: String,
-            /// The batch the job's latest try left kept, if one did.
-            batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
-        },
-        /// The app stopped retrying a record operation.
-        RecordJobStopped {
-            /// The message ID.
-            msg_id: String,
-            /// The record key.
-            key: Vec<u8> => key.into(),
-            /// The delete's generation.
-            generation: u64,
-            /// The delete's version.
-            version: u64,
-            /// The item hash of the signed delete operation (Dispatch wire 6.3).
-            item_hash: Vec<u8> => item_hash.into(),
-            /// The batch an earlier try left kept that may have applied, if one did.
-            batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
-        },
         /// Record recovery awaits a verified condition.
         PutBackWaits {
             /// The record key.

@@ -2122,7 +2122,10 @@ pub(crate) fn unreadable_floor() -> crate::error::PaykitError {
 }
 
 /// Report an unavailable floor for retryable service failures. Preserve definite refusals,
-/// conflicts, kept batch identities and errors that require action by the host.
+/// conflicts, kept batch identities and errors that require action by the host. An answer with
+/// a code the client doesn't know is final for nothing, whatever its status (Dispatch wire 7.6):
+/// the floor counts as unavailable, so the raise stays owed, holding what waits for it, and a
+/// read of the lists goes on.
 pub(crate) fn floor_write_error(error: crate::error::PaykitError) -> crate::error::PaykitError {
     use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
     use pubky_dispatch_core::http::Retry;
@@ -3065,6 +3068,7 @@ mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             },
         )
     }
@@ -3149,6 +3153,31 @@ mod tests {
             not_now,
         ] {
             assert!(is_unreadable_floor(&floor_write_error(client(error))));
+        }
+    }
+
+    #[test]
+    fn test_floor_write_error_unknown_code_leaves_the_raise_owed() {
+        use pubky_dispatch_client::app::AppError;
+        // Final for nothing, whatever its status (Dispatch wire 7.6): the raise stays owed and
+        // the read of the lists goes on. A batch the client kept stays the call's own.
+        for status in [400, 403, 404, 409, 429, 503] {
+            let unknown = || {
+                AppError::Dispatch(pubky_dispatch_client::error::ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after: None,
+                })
+            };
+            let error = floor_write_error(client(unknown()));
+            assert!(is_unreadable_floor(&error), "{status}: {error}");
+            assert!(is_raise_left_owed(&error), "{status}: {error}");
+            let kept = floor_write_error(client(AppError::Kept {
+                batch_id: [7; 16],
+                error: Box::new(unknown()),
+            }));
+            assert_eq!(kept.kept_batch(), Some([7; 16]), "{status}");
+            assert!(!is_unreadable_floor(&kept), "{status}");
         }
     }
 

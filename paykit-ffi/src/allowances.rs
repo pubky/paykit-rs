@@ -356,9 +356,10 @@ pub struct AllowanceView {
     pub confirmation_needed: bool,
     /// The original hold for this view and its confirmation (Paykit spec 8.3).
     pub hold: Arc<AllowanceHold>,
-    /// Whether this app executes the Allowance and was restored without a resume confirmed
-    /// since: read `allowance_resume` for the offer or why there is none (Paykit spec 8.3,
-    /// Resuming on confirmation).
+    /// Whether this app executes the Allowance and its user can confirm a resume, after a
+    /// restore without one confirmed since or after a provider loss: read `allowance_resume`
+    /// for the offer or why there is none (Paykit spec 8.3, Resuming on confirmation, After
+    /// provider loss).
     pub resume_needed: bool,
     /// What the Allowance has paid, from its ledger as this app's copy shows it. Absent where
     /// no amount is known: on the Allowee's side, before an acceptance, and for a ledger that

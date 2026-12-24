@@ -789,6 +789,7 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
         current: serde_json::Value::Null,
         known_version: None,
         retry_after: None,
+        head_present: false,
     };
     let unread = |status, code| ClientError::BodyUnread {
         status,
@@ -804,6 +805,16 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
             "rate_limited",
         ),
         (unread(413, ErrorCode::TooLarge).to_string(), "too_large"),
+        // A code the client doesn't know (Dispatch wire 7.6).
+        (
+            ClientError::UnknownCode {
+                status: 403,
+                code: "a_later_code".into(),
+                retry_after: None,
+            }
+            .to_string(),
+            "unknown",
+        ),
         (
             format!("the batch carrying it was refused: {}", ErrorCode::TooLarge),
             "too_large",
