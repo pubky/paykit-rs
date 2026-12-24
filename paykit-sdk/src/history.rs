@@ -235,6 +235,22 @@ impl Paykit {
         Ok(Absent::of(deleted, history, old))
     }
 
+    /// Whether the payee's record at `target` of a Billing Period dated `date_ms`, which isn't
+    /// at the Dispatch, may have been moved, so that no details of the period are sent.
+    /// [`Paykit::absent`], and after a provider loss also an old period from before the end of
+    /// its window: the history record that would say so may be lost with the service (Paykit
+    /// spec 6.1, "Histories"). Everywhere else the loss itself leaves such a payment or credit
+    /// to the user (Paykit spec 7.3; 8.1 step 4).
+    pub(crate) async fn payee_period_may_be_moved(
+        &self,
+        target: &RecordTarget,
+        date_ms: u64,
+    ) -> Result<bool> {
+        Ok(self.absent(target, date_ms).await?.may_be_moved()
+            || old(date_ms, self.now(), self.service_time())
+                && self.dated_before_a_loss(date_ms).await?)
+    }
+
     /// Whether a payment `by` of the one-time `request`, or of its Billing Period `period`, is
     /// in doubt because the payer may have paid it under a record that was moved (Paykit spec
     /// 6.1, "Not here"). `from_the_start` is whether the app holds the occurrence's record
@@ -244,12 +260,6 @@ impl Paykit {
     /// place of a moved one: that is how an app opens the record of an old request sent again.
     /// A payment by hand sets the mark too, so an occurrence one left unpaid counts as not
     /// here as well, which is the safe side. So does a copy over a delete ([`over_a_delete`]).
-    ///
-    /// A recurring request decides for its Billing Periods, whatever their own records, dates
-    /// and deadlines: the copy of a request whose delete the app read may lack a cancellation.
-    /// Any other request that may have been moved needs no look here. An automatic payment is
-    /// refused by its `manual_only`, and by hand it counts as here once accepted, before which
-    /// no period is paid.
     pub(crate) async fn occurrence_may_be_moved(
         &self,
         request: &StoredMessage,
@@ -257,13 +267,6 @@ impl Paykit {
         from_the_start: bool,
         by: Initiator,
     ) -> Result<bool> {
-        if period.is_some()
-            && self
-                .kept_over_a_delete(&occurrence_target(request, None))
-                .await?
-        {
-            return Ok(true);
-        }
         if from_the_start {
             return Ok(false);
         }
@@ -284,12 +287,25 @@ impl Paykit {
     /// [`Paykit::occurrence_may_be_moved`], the occurrence's record read first: the check a
     /// payment makes before it is planned, one call that judges what the app holds, with no
     /// request.
+    ///
+    /// A recurring request decides for its Billing Periods, whatever their own records, dates
+    /// and deadlines: the copy of a request whose delete the app read may lack a cancellation.
+    /// Any other request that may have been moved needs no look here. An automatic payment is
+    /// refused by its `manual_only`, and by hand it counts as here once accepted, before which
+    /// no period is paid.
     pub(crate) async fn payment_may_be_moved(
         &self,
         request: &StoredMessage,
         period: Option<PeriodRef>,
         by: Initiator,
     ) -> Result<bool> {
+        if period.is_some()
+            && self
+                .kept_over_a_delete(&occurrence_target(request, None))
+                .await?
+        {
+            return Ok(true);
+        }
         let here = self
             .held_activity(&occurrence_target(request, period))
             .await?;
@@ -407,6 +423,7 @@ fn occurrence_target(request: &StoredMessage, period: Option<PeriodRef>) -> Acti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{object, Party, NOW};
 
     const OWN: [u8; 32] = [7; 32];
 
@@ -447,6 +464,33 @@ mod tests {
             assert!(!Absent::New.doubtful(Initiator::Automatic, kept));
             assert!(Absent::MayBeMoved.doubtful(Initiator::Automatic, kept));
             assert!(Absent::Deleted.doubtful(Initiator::Automatic, kept));
+        }
+    }
+
+    #[test]
+    fn test_history_request_read_first_and_accepted_in_time_was_never_moved() {
+        let scopes = ["paykit_pay", "paykit_request", "paykit_contacts"];
+        let [alice, bob] = ["alice", "bob"].map(|name| Party::new(name, "app", &scopes));
+        let request = |accepted_at| {
+            let body = object(serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "order-1",
+                "proposal_expires_at": null
+            }));
+            bob.message_accepted(&alice, "paykit.payment_request", body, NOW, accepted_at)
+        };
+        let in_time = NOW + paykit_lib::history::MOVED_AFTER_MS - 1;
+        for (held_cursor, accepted_at, never) in [
+            (Some(6), Some(in_time), true),
+            // An install of this app may have read the entry before, and the record have moved
+            // since, its delete forgotten.
+            (Some(7), Some(in_time), false),
+            (None, Some(in_time), false),
+            (Some(6), Some(in_time + 1), false),
+            (Some(6), None, false),
+        ] {
+            let stored = request(accepted_at);
+            assert_eq!(never_moved(held_cursor, &stored, 7, NOW), never);
         }
     }
 

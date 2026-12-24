@@ -900,8 +900,8 @@ impl Paykit {
             let held = match held.map(|held| held.content) {
                 None => {
                     let date = billing_period_date(request, &details.billing_period)?;
-                    let absent = self.absent(&into.record_target(), date).await?;
-                    if absent.may_be_moved() {
+                    let target = into.record_target();
+                    if self.payee_period_may_be_moved(&target, date).await? {
                         return Err(period_record_moved());
                     }
                     None

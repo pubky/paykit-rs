@@ -2852,6 +2852,9 @@ impl Paykit {
                 periods.push(PeriodView::unrecorded(key, period.into()));
             }
         }
+        // The copy of the request over a delete puts each of its periods in doubt
+        // ([`Paykit::payment_may_be_moved`]).
+        let request_deleted = held.is_some_and(|held| held.deleted);
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
             let obligation = self.obligation(&payee, &hash, named.start_secs());
@@ -2870,9 +2873,10 @@ impl Paykit {
             );
             if status.is_none() {
                 let here = from_the_start.contains(&period.record);
-                period.may_be_paid = self
-                    .occurrence_may_be_moved(stored, Some(named), here, Initiator::User)
-                    .await?;
+                period.may_be_paid = request_deleted
+                    || self
+                        .occurrence_may_be_moved(stored, Some(named), here, Initiator::User)
+                        .await?;
             }
         }
         periods.retain(|p| {

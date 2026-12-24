@@ -7109,9 +7109,12 @@ impl Paykit {
             if on_record.is_some() {
                 let unchanged = match on_heap(|| self.fresh_request(&record)).await? {
                     Fresh::Held(now) => now.to_json()? == original.to_json()?,
-                    // Still deleted at the Dispatch: the attempt writes the app's copy back
-                    // (Paykit spec 6.1, "A copy over a delete").
-                    Fresh::Missing => self.kept_over_a_delete(&record).await?,
+                    // Planned on a copy over a delete (`manual_only` for that): the attempt
+                    // writes it back (Paykit spec 6.1, "A copy over a delete"). A record gone
+                    // only since is planned again, over that doubt.
+                    Fresh::Missing => {
+                        original.manual_only && self.kept_over_a_delete(&record).await?
+                    }
                     Fresh::Unreadable => false,
                 };
                 if !unchanged {

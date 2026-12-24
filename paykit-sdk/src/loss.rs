@@ -752,6 +752,18 @@ impl Paykit {
         }
     }
 
+    /// Whether what is dated `date_ms` is from before the end of the residual window of the
+    /// provider loss that decides now (Paykit spec 7.3), or of one whose window isn't known.
+    pub(crate) async fn dated_before_a_loss(&self, date_ms: u64) -> Result<bool> {
+        Ok(match self.loss_state().await? {
+            LossState::None => false,
+            LossState::Unverified { .. } => true,
+            LossState::Decisive(loss) => {
+                loss.boundary.declared_at_ms == 0 || date_ms < loss.boundary.uncertain_until_ms
+            }
+        })
+    }
+
     /// The newest declared loss known to this wallet or its current service.
     pub(crate) async fn settlement_loss(&self) -> Result<Option<LossBoundary>> {
         Ok(self.real_decisive_loss().await?.map(|loss| loss.boundary))
