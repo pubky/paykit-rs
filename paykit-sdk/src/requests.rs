@@ -303,7 +303,8 @@ pub enum MessageDelivery {
     },
     /// In the outbox, to be tried again.
     Queued {
-        /// How many times it was tried.
+        /// How many times it was tried. A try that finds the recipient still out of reach may
+        /// not count.
         tries: u64,
         /// The last failure, without content.
         last_error: Option<String>,
@@ -3150,9 +3151,11 @@ impl Paykit {
         Ok(reads.payments.insert(payments))
     }
 
-    /// [`Paykit::own_payments`], read now.
+    /// [`Paykit::own_payments`], read now. A list decides no payment, so an entry is only
+    /// looked at ([`crate::state::ListedEntry`]), finished ones for what they show paid, in
+    /// doubt and of which period; one still open is read in full.
     async fn read_own_payments(&self) -> Result<OwnPayments> {
-        let (journal, loose) = self.journal_and_loose_facts().await?;
+        let (journal, loose) = self.listed_and_loose_facts().await?;
         let mut paid = std::collections::HashSet::new();
         for (key, _) in self
             .local_scan::<crate::state::SettledObligation>(key::SETTLED_OBLIGATION)
@@ -3162,38 +3165,37 @@ impl Paykit {
             paid.insert(obligation.map_err(|_| PaykitError::corrupt())?);
         }
         let mut periods = std::collections::HashMap::<_, Vec<u64>>::new();
-        for (entry, _) in &journal {
-            let Some(period) = entry.period()? else {
-                continue;
-            };
-            if let Some(hash) = entry.request_hash()? {
-                let starts = periods.entry((entry.payee, hash)).or_default();
-                starts.push(period.start_secs());
+        for entry in &journal {
+            if let Some((request, period)) = entry.billing_period()? {
+                let starts = periods.entry((request.payee, request.request_hash));
+                starts.or_default().push(period.start_secs());
             }
         }
         let mut running = Vec::new();
-        let journaled = journal.iter().map(|(entry, facts)| (Some(entry), facts));
+        let journaled = journal.iter().map(|entry| (Some(entry), entry.facts()));
         for (entry, facts) in journaled.chain(loose.iter().map(|facts| (None, facts))) {
             // What is kept beside an entry is of its obligation: another there is a corrupt
             // store, never that one's payment.
             let of_seen = facts.paid_seen.map(|seen| seen.obligation);
             let of_running = facts.running_seen.map(|seen| seen.obligation);
             let mut kept = of_seen.into_iter().chain(of_running);
-            if entry.is_some_and(|e| kept.any(|obligation| obligation != e.obligation)) {
+            if entry.is_some_and(|e| kept.any(|obligation| obligation != *e.obligation())) {
                 return Err(PaykitError::corrupt());
             }
-            paid.extend(entry.filter(|e| e.shows_paid()).map(|e| e.obligation));
+            paid.extend(entry.filter(|e| e.shows_paid()).map(|e| *e.obligation()));
             let seen = facts.paid_seen.filter(|seen| seen.source.is_strong());
             paid.extend(seen.map(|seen| seen.obligation));
             if let Some(doubt) = facts.running_doubt() {
-                let finished = entry.is_some_and(|e| e.stage == crate::journal::Stage::Finished);
+                let finished = entry.is_some_and(crate::state::ListedEntry::finished);
                 let attempt = AttemptId::parse(&facts.attempt_id);
                 let attempt = attempt.map_err(|_| PaykitError::corrupt())?;
                 running.push((attempt.to_bytes(), doubt, finished));
             }
         }
-        let mut open: Vec<_> = journal.into_iter().map(|(entry, _)| entry).collect();
-        open.retain(crate::journal::JournalEntry::open);
+        let mut open = Vec::new();
+        for entry in journal.iter().filter(|entry| entry.open()) {
+            open.push(self.listed_in_full(entry).await?);
+        }
         Ok(OwnPayments {
             open,
             paid,

@@ -51,6 +51,11 @@
 //! the test database here too, though the growth doesn't use it, and a run whose growth
 //! fails a check writes none of the files.
 //!
+//! A receive that finds nothing new and has nothing due is counted apart, with no file, since
+//! a Private Payment List's stored bytes differ from run to run: it makes the same store
+//! calls whatever the number of contacts with a delivered list and the length of the history.
+//! What it scans still holds an entry for each contact.
+//!
 //! N is 2: 14 more items show any per-item store call or entry at once, and building the
 //! six histories, the largest 16 paid requests on each of two apps, takes about four
 //! seconds on the scripted backend.
@@ -75,6 +80,7 @@ use pubky_dispatch_core::enc::b64;
 
 use crate::cache_states::warm_up;
 use crate::calls::{ActionSpan, Call, CallKind, StoreMethod};
+use crate::journeys::list;
 use crate::lab::{admit_each_other, not_written, on_scripted_backend, Lab, Parties};
 use crate::observed;
 use crate::report::{marks, rounds, Action};
@@ -305,8 +311,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [221, 221],
-        entries: [37, 65],
+        store_calls: [209, 209],
+        entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
@@ -314,8 +320,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [221, 221],
-        entries: [37, 65],
+        store_calls: [209, 209],
+        entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
@@ -323,8 +329,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [221, 221],
-        entries: [35, 49],
+        store_calls: [209, 209],
+        entries: [32, 46],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
         tracking: None,
@@ -332,12 +338,12 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [115, 115],
-        entries: [55, 83],
+        store_calls: [114, 114],
+        entries: [52, 66],
         families: &["p/paykit/j/"],
-        reason: "an ordinary one-time payment reads the whole payment journal \
-                 (`p/paykit/j/`), again for this app's earlier attempts of the obligation \
-                 its claim doesn't list (Paykit spec 7.1)",
+        reason: "an ordinary one-time payment lists the whole payment journal \
+                 (`p/paykit/j/`) once, for this app's earlier attempts of its obligation \
+                 (Paykit spec 7.1): the journal is keyed by attempt",
         tracking: Some(JOURNAL_ISSUE),
     },
 ];
@@ -674,6 +680,73 @@ async fn measure_restored_allowance(
     ))
 }
 
+const IDLE_RECEIVE: Subject = Subject {
+    action: Action {
+        name: "receive_idle",
+        what: "the wallet receives with nothing new in its feed and nothing due",
+        window: false,
+        store_bytes_vary: true,
+    },
+    upto: "background_done",
+    single_record: false,
+};
+
+#[tokio::test]
+async fn test_request_counts_idle_receive_makes_the_same_store_calls_at_any_size() -> TestResult {
+    on_scripted_backend(idle_receives).await
+}
+
+async fn idle_receives(lab: &Lab) -> TestResult {
+    let small = Box::pin(idle_receive(lab, SIZES[0], SIZES[0])).await?;
+    for (contacts, items) in [(SIZES[1], SIZES[0]), (SIZES[0], SIZES[1])] {
+        let large = Box::pin(idle_receive(lab, contacts, items)).await?;
+        let pair = [small.clone(), large];
+        let grown: Vec<_> = families(&pair)
+            .into_iter()
+            .filter(|family| reads(&pair[0], family).calls != reads(&pair[1], family).calls)
+            .collect();
+        let [small, large] = &pair;
+        assert_eq!(
+            (small.requests, small.store_calls),
+            (large.requests, large.store_calls),
+            "requests and store calls with {contacts} contacts and {items} paid requests, \
+             growing in {grown:?}"
+        );
+    }
+    Ok(())
+}
+
+/// What an idle receive costs a wallet that shares a delivered list with each of `contacts`
+/// contacts, all received, and has paid `items` requests of the first.
+async fn idle_receive(lab: &Lab, contacts: usize, items: usize) -> TestResult<Cost> {
+    // Each at a Dispatch of its own.
+    let own = |number: usize| format!("idle-{contacts}-{items}-{number}");
+    let mut owner = Box::pin(lab.enroll(&own(0))).await?;
+    let scopes = || AppScopes::new().request().pay().manage_contacts().build();
+    let (mut wallet, _) = Box::pin(lab.join(&mut owner, "wallet", scopes()?)).await?;
+    for number in 1..=contacts {
+        let mut owner = Box::pin(lab.enroll(&own(number))).await?;
+        let (mut contact, _) = Box::pin(lab.join(&mut owner, "contact", scopes()?)).await?;
+        Box::pin(admit_each_other(&mut wallet, &mut contact)).await?;
+        let offer = list("btc-lightning-bolt12", "lno1wallet")?;
+        Box::pin(wallet.publish_list_to(contact.identity(), offer)).await?;
+        let read = Box::pin(contact.receive(None)).await?;
+        assert!(!read.applied.is_empty(), "{read:?}");
+        if number == 1 {
+            Box::pin(Axis::Journal.build(&mut wallet, &mut contact, items)).await?;
+        }
+    }
+    Box::pin(read_all(&mut wallet)).await?;
+    while Box::pin(wallet.flush()).await? {}
+    Box::pin(read_all(&mut wallet)).await?;
+    let (read, span, calls) = Box::pin(lab.measure_unfiled(&IDLE_RECEIVE.action, async {
+        Ok(Box::pin(wallet.receive(None)).await?)
+    }))
+    .await?;
+    assert!(read.applied.is_empty(), "{read:?}");
+    Ok(Cost::of(&IDLE_RECEIVE, &span, &calls)?)
+}
+
 /// Count every subject on every axis at both sizes, then check each subject's file and its
 /// growth.
 async fn growth(lab: &Lab) -> TestResult {
@@ -791,6 +864,55 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
     .await?;
     costs.push(Cost::of(&LOAD, &span, &calls)?);
     Ok(costs)
+}
+
+/// The payments the wallet made before each count of its full journal checks.
+const PAST_PAYMENTS: [usize; 2] = [5, 50];
+
+/// The journal entries an action checked in full, its messages' signatures included
+/// ([`paykit_sdk::Paykit::journal_checks`]): as many however many payments the wallet made
+/// before. Counted as calls of the check, which no request or store call shows.
+#[tokio::test]
+async fn test_request_counts_full_journal_checks_do_not_grow_with_payments() -> TestResult {
+    on_scripted_backend(full_journal_checks).await
+}
+
+async fn full_journal_checks(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let mut made = 0;
+    let mut counts = Vec::new();
+    for past in PAST_PAYMENTS {
+        while made < past {
+            let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+            Box::pin(paid(wallet, &request)).await?;
+            made += 1;
+        }
+        let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+        let start = wallet.journal_checks();
+        Box::pin(paid(wallet, &request)).await?;
+        made += 1;
+        let pay_request = wallet.journal_checks() - start;
+        // The first list of a handle verifies every entry it shows, later ones what changed.
+        Box::pin(wallet.payments()).await?;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.payments()).await?;
+        let payments = wallet.journal_checks() - start;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.resume_payments()).await?;
+        let resume_payments = wallet.journal_checks() - start;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.requests()).await?;
+        let requests = wallet.journal_checks() - start;
+        counts.push([
+            ("pay_request", pay_request),
+            ("payments", payments),
+            ("resume_payments", resume_payments),
+            ("requests", requests),
+        ]);
+    }
+    assert_eq!(counts[0], counts[1], "after {PAST_PAYMENTS:?} payments");
+    Ok(())
 }
 
 /// `values` at N and at 8N.

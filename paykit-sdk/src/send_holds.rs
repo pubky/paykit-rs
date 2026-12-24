@@ -844,9 +844,10 @@ impl Paykit {
 
     /// Make the current delivery operation observe a service time before a held message
     /// can go, when it hasn't yet and one waits: one read of the lists, which a response
-    /// answers (Paykit spec 8.1). A read that fails observes nothing, and such messages
+    /// answers (Paykit spec 8.1). The operation sends the message `only`, or whatever the
+    /// client's next pass looks at. A read that fails observes nothing, and such messages
     /// wait for the next operation; the operation tries no other.
-    pub(crate) async fn observe_for_delivery(&mut self) -> Result<()> {
+    pub(crate) async fn observe_for_delivery(&mut self, only: Option<&str>) -> Result<()> {
         // A time observed spares the read only while the copy of the lists is fresh: a due
         // copy is read before a governed send all the same (Paykit spec 8.1).
         let fresh = self
@@ -858,7 +859,15 @@ impl Paykit {
         {
             return Ok(());
         }
-        let waiting = match self.app.queued_messages(crate::protocol::BACKUP_NAME).await {
+        let protocol = crate::protocol::BACKUP_NAME;
+        let queued = match only {
+            Some(msg_id) => {
+                let one = self.app.queued_message(protocol, msg_id).await;
+                one.map(Vec::from_iter)
+            }
+            None => self.app.queued_for_flush(protocol).await,
+        };
+        let waiting = match queued {
             // One the client holds waits for its release, which a read doesn't bring.
             Ok(queued) => queued.iter().any(|queued| {
                 !queued.resend
