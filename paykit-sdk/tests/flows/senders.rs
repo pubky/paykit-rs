@@ -719,7 +719,7 @@ async fn test_retry_delivery_sends_a_request_the_passes_leave_out() {
         shop.flush().await.unwrap();
         finish_all(&mut shop).await;
         assert_eq!(asked(&w, from, "/inbox"), 1);
-        assert_eq!(received(&mut wallet).await, [id.clone()]);
+        assert_eq!(received(&mut wallet).await, std::slice::from_ref(&id));
 
         // Accepted already: it answers so, and nothing is asked of anyone.
         let from = w.router.log().len();
