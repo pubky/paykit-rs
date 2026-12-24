@@ -1,9 +1,10 @@
-//! The HTTPS client of the relay a sign-in link names (Dispatch wire 3.10.1).
+//! The HTTPS client for a URL another party chose: the relay a sign-in link names (Dispatch
+//! wire 3.10.1), and a swap provider's quote endpoint (`specs/swap/spec.md` Section 3).
 //!
-//! An app's link chooses the relay, so nothing of its address is trusted: requests go over
-//! HTTPS to port 443 of public addresses only, and neither a redirect nor a proxy is followed.
-//! It is the wallet's own sign-in client ([`relay_client`]) with those limits added, so it
-//! carries its own TLS provider and root certificates too.
+//! Nothing of such an address is trusted: requests go over HTTPS to port 443 of public addresses
+//! only, and neither a redirect nor a proxy is followed. It is the wallet's own sign-in client
+//! ([`relay_client`]) with those limits added, so it carries its own TLS provider and root
+//! certificates too.
 
 use crate::{approval::relay_client, WalletError};
 use pubky_dispatch_client::approval::{Error, InboxHttp};
@@ -72,6 +73,11 @@ impl RelayClient {
         };
         let client = builder.build().map_err(|_| unavailable())?;
         Ok(Self { client, relays })
+    }
+
+    /// Whether it contacts public addresses over HTTPS only.
+    pub(crate) fn public_only(&self) -> bool {
+        self.relays == Relays::Public
     }
 }
 
