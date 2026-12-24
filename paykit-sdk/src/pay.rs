@@ -11211,23 +11211,25 @@ impl Paykit {
             .await
     }
 
-    /// The refusal of every automatic payment to `payee`, a repeat included, while a message
-    /// that names them as its sender waits before this app has judged it: on its feed, for
-    /// whatever reason, or stored because its sender couldn't be checked. It may be their
-    /// cancellation or `allowance_end` (Paykit spec 8.1, "Messages not judged yet"). `None` when
-    /// none waits. A payment the user starts never asks.
+    /// The refusal of every automatic payment to `payee`, a repeat included, and of an
+    /// acceptance under an Allowance, while a message that names them as its sender waits before
+    /// this app has judged it (Paykit spec 8.1, "Messages not judged yet"; 8.2): on its feed, for
+    /// whatever reason; stored because its sender couldn't be checked, or not readable; or their
+    /// cancellation or `allowance_end`, stored for whatever reason before this app keeps its
+    /// stop ([`Paykit::stores_unkept_stop`]). `None` when none waits. What the user starts never
+    /// asks.
     ///
-    /// Answered from the client's own state, asking no service. The refusal is temporary: the
-    /// receive that judges the message ends it. The sender isn't verified yet, so a message that
-    /// names the payee falsely delays their automatic payments until then, and does no more.
+    /// Answered from this app's own state, asking no service. The refusal is temporary: it ends
+    /// once the message is judged or no longer stored. A sender not verified yet may be named
+    /// falsely, which delays what is automatic to the payee until then, and does no more.
     pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
-        Ok(self
-            .app
-            .has_undecided_from(payee)
-            .await?
-            .then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+        let waits =
+            self.app.has_undecided_from(payee).await? || self.stores_unkept_stop(payee).await?;
+        Ok(
+            waits.then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "Paykit spec 8.1: a message from the payee waits to be judged",
-            ))))
+            ))),
+        )
     }
 
     /// Whether `entry` is held from an automatic handoff, a first handoff or a repeat, as

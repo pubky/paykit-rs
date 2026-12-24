@@ -3535,7 +3535,7 @@ impl Paykit {
 
     /// How the Allowance at `record` has stopped, as the record this app holds or a kept
     /// conflict shows it; `None` while it runs.
-    async fn stopped_as(&mut self, record: &[u8; 32]) -> Result<Option<ConsentEnd>> {
+    pub(crate) async fn stopped_as(&mut self, record: &[u8; 32]) -> Result<Option<ConsentEnd>> {
         Ok(match Box::pin(self.held_allowance(record)).await? {
             Some(held) if held.conflicted.is_some() => Some(ConsentEnd::Conflicted),
             Some(held) if held.end.is_some() => Some(ConsentEnd::Ended),
