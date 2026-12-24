@@ -19,9 +19,9 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    Alert, AppFate, IdentitySecret, KeyRecoveryConfirmed, KeyRecoveryKind, KeyRecoveryStop,
-    KeyRecoverySurvey, RecordsFault, Refusal, RestoredSigner, Signer, SignerEnv, SignerError,
-    SignerStatus, Source, UserAction,
+    Alert, AppFate, AppStanding, IdentitySecret, KeyRecoveryConfirmed, KeyRecoveryKind,
+    KeyRecoveryStop, KeyRecoverySurvey, RecordsFault, Refusal, RestoredSigner, Signer, SignerEnv,
+    SignerError, SignerStatus, Source, UserAction,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -233,8 +233,9 @@ struct Held {
     service_keys: BTreeSet<[u8; 32]>,
     /// The installation this device's signer records are of, where they read.
     install: Option<[u8; 16]>,
-    /// The apps these records list without their certificate. A start that stopped had revoked
-    /// them already, so the survey no longer shows that their certificate wasn't found.
+    /// The apps these records revoke and hold no certificate of. A start that stopped found none,
+    /// and the survey only shows them as revoked since. An app that another installation approved
+    /// can be listed here without its certificate too, but isn't revoked for that.
     unheld: Vec<[u8; 16]>,
     /// Whether these records hold a start its Dispatch hasn't taken.
     pending: bool,
@@ -379,9 +380,12 @@ impl StartAgain {
                 stored = signer.identity_doc().ok().flatten();
                 first = stored_origin(&signer).ok().flatten();
                 install = Some(signer.install_id());
-                let apps = signer.apps().unwrap_or_default().into_iter();
-                let listed = apps.filter(|app| app.listed_cert.is_some() && app.cert.is_none());
-                unheld = listed.map(|app| app.app_id).collect();
+                for app in signer.apps().unwrap_or_default() {
+                    let revoked = matches!(app.standing, AppStanding::Revoking { .. });
+                    if revoked && app.cert.is_none() {
+                        unheld.push(app.app_id);
+                    }
+                }
                 if let SignerStatus::Recovering { origin }
                 | SignerStatus::RecoveryRefused { origin } = signer.status()
                 {

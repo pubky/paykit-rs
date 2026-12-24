@@ -22,6 +22,7 @@ use pubky_dispatch_core::{
     keys::IdentityKey,
     records::{AccountObservationBody, EnrollmentAnswer},
 };
+use pubky_dispatch_signer::AppStanding;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::atomic::AtomicU32};
 use tokio::sync::Notify;
@@ -1593,6 +1594,51 @@ async fn names_an_app_a_stopped_start_revoked(world: &World) -> TestResult {
 fn test_start_account_again_names_an_app_a_stopped_start_revoked() {
     run(Backend::Scripted, names_an_app_a_stopped_start_revoked);
     run(Backend::Service, names_an_app_a_stopped_start_revoked);
+}
+
+/// Another installation approved an app, and this device's records took that version up without
+/// the app's certificate. The start doesn't name the app: it keeps it, or the user had removed it
+/// there since.
+async fn names_no_app_that_another_approved(world: &World) -> TestResult {
+    let names = ["kept", "removed"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, _) = joined(world, &id).await?;
+        wallet.shutdown().await?;
+        let ring = Installation::new(world, &id)?;
+        ring.take_over().await?;
+        let other = ring.join(ring.ask(2).await?).await?;
+        let app: [u8; 16] = fixed(other.app_id().await?, "app id")?;
+        other.shutdown().await?;
+        own.at_start().await?;
+        own.with_signer(async |signer| {
+            let apps = signer.apps()?;
+            let app = apps.iter().find(|a| a.app_id == app).ok_or("not listed")?;
+            assert_eq!(app.standing, AppStanding::Listed, "{case}");
+            assert!(app.listed_cert.is_some() && app.cert.is_none(), "{case}");
+            Ok(())
+        })
+        .await?;
+        if case == "removed" {
+            ring.with_signer(async |signer| {
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                signer.revoke(app, None, confirmed).await?;
+                Ok(())
+            })
+            .await?;
+        }
+        lose(world, &id, true).await?;
+        let first = own.sign_again().await?;
+        let held = at_dispatch(world, &id).await?;
+        assert_eq!(held.listed_cert(&app).is_some(), case == "kept", "{case}");
+        assert!(first.cut_off.is_empty(), "{case}: {:?}", first.cut_off);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_names_no_app_that_another_approved() {
+    run(Backend::Scripted, names_no_app_that_another_approved);
+    run(Backend::Service, names_no_app_that_another_approved);
 }
 
 /// The start that stopped is taken by the Dispatch, which loses it again before it takes the
