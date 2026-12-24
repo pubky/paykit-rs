@@ -27,7 +27,10 @@
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{Protocol, ScopeDef};
 
-use crate::scopes::{check_requested_scopes, permissions_for, PAYKIT_PREFIX, PAYKIT_SCOPE_NAMES};
+use crate::scopes::{
+    check_requested_scopes, permissions_for, PaykitScope, ScopeName, PAYKIT_PREFIX,
+    PAYKIT_SCOPE_NAMES,
+};
 
 /// Paykit's protocol on the Dispatch, for the signer's `Protocols` set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +86,16 @@ impl Protocol for PaykitProtocol {
     /// an app requires in its own certificate.
     fn permissions(&self, scopes: &[&str]) -> Vec<Permission> {
         permissions_for(&owned(scopes))
+    }
+
+    /// A labelled selling scope `paykit_request:<label>` belongs to one current app at a time,
+    /// so that no two selling apps read and answer each other's sales (Paykit spec 3.1). Every
+    /// other scope, plain `paykit_request` included, may be held by several.
+    fn one_app(&self, scope: &str) -> bool {
+        matches!(
+            PaykitScope::classify(scope),
+            ScopeName::Paykit(PaykitScope::RequestLabel(_))
+        )
     }
 }
 
@@ -208,6 +221,19 @@ mod tests {
             terms(&protocols, &scopes).keyed,
             keyed_scopes(&names(&scopes))
         );
+    }
+
+    #[test]
+    fn test_signer_protocol_gives_a_selling_label_to_one_app() {
+        let protocols = paykit();
+        for scope in ["paykit_request:shop1", "paykit_request:paykit"] {
+            assert!(protocols.one_app(scope), "{scope}");
+        }
+        let labels = ["paykit_request:", "paykit_request:Shop"];
+        let others = ["paykit_ext:paykit-cap", "paykit_pay:x", "request:shop1"];
+        for scope in PAYKIT_SCOPE_NAMES.into_iter().chain(labels).chain(others) {
+            assert!(!protocols.one_app(scope), "{scope}");
+        }
     }
 
     #[test]

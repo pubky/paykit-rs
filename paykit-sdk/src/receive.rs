@@ -66,6 +66,7 @@ use crate::notices::{KeptNotice, NoticeKind};
 use crate::paykit::Paykit;
 use crate::protocol::writes_payee_label;
 use crate::records::{list_target, KeptMessage};
+use crate::requests::OwnCancellation;
 use crate::state::{self, key, OwnBlockMark, Tx};
 
 /// Why an effect wasn't built.
@@ -1743,9 +1744,12 @@ fn period_details_effect(
     };
     // A kept stop is read back as a restore reads it, bound to its key: one that doesn't
     // verify is corrupt state, never taken as a stop that drops the details. Whether it
-    // stops the request is the one rule of every reader of a stop.
-    let kept_stops = key::kept_cancellations(&cx.record_key(&request_target.record_target())?);
-    let mut stopped = false;
+    // stops the request is the one rule of every reader of a stop. The user's own
+    // cancellation, not recorded yet, stops it too ([`Paykit::kept_stop`]).
+    let record_key = cx.record_key(&request_target.record_target())?;
+    let kept_stops = key::kept_cancellations(&record_key);
+    let users = key::own_cancellation(&record_key);
+    let mut stopped = state::cx_get::<OwnCancellation>(cx, &users)?.is_some();
     for (_, kept) in state::cx_scan::<KeptMessage>(cx, &kept_stops)? {
         let stop = kept.stored(&own).map_err(|_| Fail::corrupt())?;
         stopped |= crate::requests::stop_applies(&stop, Some(&record));
@@ -2449,8 +2453,11 @@ pub(crate) enum ClaimReadAfter {
 
 /// What `error`, a failed read of a receipt's claim at a stored receipt's later write, comes
 /// to, by the rule of the first read ([`claim_read_refused_for_good`]): a Dispatch that doesn't
-/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error.
+/// answer, a wallet-wide stop and a failure that isn't the Dispatch's answer are the error. A
+/// refusal with a code the client doesn't know says nothing of the claim (Dispatch wire 7.6),
+/// so it is never one for good: the claim is read again.
 pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> ClaimReadAfter {
+    use pubky_dispatch_client::{app::AppError, error::ClientError};
     if crate::pay::dispatch_unavailable(error)
         || crate::pay::stops_resume(&crate::error::PaykitError::Client(error.clone()))
     {
@@ -2464,7 +2471,10 @@ pub(crate) fn claim_read_after(error: &pubky_dispatch_client::app::AppError) -> 
                 ClaimReadAfter::ReadAgain
             }
         }
-        None => ClaimReadAfter::Error,
+        None => match error.unkept() {
+            AppError::Dispatch(ClientError::UnknownCode { .. }) => ClaimReadAfter::ReadAgain,
+            _ => ClaimReadAfter::Error,
+        },
     }
 }
 
@@ -4321,8 +4331,10 @@ impl Paykit {
     /// It fails closed: a refused or failed read drops the time of the last one
     /// ([`key::LISTS_READ`]), so the copy of the lists isn't known to be complete, and the
     /// receive step defers every message that would create state until a read succeeds, at
-    /// a later receive. Updates to held records still apply meanwhile. A store failure or an
-    /// alarm is an error.
+    /// a later receive. Updates to held records still apply meanwhile. So it does while a
+    /// block floor raise the read owed got no answer: the caller goes on, on a copy not known,
+    /// and is never told of that batch, which isn't its own. A store failure or an alarm is an
+    /// error.
     pub(crate) async fn refresh_lists_when_due(&mut self) -> crate::error::Result<()> {
         // No Paykit action under a certificate Paykit refuses, a read made as the app and a
         // local write included (Paykit spec 7.2, "The restored certificate").
@@ -4560,7 +4572,9 @@ impl Paykit {
         Ok(self.app.admits(pubky).await?)
     }
 
-    /// Record a payer's observed unblock together with the shared floor it requires.
+    /// Record a payer's observed unblock together with the shared floor it requires. A raise
+    /// the client keeps unanswered is [`crate::NotNowReason::FloorUnreadable`]
+    /// ([`crate::floor::raise_kept`]).
     pub(crate) async fn record_lists(
         &mut self,
         lists: pubky_dispatch_client::client::answers::AllowList,
@@ -4657,7 +4671,8 @@ impl Paykit {
                 // which would hold every payment, intake and send (Paykit spec 8.1; Paykit
                 // wire 5.6).
                 Err(error) if crate::floor::is_raise_left_owed(&error) => {}
-                Err(error) => return Err(error),
+                // One the client keeps unanswered leaves the copy not known until it settles.
+                Err(error) => return Err(crate::floor::raise_kept(error)),
             }
             // The copy of the flagged senders went with the deny list above, from this read.
             let mut read = Tx::default();
@@ -4827,7 +4842,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// As [`Paykit::block`].
+    /// As [`Paykit::block`]; [`crate::Refusal::NotNow`]
+    /// ([`crate::NotNowReason::FloorUnreadable`]) for a raise that got no answer, until it
+    /// settles.
     pub async fn unblock(&mut self, pubky: &[u8; 32]) -> crate::error::Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -5679,9 +5696,30 @@ mod tests {
                     current: serde_json::Value::Null,
                     known_version: None,
                     retry_after: None,
+                    head_present: false,
                 },
             );
             assert_eq!(super::claim_read_after(&answer), later, "{code:?}");
+        }
+        // A code the client doesn't know says nothing of the claim (Dispatch wire 7.6): never
+        // refused for good, whatever its status. One like `503` is no answer now.
+        for (status, later) in [
+            (400, After::ReadAgain),
+            (403, After::ReadAgain),
+            (404, After::ReadAgain),
+            (409, After::ReadAgain),
+            (429, After::ReadAgain),
+            (408, After::Error),
+            (503, After::Error),
+        ] {
+            let answer = pubky_dispatch_client::app::AppError::Dispatch(
+                pubky_dispatch_client::error::ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after: None,
+                },
+            );
+            assert_eq!(super::claim_read_after(&answer), later, "{status}");
         }
         // A failure that isn't the Dispatch's answer decides nothing.
         assert_eq!(

@@ -54,7 +54,7 @@ use pubky_dispatch_client::app::{
     Refusal as ClientRefusal, Unopened,
 };
 use pubky_dispatch_core::enc::serde_b64;
-use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::http::Retry;
 use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -1347,7 +1347,9 @@ impl Paykit {
             return Ok(false);
         };
         let sealed = self.sealed_payer_records().await?;
-        Ok(before.iter().any(|record| !sealed.contains(record)))
+        Ok(before
+            .iter()
+            .any(|record| sealed.binary_search(record).is_err()))
     }
 
     /// The keys of the payer's activity records that wait for a scope key ([`awaits_key`]), in
@@ -2246,11 +2248,16 @@ pub(crate) fn value_awaits_key() -> crate::error::PaykitError {
 }
 
 /// A listing the network or the Dispatch couldn't answer now, as a payment's Dispatch read
-/// counts it ([`crate::pay::dispatch_unavailable`]), or a `429`: a record's absence then
+/// counts it ([`crate::pay::dispatch_unavailable`]), or a `429` asking for a later try, one
+/// with a code the client doesn't know included (Dispatch wire 7.6): a record's absence then
 /// decides nothing.
 fn unanswered(error: &PaykitError) -> bool {
-    matches!(error, PaykitError::Client(client) if crate::pay::dispatch_unavailable(client))
-        || error.code() == Some(ErrorCode::RateLimited)
+    let PaykitError::Client(client) = error else {
+        return false;
+    };
+    crate::pay::dispatch_unavailable(client)
+        || matches!(client.unkept(), AppError::Dispatch(answer)
+            if answer.retry() == Some(Retry::AfterRetryAfter))
 }
 
 /// A failure of this app's own: its store or an alarm.
@@ -2330,6 +2337,7 @@ impl HoldReads {
 #[cfg(test)]
 mod tests {
     use pubky_dispatch_client::error::{ClientError, StoreError, TransportError};
+    use pubky_dispatch_core::http::ErrorCode;
 
     use super::*;
 
@@ -2735,6 +2743,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         }))
     }
 
@@ -2819,6 +2828,30 @@ mod tests {
         assert!(unanswered(&dispatch(ErrorCode::RateLimited)));
         assert!(unanswered(&dispatch(ErrorCode::Unavailable)));
         assert!(!unanswered(&dispatch(ErrorCode::PermissionMissing)));
+        assert!(!unanswered(&dispatch(ErrorCode::QuotaExceeded)));
+    }
+
+    #[test]
+    fn test_listing_unanswered_by_an_unknown_code_only_where_its_status_asks_for_a_later_try() {
+        // Dispatch wire 7.6: read by its status.
+        for (status, later) in [
+            (400, false),
+            (403, false),
+            (404, false),
+            (409, false),
+            (408, true),
+            (425, true),
+            (429, true),
+            (500, true),
+            (503, true),
+        ] {
+            let error = PaykitError::Client(AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "a_later_code".into(),
+                retry_after: None,
+            }));
+            assert_eq!(unanswered(&error), later, "{status}");
+        }
     }
 
     #[test]

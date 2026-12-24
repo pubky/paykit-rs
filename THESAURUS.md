@@ -64,12 +64,12 @@
 - **Related terms**: Paykit scope, Dispatch permission, App certificate
 
 ### Labelled selling scope
-- **Definition**: A scope `paykit_request:<label>`, a sub-scope of `paykit_request`, that lets a hosted selling app act as payee for its own sales only. A certificate holds `paykit_request` or labels, never both, and at most 8 labels; its keys are label keys, derived from the `paykit_request` key (Paykit spec 3.1, 3.5).
+- **Definition**: A scope `paykit_request:<label>`, a sub-scope of `paykit_request`, that lets a hosted selling app act as payee for its own sales only. A certificate holds `paykit_request` or labels, never both, and the signer issues at most 8 labels; its keys are label keys, derived from the `paykit_request` key (Paykit spec 3.1, 3.5).
 - **NOT**: A display name; labels should be opaque, like `shop1`.
 - **Related terms**: Paykit scope, Sub-scope, Payment Request, Activity record
 
 ### Extension scope
-- **Definition**: A scope `paykit_ext:<prefix>`, such as `paykit_ext:paykit-cap`, covering every extension kind `<prefix>.<name>`. It has no scope keys; a certificate holds at most 8, and the prefix always starts with `paykit-` (Paykit spec 3.1).
+- **Definition**: A scope `paykit_ext:<prefix>`, such as `paykit_ext:paykit-cap`, covering every extension kind `<prefix>.<name>`. It has no scope keys; the signer issues at most 8, and the prefix always starts with `paykit-` (Paykit spec 3.1).
 - **Related terms**: Extension kind, Paykit scope
 
 ### Extension kind

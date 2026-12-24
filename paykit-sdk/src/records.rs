@@ -31,6 +31,7 @@ use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
+use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -392,6 +393,17 @@ pub(crate) fn content_disputed(record: &SharedRecord) -> bool {
             ))
 }
 
+/// Whether the app holds the write at `version` in `held` and its next write builds on that
+/// very write: not on one it refused or didn't take, nor on another upload at the same version
+/// (Dispatch spec 8.2, 12.6).
+fn builds_on_write_at(held: &SharedRecord, version: RecordVersion) -> bool {
+    !version.is_none()
+        && held.version == version
+        && !held.flagged
+        && !held.not_taken
+        && !held.different_write_at_held_version
+}
+
 /// A recovery upload can leave the app's accepted contents and its next write at
 /// different signed operations of the same version (Dispatch spec 12.6). A record seen
 /// divergent is paused instead, for the user's confirmation ([`crate::divergent`]).
@@ -412,11 +424,40 @@ fn usable_activity(held: Option<SharedRecord>) -> Result<Option<SharedRecord>> {
 }
 
 /// The handle's verified certificates, with the own certificate they were verified under:
-/// the memo is emptied when the handle takes another (`Paykit::certificates`).
+/// the memo is emptied when the handle takes another ([`read_through`]).
 #[derive(Debug, Default)]
 pub(crate) struct Certificates {
     own: Option<[u8; 32]>,
     memo: CertificateMemo,
+    /// How many activity values were read through it ([`Paykit::activity_reads`]).
+    #[cfg(feature = "test-support")]
+    reads: u64,
+}
+
+/// `value` read as an activity record `identity` holds on `side`, every check in full but
+/// the certificates', which go through `certs` ([`CertificateMemo`]), emptied first when
+/// `own`, the app's own certificate, isn't the one it was filled under: the handle took a
+/// renewal since.
+pub(crate) fn read_through(
+    certs: &std::sync::Mutex<Certificates>,
+    own: &AppCert,
+    value: &[u8],
+    identity: &[u8; 32],
+    side: ActivitySide,
+) -> paykit_lib::Result<ActivityRecord> {
+    let mut certs = certs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let own = own.hash();
+    if certs.own != Some(own) {
+        certs.memo.clear();
+        certs.own = Some(own);
+    }
+    #[cfg(feature = "test-support")]
+    {
+        certs.reads = certs.reads.saturating_add(1);
+    }
+    ActivityRecord::read_with(value, identity, side, &mut certs.memo)
 }
 
 impl Paykit {
@@ -468,29 +509,10 @@ impl Paykit {
         self.activity_binds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = self.identity();
-        let record = {
-            let mut certs = self.certificates();
-            ActivityRecord::read_with(value, &own, side, &mut certs.memo).ok()?
-        };
+        let record = read_through(&self.certificates, self.app.cert(), value, &own, side).ok()?;
         bind_read(record, &own, side, label, &held.key, |t| {
             self.app.record_key(t).ok()
         })
-    }
-
-    /// The handle's memo of verified certificates ([`CertificateMemo`]), emptied first
-    /// when the app's own certificate isn't the one it was filled under: the handle took a
-    /// renewal since.
-    fn certificates(&self) -> std::sync::MutexGuard<'_, Certificates> {
-        let mut certs = self
-            .certificates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let own = self.app.cert().hash();
-        if certs.own != Some(own) {
-            certs.memo.clear();
-            certs.own = Some(own);
-        }
-        certs
     }
 
     /// How many certificates this handle verified in full ([`CertificateMemo::verifications`]).
@@ -502,6 +524,17 @@ impl Paykit {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .memo
             .verifications()
+    }
+
+    /// How many activity values this handle read and checked since it was built: the records
+    /// it bound ([`Paykit::activity_binds`]) and the receipts it retained. For tests that
+    /// guard how often a credit reads one.
+    #[cfg(feature = "test-support")]
+    pub fn activity_reads(&self) -> u64 {
+        self.certificates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reads
     }
 
     /// The activity record at `target`, read from the Dispatch when the app holds none.
@@ -530,15 +563,26 @@ impl Paykit {
         stored: StoredMessage,
         conditions: Vec<Condition>,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
-        self.placed_write_with(target, counterparty, role, stored, conditions, false, false)
-            .await
+        self.placed_write_with(
+            target,
+            counterparty,
+            role,
+            stored,
+            conditions,
+            &[],
+            false,
+            false,
+        )
+        .await
     }
 
-    /// [`Paykit::placed_write`], setting `manual_only` (Paykit wire 5.3) on a record it opens
+    /// [`Paykit::placed_write`], dropping the Billing Periods `finished` from
+    /// `attempted_periods`, each of whose claims `conditions` name at the step read (Paykit
+    /// wire 5.3; [`Paykit::finished_periods`]); setting `manual_only` on a record it opens
     /// when `manual_only`: a one-time request that came back after the user's block
     /// (`receive.rs`); and, when `reflect_only`, the write that reflects `stored` by its
     /// `msg_id` alone, leaving every role as it is ([`activity::reflect`]).
-    #[allow(clippy::too_many_arguments)] // the write's target and message, and its two flags
+    #[allow(clippy::too_many_arguments)] // the write's target and message, and what it changes
     pub(crate) async fn placed_write_with(
         &mut self,
         target: &ActivityTarget,
@@ -546,6 +590,7 @@ impl Paykit {
         role: Role,
         stored: StoredMessage,
         conditions: Vec<Condition>,
+        finished: &[u64],
         manual_only: bool,
         reflect_only: bool,
     ) -> Result<Option<(Vec<Condition>, OpKind)>> {
@@ -570,6 +615,9 @@ impl Paykit {
         if !placed {
             return Ok(None);
         }
+        record
+            .attempted_periods
+            .retain(|period| !finished.contains(period));
         if manual_only && opens {
             record.manual_only = true;
         }
@@ -587,16 +635,17 @@ impl Paykit {
             .lists_read_of(payee)
             .await?
             .into_iter()
-            .map(|(list, _)| list)
+            .map(|(list, _, _)| list)
             .collect())
     }
 
-    /// As [`Paykit::lists_of`], each with the version of the write whose content it is: the
-    /// write the app took, never one it refused (Dispatch spec 8.2).
+    /// As [`Paykit::lists_of`], each with the version of the write whose content it is, the
+    /// write the app took, never one it refused (Dispatch spec 8.2), and whether that write
+    /// is doubtful: no automatic payment relies on it (Dispatch spec 10.3 check 2, 12.2).
     pub(crate) async fn lists_read_of(
         &self,
         payee: &[u8; 32],
-    ) -> Result<Vec<(PaymentListRecord, RecordVersion)>> {
+    ) -> Result<Vec<(PaymentListRecord, RecordVersion, bool)>> {
         let own = self.identity();
         let mut out = Vec::new();
         for record in self.app.records_of(Collection::PaymentLists.name()).await? {
@@ -608,10 +657,46 @@ impl Paykit {
                 continue;
             };
             if &list.payee == payee {
-                out.push((list, record.version));
+                out.push((list, record.version, record.doubtful));
             }
         }
         Ok(out)
+    }
+
+    /// The condition on the `payment_lists` record at `key` that its current write is still
+    /// the one `list` was read from, at `version` ([`Paykit::lists_read_of`]).
+    ///
+    /// Over a write taken from a recovery upload, the version alone never holds, and two
+    /// uploads can share one: the client's `record_current` names the exact write instead
+    /// (Dispatch wire 6.2, 6.3). It is taken only while the app still builds on the very write
+    /// the list was read from. Over any other, one it refused included, the condition stays on
+    /// that version, which the record is no longer at, so the attempt fails (Paykit spec 8.4,
+    /// wire 5.4).
+    ///
+    /// No other condition of the client's is taken. For a record the service no longer holds
+    /// it names the absent record, version `{0, 0}`, which would hold there: the attempt would
+    /// pay from a list whose marks are gone, and a single-use endpoint's would create the
+    /// record again. The app keeps its copy of such a record and pays nothing from it (Paykit
+    /// spec 6, "Missing history" and "A record that disappears").
+    pub(crate) async fn list_condition(
+        &self,
+        key: [u8; 32],
+        list: &PaymentListRecord,
+        version: RecordVersion,
+    ) -> Result<Condition> {
+        let held = self.app.shared_record(&key).await?;
+        let read = held
+            .filter(|held| builds_on_write_at(held, version))
+            .and_then(|held| PaymentListRecord::read(held.content.value()?, &self.identity()).ok());
+        if let Some(read) = read {
+            let current = self.app.record_condition(&key).await?;
+            if matches!(current, Condition::RecordCurrent { key: at, deleted: false, .. } if at == key)
+                && read.to_json()? == list.to_json()?
+            {
+                return Ok(current);
+            }
+        }
+        Ok(Condition::RecordVersion { key, version })
     }
 
     /// Sign `body` once as a message of `kind` to `to`, keeping nothing and sending nothing
@@ -693,10 +778,10 @@ impl Paykit {
     }
 
     /// Place `signed` in its `role` of the record at `target` and queue it, in one batch with
-    /// `conditions` on the record write and the local writes `local` (Dispatch spec 8.2): the
-    /// message goes out only if the record write is applied. Returns the `msg_id`. Nothing is
-    /// sent: the caller flushes. The way an own message goes into a record: never stored
-    /// without being queued, so one in a record is one to be sent (module docs).
+    /// what goes `with` it (Dispatch spec 8.2): the message goes out only if the record write
+    /// is applied. Returns the `msg_id`. Nothing is sent: the caller flushes. The way an own
+    /// message goes into a record: never stored without being queued, so one in a record is
+    /// one to be sent (module docs).
     ///
     /// # Errors
     ///
@@ -707,25 +792,35 @@ impl Paykit {
         signed: SignedMessage,
         target: &ActivityTarget,
         role: Role,
-        conditions: Vec<Condition>,
-        local: Vec<LocalWrite>,
+        with: WrittenWith,
     ) -> Result<String> {
         let stored = self.own_copy(&signed)?;
         refuse_unless_may_send(self.app.cert().scopes(), &stored, target)?;
         let write = self
-            .placed_write(target, signed.to(), role, stored, conditions)
+            .placed_write_with(
+                target,
+                signed.to(),
+                role,
+                stored,
+                with.conditions,
+                &with.finished,
+                false,
+                false,
+            )
             .await?;
-        self.queue_activity_write(signed, target, write, local)
+        self.queue_activity_write(signed, target, write, with.local, with.id_kept_at)
             .await
     }
 
-    /// Queue the original message and the record write that makes it deliverable together.
+    /// Queue the original message and the record write that makes it deliverable together, the
+    /// client saving the ID of the batch it keeps at `marker`, when given ([`id_kept_at`]).
     pub(crate) async fn queue_activity_write(
         &mut self,
         signed: SignedMessage,
         target: &ActivityTarget,
         write: Option<(Vec<Condition>, OpKind)>,
         local: Vec<LocalWrite>,
+        marker: Option<String>,
     ) -> Result<String> {
         let msg_id = signed.msg_id().to_owned();
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
@@ -743,6 +838,9 @@ impl Paykit {
                 return Ok(msg_id);
             }
         }
+        if let Some(marker) = marker {
+            batch = id_kept_at(batch, marker);
+        }
         match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
             Err(error) => {
@@ -755,12 +853,11 @@ impl Paykit {
     }
 
     /// Place `signed`, a rejection or payer's cancellation to a payee whose sends are held,
-    /// in its `role` of the record at `target` WITHOUT queuing it, in one batch with
-    /// `conditions` on the record write, the local writes `local`, and the held answer that
-    /// names it ([`crate::hold::HeldAnswer`]) for `request_hash` (Paykit spec 8.1, "Blocked
-    /// counterparties"). The record then stops every own app from paying or accepting the
-    /// request. The wallet that wrote the held answer can deliver it once sends to the
-    /// payee resume ([`Paykit::queue_own_again`]). Returns the `msg_id`.
+    /// in its `role` of the record at `target` WITHOUT queuing it, in one batch with what goes
+    /// `with` it and the held answer that names it ([`crate::hold::HeldAnswer`]) for
+    /// `request_hash` (Paykit spec 8.1, "Blocked counterparties"). The record then stops every
+    /// own app from paying or accepting the request. The wallet that wrote the held answer can
+    /// deliver it once sends to the payee resume ([`Paykit::queue_own_again`]). Returns the `msg_id`.
     ///
     /// # Errors
     ///
@@ -770,10 +867,10 @@ impl Paykit {
         signed: SignedMessage,
         target: &ActivityTarget,
         role: Role,
-        conditions: Vec<Condition>,
-        mut local: Vec<LocalWrite>,
+        with: WrittenWith,
         request_hash: [u8; 32],
     ) -> Result<String> {
+        let mut local = with.local;
         let msg_id = signed.msg_id().to_owned();
         let payee = signed.to();
         local.push(crate::state::local_put(
@@ -787,7 +884,16 @@ impl Paykit {
         )?);
         let stored = self.own_copy(&signed)?;
         let write = self
-            .placed_write(target, payee, role, stored, conditions)
+            .placed_write_with(
+                target,
+                payee,
+                role,
+                stored,
+                with.conditions,
+                &with.finished,
+                false,
+                false,
+            )
             .await?;
         let Some(entry) = write else {
             // The record reflects it already: the held answer alone, with the local writes.
@@ -796,14 +902,13 @@ impl Paykit {
                 .await?;
             return Ok(msg_id);
         };
-        match self
-            .submit(
-                OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
-                    .locals(local)
-                    .entry(entry),
-            )
-            .await
-        {
+        let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+            .locals(local)
+            .entry(entry);
+        if let Some(marker) = with.id_kept_at {
+            batch = id_kept_at(batch, marker);
+        }
+        match self.submit(batch).await {
             Ok(_) => Ok(msg_id),
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
@@ -813,6 +918,31 @@ impl Paykit {
             }
         }
     }
+}
+
+/// What goes in one batch with the write of an own message into its record
+/// ([`Paykit::send_with_record`], [`Paykit::record_held`]).
+#[derive(Default)]
+pub(crate) struct WrittenWith {
+    /// The conditions on the record write.
+    pub(crate) conditions: Vec<Condition>,
+    /// The Billing Periods the write drops ([`Paykit::placed_write_with`]).
+    pub(crate) finished: Vec<u64>,
+    /// The local writes made only if the batch is applied (Dispatch spec 8.2).
+    pub(crate) local: Vec<LocalWrite>,
+    /// The local key at which the client saves the batch's ID ([`id_kept_at`]), for a caller
+    /// that has to find the batch again without the call's answer.
+    pub(crate) id_kept_at: Option<String>,
+}
+
+/// `batch`, with the client saving its ID at the local key `marker` in the commit that keeps
+/// it, before it is sent, and removing it when the batch applies. A batch that ends any other
+/// way leaves the marker, which the next batch under it needs gone.
+pub(crate) fn id_kept_at(batch: OpBatch, marker: String) -> OpBatch {
+    let marker = marker.into_bytes();
+    batch
+        .keep_id_at(marker.clone())
+        .local(LocalWrite::Delete { key: marker })
 }
 
 /// Bind an activity record value held at `key` under the policy of `label` (Paykit wire
@@ -991,6 +1121,48 @@ pub(crate) fn conflict(error: PaykitError) -> PaykitError {
         PaykitError::Conflict("the record changed meanwhile".into())
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod list_condition_tests {
+    use super::*;
+    use pubky_dispatch_client::app::RecordContent;
+
+    #[test]
+    fn test_list_condition_names_only_the_write_the_list_was_read_from() {
+        let version = RecordVersion::new(1, 2);
+        let held = SharedRecord {
+            key: [4; 32],
+            collection: Collection::PaymentLists.name().into(),
+            policy: Collection::PaymentLists.fixed_policy(),
+            version,
+            authenticated: true,
+            writer: [5; 16],
+            written_at_ms: Some(10),
+            content: RecordContent::Value(b"{}".to_vec()),
+            doubtful: false,
+            flagged: false,
+            not_taken: false,
+            different_write_at_held_version: false,
+            divergent: false,
+        };
+        assert!(builds_on_write_at(&held, version));
+        assert!(!builds_on_write_at(&held, RecordVersion::new(1, 3)));
+        for follow in [
+            |r: &mut SharedRecord| r.flagged = true,
+            |r: &mut SharedRecord| r.not_taken = true,
+            |r: &mut SharedRecord| r.different_write_at_held_version = true,
+        ] {
+            let mut other = held.clone();
+            follow(&mut other);
+            assert!(!builds_on_write_at(&other, version), "{other:?}");
+        }
+        let absent = SharedRecord {
+            version: RecordVersion::NONE,
+            ..held
+        };
+        assert!(!builds_on_write_at(&absent, RecordVersion::NONE));
     }
 }
 
@@ -1258,7 +1430,7 @@ mod own_message_tests {
         // Each requested delivery is queued with the write of the signed message.
         let send = body(text("records.rs"), "send_with_record");
         assert!(send.contains("self.own_copy(&signed)"));
-        assert!(send.contains("self.queue_activity_write(signed, target, write, local)"));
+        assert!(send.contains("self.queue_activity_write(signed, target, write, with.local"));
         let queue = body(text("records.rs"), "queue_activity_write");
         assert!(queue.contains(".queue(signed.clone())"));
         // A message queued alone goes into the outbox in the commit of its local writes, such
@@ -1456,7 +1628,7 @@ mod send_tests {
             let bob_tip = w.bob.dispatch().tip_seq();
             let alice_tip = w.alice.dispatch().tip_seq();
             let refused = shop2
-                .send_with_record(signed, &target, Role::Cancellation, Vec::new(), Vec::new())
+                .send_with_record(signed, &target, Role::Cancellation, WrittenWith::default())
                 .await
                 .unwrap_err();
             assert!(

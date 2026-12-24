@@ -26,8 +26,10 @@ pub(super) enum Purpose {
     /// Evidence already verified and retained under this installation's grant checkpoint.
     /// Once the signer drops its generation's service key (Dispatch spec 4.3),
     /// the retained proof can still date the write for the grant's accounting. The writer's
-    /// signature, the proof's binding to the operation, the certificate in force and the
-    /// grant's history are all still checked.
+    /// signature, the proof's binding to the operation and the certificate in force are all
+    /// still checked. A provider loss doesn't undo what this installation accepted before it:
+    /// whether a payment may still stand on it is asked of the checkpoint
+    /// ([`super::checkpoint::ExecutorCheckpoint::lost`]).
     Established,
 }
 
@@ -36,10 +38,9 @@ impl Purpose {
     /// `current` with the last provider loss at `recovery_from` ([`AppliedOperation::applied`]).
     fn admits(self, generation: u64, current: u64, recovery_from: Option<u64>) -> bool {
         match self {
-            Self::Evidence | Self::Established => {
-                super::in_grant_history(generation, current, recovery_from)
-            }
+            Self::Evidence => super::in_grant_history(generation, current, recovery_from),
             Self::Authorizes => generation == current,
+            Self::Established => generation <= current,
         }
     }
 }
@@ -489,25 +490,6 @@ impl AppliedRecord {
         Self::retained_for(app, target, kept, Purpose::Evidence)
     }
 
-    /// A selected proposal may retain its original signed write after a cooperative move.
-    pub(super) fn selected_proposal(
-        app: &App,
-        target: &RecordTarget,
-        kept: &KeptOp,
-        purpose: Purpose,
-    ) -> Option<Self> {
-        let applied = AppliedOperation::verify_for(app, kept, purpose)?;
-        let current = app.own_identity();
-        if !super::in_grant_history(
-            applied.op.body().generation,
-            current.generation(),
-            current.body().recovery_from,
-        ) {
-            return None;
-        }
-        Self::from_operation(app, target, applied)
-    }
-
     fn from_operation(app: &App, target: &RecordTarget, applied: AppliedOperation) -> Option<Self> {
         let RecordValue::Json(value) = applied.open_record(app, target)? else {
             return None;
@@ -652,6 +634,14 @@ impl AppliedRecord {
                     writer: app.app_id(),
                 },
             ))
+    }
+
+    /// Whether the service applied this write and `other` together, in one batch.
+    pub(super) fn in_batch_of(&self, other: &Self) -> bool {
+        self.op.body().batch == other.op.body().batch
+            && self.op.body().app_id == other.op.body().app_id
+            && self.revision.generation == other.revision.generation
+            && self.at_ms == other.at_ms
     }
 
     /// The writer pinned the preceding record application, including its operation hash.
@@ -966,7 +956,9 @@ mod tests {
         assert!(Purpose::Evidence.admits(1, 3, None));
         assert!(Purpose::Evidence.admits(3, 4, Some(2)));
         assert!(!Purpose::Evidence.admits(2, 4, Some(2)));
-        assert!(!Purpose::Established.admits(1, 2, Some(1)));
+        // What was accepted before the loss stays readable, never what comes later.
+        assert!(Purpose::Established.admits(1, 2, Some(1)));
+        assert!(!Purpose::Established.admits(3, 2, Some(1)));
         assert!(!Purpose::Evidence.admits(1, 4, Some(2)));
         assert!(!Purpose::Evidence.admits(5, 4, None));
     }

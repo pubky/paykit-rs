@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left, settled by the method's history since or not (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -50,6 +50,7 @@
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; one no `pl` covers leaves history unverified (`loss.rs`, Paykit spec 6, 7.3) | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
+//! | `pn/s/<obligation>` | the user confirmed the subscription after the kept loss, by paying one of its Billing Periods over the loss's doubt; named by the obligation its request would have without a period; a newer loss clears it with the statements (`loss.rs`, Paykit spec 7.3) | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
 //! | `mu` | set by a `missed` item whose end isn't known: every open request is held, as after a restore, until a read that completes bounds the hold by the service time verified then, into `mh`, and clears it (`hold.rs`) | |
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
@@ -58,6 +59,8 @@
 //! | `lof/<recipient>/<generation>/<counter>` | what that version of the recipient's list offered it: each endpoint with its payload, none for a withdrawal, and the version's expiry; written in the commit that reserves the version, whatever becomes of its delivery, and gone 30 days after that expiry (`publish/offers.rs`, Paykit spec 8.4, "Only what it offered"); an in-place restore keeps the versions of both copies | yes |
 //! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind: never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
+//! | `uc/<record key>` | the user's cancellation of a subscription, not recorded yet: the request and the reason, written before its batch is submitted, so neither a crash nor a lost answer loses it; gone in the commit that applies the batch, once the request record shows the request ended, or when the call that wrote it changed nothing (Paykit spec 8.2, "Ending") | yes |
+//! | `ub/<record key>` | the ID of the batch the client keeps of that cancellation (`uc/`), saved by the client in the commit that keeps it and removed when it applies: while the client still keeps that batch, no other is made; never restored, since the client leaves its kept batches out of a restore | |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
 //! | `lr` | when the app last read the lists, on the device clock; absent before the first read and after a due read failed, when new activity waits (Paykit wire 4.1); never restored, so a restored app reads the deny list again before any payment | |
@@ -116,6 +119,7 @@
 
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::derive::natural_key;
+use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
@@ -209,7 +213,8 @@ fn of_other_version(key: &[u8], value: &[u8]) -> bool {
             | StateKey::HeldWrite { .. }
             | StateKey::LedgerBatch { .. }
             | StateKey::EndBatch(_)
-            | StateKey::GrantBatch(_),
+            | StateKey::GrantBatch(_)
+            | StateKey::CancellationBatch(_),
         ) => true,
         // A receipt's batch is its raw ID until the batch applies, a record after.
         Some(StateKey::ReceiptBatch { .. }) => value.len() == 16,
@@ -280,7 +285,9 @@ impl Paykit {
     /// What binds a value read here to its key: this app's identity, and its naming key's
     /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
-        read(&Binder::for_app(&self.app))
+        let mut binder = Binder::for_app(&self.app);
+        binder.verified = Some(&self.certificates);
+        read(&binder)
     }
 
     /// Refuse a store holding Paykit state of another version ([`other_version_held`]), as
@@ -601,6 +608,8 @@ pub(crate) struct Binder<'a> {
     app_id: Option<[u8; 16]>,
     cert: Option<&'a AppCert>,
     keys: Option<&'a dyn KeyDerivation>,
+    /// The certificates the handle verified, for a read through one ([`Paykit::binding`]).
+    verified: Option<&'a std::sync::Mutex<crate::records::Certificates>>,
 }
 
 impl<'a> Binder<'a> {
@@ -631,6 +640,7 @@ impl<'a> Binder<'a> {
             app_id: Some(cert.app_id()),
             cert: Some(cert),
             keys: Some(keys),
+            verified: None,
         }
     }
 
@@ -641,6 +651,7 @@ impl<'a> Binder<'a> {
             app_id: None,
             cert: None,
             keys: None,
+            verified: None,
         }
     }
 
@@ -661,6 +672,18 @@ impl<'a> Binder<'a> {
 
     fn keys(&self) -> Result<&'a dyn KeyDerivation> {
         self.keys.ok_or_else(PaykitError::corrupt)
+    }
+
+    /// The `payee_activity` value `value`, read and checked in full, its certificates through
+    /// those the handle verified where the binding is a handle's.
+    pub(crate) fn payee_activity(&self, value: &[u8]) -> Result<ActivityRecord> {
+        let (own, side) = (&self.own, ActivitySide::Payee);
+        Ok(match (self.verified, self.cert) {
+            (Some(verified), Some(cert)) => {
+                crate::records::read_through(verified, cert, value, own, side)?
+            }
+            _ => ActivityRecord::read(value, own, side)?,
+        })
     }
 
     /// The opaque collection ID of `name`, as the Dispatch client derives it (Dispatch wire 1.5).
@@ -850,7 +873,8 @@ impl Stored for [u8; 16] {
             | StateKey::HeldWrite { .. }
             | StateKey::EndBatch(_)
             | StateKey::FloorBatch
-            | StateKey::GrantBatch(_) => Ok(()),
+            | StateKey::GrantBatch(_)
+            | StateKey::CancellationBatch(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1128,6 +1152,7 @@ impl Stored for bool {
             | StateKey::ExecutionApproval { .. }
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
+            | StateKey::SubscriptionConfirmed(_)
             | StateKey::FloorOpened(_)
             | StateKey::FloorHeld(_)
             | StateKey::LeftOut { .. }
@@ -2325,10 +2350,17 @@ impl Stored for crate::settlement_marks::ObservedMark {
 impl sealed::Sealed for crate::deletions::ReceiptEvidence {}
 impl Stored for crate::deletions::ReceiptEvidence {
     fn bind(&self, key: &str, _: &StateKey, binder: &Binder<'_>) -> Result<()> {
-        if key != self.key() {
-            return corrupt();
-        }
-        self.check(&binder.own, |target| binder.record_key(target))
+        self.checked(key, binder).map(|_| ())
+    }
+}
+
+impl sealed::Sealed for crate::deletions::RetainedEntry {}
+/// A retained receipt with the signed roles its check read, so none is read twice.
+impl BoundRead for crate::deletions::RetainedEntry {
+    fn read_at(key: &str, _: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let evidence = crate::deletions::ReceiptEvidence::read_bytes(bytes, binder)?;
+        let activity = evidence.checked(key, binder)?;
+        Ok(Self { evidence, activity })
     }
 }
 
@@ -2441,6 +2473,20 @@ impl Stored for ConsentEntry {
             return corrupt();
         }
         Ok(())
+    }
+}
+
+impl sealed::Sealed for crate::requests::OwnCancellation {}
+
+/// A payer's own cancellation, of the request whose record its key names.
+impl Stored for crate::requests::OwnCancellation {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let request = natural_key::request_record(&self.payee, &self.request_hash);
+        let record_key = binder.record_key(&ActivityTarget::payer(request).record_target())?;
+        match family {
+            StateKey::OwnCancellation(record) if *record == record_key => Ok(()),
+            _ => corrupt(),
+        }
     }
 }
 
@@ -3306,6 +3352,19 @@ pub(crate) mod key {
         )
     }
 
+    pub(crate) const OWN_CANCELLATIONS: &str = "uc/";
+
+    /// The user's cancellation of the subscription whose request record is `record_key`, until
+    /// it is recorded.
+    pub(crate) fn own_cancellation(record_key: &[u8; 32]) -> String {
+        format!("{OWN_CANCELLATIONS}{}", b64(record_key))
+    }
+
+    /// The ID of the batch the client keeps of that cancellation.
+    pub(crate) fn cancellation_batch(record_key: &[u8; 32]) -> String {
+        format!("ub/{}", b64(record_key))
+    }
+
     /// The prefix of every cancellation kept as a stop of the request record `record_key`.
     pub(crate) fn kept_cancellations(record_key: &[u8; 32]) -> String {
         format!("{KEPT_CANCELLATIONS}{}/", b64(record_key))
@@ -3321,6 +3380,12 @@ pub(crate) mod key {
 
     pub(crate) fn not_paid_before_loss(obligation: &[u8; 32]) -> String {
         format!("{NOT_PAID_BEFORE_LOSS}{}", b64(obligation))
+    }
+
+    /// Under [`NOT_PAID_BEFORE_LOSS`], so a newer loss clears it with the statements, and a key
+    /// of its own, so no statement about an obligation is one about a subscription.
+    pub(crate) fn subscription_confirmed(subscription: &[u8; 32]) -> String {
+        format!("{NOT_PAID_BEFORE_LOSS}s/{}", b64(subscription))
     }
 
     pub(crate) fn settled_obligation(obligation: &[u8; 32]) -> String {
@@ -3424,6 +3489,8 @@ pub(crate) enum StateKey {
     LossBoundary,
     /// `pn/<obligation>`: not paid before the kept loss.
     NotPaidBeforeLoss([u8; 32]),
+    /// `pn/s/<obligation>`: the subscription confirmed after the kept loss.
+    SubscriptionConfirmed([u8; 32]),
     SettledObligation([u8; 32]),
     /// `ps/<obligation>`: the payments of an obligation seen made.
     ObligationPaidSeen([u8; 32]),
@@ -3729,6 +3796,10 @@ pub(crate) enum StateKey {
     /// `eo/<record key>`: this app's own crossing end, recorded while sends were held, whose
     /// message is owed.
     OwedEnd([u8; 32]),
+    /// `uc/<record key>`: the user's cancellation of a subscription, not recorded yet.
+    OwnCancellation([u8; 32]),
+    /// `ub/<record key>`: the kept batch of that cancellation.
+    CancellationBatch([u8; 32]),
     /// The exact own signed end recorded by the producer.
     EndOrigin(String),
     /// The unresolved native batch that will record an automatic end before queueing.
@@ -3917,7 +3988,10 @@ impl StateKey {
                             },
                         }
                     }
-                    "pn" => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    "pn" => match rest.strip_prefix("s/") {
+                        Some(subscription) => Self::SubscriptionConfirmed(b64_32(subscription)?),
+                        None => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    },
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
@@ -4001,6 +4075,8 @@ impl StateKey {
                     "eb" => Self::EndBatch(msg_id(rest)?),
                     "gb" => Self::GrantBatch(b64_32(rest)?),
                     "eo" => Self::OwedEnd(b64_32(rest)?),
+                    "uc" => Self::OwnCancellation(b64_32(rest)?),
+                    "ub" => Self::CancellationBatch(b64_32(rest)?),
                     "rs" => {
                         let (requester, id) = rest.split_once('/')?;
                         Self::Resent {
@@ -4375,9 +4451,13 @@ mod tests {
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(2, 9, 5)));
         assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, loss(0, 5, 9)));
         assert!(!reads::<LossBoundary>(key::MISSED_HOLD, loss(2, 5, 9)));
-        let statement = key::not_paid_before_loss(&[2; 32]);
-        assert!(reads::<bool>(&statement, serde_json::json!(true)));
-        assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        for statement in [
+            key::not_paid_before_loss(&[2; 32]),
+            key::subscription_confirmed(&[2; 32]),
+        ] {
+            assert!(reads::<bool>(&statement, serde_json::json!(true)));
+            assert!(!reads::<bool>(&statement, serde_json::json!(false)));
+        }
     }
 
     #[test]
@@ -5245,6 +5325,14 @@ mod tests {
             (key::missed_item(9), StateKey::MissedItem { from_ms: 9 }),
             (key::peer(&pubky), StateKey::Peer(pubky)),
             (
+                key::own_cancellation(&pubky),
+                StateKey::OwnCancellation(pubky),
+            ),
+            (
+                key::cancellation_batch(&pubky),
+                StateKey::CancellationBatch(pubky),
+            ),
+            (
                 key::kept_cancellation(&pubky, &[5; 32], 1),
                 StateKey::KeptCancellation {
                     record: pubky,
@@ -5260,6 +5348,10 @@ mod tests {
             (
                 key::not_paid_before_loss(&pubky),
                 StateKey::NotPaidBeforeLoss(pubky),
+            ),
+            (
+                key::subscription_confirmed(&pubky),
+                StateKey::SubscriptionConfirmed(pubky),
             ),
             (
                 key::settled_obligation(&pubky),

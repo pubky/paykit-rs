@@ -1,7 +1,7 @@
 //! A payee learns which counterparties need a new set of endpoints, since a list with a
 //! single-use endpoint is signed once (Paykit spec 8.4, "Reusable and single-use endpoints").
 
-use crate::common::{draft, request_from, store, World, HOUR_MS};
+use crate::common::{btc, draft, request_from, store, World, HOUR_MS};
 use crate::list_renewals::{follow, moved};
 use crate::publishing::{
     contacts_shop, give_up_withdrawal, offered, pays, proof_naming, proof_naming_at, proof_on,
@@ -14,6 +14,7 @@ use paykit_lib::bodies::{
 };
 use paykit_sdk::{
     AppScopes, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal,
+    UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -550,6 +551,40 @@ async fn test_lists_waiting_bounds_the_lists_a_counterparty_can_ask_for_in_a_day
 }
 
 #[tokio::test]
+async fn test_lists_waiting_names_an_ask_past_the_daily_bound_a_day_later() {
+    // The counterparty asks and holds no list, as after each new installation. Four new ones
+    // a day answer it, and its further ask isn't lost: it waits, and a day later it is named
+    // with nothing new sent (Paykit spec 8.4, "Answering a list request").
+    let w = World::new();
+    let (mut shop, mut buyer) = shared(&w).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    let asked = [(payer, ListWaitReason::Requested)];
+    for ask in 1..=4 {
+        w.clock.advance_ms(HOUR_MS);
+        request_list(&mut buyer, &mut shop, publisher, None).await;
+        assert_eq!(waiting(&w, &shop).await, asked, "{ask}");
+        shop.publish_list_to(payer, reserved(&format!("lno1next{ask}")))
+            .await
+            .unwrap();
+        assert_eq!(waiting(&w, &shop).await, [], "{ask}");
+    }
+    w.clock.advance_ms(HOUR_MS);
+    request_list(&mut buyer, &mut shop, publisher, None).await;
+    assert_eq!(waiting(&w, &shop).await, []);
+    // Not before a day has passed since the first of the four.
+    w.clock.advance_ms(19 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+    w.clock.advance_ms(5 * HOUR_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, asked);
+    shop.publish_list_to(payer, reserved("lno1next5"))
+        .await
+        .unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+}
+
+#[tokio::test]
 async fn test_lists_waiting_names_a_paid_list_after_a_restore_that_missed_earlier_ones() {
     let w = World::new();
     let (mut shop, mut buyer) = shared(&w).await;
@@ -577,6 +612,41 @@ async fn test_lists_waiting_names_a_paid_list_after_a_restore_that_missed_earlie
     assert!(pays(&w, &mut buyer).await);
     shop.receive(None).await.unwrap();
     assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_bound_leaves_a_contact_paying_all_day() {
+    // A contact pays every hour, more often than four new lists a day answer. Each time the
+    // host's own wallet sees the money, and the host sets the next list from that, whether it
+    // read the proof before or not.
+    for proof_first in [true, false] {
+        let w = World::new();
+        let (mut shop, mut buyer) = shared(&w).await;
+        let payer = buyer.identity();
+        let mut offered = "lno1first".to_owned();
+        for payment in 1..=8 {
+            let to_shop = UnrequestedPayment::new(w.bob_id(), btc("0.001"));
+            let paid = buyer.pay_without_request(to_shop).await.outcome.unwrap();
+            let case = format!("{proof_first} {payment}: {paid:?}");
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}");
+            assert_eq!(
+                w.rail.paid_payload(&paid.attempt_id()).as_ref(),
+                Some(&offered),
+                "{case}"
+            );
+            if proof_first {
+                shop.receive(None).await.unwrap();
+                // The proof alone asks for no more than four.
+                assert_eq!(waiting(&w, &shop).await.is_empty(), payment > 4, "{case}");
+            }
+            offered = format!("lno1after{payment}");
+            shop.publish_list_to(payer, reserved(&offered))
+                .await
+                .unwrap();
+            buyer.receive(None).await.unwrap();
+            w.clock.advance_ms(HOUR_MS);
+        }
+    }
 }
 
 /// Bob's service is lost, and `shop` follows him to the next one, whose feed starts again.

@@ -106,6 +106,7 @@ fn dispatch_answer(code: ErrorCode, retry_after: Option<u64>) -> AppError {
         current: serde_json::Value::Null,
         known_version: None,
         retry_after,
+        head_present: false,
     })
 }
 
@@ -389,6 +390,49 @@ fn test_wallet_errors_carry_the_service_code_and_its_retry_time() {
     );
 }
 
+/// A refusal with a code the client doesn't know (Dispatch wire 7.6): one whose status asks for
+/// a later try is `RetryLater`, and any other `OutcomeUnknown`, never `NotSent` or `Permanent`,
+/// as it is final for nothing. The code goes to `service_code` alone, for logs.
+#[test]
+fn test_wallet_errors_unknown_service_code_is_never_read_as_nothing_paid() {
+    for (status, case, code) in [
+        (400, "outcome_unknown", "dispatch_unknown_refusal"),
+        (403, "outcome_unknown", "dispatch_unknown_refusal"),
+        (404, "outcome_unknown", "dispatch_unknown_refusal"),
+        (409, "outcome_unknown", "dispatch_unknown_refusal"),
+        (408, "retry_later", "dispatch_unknown_wait"),
+        (425, "retry_later", "dispatch_unknown_wait"),
+        (429, "retry_later", "dispatch_unknown_wait"),
+        (500, "retry_later", "dispatch_unknown_wait"),
+        (503, "retry_later", "dispatch_unknown_wait"),
+    ] {
+        let error = AppError::Dispatch(ClientError::UnknownCode {
+            status,
+            code: "a_later_code".into(),
+            retry_after: Some(3),
+        });
+        let (found, bare) = categorized(error.clone().into()).unwrap();
+        assert_eq!((found, bare.code.as_str()), (case, code), "{status}");
+        assert_eq!(bare.service_code().as_deref(), Some("a_later_code"));
+        let wait = (case == "retry_later").then_some(3_000);
+        assert_eq!(bare.retry_after_ms(), wait, "{status}");
+        assert!(!bare.context().contains("a_later_code"), "{status}");
+        // Behind a kept batch, such as an attempt's, it may have applied, whatever the status.
+        let kept = AppError::Kept {
+            batch_id: [7; 16],
+            error: Box::new(error),
+        };
+        let (found, kept) = categorized(kept.into()).unwrap();
+        assert_eq!(
+            (found, kept.code.as_str()),
+            ("outcome_unknown", code),
+            "{status}"
+        );
+        assert_eq!(kept.service_code().as_deref(), Some("a_later_code"));
+        assert_eq!(kept.kept_batch.as_deref(), Some([7; 16].as_slice()));
+    }
+}
+
 #[test]
 fn test_wallet_errors_kept_batch_makes_the_outcome_unknown() {
     let kept = AppError::Kept {
@@ -572,9 +616,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::RecordUnreadable,
         },
         RefusalKind::HeldForUser {
-            reason: HeldForUserKind::AllowanceNotResumed,
-        },
-        RefusalKind::HeldForUser {
             reason: HeldForUserKind::AllowanceNotResumedAfterRestore,
         },
         RefusalKind::HeldForUser {
@@ -719,6 +760,16 @@ fn every_other_failure() -> Vec<WalletError> {
         client(ClientError::DisplayReadPending),
         client(ClientError::Unpinned),
         client(ClientError::InvalidResponse(reason())),
+        client(ClientError::UnknownCode {
+            status: 403,
+            code: reason(),
+            retry_after: None,
+        }),
+        client(ClientError::UnknownCode {
+            status: 503,
+            code: reason(),
+            retry_after: None,
+        }),
         client(ClientError::Usage(reason())),
         client(ClientError::OwnRecoveryRequired { generation: 1 }),
         client(ClientError::BadServiceSignature { status: 404 }),
@@ -1101,7 +1152,6 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::CancellationOrderUnknown
             | HeldForUserKind::PublicationConflict
             | HeldForUserKind::RecordUnreadable
-            | HeldForUserKind::AllowanceNotResumed
             | HeldForUserKind::AllowanceNotResumedAfterRestore
             | HeldForUserKind::AllowanceExecutionHeld
             | HeldForUserKind::AttemptCheck
@@ -1151,11 +1201,11 @@ fn test_wallet_errors_full_quota_comes_as_what_frees_it() {
             "dispatch_quota_open_attempts",
         ),
         (Some("record_keys"), "needs_user", "dispatch_quota_full"),
-        (Some("conversations"), "needs_user", "dispatch_quota_full"),
+        (Some("reply_peers"), "needs_user", "dispatch_quota_full"),
         (Some("deny"), "needs_user", "dispatch_quota_full"),
         (Some("invite_codes"), "needs_user", "dispatch_quota_full"),
         (Some("storage"), "needs_user", "dispatch_quota_full"),
-        (Some("contacts"), "needs_user", "dispatch_quota_full"),
+        (Some("kept_peers"), "needs_user", "dispatch_quota_full"),
         (Some("claims"), "not_sent", "dispatch_quota_wait"),
         (
             Some("connect_requests"),
@@ -1743,6 +1793,21 @@ fn test_wallet_errors_dispatch_client_failures_follow_the_sdk_wait_table() {
         AppError::Dispatch(C::BodyOverCap { cap: 1 }),
         AppError::Dispatch(C::Unpinned),
         AppError::Dispatch(C::OwnRecoveryRequired { generation: 1 }),
+        AppError::Dispatch(C::UnknownCode {
+            status: 403,
+            code: "a_later_code".into(),
+            retry_after: None,
+        }),
+        AppError::Dispatch(C::UnknownCode {
+            status: 429,
+            code: "a_later_code".into(),
+            retry_after: None,
+        }),
+        AppError::Dispatch(C::UnknownCode {
+            status: 503,
+            code: "a_later_code".into(),
+            retry_after: None,
+        }),
         AppError::InvalidData(reason()),
         AppError::Refused(AppRefusal::NotNow(reason())),
         AppError::Refused(AppRefusal::Usage(reason())),
@@ -1756,8 +1821,8 @@ fn test_wallet_errors_dispatch_client_failures_follow_the_sdk_wait_table() {
         "open_attempts",
         "storage",
         "record_keys",
-        "contacts",
-        "conversations",
+        "kept_peers",
+        "reply_peers",
         "deny",
         "invite_codes",
         "connect_requests",

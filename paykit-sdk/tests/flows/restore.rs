@@ -6056,8 +6056,8 @@ async fn test_restore_user_failed_beside_another_apps_open_attempt_is_stopped_by
 #[tokio::test]
 async fn test_restore_user_paid_kept_across_another_backup_and_restore() {
     // The user's `done` on a restored payment no claim shows is kept in the journal, and a
-    // backup taken after it carries it: restored again, the request is still refused as
-    // already paid (Paykit spec 7.2, 8.4).
+    // backup taken after it carries it: restored again, the request is still listed as paid,
+    // and refused as already paid (Paykit spec 7.2, 8.4).
     let w = World::new();
     let (mut app, request, payment) =
         restored_unrecorded(&w, draft("1", w.clock.now_ms()), async |_, _| {}).await;
@@ -6074,6 +6074,8 @@ async fn test_restore_user_paid_kept_across_another_backup_and_restore() {
     let mut again = restored(&w, &backup).await;
     again.reconcile().await.unwrap();
     again.finish_restore().await.unwrap();
+    let listed = again.request(&request).await.unwrap().status;
+    assert_eq!(listed, RequestStatus::Paid);
     let options = crate::common::over_hold(&again, &request).await;
     let refused = again.pay_request(&request, options).await.outcome;
     assert_eq!(

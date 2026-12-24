@@ -235,6 +235,7 @@ async fn connect_after_earlier_batch(
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             }
             .into(),
         ),

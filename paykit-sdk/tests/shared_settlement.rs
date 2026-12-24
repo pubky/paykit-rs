@@ -1265,8 +1265,8 @@ async fn early_paid_period_after_loss(world: &World) -> TestResult {
     let refused = result.unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(paykit_sdk::Refusal::MayBePaid {
-        reason, doubt: None,
-    }) if reason.contains("provider loss")),
+        doubt: Some(doubt), ..
+    }) if doubt.before_loss.is_some()),
         "{refused}"
     );
     assert_eq!(rail.all_executions().values().sum::<u64>(), 1);
