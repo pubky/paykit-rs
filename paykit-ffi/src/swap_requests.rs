@@ -6,7 +6,7 @@
 //! shows, and wouldn't look at the deny list.
 
 use crate::swap::{
-    closed_while_read, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
+    closed_while_read, disputed, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
 };
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
@@ -111,8 +111,11 @@ pub(crate) async fn after_final(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    let read = ReadNow { record, upload };
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
     Ok(end_seen(&read).map(|end| LocalWrite::Put {
         key: after_final_key(hash),
         value: end.to_vec(),
@@ -723,6 +726,8 @@ struct ReadNow {
     /// Its missing members prove nothing: its current write is an upload after a provider
     /// loss, or uploads conflict with it.
     upload: bool,
+    /// Uploads conflict with it, and stand until a newer write.
+    conflicting: bool,
 }
 
 /// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
@@ -746,8 +751,12 @@ async fn read_now(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    Ok(Some((ReadNow { record, upload }, at_ms.unwrap_or(0))))
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
+    Ok(Some((read, at_ms.unwrap_or(0))))
 }
 
 /// One read of the record at `target`, for [`read_now`].
@@ -823,9 +832,17 @@ impl ReadNow {
         self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
     }
 
-    /// Whether the swap is final.
+    /// Whether the record counts as disputed (Section 6, `disputed`): it is marked, or its
+    /// copies conflict now. A compacted copy never does.
+    fn disputed(&self) -> bool {
+        self.record.compacted.is_none() && (self.conflicting || disputed(&self.record))
+    }
+
+    /// Whether the swap is final. A write over conflicting copies takes `final_at` back, so it
+    /// dates no end while they stand.
     fn is_final(&self) -> bool {
-        self.record.final_at.is_some() && !self.pair_undone()
+        let taken_back = self.conflicting && self.record.compacted.is_none();
+        self.record.final_at.is_some() && !self.pair_undone() && !taken_back
     }
 
     /// Whether the time to fund the recorded contract has passed (Section 5): from its
@@ -876,6 +893,18 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
     let claim_done = matches!(claim, Claim::Done);
     if record.compacted.is_some() {
         return false;
+    }
+    if read.disputed() {
+        // Only evidence of payment, the lockup's spend or the user's word ends it, and only the
+        // provider shows whether a submarine swap paid.
+        let submarine = record.dir == Dir::Submarine;
+        let unpaid = submarine && record.preimage.is_none();
+        let open = match &record.paykit {
+            Some(link) => link.attempt_id.is_some() && !read.is_final(),
+            None => true,
+        };
+        let ended = claim_done || record.user_resolved || submarine && !unpaid;
+        return !record.holds_contract() || !ended || unpaid && open;
     }
     if !record.holds_contract() {
         return !record.holds_refusal() && (read.upload || record.user_resolved);
@@ -928,6 +957,7 @@ mod tests {
         ReadNow {
             record: serde_json::from_value(record).unwrap(),
             upload: false,
+            conflicting: false,
         }
     }
 
@@ -1029,6 +1059,44 @@ mod tests {
                 Claim::Done,
                 false,
             ),
+            // Nothing a disputed record says ends it but the user's word, and with no contract one
+            // may still come back.
+            (
+                json!({"disputed": true, "uploaded": true, "unfunded": true, "failed_back": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true}),
+                false,
+                Claim::Done,
+                false,
+            ),
+            (
+                json!({"disputed": true, "contract": null, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine"}),
+                false,
+                Claim::Done,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine", "preimage": "x"}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
         ] {
             let mut read = read(change.clone());
             read.upload = upload;
@@ -1052,6 +1120,12 @@ mod tests {
             read.upload = upload;
             assert_eq!(end_seen(&read), seen.map(str::as_bytes), "{change}");
         }
+        // The write over conflicting copies takes the end back, but a compacted one's.
+        let mut read_of = read(json!({"final_at": end}));
+        read_of.conflicting = true;
+        assert_eq!(end_seen(&read_of), None);
+        read_of.record.compacted = serde_json::from_value(compacted()).unwrap();
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
     }
 
     #[test]

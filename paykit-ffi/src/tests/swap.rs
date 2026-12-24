@@ -1042,8 +1042,8 @@ async fn put_past_rules(
 
 /// After a provider loss the laptop writes over its older copy, and the wallet's newer one,
 /// which shows a funding, comes in as a conflicting upload. The laptop's next write would
-/// remove it: it needs the user where its own copy shows the swap's `end`, and otherwise leaves
-/// the record marked as one whose missing members prove nothing.
+/// remove it: it marks the record disputed whatever `end` its own copy shows, a compacted one
+/// alone excepted.
 async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -1073,6 +1073,10 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
                 timed_out(record);
                 record["uploaded"] = json!(matches!(end, End::TimedOut));
                 record["final_at"] = json!("2026-12-18T11:00:00.000Z");
+            }
+            End::Compacted => {
+                contract(record);
+                compacted(record);
             }
             // Any kept message serves: the write goes by the refusal being there.
             End::Refused => {
@@ -1123,55 +1127,105 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     );
     assert_eq!(held.holds_refusal(), matches!(end, End::Refused));
 
+    // Any write settles them. The user's mark isn't taken along: another copy may name an
+    // attempt. With no contract, the record takes nothing but that and its recovery.
     let mut mine: Value = serde_json::from_str(&conflicted.json)?;
-    mine["state_at"] = json!("2026-12-18T12:00:05.000Z");
-    let write =
-        |mine: &Value| laptop.swap_write_record(Some(conflicted.json.clone()), mine.to_string());
-    let written = write(&mine).await;
-    let after = read().await?.ok_or("no record")?;
-    if !matches!(end, End::None | End::Timeout) {
-        assert!(
-            matches!(&written, Err(WalletError::NeedsUser { failure }) if failure.code() == "swap_copies_conflict"),
-            "{written:?}"
-        );
-        assert!(after.divergent);
-        // Nor does the user's word settle it.
-        mine["user_resolved"] = json!(true);
-        let resolved = write(&mine).await;
-        assert!(
-            matches!(&resolved, Err(WalletError::NeedsUser { failure }) if failure.code() == "swap_copies_conflict"),
-            "{resolved:?}"
-        );
-        // Evidence that undoes the end goes through: a contract recovered beside the refusal, or
-        // a funding seen after a timeout.
-        mine["user_resolved"] = json!(false);
-        match end {
-            End::Refused => {
-                contract(&mut mine);
-                mine["recovered"] = json!(true);
-            }
-            End::TimedOut => mine["observed"]["funding_txid"] = json!("ab".repeat(32)),
-            End::None | End::Timeout | End::Unfunded => return Ok(()),
-        }
-        let undone = write(&mine).await;
-        assert!(
-            matches!(undone, Ok(SwapWrite::Written { .. })),
-            "{undone:?}"
-        );
-        let after = read().await?.ok_or("no record")?;
-        assert!(!after.divergent);
-        let after: SwapRecord = serde_json::from_str(&after.json)?;
-        assert!(after.uploaded && after.final_at.is_none());
-    } else {
+    if !matches!(end, End::Refused) {
+        mine["observed"]["claim_txid"] = json!("cd".repeat(32));
+    }
+    mine["paykit"] = json!({"attempt_id": null});
+    mine["disputed"] = json!(false);
+    let write = |read: &str, mine: &Value| {
+        laptop.swap_write_record(Some(read.to_owned()), mine.to_string())
+    };
+    let written = write(&conflicted.json, &mine).await;
+    assert!(
+        matches!(written, Ok(SwapWrite::Written { .. })),
+        "{written:?}"
+    );
+    let settled = read().await?.ok_or("no record")?;
+    assert!(!settled.divergent);
+    let after: Value = serde_json::from_str(&settled.json)?;
+    if matches!(end, End::Compacted) {
+        // Final whatever the other copy showed: it only gains the txid.
+        let mut kept: Value = serde_json::from_str(&conflicted.json)?;
+        kept["observed"]["claim_txid"] = mine["observed"]["claim_txid"].clone();
+        kept["paykit"] = after["paykit"].clone();
+        assert_eq!(after, kept);
+        return Ok(());
+    }
+    assert_eq!(after["disputed"], json!(true));
+    assert_eq!(after["uploaded"], json!(true));
+    assert_eq!(after["final_at"], Value::Null);
+    assert_eq!(after["paykit"], Value::Null);
+    assert_eq!(
+        after["observed"]["claim_txid"],
+        mine["observed"]["claim_txid"]
+    );
+
+    // The host can't clear the mark, and the user marks the record as it is now.
+    let mut marked = after.clone();
+    marked["disputed"] = json!(false);
+    marked["paykit"] = json!({"attempt_id": null});
+    let written = write(&settled.json, &marked).await?;
+    let SwapWrite::Written { json: marked } = written else {
+        return Err(format!("{written:?}").into());
+    };
+    let again: Value = serde_json::from_str(&marked)?;
+    assert_eq!(again["disputed"], json!(true));
+    assert_eq!(again["paykit"], json!({"attempt_id": null}));
+
+    if matches!(end, End::Refused) {
+        // The refusal ends nothing: a contract may still come back.
+        let mut recovered = again.clone();
+        contract(&mut recovered);
+        recovered["recovered"] = json!(true);
+        let written = write(&marked, &recovered).await;
         assert!(
             matches!(written, Ok(SwapWrite::Written { .. })),
             "{written:?}"
         );
-        assert!(!after.divergent);
-        let after: SwapRecord = serde_json::from_str(&after.json)?;
-        assert!(after.uploaded && after.final_at.is_none());
+        return Ok(());
     }
+    // It is never compacted, but a compacted copy read before replaces it whole.
+    let mut compact = again.clone();
+    compacted(&mut compact);
+    let refused = write(&marked, &compact).await;
+    assert!(
+        matches!(refused, Err(WalletError::InvalidInput { .. })),
+        "{refused:?}"
+    );
+    for member in ["disputed", "uploaded"] {
+        compact[member] = json!(false);
+    }
+    compact["observed"]["claim_txid"] = Value::Null;
+    let written = write(&compact.to_string(), &compact).await;
+    assert!(
+        matches!(written, Ok(SwapWrite::Written { .. })),
+        "{written:?}"
+    );
+    let after: Value = serde_json::from_str(&read().await?.ok_or("no record")?.json)?;
+    assert!(after["compacted"].is_object());
+    assert_ne!(after["disputed"], json!(true));
+    assert_eq!(after["uploaded"], json!(false));
+    assert_eq!(
+        after["observed"]["claim_txid"],
+        mine["observed"]["claim_txid"]
+    );
     Ok(())
+}
+
+/// Compacts `record`, final since then.
+fn compacted(record: &mut Value) {
+    let held = !record["contract"].is_null();
+    let text = |held: bool| if held { json!("AA") } else { Value::Null };
+    record["compacted"] = json!({"quote": "AA", "commit": "AA", "contract": text(held),
+        "refusal": null, "valid_until": 1, "amount_sat": "20000",
+        "payment_hash": "00".repeat(32), "provider_pubkey": null, "lock": null});
+    for member in ["quote", "commit", "contract", "refusal"] {
+        record[member] = Value::Null;
+    }
+    record["final_at"] = json!("2026-12-18T11:00:00.000Z");
 }
 
 /// What the laptop's own copy shows of the swap's end.
@@ -1184,6 +1238,7 @@ enum End {
     /// A timeout the swap became final on after the mark.
     TimedOut,
     Refused,
+    Compacted,
 }
 
 #[test]
@@ -1201,23 +1256,30 @@ fn test_swap_record_write_over_conflicting_copies_marks_it() {
 }
 
 #[test]
-fn test_swap_record_write_needs_the_user_where_a_conflicting_copy_may_undo_its_end() {
+fn test_swap_record_write_over_conflicting_copies_takes_back_an_end() {
     run(Backend::Scripted, async |world: &World| {
         conflicting_copies(world, End::Unfunded).await
     });
 }
 
 #[test]
-fn test_swap_record_write_needs_the_user_on_a_timed_out_swap_in_conflict() {
+fn test_swap_record_write_over_conflicting_copies_takes_back_a_final_timeout() {
     run(Backend::Scripted, async |world: &World| {
         conflicting_copies(world, End::TimedOut).await
     });
 }
 
 #[test]
-fn test_swap_record_write_needs_the_user_on_a_refused_swap_in_conflict() {
+fn test_swap_record_write_over_conflicting_copies_takes_back_a_refusal() {
     run(Backend::Scripted, async |world: &World| {
         conflicting_copies(world, End::Refused).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_over_conflicting_copies_keeps_a_compacted_one() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Compacted).await
     });
 }
 

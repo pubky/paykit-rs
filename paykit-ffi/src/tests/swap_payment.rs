@@ -9,7 +9,7 @@ use super::{
     wallet::{enrolled_wallet, run},
     TestResult,
 };
-use crate::swap::{deadline_between, funding_deadline_ms, quote_of, shows_end};
+use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
 use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
@@ -421,12 +421,6 @@ fn waits<T>(result: Result<T, WalletError>) -> bool {
 
 fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
-}
-
-/// Conflicting copies that no wait settles.
-fn conflicts<T>(result: Result<T, WalletError>) -> bool {
-    matches!(result, Err(WalletError::NeedsUser { failure })
-        if failure.code() == "swap_copies_conflict")
 }
 
 /// A refusal no repeat clears, with `code`.
@@ -1357,37 +1351,18 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         assert!(may_lack(&other));
         held.divergent = true;
         assert!(waits(settled(&held)));
-        // Waiting settles no copy that shows an end.
+        // So does one that shows an end, or stands beside another write at its version.
         let RecordContent::Value(json) = held.content.clone() else {
             return Err("no value".into());
         };
         let mut ended: Value = serde_json::from_slice(&json)?;
         ended["refusal"] = json!({"message": ended["commit"], "request": null});
         held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(conflicts(settled(&held)));
-        // So does a copy beside another write at its version.
+        assert!(waits(settled(&held)));
         held.divergent = false;
         held.different_write_at_held_version = true;
-        assert!(conflicts(settled(&held)));
+        assert!(waits(settled(&held)));
         held.different_write_at_held_version = false;
-        held.divergent = true;
-        // A newer write may still come to be taken.
-        held.not_taken = true;
-        assert!(waits(settled(&held)));
-        held.not_taken = false;
-        // The write over a timeout pair undoes it, so waiting for one settles that copy.
-        ended["refusal"] = Value::Null;
-        for member in ["unfunded", "timed_out"] {
-            ended[member] = json!(true);
-        }
-        ended["final_at"] = json!("2026-12-18T12:00:00.000Z");
-        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(waits(settled(&held)));
-        // A pair the swap became final on after the mark is an end.
-        ended["uploaded"] = json!(true);
-        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(conflicts(settled(&held)));
-        held.divergent = false;
         // A deleted record is none only while nothing about it is in doubt.
         held.content = RecordContent::Deleted;
         assert!(settled(&held)?.is_none());
@@ -1404,56 +1379,6 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
             doubt(&mut held);
             assert!(waits(settled(&held)));
         }
-        Ok(())
-    });
-}
-
-/// Which records say by themselves, once marked `uploaded`, that nothing pays the payee.
-#[test]
-fn test_swap_record_shows_an_end_that_a_lost_copy_may_undo() {
-    run(Backend::Scripted, async |world: &World| {
-        let buyer = buyer(world, Dir::Reverse).await?;
-        buyer.contracted(world).await?;
-        let record = serde_json::to_value(buyer.read().await?)?;
-        let ends = |change: fn(&mut Value)| -> Res<bool> {
-            let mut record = record.clone();
-            change(&mut record);
-            Ok(shows_end(&serde_json::from_value(record)?))
-        };
-        let pair = |record: &mut Value| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-        };
-        assert!(!ends(|_| {})?);
-        assert!(ends(|record| record["unfunded"] = json!(true))?);
-        // A timeout pair is undone by the mark, unless the record became final after it.
-        assert!(!ends(pair)?);
-        assert!(ends(|record| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
-            record["uploaded"] = json!(true);
-        })?);
-        assert!(!ends(|record| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
-        })?);
-        // A refusal is an end only while no contract stands beside it.
-        assert!(!ends(
-            |record| record["refusal"] = json!({"message": record["commit"], "request": null})
-        )?);
-        assert!(ends(|record| {
-            record["refusal"] = json!({"message": record["commit"], "request": null});
-            record["contract"] = Value::Null;
-        })?);
-        assert!(ends(|record| {
-            record["compacted"] = json!({
-                "quote": b64(&[1; 32]), "commit": b64(&[2; 32]), "contract": null,
-                "refusal": null, "valid_until": 1, "amount_sat": "1",
-                "payment_hash": "11".repeat(32), "provider_pubkey": null, "lock": null,
-            });
-        })?);
         Ok(())
     });
 }
@@ -1961,6 +1886,7 @@ fn test_swap_outcome_without_a_contract() {
             ..none.clone()
         };
         let resolved = json!({"user_resolved": true, "uploaded": true});
+        let disputed = json!({"disputed": true, "uploaded": true});
         for (read, change, facts, answer) in [
             // The provider may still answer, and no time read proves no expiry.
             (&open, json!({}), &none, Unavailable),
@@ -1970,12 +1896,7 @@ fn test_swap_outcome_without_a_contract() {
             (&upload(&expired), json!({}), &none, Unavailable),
             // Nor do conflicting copies, whatever this one says; the user ends it.
             (&forked, json!({}), &none, Unavailable),
-            (
-                &forked,
-                compacted_with(false, PAYMENT_HASH),
-                &none,
-                Unavailable,
-            ),
+            (&forked, compacted_with(false, PAYMENT_HASH), &none, Failed),
             (
                 &forked,
                 json!({"paykit": {"attempt_id": null}}),
@@ -1985,6 +1906,26 @@ fn test_swap_outcome_without_a_contract() {
             (&forked, resolved.clone(), &none, Unavailable),
             (&forked, resolved.clone(), &ruled_out, Failed),
             (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // Nor does a disputed record, whose dropped copies may name another attempt too.
+            (&expired, disputed.clone(), &none, Unavailable),
+            (
+                &expired,
+                with(disputed.clone(), resolved.clone()),
+                &ruled_out,
+                Failed,
+            ),
+            (
+                &expired,
+                with(disputed.clone(), json!({"paykit": null})),
+                &none,
+                Unavailable,
+            ),
+            (
+                &expired,
+                with(disputed, json!({"paykit": {"attempt_id": null}})),
+                &none,
+                NotThisPayment,
+            ),
             // The user's word alone is no evidence, nor is the history without it.
             (&expired, resolved.clone(), &none, Unavailable),
             (&upload(&expired), resolved.clone(), &ruled_out, Failed),
@@ -2080,6 +2021,10 @@ fn test_swap_outcome_of_a_refused_commit() {
             // Conflicting copies may hold a contract instead.
             let forked = answers(&attempt, &conflicting(&read), &refused, &none)?;
             assert_eq!(forked, Unavailable, "{code}");
+            // So may one a write over them dropped.
+            let disputed = with(refused, json!({"disputed": true, "uploaded": true}));
+            let dropped = answers(&attempt, &read, &disputed, &none)?;
+            assert_eq!(dropped, Unavailable, "{code}");
         }
         Ok(())
     });
@@ -2113,6 +2058,11 @@ fn test_swap_outcome_of_a_reverse_contract() {
             answered_failed: true,
             ..paid.clone()
         };
+        let ruled_out = SwapFacts {
+            earlier_funding_ruled_out: true,
+            ..none.clone()
+        };
+        let disputed = json!({"disputed": true, "uploaded": true, "funding_started": true});
         let started = json!({"funding_started": true});
         let back = json!({"funding_started": true, "failed_back": true});
         let recovered = json!({"recovered": true, "uploaded": true});
@@ -2142,7 +2092,7 @@ fn test_swap_outcome_of_a_reverse_contract() {
             (&late, claimed.clone(), &none, Pending),
             (&late, started.clone(), &paid, Paid),
             (&late, started.clone(), &refunded, Failed),
-            (&late, started.clone(), &other, Pending),
+            (&late, started.clone(), &other, Failed),
             // A payment failed back ends it only with no claim broadcast.
             (&late, back.clone(), &none, Pending),
             (&late, back.clone(), &quiet, Failed),
@@ -2166,20 +2116,38 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 &conflicting(&late),
                 with(back.clone(), compacted_with(true, PAYMENT_HASH)),
                 &quiet,
-                Pending,
+                Failed,
             ),
             (&conflicting(&late), started.clone(), &refunded, Failed),
-            (&conflicting(&late), started.clone(), &other, Pending),
+            (&conflicting(&late), started.clone(), &other, Failed),
+            // Nor of a disputed record; the user's word does with the wallet's evidence.
             (
-                &conflicting(&late),
-                with(started.clone(), json!({"user_resolved": true})),
-                &other,
+                &late,
+                with(disputed.clone(), json!({"unfunded": true})),
+                &none,
+                Pending,
+            ),
+            (&late, with(disputed.clone(), back.clone()), &quiet, Pending),
+            (&late, disputed.clone(), &refunded, Failed),
+            (&late, disputed.clone(), &other, Failed),
+            (&late, disputed.clone(), &paid, Paid),
+            (&late, disputed.clone(), &ruled_out, Pending),
+            (
+                &late,
+                with(disputed.clone(), json!({"user_resolved": true})),
+                &none,
+                Pending,
+            ),
+            (
+                &late,
+                with(disputed, json!({"user_resolved": true})),
+                &ruled_out,
                 Failed,
             ),
             (&conflicting(&late), json!({"unfunded": true}), &paid, Paid),
             // Recorded unfunded by its funder, or past the timeout on a live record only.
             (&open, json!({"unfunded": true}), &none, Failed),
-            (&open, json!({"unfunded": true}), &other, Pending),
+            (&open, json!({"unfunded": true}), &other, Failed),
             (&open, with(started.clone(), pair.clone()), &none, Failed),
             (
                 &upload(&open),
@@ -2232,8 +2200,8 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 &invalidated,
                 Pending,
             ),
-            // A spend the host saw undoes the pair before the record shows it.
-            (&open, with(started.clone(), pair.clone()), &other, Pending),
+            // A claim that pays another output ends it, whatever the pair says.
+            (&open, with(started.clone(), pair.clone()), &other, Failed),
             // Reopened, the pair stays undone once the swap is final or compacted.
             (
                 &open,

@@ -3,7 +3,7 @@
 //! [`crate::PaymentMethod::payment`]. It is a plain function over a record read before: a
 //! payment method can't call the wallet that asks it.
 
-use crate::swap::{funding_deadline_ms, unhex};
+use crate::swap::{disputed, funding_deadline_ms, unhex};
 use crate::swap_payment::{commit_of, quote_expired, refused};
 use crate::swap_requests::pair_doubted;
 use crate::{SwapRecordRead, WalletError};
@@ -50,7 +50,9 @@ pub struct SwapFacts {
     /// allows; for a submarine swap, the invoice expired and the on-chain history since the
     /// quote has no spend it can't place; for a reverse swap, the Lightning history has no
     /// payment of the commit's payment hash, failed back or not, and neither chain nor mempool
-    /// has an output paying `paykit.pay_to` since the quote.
+    /// has an output paying `paykit.pay_to` since the quote. Where the record holds a contract,
+    /// a payment that failed back is no bar, and the wallet also shows that nothing was ever
+    /// locked (`specs/swap/spec.md` Section 6, "Several devices").
     #[uniffi(default = false)]
     pub earlier_funding_ruled_out: bool,
     /// [`swap_payment_outcome`] answered [`SwapPaymentOutcome::Failed`] for this attempt
@@ -100,17 +102,20 @@ pub fn swap_payment_outcome(
         return Ok(Unavailable);
     }
     let now_ms = read.service_time_ms;
-    let upload = read.upload_current || read.divergent;
     let record = crate::swap::known_record(read.json.as_bytes())
         .ok_or_else(|| WalletError::invalid("record"))?;
     let record = &record;
+    // Another copy may show, or have shown, what this one lacks. A compacted one is final
+    // whatever the others say, and an upload of it is as good.
+    let doubted = record.compacted.is_none() && (read.divergent || disputed(record));
+    let upload = record.compacted.is_none() && read.upload_current;
     match &record.paykit {
         Some(link) if link.attempt_id.as_ref() == Some(&attempt_id) => {}
         // Another of the conflicting copies may name the attempt.
         _ if read.divergent => return Ok(Unavailable),
-        // Rebuilt after a provider loss, it may be the swap of any attempt until the user marks
-        // it as paying none. Any other names its attempt from its first write on.
-        None if record.recovered == Some(true) => return Ok(Unavailable),
+        // Disputed, or rebuilt after a provider loss, it may be the swap of any attempt until
+        // the user marks it as paying none. Any other names its attempt from its first write on.
+        None if record.recovered == Some(true) || disputed(record) => return Ok(Unavailable),
         _ => return Ok(NotThisPayment),
     }
 
@@ -129,27 +134,22 @@ pub fn swap_payment_outcome(
         return Ok(Failed);
     }
 
-    // Another copy of a divergent record may show a funding this one lacks, so nothing this one
-    // says ends the payment: only the chain or the user does.
-    if read.divergent {
-        let ended = if record.holds_contract() {
-            record.dir == Dir::Reverse
-                && match facts.spend {
-                    Some(SwapSpend::Refunded) => true,
-                    Some(SwapSpend::PaidOther) => record.user_resolved,
-                    Some(SwapSpend::PaidPayee) | None => false,
-                }
-        } else {
-            record.user_resolved && facts.earlier_funding_ruled_out
-        };
+    // The chain shows that the lockup didn't pay the payee.
+    let spent_elsewhere = record.dir == Dir::Reverse
+        && matches!(
+            facts.spend,
+            Some(SwapSpend::Refunded | SwapSpend::PaidOther)
+        );
+    // Nothing a doubted record says ends the payment: only the chain or the user does.
+    if doubted {
+        let ended = record.holds_contract() && spent_elsewhere
+            || record.user_resolved && facts.earlier_funding_ruled_out;
         return Ok(match (ended, record.holds_contract()) {
             (true, _) => Failed,
             (false, true) => Pending,
             (false, false) => Unavailable,
         });
     }
-    // Only a final record is compacted, so an upload of it is as good.
-    let upload = upload && record.compacted.is_none();
     // What a provider loss may have cut from the record proves nothing.
     let proves_absence = !upload && !record.uploaded && record.recovered != Some(true);
     if !record.holds_contract() {
@@ -186,18 +186,12 @@ pub fn swap_payment_outcome(
     // An owner's refund is no failure of a submarine swap: the provider may have paid the
     // invoice and missed its own claim.
     if record.dir == Dir::Reverse {
-        let ended = match facts.spend {
-            Some(SwapSpend::Refunded) => true,
-            Some(SwapSpend::PaidOther) => record.user_resolved,
-            Some(SwapSpend::PaidPayee) | None => {
-                // Compacted, it is final, which it became only with no claim broadcast.
-                record.failed_back
-                    && record.observed.claim_txid.is_none()
-                    && proves_absence
-                    && (record.compacted.is_some() || facts.no_claim_broadcast)
-            }
-        };
-        if ended {
+        // Compacted, it is final, which it became only with no claim broadcast.
+        let failed_back = record.failed_back
+            && record.observed.claim_txid.is_none()
+            && proves_absence
+            && (record.compacted.is_some() || facts.no_claim_broadcast);
+        if spent_elsewhere || failed_back {
             return Ok(Failed);
         }
     }

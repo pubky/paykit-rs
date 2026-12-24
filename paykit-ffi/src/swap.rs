@@ -4,11 +4,9 @@
 //! the record's members, checks contracts against the lockup it derives, and drives claims
 //! and refunds; these calls sign, record, queue and keep.
 
-use crate::error::{
-    own_failure, SWAP_COPIES_CONFLICT, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE,
-};
+use crate::error::{own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE};
 use crate::swap_payment::fundable;
-use crate::swap_requests::{deleted, may_lack, pair_doubted};
+use crate::swap_requests::{deleted, may_lack};
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -27,7 +25,9 @@ use swap_protocol::client::{self, Held, HeldKind, Received, Role};
 use swap_protocol::collection;
 use swap_protocol::frame::{FrameDoc, MAX_FRAME};
 use swap_protocol::kinds::{self, Chained, Commit, Dir, Kind, Quote};
-use swap_protocol::record::{merge_change, KeptMessage, Observed, SetOnceConflict, SwapRecord};
+use swap_protocol::record::{
+    merge_change, KeptMessage, Observed, PaykitLink, SetOnceConflict, SwapRecord,
+};
 use swap_protocol::PROTOCOL;
 
 /// How many times a record write rebuilds on a newer version before it gives up.
@@ -614,10 +614,15 @@ impl NativeWallet {
     /// An upload after a provider loss with no contract takes only recovery's writes
     /// ([`SwapWrite::AwaitsRecovery`]).
     ///
-    /// A write over conflicting copies removes the others, so it sets `uploaded`: the record's
-    /// missing members prove nothing any more, and nobody funds it. `NeedsUser`
-    /// (`swap_copies_conflict`) where the record would show the swap unfunded, refused or
-    /// compacted, since a removed copy may show its funding.
+    /// A write over conflicting copies removes the others, so it marks the record `disputed`
+    /// and `uploaded`, and takes back its `final_at` and the user's mark that the swap pays no
+    /// Paykit request (Section 6, `disputed`): a removed copy may have shown a funding, a claim
+    /// or a payment. Any write does that, an unchanged one included. The bindings keep the mark:
+    /// the host neither sets nor clears it. A disputed record is never compacted (invalid
+    /// input), and the host sets its `final_at` only on evidence of payment, a claim or refund
+    /// with 6 confirmations, or `user_resolved`. A compacted copy is final whatever the others
+    /// show: the current one stays as it is, and one the host read before, as `read`, replaces
+    /// the record whole. Both only gain the txids and the preimage of the other.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
@@ -665,6 +670,11 @@ pub(crate) async fn write_record(
     }
     let provider = pubky_key(&mine.provider).map_err(|_| WalletError::invalid("record"))?;
     let target = target(&provider, &mine.quote_id)?;
+    // A compacted copy the host read before, not a compaction it makes now.
+    let holds_compacted = mine.compacted.is_some()
+        && read
+            .as_ref()
+            .is_some_and(|read| read.compacted == mine.compacted);
     let mut last = None;
     for _ in 0..WRITE_ROUNDS {
         let held = fresh(app, &target).await?;
@@ -681,12 +691,14 @@ pub(crate) async fn write_record(
         // record still shows it once live again; merged as over an uploaded
         // record, whose missing members prove nothing (Section 6, `uploaded`).
         // So is one over conflicting copies: they are gone once it lands, also where the
-        // current one is a live write.
-        let conflicting = held.as_ref().is_some_and(may_lack);
+        // current one is a live write. A compacted copy proves its end by itself.
+        let compacted = stored.as_ref().is_some_and(|s| s.compacted.is_some());
+        let settles = !compacted && held.as_ref().is_some_and(may_lack);
         let over_upload = match &held {
-            Some(held) => conflicting || upload_current(app, held).await?,
+            Some(held) => settles || !compacted && upload_current(app, held).await?,
             None => false,
         };
+        let marked = settles || stored.as_ref().is_some_and(disputed);
         // The host can't claim an upload, which would lift the fences of a live record.
         mine.uploaded = over_upload || stored.as_ref().is_some_and(|stored| stored.uploaded);
         // A timeout pair the upload carries is no longer final, the swap may have
@@ -697,11 +709,31 @@ pub(crate) async fn write_record(
                 .as_ref()
                 .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
         let merges = stored != read || carries_pair;
-        if let Some(stored) = &stored {
+        let replaces = marked && holds_compacted;
+        if marked && mine.compacted.is_some() && !replaces {
+            return Err(WalletError::invalid("compacted"));
+        }
+        if let Some(stored) = stored.as_ref().filter(|_| replaces) {
+            if let Some(member) = replace_whole(stored, &mut mine) {
+                return Ok(SwapWrite::Conflict {
+                    member: member.into(),
+                });
+            }
+        } else if let Some(stored) = &stored {
+            // The user marks a disputed record as it is now, never through a merge.
+            let mut base = stored.clone();
+            if settles {
+                base.final_at = None;
+                mine.final_at = None;
+                base.paykit = base.paykit.filter(names_attempt);
+            }
+            if settles || marked && merges && base.paykit.is_none() {
+                mine.paykit = mine.paykit.filter(names_attempt);
+            }
             // Every write runs the Section 6 rules: set-once members, flags that
             // stay set, the timeout pair. Built on the current version, the host's
             // own change stands where the rules leave it the choice.
-            let rules = match merged(read.as_ref(), stored, &mine) {
+            let rules = match merged(read.as_ref(), &base, &mine) {
                 Ok(merged) => merged,
                 Err(SetOnceConflict(member)) => {
                     return Ok(SwapWrite::Conflict {
@@ -712,23 +744,25 @@ pub(crate) async fn write_record(
             mine = if merges {
                 rules
             } else {
-                own_change(rules, &mine, stored)
+                own_change(rules, &mine, &base)
             };
+            mark_disputed(&mut mine, marked, Some(stored));
             if let Some(member) = awaits_recovery(stored, &mine, over_upload) {
                 return Ok(SwapWrite::AwaitsRecovery { member });
             }
+        } else {
+            mark_disputed(&mut mine, false, None);
         }
-        // The copy this write would remove may show a funding, and with it gone nothing would
-        // question an end this one shows (`swap_payment_outcome`).
-        if conflicting && shows_end(&mine) {
-            return Err(own_failure(SWAP_COPIES_CONFLICT));
-        }
-        if !recovery_fits(stored.as_ref(), &mine, over_upload) {
+        if !replaces && !recovery_fits(stored.as_ref(), &mine, over_upload) {
             return Err(WalletError::invalid("recovered"));
         }
         read = stored.clone();
         let value = serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
-        let fence = fence_of(stored.as_ref(), &mine, funds)?;
+        let fence = if replaces {
+            None
+        } else {
+            fence_of(stored.as_ref(), &mine, funds)?
+        };
         let conditions = fence
             .map(|end| vec![server_time_in(None, Some(end))])
             .unwrap_or_default();
@@ -751,14 +785,60 @@ pub(crate) async fn write_record(
     Err(last.map_or_else(|| later("the record kept changing"), Into::into))
 }
 
-/// Whether `record` still says by itself that nothing pays the payee once a write marks it
-/// `uploaded`: unfunded other than by a timeout pair, which the mark undoes unless the pair
-/// became final after it, refused, or compacted.
-pub(crate) fn shows_end(record: &SwapRecord) -> bool {
-    record.compacted.is_some()
-        || (record.unfunded
-            && (record.uploaded && record.final_at.is_some() || !pair_doubted(record, true)))
-        || (record.holds_refusal() && !record.holds_contract())
+/// The member that marks a record whose copies disagreed. `swap-protocol` keeps it among the
+/// members it doesn't know.
+const DISPUTED: &str = "disputed";
+
+/// Whether `record` is marked as one whose copies disagreed (Section 6, `disputed`): its
+/// `refusal`, `unfunded`, `timed_out` and `failed_back` prove no end. A compacted one never is.
+pub(crate) fn disputed(record: &SwapRecord) -> bool {
+    record.compacted.is_none() && record.extra.get(DISPUTED) == Some(&Value::Bool(true))
+}
+
+/// Mark `mine` disputed, or give it what `stored` says: the host can neither set nor clear it.
+fn mark_disputed(mine: &mut SwapRecord, marked: bool, stored: Option<&SwapRecord>) {
+    let kept = stored.and_then(|stored| stored.extra.get(DISPUTED));
+    let value = if marked {
+        Some(Value::Bool(true))
+    } else {
+        // A compacted copy isn't disputed.
+        kept.filter(|value| **value != Value::Bool(true)).cloned()
+    };
+    match value {
+        Some(value) => mine.extra.insert(DISPUTED.into(), value),
+        None => mine.extra.remove(DISPUTED),
+    };
+}
+
+fn names_attempt(link: &PaykitLink) -> bool {
+    link.attempt_id.is_some()
+}
+
+/// Let the compacted copy `mine` replace the disputed `stored` whole, with each txid and
+/// preimage only `stored` holds (Section 6, `disputed`). The member that shows them to be of
+/// different swaps, or of different ends, is returned.
+fn replace_whole(stored: &SwapRecord, mine: &mut SwapRecord) -> Option<&'static str> {
+    if stored.dir != mine.dir {
+        return Some("dir");
+    }
+    if stored.owner_ref != mine.owner_ref {
+        return Some("owner_ref");
+    }
+    if stored.holds_contract() && !mine.holds_contract() {
+        return Some("contract");
+    }
+    let named = stored.paykit.as_ref().filter(|link| names_attempt(link));
+    if named.is_some() && named != mine.paykit.as_ref() {
+        return Some("paykit");
+    }
+    let seen = stored.observed.clone();
+    mine.observed.funding_txid = mine.observed.funding_txid.take().or(seen.funding_txid);
+    mine.observed.claim_txid = mine.observed.claim_txid.take().or(seen.claim_txid);
+    mine.preimage = mine.preimage.take().or_else(|| stored.preimage.clone());
+    // As the copy was: the mark is for a record whose missing members prove nothing.
+    mine.uploaded = false;
+    mark_disputed(mine, false, None);
+    None
 }
 
 /// Whether `mine` may replace `stored` as far as `recovered` goes (Section 6): it comes with the
@@ -956,11 +1036,14 @@ pub(crate) fn sent_key(hash: &[u8; 32]) -> Vec<u8> {
 /// Section 6, "Several devices"): before a recovered contract, the record takes only
 /// `user_resolved: true`, and once that is set, `final_at` too; a contract only as
 /// `recovered: true`, with what it brings (`swap_id`, `lockup`) and the end of a `final_at`
-/// from before the loss; never a refusal. Such a
-/// record holding `user_resolved: true` still counts as an upload, and is never compacted.
+/// from before the loss; never a refusal. A write that marks it disputed goes through with what
+/// the mark takes back, and so does the user's mark that a disputed or rebuilt swap pays no
+/// Paykit request. A disputed record's refusal proves no end, so it waits for its recovery too.
+/// Such a record holding `user_resolved: true` still counts as an upload, and is never
+/// compacted.
 fn awaits_recovery(stored: &SwapRecord, mine: &SwapRecord, over_upload: bool) -> Option<String> {
     if stored.holds_contract()
-        || stored.holds_refusal()
+        || stored.holds_refusal() && !disputed(mine)
         || stored.compacted.is_some()
         || !(over_upload || stored.uploaded || stored.user_resolved)
     {
@@ -982,11 +1065,20 @@ fn awaits_recovery(stored: &SwapRecord, mine: &SwapRecord, over_upload: bool) ->
         let allowed = match member.as_str() {
             // The upload is marked only by recovery's own write: one the merge emptied of
             // the rest would turn the record live with no contract.
-            "uploaded" => recovered || mine.user_resolved,
-            "user_resolved" => true,
+            "uploaded" => recovered || mine.user_resolved || disputed(mine),
+            // Kept by the bindings, never the host's.
+            DISPUTED | "user_resolved" => true,
             "contract" | "recovered" | "swap_id" | "lockup" => recovered,
+            // A contract makes a refusal beside it count for nothing, and the merge drops it.
+            "refusal" => recovered && mine.refusal.is_none(),
+            "paykit" => {
+                let marks = |link: &Option<PaykitLink>| !link.as_ref().is_some_and(names_attempt);
+                disputed(mine) && marks(&stored.paykit) && marks(&mine.paykit)
+            }
             // A recovered contract ends a `final_at` set before the loss, as the merge does.
-            "final_at" => mine.user_resolved || recovered && mine.final_at.is_none(),
+            "final_at" => {
+                mine.user_resolved || (recovered || disputed(mine)) && mine.final_at.is_none()
+            }
             _ => false,
         };
         if !allowed {
