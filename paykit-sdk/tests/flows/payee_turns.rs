@@ -14,7 +14,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::{HomeserverReader, UserConfirmed, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::records::IDENTITY_PATH;
@@ -136,7 +136,7 @@ impl Transport for Dispatches {
 struct Payer {
     w: Arc<World>,
     servers: Arc<Servers>,
-    store: Arc<dyn StateStore>,
+    store: Arc<FaultStore>,
     wallet: Paykit,
     request: RequestRef,
 }
@@ -174,8 +174,8 @@ impl Payer {
         sent: impl AsyncFnOnce(&World, &mut Paykit, &mut Paykit) -> RequestRef,
     ) -> Self {
         let w = Arc::new(World::new());
-        let store = store();
-        let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
+        let store = Arc::new(FaultStore::new(store(), Fault::None));
+        let mut wallet = w.wallet_on("wallet", store.clone()).await;
         let mut shop = w.shop().await;
         shop.app_mut().invite(&w.alice_id()).await.unwrap();
         let now = w.clock.now_ms();
@@ -273,10 +273,10 @@ impl Payer {
 async fn load(
     w: &World,
     servers: &Arc<Servers>,
-    store: &Arc<dyn StateStore>,
+    store: &Arc<FaultStore>,
     app_id: [u8; 16],
 ) -> Paykit {
-    let mut env = w.env(&w.alice, Arc::clone(store));
+    let mut env = w.env(&w.alice, Arc::clone(store) as Arc<dyn StateStore>);
     env.homeserver = Arc::new(Homeservers(Arc::clone(servers)));
     env.transport = Arc::new(Dispatches(Arc::clone(servers)));
     let rail = Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>;
@@ -691,6 +691,32 @@ async fn test_payee_turns_answer_after_the_grace_stops_the_payment() {
     }
     assert!(done(turn).is_err());
     p.unpaid().await;
+}
+
+/// The store fails as the wallet takes bob's Dispatch's answer, from the host's task or in a
+/// payment. The next payment takes it again: it removes the shop, and nothing is paid.
+#[tokio::test]
+async fn test_payee_turns_answer_the_store_did_not_take_stops_the_next_payment() {
+    for by_the_host in [true, false] {
+        let mut p = Payer::new().await;
+        change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
+        p.previewed().await;
+        let late = p.wallet.take_look_ups().remove(0);
+        let _ = late.clone().ask().await;
+        p.store.fail_put_once(b"ident/");
+        if by_the_host {
+            p.wallet.look_up_answered(late).await.unwrap_err();
+        } else {
+            let failed = done(p.turn(PayeeLookUp::default()).await).unwrap_err();
+            assert!(failed.refusal().is_none(), "{failed:?}");
+        }
+        let refused = done(p.turn(PayeeLookUp::default()).await).unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::Destination(_))),
+            "by the host {by_the_host}: {refused:?}"
+        );
+        p.unpaid().await;
+    }
 }
 
 /// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under

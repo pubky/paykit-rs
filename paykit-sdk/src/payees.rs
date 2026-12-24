@@ -703,12 +703,13 @@ impl Paykit {
         let Some(answer) = look_up.answered() else {
             return Ok(());
         };
-        self.payees.running.retain(|kept| kept.ask != look_up);
-        match self.app.continue_identity_lookup(answer).await {
-            Ok(_) => Ok(()),
-            // Refused for good, as an equivocation is: every later look-up of it is too.
-            Err(error) => crate::pay::unless_local_stop(error),
+        if let Err(error) = self.app.continue_identity_lookup(answer).await {
+            // Refused for good, as an equivocation is: every later look-up of it is too. An
+            // answer the store didn't take stays, for the next call that needs the payee.
+            crate::pay::unless_local_stop(error)?;
         }
+        self.payees.running.retain(|kept| kept.ask != look_up);
+        Ok(())
     }
 
     /// The payee's Dispatch look-ups kept from earlier checks, each taken if its answer has
@@ -730,18 +731,26 @@ impl Paykit {
     ) -> Result<std::result::Result<(Option<PeerIdentity>, Vec<DispatchAnswer>), Refusal>> {
         let (mut identity, mut answers) = (None, Vec::new());
         for (ask, answer) in self.kept_answers(payee) {
-            self.payees.running.retain(|kept| kept.ask != ask);
-            answers.extend(answer.dispatch().cloned());
-            match self.app.continue_identity_lookup(answer).await {
-                Ok(lookup) => identity = lookup.identity,
+            let taken = answer.dispatch().cloned();
+            let refusal = match self.app.continue_identity_lookup(answer).await {
+                Ok(lookup) => {
+                    identity = lookup.identity;
+                    None
+                }
                 // An answer the client refuses to take is no answer to ignore: it may show
                 // the payee's identity.json equivocating, and then nothing is paid to it
                 // (Dispatch wire 3.3). It refuses as it does anywhere else.
                 Err(error) => {
                     let refusal = not_taken(&error);
                     crate::pay::unless_local_stop(error)?;
-                    return Ok(Err(refusal));
+                    Some(refusal)
                 }
+            };
+            // Not before the store has it: until then the next check takes it.
+            self.payees.running.retain(|kept| kept.ask != ask);
+            answers.extend(taken);
+            if let Some(refusal) = refusal {
+                return Ok(Err(refusal));
             }
         }
         Ok(Ok((identity, answers)))
