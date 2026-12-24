@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A swap record whose copies conflict after a provider loss no longer blocks its swap: any
+  `swap_write_record` that goes through settles the copies and marks the record `disputed`,
+  and only evidence of payment, the lockup's confirmed spend or the user's word then ends it
+  (swap spec Section 6). The code `swap_copies_conflict` is gone.
+- The host guide says how a new wallet rebuilds the open swaps of a removed one after a
+  provider loss, so it can claim or refund them.
+- `swap_payment_outcome` answers failed once a claim that doesn't pay the payee is confirmed,
+  also where the user didn't resolve the swap, or the record lost its contract.
+- `swap_fail_payment` no longer ends the payment of a `disputed` swap at its funding deadline:
+  it waits until the user resolves the swap, as `swap_payment_outcome` already did.
+
 ## [0.2.0-rc7] - 2026-12-23
 
 Seventh published build of Paykit v0.2, for integration work. It is not the launch build.
