@@ -26,7 +26,7 @@ use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::Seeds;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
-use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::ops::OpKind;
@@ -1226,6 +1226,15 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         matches!(&refused, SwapWrite::Conflict { member } if member == "contract"),
         "{refused:?}"
     );
+    for member in ["quote", "commit", "contract"] {
+        let mut other = compact.clone();
+        other["compacted"][member] = json!(b64(&[9; 32]));
+        let refused = write(&other.to_string(), &other).await?;
+        assert!(
+            matches!(&refused, SwapWrite::Conflict { member: named } if named == member),
+            "{member}: {refused:?}"
+        );
+    }
     let written = write(&compact.to_string(), &compact).await;
     assert!(
         matches!(written, Ok(SwapWrite::Written { .. })),
@@ -1295,9 +1304,13 @@ fn test_swap_record_compacted_copy_replaces_an_upload_with_no_contract() {
 
 /// Compacts `record`, final since then.
 fn compacted(record: &mut Value) {
-    let held = !record["contract"].is_null();
-    let text = |held: bool| if held { json!("AA") } else { Value::Null };
-    record["compacted"] = json!({"quote": "AA", "commit": "AA", "contract": text(held),
+    let hashed = |text: &Value| {
+        let bytes = text.as_str().and_then(|text| unb64(text).ok());
+        bytes.map(|bytes| b64(&hash(&bytes)))
+    };
+    record["compacted"] = json!({"quote": hashed(&record["quote"]),
+        "commit": hashed(&record["commit"]["msg"]),
+        "contract": hashed(&record["contract"]["msg"]),
         "refusal": null, "valid_until": 1, "amount_sat": "20000",
         "payment_hash": "00".repeat(32), "provider_pubkey": null, "lock": null});
     for member in ["quote", "commit", "contract", "refusal"] {

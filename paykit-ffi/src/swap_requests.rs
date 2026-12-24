@@ -827,9 +827,13 @@ pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
 
 impl ReadNow {
     /// A timeout pair an upload carries is final no longer: the swap may have been funded
-    /// after all (Section 6, "Several devices").
+    /// after all (Section 6, "Several devices"). A compacted copy stays final.
     fn pair_undone(&self) -> bool {
-        self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
+        self.record.compacted.is_none()
+            && self.upload
+            && self.record.unfunded
+            && self.record.timed_out
+            && !self.record.uploaded
     }
 
     /// Whether the record counts as disputed (Section 6, `disputed`): it is marked, or its
@@ -900,7 +904,9 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
         let submarine = record.dir == Dir::Submarine;
         let unpaid = submarine && record.preimage.is_none();
         let open = match &record.paykit {
-            Some(link) => link.attempt_id.is_some() && !read.is_final(),
+            Some(link) if link.attempt_id.is_some() => !read.is_final(),
+            // The write over conflicting copies takes the user's mark back.
+            Some(_) => read.conflicting,
             None => true,
         };
         let ended = claim_done || record.user_resolved || submarine && !unpaid;
@@ -1102,6 +1108,13 @@ mod tests {
             read.upload = upload;
             assert_eq!(needs_provider(&read, claim, NOW_MS), needs, "{change}");
         }
+        // The user's mark that the swap pays no request lasts only until conflicting copies are
+        // settled.
+        let mut read =
+            read(json!({"dir": "submarine", "paykit": {"attempt_id": null}, "disputed": true}));
+        assert!(!needs_provider(&read, Claim::Done, NOW_MS));
+        read.conflicting = true;
+        assert!(needs_provider(&read, Claim::Done, NOW_MS));
     }
 
     #[test]
@@ -1125,6 +1138,11 @@ mod tests {
         read_of.conflicting = true;
         assert_eq!(end_seen(&read_of), None);
         read_of.record.compacted = serde_json::from_value(compacted()).unwrap();
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
+        // Nor is a compacted one's timeout pair undone by an upload.
+        read_of.upload = true;
+        read_of.record.unfunded = true;
+        read_of.record.timed_out = true;
         assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
     }
 

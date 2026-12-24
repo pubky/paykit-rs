@@ -830,23 +830,26 @@ fn names_attempt(link: &PaykitLink) -> bool {
 /// each txid and preimage only `stored` holds (Section 6, `disputed`). The member that shows them
 /// to be of different swaps, or of different ends, is returned.
 fn replace_whole(stored: &SwapRecord, mine: &mut SwapRecord) -> Option<&'static str> {
-    if stored.dir != mine.dir {
-        return Some("dir");
-    }
-    if stored.owner_ref != mine.owner_ref {
-        return Some("owner_ref");
-    }
-    if stored.holds_contract() && !mine.holds_contract() {
-        return Some("contract");
-    }
-    let named = stored.paykit.as_ref().filter(|link| names_attempt(link));
-    if named.is_some() && named != mine.paykit.as_ref() {
+    let named = stored.paykit.clone().filter(names_attempt);
+    if named.is_some() && named != mine.paykit {
         return Some("paykit");
     }
-    let seen = stored.observed.clone();
-    mine.observed.funding_txid = mine.observed.funding_txid.take().or(seen.funding_txid);
-    mine.observed.claim_txid = mine.observed.claim_txid.take().or(seen.claim_txid);
-    mine.preimage = mine.preimage.take().or_else(|| stored.preimage.clone());
+    // Merged the other way round, with what says nothing of the swap here left out: ends the
+    // mark takes back, and how the record was rebuilt.
+    let other = SwapRecord {
+        paykit: named,
+        refusal: None,
+        user_resolved: false,
+        recovered: mine.recovered,
+        quote_checked_at: mine.quote_checked_at.clone(),
+        ..stored.clone()
+    };
+    let both = match merged(None, mine, &other) {
+        Ok(both) => both,
+        Err(SetOnceConflict(member)) => return Some(member),
+    };
+    mine.observed = both.observed;
+    mine.preimage = both.preimage;
     // As the copy was: the mark is for a record whose missing members prove nothing.
     mine.uploaded = false;
     mark_disputed(mine, false, None);
