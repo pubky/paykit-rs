@@ -7,33 +7,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- `Paykit::verify_payment`, `Paykit::confirm_payment` and the opening of a shop's
-  app read the same whatever the number of earlier sales. A credit looks its
-  settlement up among the receipts the app keeps, and reads no other sale but
-  one whose record doesn't open, doesn't read, has no proof of its version or
-  has divergent uploads (Paykit spec 8.1 step 4, Paykit wire 5.3).
-- The payment method is asked which settlement an earlier receipt is for until
-  it names one, which the app keeps with the receipt, over a restore too. The
-  settlement ID of a known payment must never change: the host guide says how
-  to hold that with a test.
-- The app keeps the signed request of a recurring request once, in place of a
-  copy in each receipt of its Billing Periods. A receipt taken before its
-  request holds only its own settlement, until the request arrives, and still
-  counts when the request's record is lost later.
-- A kept receipt that is damaged or missing refuses the credits of its own
-  settlement and its own record. Before, it refused every credit.
-- `Paykit::verify_payment` and `Paykit::confirm_payment` no longer answer `None`
-  for a payment that another own app credited when its record can't be read:
-  they refuse with `Refusal::DispatchUnavailable` (`dispatch_unavailable`,
-  `RetryLater`) while the Dispatch can't be reached, and with
-  `HeldForUserReason::RecordUnreadable` (`record_unreadable`) when the record is
-  gone or shows no receipt.
-- Removed `Refusal::CreditHistoryLost`, with its code `credit_history_lost` and
-  `RefusalKind::CreditHistoryLost` in the bindings. Nothing in v0.2 has raised it
-  since payee records can no longer be deleted.
-- The version of Paykit's local state is 9. State or a backup of an earlier
-  release candidate is refused.
-
 ## [0.2.0-rc7] - 2026-12-23
 
 Seventh published build of Paykit v0.2, for integration work. It is not the launch build.
