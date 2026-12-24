@@ -1,18 +1,19 @@
 //! What a restored executor reads once it has resumed (Paykit spec 8.3, Resuming the same
 //! executor): the first read with the wallet's complete history takes every settled entry's
 //! claim and payer record again, once, and later ones read as an executor never restored,
-//! until another restore, or a read that ends the continuation.
+//! until another restore, or a read that ends the continuation. A resume the user confirmed
+//! reads nothing less: the first full read still takes every one.
 
 use paykit_lib::allowances::EntryOutcome;
-use paykit_sdk::{PayOutcome, Paykit, ResumeOutcome, UserConfirmed};
+use paykit_sdk::{PayOutcome, Paykit, Resolution, ResumeOutcome, ResumeUnavailable, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::enc::b64;
 
 use super::super::{only_ledger, pays_under, restore_funded_wallet};
 use super::{
-    assert_pays_under, finish_restored_reconciliation, first_grant_in, lifetime, offered,
-    open_attempt, restored_from, terms,
+    assert_pays_under, finish_restored_reconciliation, first_grant_in, lifetime, not_offered,
+    offered, open_attempt, restored_from, terms,
 };
 use crate::common::{store, World};
 
@@ -215,6 +216,117 @@ async fn test_allowance_resumed_wallet_reads_an_unsettled_claim_every_time() {
     }
 }
 
+/// The user confirms the resume of `wallet`'s Allowance at `key`.
+async fn confirm(wallet: &mut Paykit, key: &[u8; 32]) {
+    let offer = offered(wallet, key).await;
+    let confirmed = Box::pin(wallet.confirm_allowance_resume(&offer, UserConfirmed::new())).await;
+    assert_eq!(confirmed.unwrap(), ResumeOutcome::Resumed);
+}
+
+/// A wallet restored with 3 settled entries, each seen paid before the backup, whose user
+/// confirmed its resume while it gave no complete history; with the entries' obligations.
+async fn confirmed_without_a_history() -> (World, Paykit, Paykit, [u8; 32], Vec<[u8; 32]>) {
+    let (world, mut payer, shop, key) = Box::pin(paid(3)).await;
+    let claims = settled(&payer).await;
+    assert_eq!(lifetime(&mut payer, &key).await, "3");
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_history_payer(shop.identity());
+    let mut wallet = Box::pin(restored_from(&world, &backup)).await;
+    let from = world.router.log().len();
+    confirm(&mut wallet, &key).await;
+    assert_eq!(reads_of(&world, from, &claims), vec![0; 3]);
+    (world, wallet, shop, key, claims)
+}
+
+/// That wallet restored once more, from a backup taken after the confirmation, now with a
+/// complete history: what was confirmed is kept, and its user is asked again.
+async fn restored_after_a_confirmation() -> (World, Paykit, [u8; 32], Vec<[u8; 32]>) {
+    let (world, mut wallet, _shop, key, claims) = Box::pin(confirmed_without_a_history()).await;
+    let backup = Box::pin(wallet.backup()).await.unwrap();
+    drop(wallet);
+    let wallet = Box::pin(restored_from(&world, &backup)).await;
+    world.rail.set_history_payer(wallet.identity());
+    (world, wallet, key, claims)
+}
+
+#[tokio::test]
+async fn test_allowance_confirmed_resume_after_another_restore_reads_every_settled_claim() {
+    // Resumed once and restored again: the offer reads each claim, and so does the
+    // confirmation, which judges afresh. That read ended well, so later ones take none.
+    let (world, mut wallet, key, claims) = Box::pin(restored_after_a_confirmation()).await;
+    assert!(Box::pin(wallet.reconcile_allowance(&key)).await.is_err());
+    let from = world.router.log().len();
+    let offer = offered(&mut wallet, &key).await;
+    assert_eq!(reads_of(&world, from, &claims), vec![1; 3]);
+    let from = world.router.log().len();
+    let confirmed = Box::pin(wallet.confirm_allowance_resume(&offer, UserConfirmed::new())).await;
+    assert_eq!(confirmed.unwrap(), ResumeOutcome::Resumed);
+    assert_eq!(reads_of(&world, from, &claims), vec![1; 3]);
+    let later = full_read(&world, &mut wallet, &key, &claims, "3").await;
+    assert_eq!(later, vec![0; 3]);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_is_not_offered_on_a_settled_claim_in_doubt() {
+    // The claim of an entry the ledger holds `done`, which this wallet saw paid before the
+    // backup, shows divergent or rebuilt after the restore: usage isn't established, and no
+    // resume is offered (Paykit spec 8.3, Resuming the same executor).
+    for rebuilt in [false, true] {
+        let (world, mut wallet, key, claims) = Box::pin(restored_after_a_confirmation()).await;
+        let claim = wallet.app_mut().read_claim(&claims[1]).await;
+        let mut view = claim.unwrap().unwrap().view;
+        view.rebuilt = rebuilt;
+        view.divergent = !rebuilt;
+        world.alice.dispatch().fail_next(Fault::Replace {
+            path: format!("/claims/{}", b64(&claims[1])),
+            member: "claim".into(),
+            value: view.to_value(),
+        });
+        assert_eq!(
+            not_offered(&mut wallet, &key).await,
+            ResumeUnavailable::UsageNotEstablished,
+            "rebuilt: {rebuilt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_after_a_confirmed_resume_is_read_in_full_once() {
+    // The resume was confirmed without a complete history, so nothing was read in full for
+    // it: once the wallet gives one, the first read takes every claim, whether it
+    // reconciles the Allowance or writes the outcome its user states, and later ones none.
+    for states_outcome in [false, true] {
+        let case = format!("the user states an outcome: {states_outcome}");
+        let (world, mut wallet, mut shop, key, claims) =
+            Box::pin(confirmed_without_a_history()).await;
+        let mut usage = "3";
+        if states_outcome {
+            let (id, _) = Box::pin(open_attempt(&world, &mut wallet, &mut shop, &key, "1")).await;
+            let entries = only_ledger(&wallet).await.0.entries;
+            let open = entries.iter().find(|entry| entry.attempt_id == id).unwrap();
+            world.rail.set_history_payer(wallet.identity());
+            let from = world.router.log().len();
+            Box::pin(wallet.resolve_attempt(
+                &open.obligation,
+                id,
+                Resolution::Failed,
+                UserConfirmed::new(),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(reads_of(&world, from, &claims), vec![1; 3], "{case}");
+            usage = "4";
+        } else {
+            world.rail.set_history_payer(wallet.identity());
+            let first = full_read(&world, &mut wallet, &key, &claims, usage).await;
+            assert_eq!(first, vec![1; 3], "{case}");
+        }
+        let later = full_read(&world, &mut wallet, &key, &claims, usage).await;
+        assert_eq!(later, vec![0; 3], "{case}");
+    }
+}
+
 /// The requests of the resume that finishes `open` attempts the method answered failed, opened
 /// after a restored wallet's user confirmed its resume.
 async fn resume_of(open: usize) -> usize {
@@ -223,9 +335,7 @@ async fn resume_of(open: usize) -> usize {
     drop(payer);
     world.rail.set_history_payer(shop.identity());
     let mut wallet = Box::pin(restored_from(&world, &backup)).await;
-    let offer = offered(&mut wallet, &key).await;
-    let confirmed = Box::pin(wallet.confirm_allowance_resume(&offer, UserConfirmed::new())).await;
-    assert_eq!(confirmed.unwrap(), ResumeOutcome::Resumed);
+    confirm(&mut wallet, &key).await;
     let mut attempts = Vec::new();
     for _ in 0..open {
         attempts.push(

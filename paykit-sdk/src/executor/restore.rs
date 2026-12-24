@@ -63,9 +63,10 @@ pub(super) struct ReconciledLedger {
     /// obligations); and, under own lookups, of each attempt this installation's journal
     /// doesn't hold as its own that the method doesn't know (Own lookups outside a restore).
     pub(super) resume_held: std::collections::HashSet<[u8; 32]>,
-    /// A restored executor that holds no confirmation resumed under Resuming the same
-    /// executor in this read: the wallet's complete history answered and the ledger's
-    /// continuation from its checkpoint verified (Paykit spec 8.3).
+    /// This read reconciled a restored executor's ledger in full: the wallet's complete
+    /// history answered and the ledger's continuation from its checkpoint verified (Paykit
+    /// spec 8.3, Resuming the same executor;
+    /// [`super::checkpoint::ExecutorCheckpoint::same_executor`]).
     pub(super) same_executor: bool,
     /// What a trial read verified and, keeping nothing, left unkept: the strong sightings a
     /// recording read would have kept ([`Paykit::saw_paid`]), by attempt, and the attempts
@@ -214,8 +215,8 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 
 /// Whether a read with the method's history leaves `entry`'s claim, and its payer record,
 /// unread: only where the entry holds `done`, the history lists the attempt (`in_history`),
-/// the executor followed its ledger up to now (`followed`,
-/// [`super::checkpoint::ExecutorCheckpoint::followed`]), and this installation already keeps a
+/// every entry was reconciled since the last restore (`read_in_full`,
+/// [`super::checkpoint::ExecutorCheckpoint::read_in_full`]), and this installation already keeps a
 /// sighting of the entry's obligation (`seen`) from a source independent of the method's
 /// own proof ([`crate::journal::PaidSource::standing`]). The count of a `done` entry
 /// doesn't depend on its claim (Paykit spec 8.3, Outcomes in the ledger), and Paykit spec
@@ -230,19 +231,19 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 /// method's proof until the payer record corroborates it (Paykit spec 8.3). A `done` entry
 /// counts spent whatever is seen, so the entry counts as sighted, as where its claim is
 /// gone: skipping its read can lift a hold a rebuilt or divergent view of the claim would
-/// raise, never lower the usage counted. A restored executor that hasn't resumed yet
-/// reconciles every entry against its claim (Paykit spec 8.3, Resuming the same executor), so
-/// it skips none; once it has, it reads the ledger as one never restored, until another
-/// restore or a read that ends its continuation.
+/// raise, never lower the usage counted. A restored executor reconciles every entry against
+/// its claim (Paykit spec 8.3, Resuming the same executor), so it skips none, whether or not
+/// its user confirmed a resume, until one such read ended well; from then on it reads the
+/// ledger as one never restored, until another restore or a read that ends its continuation.
 fn skips_claim_read(
     entry: &LedgerEntry,
     in_history: bool,
-    followed: bool,
+    read_in_full: bool,
     seen: Option<&crate::journal::PaidSeen>,
 ) -> bool {
     entry.outcome == Some(EntryOutcome::Done)
         && in_history
-        && followed
+        && read_in_full
         && seen
             .is_some_and(|seen| seen.obligation == entry.obligation && seen.source.standing() >= 2)
 }
@@ -1236,11 +1237,28 @@ impl Paykit {
         let Some(at) = self.service_time() else {
             return Ok(None);
         };
+        let mut complete = complete;
         let needs_inventory = match source {
             LedgerRead::Inventory => true,
-            LedgerRead::Outcome => {
-                !checkpoint.followed() || current.revision != accepted.application.revision
+            LedgerRead::Outcome
+                if !checkpoint.followed() || current.revision != accepted.application.revision =>
+            {
+                true
             }
+            // Resumed on a confirmation that read nothing in full: a complete history the
+            // wallet gives since is read in full once, as after a restore (Paykit spec 8.3,
+            // Resuming the same executor). Without one, the executor's own lookups stand.
+            LedgerRead::Outcome if !checkpoint.read_in_full() && !accepted.granted_again() => {
+                match self.read_wallet_history().await {
+                    Some(None) => false,
+                    Some(read) => {
+                        complete = read;
+                        true
+                    }
+                    None => true,
+                }
+            }
+            LedgerRead::Outcome => false,
             LedgerRead::Applied(revision) if revision == current.revision => recovered_copy,
             LedgerRead::Applied(_) => return Ok(None),
         };
@@ -1388,7 +1406,7 @@ impl Paykit {
                     (d.attempt_id, (pending, paid))
                 }));
                 let mut inventory = super::Inventory::from(handoffs);
-                same_executor = checkpoint.restored && checkpoint.resumed.is_none();
+                same_executor = checkpoint.restored;
                 // After a resume confirmed since the restore, another installation's later
                 // attempt stays reserved until it is `done`, whatever the history answers
                 // short of paid, as under the own lookups (Paykit spec 8.3, Resuming on
@@ -1503,7 +1521,7 @@ impl Paykit {
         // sightings kept below read it again from here. A sighting of another obligation
         // fails the read as corrupt, as it does wherever a sighting is read.
         let mut held = HashMap::new();
-        if checkpoint.followed() {
+        if checkpoint.read_in_full() {
             for entry in ledger.entries.iter().filter(|entry| {
                 entry.outcome == Some(EntryOutcome::Done)
                     && handed_off.contains_key(&entry.attempt_id)
@@ -1532,7 +1550,7 @@ impl Paykit {
                 skips_claim_read(
                     entry,
                     handed_off.contains_key(&entry.attempt_id),
-                    checkpoint.followed(),
+                    checkpoint.read_in_full(),
                     held.get(&entry.attempt_id).and_then(Option::as_ref),
                 )
             })
