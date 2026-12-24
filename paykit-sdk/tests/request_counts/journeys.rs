@@ -234,7 +234,10 @@ fn endpoints(
 }
 
 /// The reusable endpoints of a Private Payment List.
-fn list(id: &str, payload: &str) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
+pub fn list(
+    id: &str,
+    payload: &str,
+) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
     let single_use = false;
     Ok(endpoints(id, payload)?
         .into_iter()
