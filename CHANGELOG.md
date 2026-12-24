@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- No automatic payment goes to a payee while a message that names them as its sender waits
+  to be judged, on the feed or stored because its sender couldn't be checked: it may be
+  their cancellation or `allowance_end` (Paykit spec 8.1). `Paykit::pay_under_allowance`,
+  `Paykit::pay_period_automatically`, `Paykit::pay_period_under_allowance` and their
+  variants answer `NotNowReason::ReadAgain` (`read_again`, `RetryLater`) before any attempt.
+  `Paykit::resume_payments` doesn't repeat a handoff to that payee, also of a payment the
+  user started, and reports it `Uncertain`. The `receive` that judges the message ends it.
+  A payment the user starts goes as before.
+
 ## [0.2.0-rc7] - 2026-12-23
 
 Seventh published build of Paykit v0.2, for integration work. It is not the launch build.

@@ -2912,7 +2912,8 @@ impl Paykit {
     /// until the signer renews this app's certificate with the scope;
     /// [`Refusal::AllowanceConfirmationNeeded`] waits for the
     /// user ([`Paykit::confirm_allowance_executor`]); [`Refusal::NotNow`] waits for a later
-    /// read or answer, such as an unblock of the counterparty, except after a provider loss
+    /// read or answer, such as the receive that judges a message of the payee waiting until
+    /// then (Paykit spec 8.1) or an unblock of the counterparty, except after a provider loss
     /// once the user confirmed again, which this version doesn't lift (its reason says so).
     pub async fn pay_under_allowance(
         &mut self,
@@ -3173,6 +3174,9 @@ impl Paykit {
             let floor = self.shared_floor().await?;
             if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
                 return Err(AutomaticHold::Floor(floor).refusal().into());
+            }
+            if let Some(refusal) = self.unjudged_message(&request.payee).await? {
+                return Err(refusal.into());
             }
         }
         // Held after a restore: paid only once the user has seen the payee may have
@@ -10537,10 +10541,12 @@ impl Paykit {
     }
 
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer
-    /// be paid (Paykit spec 8.1): this app keeps a stop for it, or the request record the
-    /// Dispatch holds, read again, shows it cancelled or rejected, or isn't there (a `404`
-    /// included, whatever copy this app keeps) or doesn't read as the request, a newer write
-    /// this app refused included, so nothing shows it still open; or the request is held
+    /// be paid (Paykit spec 8.1): a message of the payee waits to be judged
+    /// ([`Paykit::unjudged_message`]), or this app keeps a stop for the request, or the
+    /// request record the Dispatch holds, read again, shows it cancelled or rejected, or
+    /// isn't there (a `404` included, whatever copy this app keeps) or doesn't read as the
+    /// request, a newer write this app refused included, so nothing shows it still open; or
+    /// the request is held
     /// after a restore or a `missed` item until the user confirms it (Paykit spec 7.2,
     /// [`Paykit::confirm_possibly_cancelled`]); or the record holds `manual_only` for an
     /// attempt the user did not start, or the request is a one-time one dated before the
@@ -10557,6 +10563,11 @@ impl Paykit {
         // An earlier-generation handoff is never repeated after a provider loss
         // (Paykit spec 7.3).
         if self.handed_off_before_loss(entry).await? {
+            return Ok(true);
+        }
+        // A repeat is an automatic payment, whoever started the attempt: none while a message
+        // of the payee waits to be judged (Paykit spec 8.1, "Messages not judged yet").
+        if self.unjudged_message(&entry.payee).await?.is_some() {
             return Ok(true);
         }
         // A repeat is an automatic payment: none while its request record or its list's
@@ -11200,6 +11211,25 @@ impl Paykit {
             .await
     }
 
+    /// The refusal of every automatic payment to `payee`, a repeat included, while a message
+    /// that names them as its sender waits before this app has judged it: on its feed, for
+    /// whatever reason, or stored because its sender couldn't be checked. It may be their
+    /// cancellation or `allowance_end` (Paykit spec 8.1, "Messages not judged yet"). `None` when
+    /// none waits. A payment the user starts never asks.
+    ///
+    /// Answered from the client's own state, asking no service. The refusal is temporary: the
+    /// receive that judges the message ends it. The sender isn't verified yet, so a message that
+    /// names the payee falsely delays their automatic payments until then, and does no more.
+    pub(crate) async fn unjudged_message(&mut self, payee: &[u8; 32]) -> Result<Option<Refusal>> {
+        Ok(self
+            .app
+            .has_undecided_from(payee)
+            .await?
+            .then_some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                "Paykit spec 8.1: a message from the payee waits to be judged",
+            ))))
+    }
+
     /// Whether `entry` is held from an automatic handoff, a first handoff or a repeat, as
     /// the Dispatch holds the identity's state now. Every automatic handoff makes this check,
     /// including after taking a late seller lookup. The final local checks follow the
@@ -11236,6 +11266,10 @@ impl Paykit {
     /// there or not readable at either read, holds the handoff. A write that lands after its
     /// own second read is too late for this call: the payment method's call can't be made
     /// conditional on the Dispatch's state, so no read before it sees a write after that read.
+    /// Before those reads it asks this app's own state whether a message of the payee waits to be
+    /// judged ([`Paykit::unjudged_message`]), which holds the handoff too. No read of this check
+    /// judges such a message, so once is enough.
+    ///
     /// After the second collect's last Dispatch read, only this app's own store is awaited
     /// (for a recurring request, the copy of the record just taken; for a payment without a
     /// request, the commit of the deny list read and the widenings it applies), and then
@@ -11246,7 +11280,9 @@ impl Paykit {
         kind: Handoff,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
-        if self.counted_by_a_resume(entry).await? {
+        if self.counted_by_a_resume(entry).await?
+            || self.unjudged_message(&entry.payee).await?.is_some()
+        {
             return Ok(true);
         }
         let Some(judged) =

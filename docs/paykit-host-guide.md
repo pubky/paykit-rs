@@ -1172,6 +1172,14 @@ The SDK checks the automatic payment window, the request and period records, and
 usual payment restrictions again before handoff. A missed period remains available for
 `pay_period` when its other payment conditions hold.
 
+While a message from the payee waits to be judged, such as when their Homeserver couldn't be
+reached during `receive`, no automatic payment goes to them, by policy or under an Allowance:
+the message may be their cancellation (Paykit spec 8.1). The call answers
+`NotNowReason::ReadAgain` (`read_again`, `RetryLater` in the bindings) and opens no attempt.
+Ask the user nothing: call `receive`, then make the payment again. `resume_payments` likewise
+repeats no payment to them meanwhile, also none the user started, and reports it `Uncertain`.
+Payments to others go on, and so does a payment the user starts.
+
 ## Blocked counterparties
 
 Blocking pauses what is open with a counterparty. It ends nothing (Paykit spec 8.1).
@@ -1914,7 +1922,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `record_renewal_refused` | `NotNowReason::RecordRenewalRefused` | `RetryLater` | The app refused the renewed certificate its signer issued last, so its own record can't change until the signer's next renewal. Only the record waits: payments, messages and `receive` go on, except after a restore whose first read waits too ("Publish a public endpoint"). Only `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` answer it. The user has nothing to do: keep the edit, and make it again after a `receive` that takes a later renewal (`AccountEvent.CertificateTaken`). A `receive` alone doesn't end it. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |
-| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed: `receive`, then call again. |
+| `read_again` | `NotNowReason::ReadAgain` | `RetryLater` | What the call relies on isn't verified or changed, or a message from the payee of an automatic payment waits to be judged: `receive`, then call again. |
 | `earlier_write_unresolved` | `NotNowReason::EarlierWriteUnresolved` | `RetryLater` | Call again once the earlier write is answered, after `receive`. |
 | `pending_proposals_full` | `HeldForUserReason::PendingProposalsFull` | `NeedsUser` | Eight of this wallet's Allowance proposals to the counterparty are pending: show them; one answered makes room, and a conflicted one counts until the user discards or withdraws it. |
 | `allowance_ledger_full` | `HeldForUserReason::AllowanceLedgerFull` | `NeedsUser` | The Allowance ledger has no room for this payment: show it; earlier payments' outcomes resolving may make room, or not. The user may pay by hand. |
