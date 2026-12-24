@@ -214,7 +214,8 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 
 /// Whether a read with the method's history leaves `entry`'s claim, and its payer record,
 /// unread: only where the entry holds `done`, the history lists the attempt (`in_history`),
-/// the executor wasn't restored (`restored`), and this installation already keeps a
+/// the executor followed its ledger up to now (`followed`,
+/// [`super::checkpoint::ExecutorCheckpoint::followed`]), and this installation already keeps a
 /// sighting of the entry's obligation (`seen`) from a source independent of the method's
 /// own proof ([`crate::journal::PaidSource::standing`]). The count of a `done` entry
 /// doesn't depend on its claim (Paykit spec 8.3, Outcomes in the ledger), and Paykit spec
@@ -229,17 +230,19 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 /// method's proof until the payer record corroborates it (Paykit spec 8.3). A `done` entry
 /// counts spent whatever is seen, so the entry counts as sighted, as where its claim is
 /// gone: skipping its read can lift a hold a rebuilt or divergent view of the claim would
-/// raise, never lower the usage counted. A restored executor reconciles every entry against
-/// its claim (Paykit spec 8.3, Resuming the same executor), so it skips none.
+/// raise, never lower the usage counted. A restored executor that hasn't resumed yet
+/// reconciles every entry against its claim (Paykit spec 8.3, Resuming the same executor), so
+/// it skips none; once it has, it reads the ledger as one never restored, until another
+/// restore or a read that ends its continuation.
 fn skips_claim_read(
     entry: &LedgerEntry,
     in_history: bool,
-    restored: bool,
+    followed: bool,
     seen: Option<&crate::journal::PaidSeen>,
 ) -> bool {
     entry.outcome == Some(EntryOutcome::Done)
         && in_history
-        && !restored
+        && followed
         && seen
             .is_some_and(|seen| seen.obligation == entry.obligation && seen.source.standing() >= 2)
 }
@@ -1236,7 +1239,7 @@ impl Paykit {
         let needs_inventory = match source {
             LedgerRead::Inventory => true,
             LedgerRead::Outcome => {
-                checkpoint.restored || current.revision != accepted.application.revision
+                !checkpoint.followed() || current.revision != accepted.application.revision
             }
             LedgerRead::Applied(revision) if revision == current.revision => recovered_copy,
             LedgerRead::Applied(_) => return Ok(None),
@@ -1500,7 +1503,7 @@ impl Paykit {
         // sightings kept below read it again from here. A sighting of another obligation
         // fails the read as corrupt, as it does wherever a sighting is read.
         let mut held = HashMap::new();
-        if !checkpoint.restored {
+        if checkpoint.followed() {
             for entry in ledger.entries.iter().filter(|entry| {
                 entry.outcome == Some(EntryOutcome::Done)
                     && handed_off.contains_key(&entry.attempt_id)
@@ -1529,7 +1532,7 @@ impl Paykit {
                 skips_claim_read(
                     entry,
                     handed_off.contains_key(&entry.attempt_id),
-                    checkpoint.restored,
+                    checkpoint.followed(),
                     held.get(&entry.attempt_id).and_then(Option::as_ref),
                 )
             })
@@ -2953,12 +2956,12 @@ mod tests {
         for source in INDEPENDENT {
             let seen = kept_sighting(source, entry.obligation);
             assert!(
-                skips_claim_read(entry, true, false, Some(&seen)),
+                skips_claim_read(entry, true, true, Some(&seen)),
                 "{source:?}"
             );
             // An attempt the history doesn't list is read as before.
             assert!(
-                !skips_claim_read(entry, false, false, Some(&seen)),
+                !skips_claim_read(entry, false, true, Some(&seen)),
                 "{source:?}"
             );
         }
@@ -2972,7 +2975,7 @@ mod tests {
             for source in INDEPENDENT {
                 let seen = kept_sighting(source, entry.obligation);
                 assert!(
-                    !skips_claim_read(entry, true, false, Some(&seen)),
+                    !skips_claim_read(entry, true, true, Some(&seen)),
                     "{outcome:?} {source:?}"
                 );
             }
@@ -2992,12 +2995,12 @@ mod tests {
         ] {
             let seen = kept_sighting(source, entry.obligation);
             assert!(
-                !skips_claim_read(entry, true, false, Some(&seen)),
+                !skips_claim_read(entry, true, true, Some(&seen)),
                 "{source:?}"
             );
         }
         // No sighting at all.
-        assert!(!skips_claim_read(entry, true, false, None));
+        assert!(!skips_claim_read(entry, true, true, None));
     }
 
     #[test]
@@ -3007,7 +3010,7 @@ mod tests {
         for source in INDEPENDENT {
             let seen = kept_sighting(source, [9; 32]);
             assert!(
-                !skips_claim_read(entry, true, false, Some(&seen)),
+                !skips_claim_read(entry, true, true, Some(&seen)),
                 "{source:?}"
             );
         }
@@ -3020,7 +3023,7 @@ mod tests {
         for source in INDEPENDENT {
             let seen = kept_sighting(source, entry.obligation);
             assert!(
-                !skips_claim_read(entry, true, true, Some(&seen)),
+                !skips_claim_read(entry, true, false, Some(&seen)),
                 "{source:?}"
             );
         }

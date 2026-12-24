@@ -6,7 +6,8 @@ use std::sync::Arc;
 use paykit_lib::allowances::{record_outcomes, AttemptEvidence, ClaimState, EntryOutcome, Ledger};
 use paykit_lib::records::{ActivityRecord, RecordBinding};
 use paykit_lib::{AttemptId, Body, Decimal};
-use pubky_dispatch_client::app::{OpBatch, RecordRead};
+use pubky_dispatch_client::app::{OpBatch, RecordRead, RecordTarget};
+use pubky_dispatch_core::claims::Outcome;
 use pubky_dispatch_core::ops::Condition;
 
 use super::evidence::AppliedRecord;
@@ -147,29 +148,10 @@ impl Paykit {
                 &id,
             ))?;
             let target = super::checkpoint::ledger_target(&first.counterparty, &id);
-            // The read has already updated the local copy. A complete ledger with only
-            // paid entries has nothing to copy. This check never authorizes a write.
-            if self
-                .app
-                .shared_record(&self.app.record_key(&target)?)
-                .await?
-                .and_then(|r| Ledger::from_json(r.content.value()?).ok())
-                .is_some_and(|l| {
-                    l.failed.is_empty()
-                        && l.entries
-                            .iter()
-                            .all(|e| e.outcome == Some(EntryOutcome::Done))
-                })
-                && self
-                    .local_scan::<crate::state::LedgerBatchIds>(&crate::state::key::ledger_batches(
-                        &record,
-                    ))
-                    .await?
-                    .is_empty()
-            {
-                continue;
-            }
             let result = async {
+                if self.nothing_to_copy(&record, &target, &history).await? {
+                    return Ok(());
+                }
                 let Some(mut checked) =
                     Box::pin(self.executor_from_history(&record, LedgerRead::Inventory, history))
                         .await?
@@ -191,6 +173,138 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Whether the copies this app holds already show that a full read of the ledger at
+    /// `target`, of the Allowance at `record`, would copy no outcome into it (Paykit spec 8.3,
+    /// Outcomes in the ledger). The feed's read has just updated them. A ledger whose every
+    /// attempt is `done` has nothing to copy. Any other is left unread only where all of these
+    /// hold; whatever the copies can't answer is read:
+    ///
+    /// - the executor holds one checkpoint, followed its ledger up to now, and no provider
+    ///   loss ended the grant's history;
+    /// - the ledger held is the write it accepted last, with no doubt about it;
+    /// - the kept claim of each attempt without an outcome still shows it open or unknown,
+    ///   and that of each failed one shows it `failed`;
+    /// - no payer record held has a proof of one of them;
+    /// - the payment method would say nothing of them that the resume doesn't ask for
+    ///   ([`Self::resume_learns`]).
+    ///
+    /// This never authorizes a write or a payment. A copy that lags delays only the copying of
+    /// an outcome: the read before a reservation takes every claim, payer record and answer
+    /// of the method again.
+    async fn nothing_to_copy(
+        &self,
+        record: &[u8; 32],
+        target: &RecordTarget,
+        history: &super::ExecutorHistory,
+    ) -> Result<bool> {
+        let batches = crate::state::key::ledger_batches(record);
+        let batches = self
+            .local_scan::<crate::state::LedgerBatchIds>(&batches)
+            .await?;
+        let held = self
+            .app
+            .shared_record(&self.app.record_key(target)?)
+            .await?;
+        let Some(held) = held.filter(|_| batches.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(ledger) = held.content.value().and_then(|v| Ledger::from_json(v).ok()) else {
+            return Ok(false);
+        };
+        let failed = ledger.failed.iter().map(|item| {
+            let outcome = Some(EntryOutcome::Failed);
+            (item.attempt_id, item.obligation, outcome)
+        });
+        let undone: Vec<_> = ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.outcome != Some(EntryOutcome::Done))
+            .map(|entry| (entry.attempt_id, entry.obligation, entry.outcome))
+            .chain(failed)
+            .collect();
+        if undone.is_empty() {
+            return Ok(true);
+        }
+        let [checkpoint] = history.0.as_slice() else {
+            return Ok(false);
+        };
+        let accepted = checkpoint
+            .later
+            .as_ref()
+            .and_then(|kept| AppliedRecord::current(&self.app, target, &held, kept));
+        if !checkpoint.followed() || checkpoint.lost(&self.app) || accepted.is_none() {
+            return Ok(false);
+        }
+        let counted = match &checkpoint.resumed {
+            Some(resumed) => resumed
+                .attempts()
+                .ok_or_else(crate::PaykitError::corrupt)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect(),
+            None => HashSet::new(),
+        };
+        for (attempt, obligation, outcome) in &undone {
+            let Some(claim) = self.app.claim_evidence(obligation).await? else {
+                return Ok(false);
+            };
+            let shown = claim.view.attempt(&attempt.to_bytes()).map(|a| a.outcome);
+            let unchanged = match outcome {
+                None => matches!(shown, Some(Outcome::Open | Outcome::Unknown)),
+                Some(_) => shown == Some(Outcome::Failed),
+            };
+            if !unchanged
+                || claim.view.rebuilt
+                || claim.view.divergent
+                || !self.resume_learns(attempt, obligation, &counted).await?
+            {
+                return Ok(false);
+            }
+        }
+        for (_, activity) in self.payer_records_with_keys().await? {
+            let proven = self.allowance_proof(&activity, &ledger)?;
+            if proven.is_some_and(|(id, _)| undone.iter().any(|(undone, ..)| *undone == id)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether leaving `attempt` of `obligation`, which the ledger doesn't hold `done`, out of a
+    /// receive's read loses no answer of the payment method: every answer that read would get
+    /// is one the resume still asks for, or one that can't come. This installation's journal
+    /// must hold the attempt, since the resume asks only for what is journaled, and:
+    ///
+    /// - the resume still asks: the entry is open, or finished with the method's history still
+    ///   to be asked (Paykit spec 7.2, "What a payment method declares");
+    /// - or no payment started for it, so the method has none to show;
+    /// - or a confirmed resume counted it spent (`counted`), which is asked nothing (Paykit
+    ///   spec 8.3, Resuming on confirmation);
+    /// - or the method answers no such read: it gives no complete history, and keeps none or
+    ///   one with a retention ([`Paykit::own_attempts_inventory`]).
+    ///
+    /// Any other attempt, such as another installation's or one made after the backup a restore
+    /// took, is learned paid only by that read, which is what shows its request paid.
+    async fn resume_learns(
+        &self,
+        attempt: &AttemptId,
+        obligation: &[u8; 32],
+        counted: &HashSet<AttemptId>,
+    ) -> Result<bool> {
+        let Some(entry) = self.journal_entry_on(attempt, obligation).await? else {
+            return Ok(false);
+        };
+        let declared = self.rail.declaration();
+        let answers = super::declares_complete_history(&declared)
+            || declared.history && declared.history_retention_ms.is_none();
+        Ok(!answers
+            || counted.contains(attempt)
+            || entry.open()
+            || entry.failed_by_method
+            || entry.ask_method
+            || entry.no_payment_started())
     }
 
     /// The obligation of the activity's own request or occurrence with the ledger's
