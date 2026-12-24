@@ -16,13 +16,14 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::receive::KindRules;
 use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Value};
 
 use crate::common::{
     arr, beyond_paykit, cert, generated, hex, message, message_json, paykit, pubky, quoted,
     reissued, signed, signed_json, st, writing, Keys, Place, ALICE, ALLOWANCE_ID, BOB,
 };
-use crate::documents::MULTI_PROTOCOL_ACCEPTED;
+use crate::documents::{CertCase, MULTI_PROTOCOL_ACCEPTED};
 
 /// One message of the file, checked and read.
 struct Read {
@@ -443,14 +444,24 @@ certificates. Another protocol's scopes, \
 and the Dispatch permissions they bring, authorize no Paykit message: each kind still needs \
 its Paykit scope, and a resend_request needs a Paykit App, one holding at least one Paykit \
 scope. accepted are messages the wallet takes at check 8, from the shop holding paykit_request, \
-with the paykit_settlements and paykit_contacts it requires, beside chat; refused are those it drops there, from the shop holding chat alone, a \
-certificate Paykit's verifiers take. reason is paykit-lib's wording, of the first check \
+with the paykit_settlements and paykit_contacts it requires, beside chat; refused are those it \
+drops there: two from the shop holding chat alone, and a payment_request from the shop holding \
+paykit_contacts alone with every Dispatch permission, since permissions never stand in for \
+the scope a kind names. A reader takes each certificate. reason is paykit-lib's wording, of the first check \
 that refuses it.";
 
-/// The certificates of `multi_protocol_senders`: those `multi_protocol_certificates`
-/// accepts (`documents.json`), request beside chat, and chat alone.
-fn sender_cert(keys: &Keys, chat_only: bool) -> AppCert {
-    let (_, app, scopes, permissions) = MULTI_PROTOCOL_ACCEPTED[usize::from(chat_only)];
+/// A certificate of `multi_protocol_senders` that only `paykit_contacts` and every Dispatch
+/// permission make: it may send a `resend_request`, and no payment kind (Paykit spec 3.3).
+const CONTACTS_ONLY: CertCase = (
+    "paykit_contacts only, with every permission",
+    "shop",
+    &["paykit_contacts"],
+    &Permission::ALL,
+);
+
+/// The certificate of a case of `multi_protocol_senders`: one that `multi_protocol_certificates`
+/// accepts (`documents.json`), request beside chat or chat alone, or [`CONTACTS_ONLY`].
+fn sender_cert(keys: &Keys, (_, app, scopes, permissions): CertCase) -> AppCert {
     reissued(keys, app, scopes, permissions)
 }
 
@@ -475,11 +486,12 @@ fn at_wallet(keys: &Keys, json: &[u8], sender: &AppCert) -> pubky_dispatch_core:
 /// regeneration driver (`regenerate.rs`).
 pub(crate) fn generate(keys: &Keys) {
     let wallet = keys.app("wallet");
-    let case = |name: &str, base: &str, chat_only: bool| -> Value {
+    let [with_chat, chat_only, _] = MULTI_PROTOCOL_ACCEPTED;
+    let case = |name: &str, base: &str, held: CertCase, taken: bool| -> Value {
         let m = message(base);
         assert_eq!(st(&m, "sender_app"), keys.app("shop").app_id, "{base}");
         let json = message_json(base);
-        let sender = sender_cert(keys, chat_only);
+        let sender = sender_cert(keys, held);
         let plaintext =
             MessagePlaintext::sign_json(&keys.app("shop").keys, json.clone(), OPAQUE_MEMBERS)
                 .unwrap();
@@ -492,9 +504,9 @@ pub(crate) fn generate(keys: &Keys) {
             "signature": b64(&plaintext.signature()),
         });
         match at_wallet(keys, &json, &sender) {
-            Ok(()) => assert!(!chat_only, "{name}: taken"),
+            Ok(()) => assert!(taken, "{name}: taken"),
             Err(error) => {
-                assert!(chat_only, "{name}: {error}");
+                assert!(!taken, "{name}: {error}");
                 case["reason"] = json!(quoted(&error.to_string()));
             }
         }
@@ -502,13 +514,14 @@ pub(crate) fn generate(keys: &Keys) {
     };
     let member = json!({
         "accepted": [
-            case("a payment_request from an app holding paykit_request and chat", "payment_request", false),
-            case("a resend_request from an app holding paykit_request and chat", "resend_request_ids", false),
+            case("a payment_request from an app holding paykit_request and chat", "payment_request", with_chat, true),
+            case("a resend_request from an app holding paykit_request and chat", "resend_request_ids", with_chat, true),
         ],
         "description": MULTI_PROTOCOL_DESCRIPTION,
         "refused": [
-            case("a payment_request from an app holding only chat", "payment_request", true),
-            case("a resend_request from an app holding only chat", "resend_request_ids", true),
+            case("a payment_request from an app holding only chat", "payment_request", chat_only, false),
+            case("a resend_request from an app holding only chat", "resend_request_ids", chat_only, false),
+            case("a payment_request from an app holding only paykit_contacts, with every permission", "payment_request", CONTACTS_ONLY, false),
         ],
     });
     let mut cases = vec![
@@ -725,7 +738,7 @@ fn cancellation_roles(keys: &Keys) -> Value {
 }
 
 /// `cancellation_roles` (Paykit wire 4.1 check 8, 4.8, spec 3.3): the shop's signature,
-/// certificates Paykit's verifiers take, and check 8 taking each pairing of opposite roles
+/// certificates a reader takes, and check 8 taking each pairing of opposite roles
 /// and dropping each pairing of one role.
 fn check_cancellation_roles(keys: &Keys, file: &Value) {
     let m = &file["cancellation_roles"];
@@ -742,7 +755,7 @@ fn check_cancellation_roles(keys: &Keys, file: &Value) {
             assert_eq!(b64(&plaintext.signature()), st(case, "signature"), "{name}");
             let verify = |doc: &Value, identity: &[u8; 32]| {
                 paykit_lib::scopes::verify_certificate(&signed(doc), identity)
-                    .unwrap_or_else(|e| panic!("{name}: Paykit's verifiers take it: {e}"))
+                    .unwrap_or_else(|e| panic!("{name}: a reader takes it: {e}"))
             };
             let sender = verify(&case["sender_cert"], &bob);
             let recipient = verify(&case["recipient_cert"], &alice);
@@ -756,13 +769,13 @@ fn check_cancellation_roles(keys: &Keys, file: &Value) {
 }
 
 /// `multi_protocol_senders` (Paykit wire 4.1 check 8, spec 3.3): the shop's signatures,
-/// certificates Paykit's verifiers take, and check 8 at alice's wallet taking the messages
-/// from request beside chat and dropping those from chat alone.
+/// certificates a reader takes, and check 8 at alice's wallet taking the messages from request
+/// beside chat and dropping those from chat alone and from contacts alone.
 fn check_multi_protocol_senders(keys: &Keys, file: &Value) {
     let m = &file["multi_protocol_senders"];
     let (shop, bob) = (keys.app("shop"), pubky(BOB));
     assert_eq!(arr(m, "accepted").len(), 2);
-    assert_eq!(arr(m, "refused").len(), 2);
+    assert_eq!(arr(m, "refused").len(), 3);
     for (list, accepted) in [("accepted", true), ("refused", false)] {
         for case in arr(m, list) {
             let name = st(case, "name");
@@ -778,12 +791,10 @@ fn check_multi_protocol_senders(keys: &Keys, file: &Value) {
             assert_eq!(b64(&plaintext.signature()), st(case, "signature"), "{name}");
             let sender =
                 paykit_lib::scopes::verify_certificate(&signed(&case["sender_cert"]), &bob)
-                    .unwrap_or_else(|e| {
-                        panic!("{name}: Paykit's verifiers take the certificate: {e}")
-                    });
+                    .unwrap_or_else(|e| panic!("{name}: a reader takes the certificate: {e}"));
             assert!(
                 !beyond_paykit(&sender).is_empty(),
-                "{name}: a permission only chat brings"
+                "{name}: a permission its Paykit scopes don't need"
             );
             let verdict = at_wallet(keys, &json, &sender);
             assert_eq!(verdict.is_ok(), accepted, "{name}: {verdict:?}");

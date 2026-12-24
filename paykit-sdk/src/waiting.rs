@@ -360,12 +360,11 @@ pub(crate) fn unrequested_proof(
 /// before its value is read ([`Paykit::standing_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StandingEntry {
-    /// Deleted: it credits no one.
-    Skipped,
     /// A different write at its held version: counted for no one, whatever its value says,
     /// as by every reader of a record's value; the credit's own check decides on it.
     Disputed,
-    /// A value this app can't open: its credit can't be told.
+    /// A value this app can't open, or a delete, which is never taken (Paykit spec 6): its
+    /// credit can't be told.
     Unknown,
     /// A value to read and bind.
     Read,
@@ -386,7 +385,6 @@ fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEnt
         return StandingEntry::Disputed;
     }
     match content {
-        RecordContent::Deleted => StandingEntry::Skipped,
         RecordContent::Value(_) => StandingEntry::Read,
         _ => StandingEntry::Unknown,
     }
@@ -641,8 +639,6 @@ impl Paykit {
                 continue;
             };
             match standing_entry(held.different_write_at_held_version, &held.content) {
-                // A deleted record decides nothing: a receipt retained of it stands for it.
-                StandingEntry::Skipped => continue,
                 StandingEntry::Disputed => {
                     standing.disputed.push(held.key);
                     continue;
@@ -1227,7 +1223,7 @@ mod tests {
         );
         assert_eq!(
             standing_entry(false, &RecordContent::Deleted),
-            StandingEntry::Skipped
+            StandingEntry::Unknown
         );
         assert_eq!(
             standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),

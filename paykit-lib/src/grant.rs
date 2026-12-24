@@ -392,6 +392,42 @@ impl LedgerHandoff {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_grant_certificate_needs_the_execute_scope_alone() {
+        use pubky_dispatch_core::keys::IdentityKey;
+        use pubky_dispatch_core::records::AppCertBody;
+        use pubky_dispatch_core::scopes::Permission;
+        let key = IdentityKey::from_secret([6; 32]);
+        let app = AppKeys::from_secrets([4; 32], [5; 32]);
+        let allowance = AllowanceId::parse("d0efffb7-191b-4709-b6c7-e343af5500b4").unwrap();
+        let built_on = RecordVersion {
+            generation: 1,
+            version: 3,
+        };
+        let verify = |scopes: &[&str]| {
+            let body = AppCertBody::new(
+                key.public(),
+                app.signing_public(),
+                app.bundle_public(),
+                scopes.iter().map(|s| (*s).to_owned()).collect(),
+                &Permission::ALL,
+                1_767_225_600_000,
+                1_767_225_600_000 + pubky_dispatch_core::records::DEFAULT_CERT_LIFETIME_MS,
+            );
+            let cert = AppCert::issue(&key, body).unwrap().signed().clone();
+            let (own, other) = (key.public(), [3; 32]);
+            ExecutorGrant::sign(&app, cert, &own, &other, &allowance, [7; 32], 1, built_on)
+                .verify(&own, &other, &allowance, &[7; 32], built_on)
+        };
+        // Neither the scopes it requires of its own app nor what a later signer adds count
+        // (Paykit wire 3.1, 3.3).
+        verify(&["paykit_allowance_execute", "paykit_future"]).unwrap();
+        let error = verify(&["paykit_allowance", "paykit_pay", "paykit_contacts"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lacks paykit_allowance_execute"), "{error}");
+    }
+
     fn handoff_json(generation: u64, version: u64) -> Value {
         serde_json::json!({
             "app_id": zbase32_encode(&[6; 16]),

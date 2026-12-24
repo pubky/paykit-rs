@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
-use paykit_lib::scopes::{acts_as_payee, check_certificate};
+use paykit_lib::scopes::acts_as_payee;
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, HomeserverReader,
@@ -909,10 +909,11 @@ impl std::fmt::Debug for Paykit {
     }
 }
 
-/// The app's own certificate by Paykit's checks (Paykit wire 3.1): its scope rules, and
-/// permissions exactly as its scopes derive them.
+/// The app's own certificate by Paykit's rule (Paykit spec 3.2, Paykit wire 3.1): no scope or
+/// permission its Paykit scopes require is missing.
 pub(crate) fn check_own_certificate(cert: &AppCert) -> Result<()> {
-    check_certificate(cert).map_err(|error| Refusal::CertificateRefused(error.to_string()).into())
+    paykit_lib::scopes::check_own_certificate(cert)
+        .map_err(|error| Refusal::CertificateRefused(error.to_string()).into())
 }
 
 impl Paykit {
@@ -1674,8 +1675,8 @@ impl Paykit {
     }
 
     /// The certificate may have been renewed: the protocol follows it, once it passes
-    /// Paykit's verifiers' checks as at load (Paykit wire 3.1). A renewed certificate they
-    /// refuse, which the Dispatch took, is [`Refusal::CertificateRefused`], and the protocol
+    /// Paykit's check of an own certificate, as at load (Paykit wire 3.1). A renewed one that
+    /// fails it, which the Dispatch took, is [`Refusal::CertificateRefused`], and the protocol
     /// keeps the one before. Every call that writes or sends runs this first, so no Paykit
     /// action is taken under a certificate that fails; the refusal holds as long as the
     /// stored certificate fails, so it needs no mark of its own.

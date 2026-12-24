@@ -3047,7 +3047,6 @@ impl Paykit {
         };
         let stamp = WriteStamp::of(&record);
         Ok(match record.content {
-            RecordContent::Deleted => (Fresh::Missing, None),
             RecordContent::Value(_) => match self.held_activity(target).await? {
                 Some(record) => (Fresh::Held(Box::new(record)), Some(stamp)),
                 None => (Fresh::Unreadable, None),

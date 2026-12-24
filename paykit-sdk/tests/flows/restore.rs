@@ -2349,21 +2349,11 @@ async fn test_restore_certificate_paykit_refuses_writes_nothing() {
     use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
     let w = World::new();
     let (good, app_id) = backup_with_a_payment(&w).await;
-    // `paykit_pay` with a Dispatch permission its scopes don't derive: the Dispatch takes the
-    // certificate, and Paykit refuses it (Paykit wire 3.1).
-    let mut scopes = AppScopes::new().pay().build().unwrap();
-    let extra = pubky_dispatch_core::scopes::Permission::ALL
-        .into_iter()
-        .find(|p| !scopes.permissions.contains(p))
-        .unwrap();
-    scopes.permissions.push(extra);
-    // Each once, in the Dispatch's fixed order (Dispatch wire 3.1).
-    let all = pubky_dispatch_core::scopes::Permission::ALL;
-    scopes
-        .permissions
-        .sort_by_key(|p| all.iter().position(|q| q == p));
+    // `paykit_pay` without a Dispatch permission its scopes need: the Dispatch takes the
+    // certificate, and its app refuses it (Paykit wire 3.1).
+    let scopes = crate::certificate::refused(AppScopes::new().pay().build().unwrap());
     let (refused, cert) = with_certificate(&w, &good, &scopes);
-    assert!(paykit_lib::scopes::check_certificate(&cert).is_err());
+    assert!(paykit_lib::scopes::check_own_certificate(&cert).is_err());
     let target = store();
     let fault = Arc::new(FaultStore::new(Arc::clone(&target), Fault::None));
     let error = refused_restore(&w, refused, Arc::clone(&fault) as Arc<dyn StateStore>).await;
