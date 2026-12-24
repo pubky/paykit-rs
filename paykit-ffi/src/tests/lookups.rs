@@ -3,7 +3,7 @@
 
 use super::{
     method::Account,
-    wallet::{configured_host, configured_shop_seller, enrolled_wallet, joined, receive, run},
+    wallet::{configured_host, enrolled_wallet, joined, joined_with_signer, receive, run},
 };
 use crate::{
     wallet::current_app, Amount, FeedWake, ListEndpoint, MessageDelivery, NativeWallet,
@@ -12,11 +12,12 @@ use crate::{
 };
 use paykit_sdk::{AppScopes, PayOutcome, Paykit, RequestRef};
 use pubky_dispatch_client::{
-    app::{AppEvent, HomeserverReader, DOC_CACHE_MS},
+    app::{AppConfig, AppEvent, HomeserverReader, DOC_CACHE_MS},
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::{enc::pubky_id, records::DAY_MS};
 use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_signer::Signer;
 use std::{
     error::Error,
     future::Future,
@@ -32,6 +33,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod payee;
 mod resume;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -181,13 +183,28 @@ async fn shop(
     host: &crate::WalletHost,
     wallet: &NativeWallet,
 ) -> TestResult<Paykit> {
-    let seller = configured_shop_seller(world, host, Default::default());
-    let (shop, mut seller) = Box::pin(seller).await?;
+    Ok(Box::pin(shop_of(world, host, wallet, "shop")).await?.0)
+}
+
+/// The shop of the identity `name`, which sells to the wallet, and the identity's signer.
+async fn shop_of(
+    world: &World,
+    host: &crate::WalletHost,
+    wallet: &NativeWallet,
+    name: &str,
+) -> TestResult<(Paykit, Signer)> {
+    let scopes = AppScopes::new().request();
+    let config = paykit_sdk::PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    });
+    let seller = joined_with_signer(world, host, name, scopes, config);
+    let (shop, mut seller, signer) = Box::pin(seller).await?;
     let buyer = world.identity("buyer")?.public();
     Box::pin(receive(&mut seller)).await?;
     seller.app_mut().allow_connect(&buyer).await?;
     wallet.allow_connect(shop.public().into()).await?;
-    Ok(seller)
+    Ok((seller, signer))
 }
 
 /// The identity `peer` with a wallet that takes messages from this one.
@@ -247,8 +264,22 @@ async fn requested(
     wallet: &NativeWallet,
     reference: &str,
 ) -> TestResult<RequestId> {
+    Box::pin(received_request(
+        seller,
+        wallet,
+        draft(reference).try_into()?,
+    ))
+    .await
+}
+
+/// The seller sends `draft`, and the wallet receives the request.
+async fn received_request(
+    seller: &mut Paykit,
+    wallet: &NativeWallet,
+    draft: paykit_sdk::RequestDraft,
+) -> TestResult<RequestId> {
     let buyer = crate::fixed(wallet.identity().await?, "identity")?;
-    let sent = Box::pin(seller.send_request(buyer, draft(reference).try_into()?)).await?;
+    let sent = Box::pin(seller.send_request(buyer, draft)).await?;
     loop {
         let report = soon(Box::pin(wallet.receive())).await?;
         if report.applied.contains(&sent.msg_id) {
@@ -573,9 +604,10 @@ async fn proof_goes_with_the_message_before_it(world: &World) -> TestResult {
     // The payment waits for that lookup too, and asks for none of its own.
     let tries = tries_to(world, payee);
     let paying = tokio::spawn(pay(wallet.clone(), request));
-    // It holds the wallet meanwhile.
-    let free = || tokio::time::timeout(Duration::from_millis(200), wallet.payments());
-    while free().await.is_ok() {}
+    for _ in 0..5 {
+        assert!(soon(wallet.payments()).await?.is_empty());
+    }
+    homes.asked(1).await;
     assert!(!paying.is_finished());
     assert_eq!(tries.load(Ordering::SeqCst), 0);
     homes.gate.close();

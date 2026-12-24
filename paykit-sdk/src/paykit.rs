@@ -11,21 +11,20 @@
 //! Recurring requests' Billing Periods have theirs (`periods.rs`); Allowances and publishing
 //! Private Payment Lists add their own the same way.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
 use paykit_lib::scopes::{acts_as_payee, check_certificate};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, HomeserverReader,
-    IdentityRefresh, JoinRequest, ProtocolSet, ReceiveReport,
+    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
+    JoinRequest, ProtocolSet, ReceiveReport,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::{AppCert, AppRecordBody, Approval, IdentityDoc, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::owns_root;
 
-use crate::destination::KeptLookup;
 use crate::error::{Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::OwnResendOwed;
@@ -785,13 +784,10 @@ pub struct Paykit {
     pub(crate) protocol: Arc<PaykitProtocol>,
     pub(crate) rail: Arc<dyn Rail>,
     pub(crate) clock: Arc<dyn Clock>,
-    /// The Homeserver reader, for the payees' app records (Paykit spec 4).
-    pub(crate) homeserver: Arc<dyn HomeserverReader>,
     /// The host's timer, which bounds the wait for a payee's Dispatch (Dispatch spec 4.3).
     pub(crate) timer: Arc<dyn Timer>,
-    /// The payees' Dispatch lookups still running after their grace: an answer that arrives
-    /// before money moves is still used (Paykit spec 4).
-    pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
+    /// The payees' look-ups (`crate::payees`).
+    pub(crate) payees: crate::payees::Payees,
     /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
     /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
     pub(crate) resume_lookups: crate::executor::ResumeLookups,
@@ -959,12 +955,11 @@ impl Paykit {
         let method_answers = protocol.answers.clone();
         let paykit = Self {
             clock: app.clock(),
-            homeserver: app.homeserver_reader(),
             app,
             protocol,
             rail,
             timer,
-            lookups: HashMap::new(),
+            payees: Default::default(),
             resume_lookups: Default::default(),
             last_public_read: None,
             config,
@@ -1761,7 +1756,11 @@ impl Paykit {
     /// verifies as the identity's, follows the copy held and doesn't list the app.
     async fn removal_published(&self) -> bool {
         let identity = self.app.identity();
-        let read = self.homeserver.get(identity, IDENTITY_PATH.into()).await;
+        let read = self
+            .app
+            .homeserver_reader()
+            .get(identity, IDENTITY_PATH.into())
+            .await;
         let published = read
             .ok()
             .flatten()

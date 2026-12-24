@@ -45,6 +45,7 @@ impl Paykit {
                 true,
             )
             .await??;
+        self.end_look_up()?;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
         self.save(&entry).await?;

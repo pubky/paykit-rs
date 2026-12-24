@@ -1508,6 +1508,16 @@ impl Paykit {
         // Past the payment deadline by the clocks the last check before the handoff takes
         // (Paykit spec 7.2 step 1), judged once, as for a one-time request.
         let late = self.payment_deadline_passed(body.period_payment_deadline(&period)?, self.now());
+        if !late && !self.deadline_passed(deadline) {
+            Box::pin(self.look_ahead_payment(
+                &request.payee,
+                own_endpoints,
+                Some(&body.destination),
+                &options,
+                by,
+            ))
+            .await?;
+        }
         if automatic {
             for key in [record_key, period_record_key] {
                 if Box::pin(self.pause_at(&key)).await?.blocks_automatic() {

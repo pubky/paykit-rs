@@ -2,14 +2,15 @@
 //! task tries them in short turns on the wallet's worker and asks the contact's Homeserver in
 //! between, without the wallet. So a contact that can't be reached holds up neither a call nor
 //! the messages to others (Dispatch spec 11). The same task looks up a contact whose own
-//! message waits for it, so a receive waits for no contact either (Dispatch spec 8.2).
+//! message waits for it, so a receive waits for no contact either (Dispatch spec 8.2). What a
+//! call asks of a payee is asked here too, between the call's turns.
 
 use crate::{
     runtime, swap_requests,
     wallet::{job, Job},
     MessageDelivery, WalletError,
 };
-use paykit_sdk::{Paykit, SendStep, Sending};
+use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, SendStep, Sending};
 use pubky_dispatch_client::{app::PeerAsk, transport::BoxFuture};
 use std::{
     collections::HashMap,
@@ -66,8 +67,19 @@ impl Senders {
     }
 
     /// Start a task for each contact that has messages to send, or has to be looked up, and no
-    /// task yet. The worker does it after every use of `app`, before the caller has its answer.
+    /// task yet, and one for each payee's Dispatch that was asked. The worker does it after
+    /// every use of `app`, before the caller has its answer.
     pub(crate) fn start(&self, app: &mut Paykit) {
+        for look_up in app.take_look_ups() {
+            let senders = self.clone();
+            let _ = self.spawn(async move {
+                // Its answer counts for the next payment also when nobody waits for it now.
+                look_up.clone().ask().await;
+                let turn = senders
+                    .turn(|app| Box::pin(async move { Ok(app.look_up_answered(look_up).await?) }));
+                let _ = turn.await;
+            });
+        }
         let mut open = self.open();
         open.retain(|_, task| task.ended.has_changed().is_ok());
         for sending in app.take_sendings() {
@@ -109,6 +121,15 @@ impl Senders {
                 Ok(SendStep::Done) | Err(_) => None,
             };
         }
+    }
+
+    /// Ask the payee's servers for what a call needs before its next turn.
+    pub(crate) async fn ask_payee(&self, ask: PayeeAsk) -> Result<PayeeLookUp, WalletError> {
+        let asked = self
+            .spawn(ask.ask())?
+            .await
+            .map_err(|_| WalletError::Closed)?;
+        asked.ok_or(WalletError::Closed)
     }
 
     /// Look the swap provider up, then send it the requests that wait for their reply grant.

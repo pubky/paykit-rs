@@ -241,7 +241,7 @@ impl TryFrom<AcceptOptions> for paykit_sdk::AcceptOptions {
 }
 
 /// The price authorized by the wallet's own recurring-payment policy (Paykit spec 7.2, 8.2).
-#[derive(uniffi::Enum)]
+#[derive(Clone, uniffi::Enum)]
 pub enum PeriodPriceChoice {
     /// Pay in the requested asset at the requested amount (Paykit spec 8.2).
     RequestedAmount,
@@ -528,7 +528,7 @@ impl NativeWallet {
         let request = id.try_into()?;
         let period = period.try_into()?;
         let rail = self.rail();
-        self.with_wallet(move |app| {
+        self.with_payee(move |app| {
             Box::pin(async move {
                 // Refused as the payment would be, on Paykit's thread like every callback.
                 if !rail.has_lookup() {

@@ -3202,6 +3202,18 @@ impl Paykit {
         // (Paykit spec 7.2 step 1). Judged once: the device clock can go back, and a request
         // that skips the pause for its deadline is refused for it.
         let late = self.payment_deadline_passed(body.payment_deadline_ms(), self.now());
+        if !late && !self.deadline_passed(deadline) {
+            on_heap(|| {
+                self.look_ahead_payment(
+                    &request.payee,
+                    own_endpoints,
+                    Some(&body.destination),
+                    &options,
+                    by,
+                )
+            })
+            .await?;
+        }
         if on_heap(|| self.pause_at(&record_key))
             .await?
             .blocks_by_hand()
@@ -3935,6 +3947,7 @@ impl Paykit {
         options.previewing = reads == Reads::Only;
         self.payment_gates(reads, Initiator::User).await?;
         let shown_amount = Named::take(options, false)?;
+        on_heap(|| self.look_ahead_payment(payee, false, None, options, Initiator::User)).await?;
         // A payment to a blocked payee is made only once the user confirms it (Paykit spec
         // 8.1; v0.1 refused any payment to a blocked peer).
         let blocked = self.denied_reading(payee, reads).await?;
@@ -7059,6 +7072,7 @@ impl Paykit {
         let identity = self
             .payee_checks_before_write(&mut entry, &carrier, by, unconfirmed)
             .await?;
+        self.end_look_up()?;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
         let op = ClaimOp::attempt(

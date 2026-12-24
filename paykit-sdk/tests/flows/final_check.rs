@@ -18,7 +18,8 @@ use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use pubky_dispatch_core::records::{IdentityBody, RemovedApp, IDENTITY_PATH};
 
 use crate::common::{
-    day_window, draft, request_from, ScriptedIdentityReads, SlowDispatch, World, BOB_ORIGIN,
+    day_window, draft, homeserver_copy, request_from, ScriptedIdentityReads, SlowDispatch, World,
+    BOB_ORIGIN,
 };
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -671,7 +672,7 @@ pub(crate) fn held_dispatch(w: &World) -> Arc<SlowDispatch> {
 
 /// Bob's signer publishes a newer identity.json, `change` applied, to his Homeserver and
 /// his Dispatch.
-fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
+pub(crate) fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
     let doc = w.bob.sign_next(change).unwrap();
     w.bob.dispatch().deliver_identity(&doc).unwrap();
 }
@@ -1476,7 +1477,7 @@ async fn test_final_check_repeat_retention_ending_during_the_lookup_not_paid() {
 
 /// Bob's signer equivocates: his Dispatch holds one document at the next version, his
 /// Homeserver another body at that same version.
-fn equivocate(w: &World) {
+pub(crate) fn equivocate(w: &World) {
     let dispatch_copy = w
         .bob
         .sign_next(|body| body.record_max_age = Some(30 * 86_400))
@@ -4543,7 +4544,7 @@ async fn aging_wallet_on(
 }
 
 /// A commit that takes 25 ms, ageing the copy past its ten minutes, then runs `during`.
-/// With `unreadable`, bob's Homeserver's identity.json can't be read from then on.
+/// With `unreadable`, the next read of bob's Homeserver's identity.json fails.
 fn aging_commit(
     w: &Arc<World>,
     store: &Arc<HookedStore>,
@@ -4556,8 +4557,7 @@ fn aging_commit(
     Box::new(move || {
         world.clock.advance_ms(25);
         if unreadable {
-            // The gate reads the copy, then reads it again to refresh it.
-            reads.then(world.bob_id(), 0, true);
+            // A payment by hand asks for the copy once.
             reads.then(world.bob_id(), 0, true);
         }
         during(&world, &store);
@@ -4568,8 +4568,8 @@ fn aging_commit(
 /// 20 ms short of its ten minutes when the pay gate takes it. A commit after the gate takes
 /// 25 ms, then runs `during`: the one that journals the acceptance, before the final payment
 /// check, or with `at_paying` the one that journals `Paying`, before the fence. With
-/// `unreadable`, bob's Dispatch answers nothing, and from that commit on his Homeserver's
-/// identity.json can't be read; the payment is shown to have tried both of those reads.
+/// `unreadable`, bob's Dispatch answers nothing, and the first read of his Homeserver's
+/// identity.json after that commit fails; the payment is shown to have made that read alone.
 async fn copy_aging_mid_pay(
     w: &Arc<World>,
     at_paying: bool,
@@ -4589,8 +4589,8 @@ async fn copy_aging_mid_pay(
         .await
         .outcome;
     if unreadable {
-        // Both failing reads were taken by the payment: a read of bob's identity.json now
-        // finds no failing step left in the script, and goes through.
+        // The failing read was taken by the payment: a read of bob's identity.json now finds no
+        // failing step left in the script, and goes through.
         let after = reads.get(w.bob_id(), IDENTITY_PATH.to_string()).await;
         assert!(matches!(after, Ok(Some(_))), "{after:?}");
     }
@@ -4598,7 +4598,7 @@ async fn copy_aging_mid_pay(
 }
 
 /// The payment was made with one call of the payment method.
-fn paid_once(w: &World, outcome: &paykit_sdk::Result<PayOutcome>) {
+pub(crate) fn paid_once(w: &World, outcome: &paykit_sdk::Result<PayOutcome>) {
     let Ok(PayOutcome::Paid { attempt_id, .. }) = outcome else {
         panic!("{outcome:?}");
     };
@@ -4858,13 +4858,7 @@ async fn test_final_check_payee_copy_aged_at_the_fence_with_an_equivocating_answ
         Some(Arc::clone(&slow)),
         async move |observing: &mut Paykit| {
             equivocate(&equivocating);
-            drop(
-                observing
-                    .app_mut()
-                    .begin_identity_lookup(&bob, true)
-                    .await
-                    .unwrap(),
-            );
+            homeserver_copy(observing, &bob, true).await;
         },
     )
     .await;
@@ -4902,13 +4896,7 @@ async fn test_final_check_payee_copy_aged_at_the_fence_with_a_late_answer_removi
         Some(Arc::clone(&slow)),
         async move |observing: &mut Paykit| {
             publish_newer(&changing, |body| body.record_max_age = Some(86_400));
-            drop(
-                observing
-                    .app_mut()
-                    .begin_identity_lookup(&bob, true)
-                    .await
-                    .unwrap(),
-            );
+            homeserver_copy(observing, &bob, true).await;
             revoke_shop_on_the_dispatch_only(&changing);
         },
     )
