@@ -137,14 +137,16 @@ pub(crate) fn retry_later(reason: &str) -> WalletError {
 }
 
 /// The failure of a restore. An answer that can't be checked to be the service's, such as a
-/// proxy's `503` or one whose signed headers don't read, is one to try again: the same call
-/// finishes whatever a request before it changed (Dispatch spec 12.8).
+/// proxy's `503` or one whose signed headers don't read, or whose copy of `identity.json` the
+/// identity key didn't sign, is one to try again: the same call finishes whatever a request
+/// before it changed (Dispatch spec 12.8).
 pub(crate) fn map_restore_error(error: SignerError) -> WalletError {
     match error {
         SignerError::Dispatch(
             ClientError::BadServiceSignature { .. }
             | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
-        ) => retry_later(NO_USABLE_ANSWER),
+        )
+        | SignerError::InvalidData(_) => retry_later(NO_USABLE_ANSWER),
         error => map_signer_error(error),
     }
 }

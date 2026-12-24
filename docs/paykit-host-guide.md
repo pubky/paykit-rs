@@ -1578,8 +1578,8 @@ An app that doesn't hold the identity key can't make the call. While `accountLos
 
 Its answers, beside those of the calls in "Replacing the signer":
 
-- `RetryLater`, or `OutcomeUnknown`: show that it didn't work yet, with a button to try again. The same call finishes what it began. It doesn't start the account twice.
-- `Recovery` with the code `dispatch_recovery_required`: show it as a failure, and let the user try again. With no `loss`, the operator may still bring the data back, and nothing changed. With a `loss`, every copy of `identity.json` is older than it, and each call gets one generation further.
+- `RetryLater`, or `OutcomeUnknown`: show that it didn't work yet, with a button to try again. The same call finishes what it began. It doesn't start the account twice. Where every copy of `identity.json` is older than the loss, each call gets one generation further, until one is past it.
+- `Recovery` with the code `dispatch_recovery_required`: the operator may still bring the data back, and nothing changed. Show it as a failure, and let the user try again.
 - `Recovery` with the code `stopped`, only with no `loss`: no copy of `identity.json` is left and the Dispatch doesn't know the identity. Nothing changed. `approveOwnEnrollment` sets the identity up, as on a first use.
 - `NotSigner`: another app signs for the identity, such as Pubky Ring. Nothing changed. Point the user to that app, which offers the same start, and leave out the button here.
 
