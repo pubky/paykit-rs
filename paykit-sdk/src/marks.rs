@@ -1287,7 +1287,7 @@ fn raised(commit: Result<()>) -> Result<bool> {
     match commit {
         Ok(()) => Ok(true),
         Err(error) if crate::floor::is_raise_left_owed(&error) => Ok(false),
-        Err(error) => Err(error),
+        Err(error) => Err(crate::floor::raise_kept(error)),
     }
 }
 
