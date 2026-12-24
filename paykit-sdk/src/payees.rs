@@ -56,8 +56,28 @@ pub(crate) struct Payees {
 struct Running {
     payee: [u8; 32],
     ask: PeerAsk,
-    /// Whether the host has it ([`Paykit::take_look_ups`]).
-    given: bool,
+    /// When it began, app clock.
+    began_ms: u64,
+    /// Whether the host is to get it ([`Paykit::take_look_ups`]).
+    due: bool,
+    /// The mark of its [`DispatchLookUp`]s: dead once nobody makes the request any more.
+    open: Weak<()>,
+}
+
+/// A look-up of a payee's Dispatch, for whoever makes its request ([`Paykit::take_look_ups`]).
+/// Dropping it, as a task that is cancelled or panics does, leaves the look-up to nobody: past
+/// its grace the next call that needs the payee asks anew.
+#[must_use = "an answer that comes late may stop a payment"]
+pub struct DispatchLookUp {
+    ask: PeerAsk,
+    _open: Arc<()>,
+}
+
+impl DispatchLookUp {
+    /// Make the request, without the wallet. [`Paykit::look_up_answered`] takes the answer.
+    pub async fn ask(&self) {
+        self.ask.clone().ask().await;
+    }
 }
 
 struct Turn {
@@ -213,7 +233,7 @@ enum Asks {
     Homeserver(PeerAsk),
     Rest {
         /// The copy at the Dispatch.
-        dispatch: Option<PeerAsk>,
+        dispatch: Option<DispatchLookUp>,
         /// How long to wait for it, unless the records take longer. `None`: until it answers.
         grace_ms: Option<u64>,
         records: Option<Box<RecordAsks>>,
@@ -553,6 +573,10 @@ impl Paykit {
         if let Err(refusal) = self.take_kept_lookup(payee).await? {
             return Ok(Err(refusal));
         }
+        if matches!(asked.homeserver, Homeserver::NotAsked) {
+            let now = self.now();
+            self.payees.let_go(now);
+        }
         let lookup = match std::mem::take(&mut asked.homeserver) {
             Homeserver::Came(answer) => {
                 asked.homeserver = Homeserver::Taken;
@@ -591,13 +615,12 @@ impl Paykit {
         let mut dispatch = None;
         let mut grace_ms = None;
         if let Some(ask) = lookup.ask {
-            self.payees.keep(payee, &ask);
+            let began_ms = identity.dispatch_lookup_ms;
+            let look_up = self.payees.keep(payee, ask, began_ms, self.senders.apart);
             // The grace is the look-up's, whichever call began it: a user's call waits only
             // for what is left of it (Dispatch spec 4.3, "No added latency").
             if wanted.by == Initiator::User {
-                let ends = identity
-                    .dispatch_lookup_ms
-                    .saturating_add(IDENTITY_GRACE_MS);
+                let ends = began_ms.saturating_add(IDENTITY_GRACE_MS);
                 grace_ms = Some(ends.saturating_sub(self.now()).min(IDENTITY_GRACE_MS));
             }
             // A destination a verified message carries doesn't wait on the Dispatch: its answer
@@ -606,7 +629,7 @@ impl Paykit {
                 && grace_ms != Some(0)
                 && asked.waits < ASKS_PER_CALL;
             if waits {
-                dispatch = Some(ask);
+                dispatch = Some(look_up);
             } else {
                 match self.take_kept_lookup(payee).await? {
                     Ok(answered) => identity = answered.unwrap_or(identity),
@@ -668,16 +691,14 @@ impl Paykit {
     /// The payees' Dispatch look-ups that calls began and the host hasn't got yet. A host that
     /// sends apart ([`Paykit::send_apart`]) takes them after every call on the wallet, as it
     /// takes the [`crate::Sending`]s, and gives each a task of its own: it makes the request
-    /// without the wallet, then has the answer taken ([`Paykit::look_up_answered`]). So an
-    /// answer that comes after the call that asked counts for the next one, and may stop its
-    /// payment, though nobody asks again (Paykit spec 4).
-    pub fn take_look_ups(&mut self) -> Vec<PeerAsk> {
+    /// without the wallet ([`DispatchLookUp::ask`]), then has the answer taken
+    /// ([`Paykit::look_up_answered`]). So an answer that comes after the call that asked counts
+    /// for the next one, and may stop its payment, though nobody asks again (Paykit spec 4).
+    /// Any other host gets none: a look-up goes on only while a call waits for it.
+    pub fn take_look_ups(&mut self) -> Vec<DispatchLookUp> {
         let running = self.payees.running.iter_mut();
         running
-            .filter_map(|kept| {
-                let given = std::mem::replace(&mut kept.given, true);
-                (!given).then(|| kept.ask.clone())
-            })
+            .filter_map(|kept| std::mem::take(&mut kept.due).then(|| kept.look_up()))
             .collect()
     }
 
@@ -687,8 +708,8 @@ impl Paykit {
     /// # Errors
     ///
     /// A refusal of the wallet as a whole, a store failure or an alarm.
-    pub async fn look_up_answered(&mut self, look_up: PeerAsk) -> Result<()> {
-        let Some(answer) = look_up.answered() else {
+    pub async fn look_up_answered(&mut self, look_up: DispatchLookUp) -> Result<()> {
+        let Some(answer) = look_up.ask.answered() else {
             return Ok(());
         };
         if let Err(error) = self.app.continue_identity_lookup(answer).await {
@@ -696,7 +717,7 @@ impl Paykit {
             // answer the store didn't take stays, for the next call that needs the payee.
             crate::pay::unless_local_stop(error)?;
         }
-        self.payees.running.retain(|kept| kept.ask != look_up);
+        self.payees.running.retain(|kept| kept.ask != look_up.ask);
         Ok(())
     }
 
@@ -768,14 +789,55 @@ impl Paykit {
 }
 
 impl Payees {
-    /// Keep the look-up `ask` of `payee` until its answer is taken.
-    fn keep(&mut self, payee: &[u8; 32], ask: &PeerAsk) {
-        if self.running.iter().all(|kept| kept.ask != *ask) {
-            self.running.push(Running {
-                payee: *payee,
-                ask: ask.clone(),
-                given: false,
-            });
+    /// Keep the look-up `ask` of `payee`, begun at `began_ms`, until its answer is taken. A
+    /// host that sends `apart` gets it, unless somebody makes its request.
+    fn keep(
+        &mut self,
+        payee: &[u8; 32],
+        ask: PeerAsk,
+        began_ms: u64,
+        apart: bool,
+    ) -> DispatchLookUp {
+        if let Some(kept) = self.running.iter_mut().find(|kept| kept.ask == ask) {
+            kept.due |= apart && !kept.is_open();
+            return kept.look_up();
+        }
+        let mut kept = Running {
+            payee: *payee,
+            ask,
+            began_ms,
+            due: apart,
+            open: Weak::new(),
+        };
+        let look_up = kept.look_up();
+        self.running.push(kept);
+        look_up
+    }
+
+    /// Let go of the look-ups past their grace that have no answer and nobody to make their
+    /// request: they stand still, and one asked anew may be answered.
+    fn let_go(&mut self, now: u64) {
+        self.running.retain(|kept| {
+            kept.due
+                || kept.is_open()
+                || kept.ask.answered().is_some()
+                || now < kept.began_ms.saturating_add(IDENTITY_GRACE_MS)
+        });
+    }
+}
+
+impl Running {
+    /// Whether somebody makes the request.
+    fn is_open(&self) -> bool {
+        self.open.strong_count() > 0
+    }
+
+    fn look_up(&mut self) -> DispatchLookUp {
+        let open = self.open.upgrade().unwrap_or_default();
+        self.open = Arc::downgrade(&open);
+        DispatchLookUp {
+            ask: self.ask.clone(),
+            _open: open,
         }
     }
 }

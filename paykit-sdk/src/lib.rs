@@ -135,7 +135,7 @@ pub use pay::{
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
     ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
-pub use payees::{PayeeAsk, PayeeLookUp, PayeeTurn};
+pub use payees::{DispatchLookUp, PayeeAsk, PayeeLookUp, PayeeTurn};
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,
     DEFAULT_RESEND_BUDGET, PRE_HANDOFF_BUDGET_MS,

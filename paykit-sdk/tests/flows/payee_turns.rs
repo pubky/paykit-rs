@@ -1,7 +1,7 @@
 //! A payment run in turns (`Paykit::payee_turn`): the payee's servers are asked between them,
 //! and the turn judges what it finds then (Paykit spec 4, 7.2, 14; Dispatch spec 4.3).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
@@ -9,10 +9,10 @@ use paykit_lib::bodies::RequestDestination;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AttemptId, PayOptions, PayOutcome, PayResult, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit,
-    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, IDENTITY_GRACE_MS,
+    PaykitConfig, PaymentMode, PeriodPrice, Refusal, RequestRef, Timer, IDENTITY_GRACE_MS,
 };
 use pubky_dispatch_client::app::{HomeserverReader, UserConfirmed, DOC_CACHE_MS};
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::error::TransportError;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
@@ -46,6 +46,8 @@ struct Servers {
     gate: Semaphore,
     /// Each request to bob's Dispatch takes a permit of this one too.
     dispatch_gate: Semaphore,
+    /// How many more polls the answer of bob's Dispatch takes, as one over a network does.
+    dispatch_polls: AtomicUsize,
 }
 
 impl Servers {
@@ -118,6 +120,9 @@ impl Transport for Dispatches {
                     if let Ok(permit) = servers.dispatch_gate.acquire().await {
                         permit.forget();
                     }
+                    for _ in 0..servers.dispatch_polls.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 fails = &servers.dispatch_fails;
             } else {
@@ -127,6 +132,22 @@ impl Transport for Dispatches {
                 return Err(TransportError::Connect("unreachable".into()));
             }
             servers.w.router.send(request).await
+        })
+    }
+}
+
+/// The host's timer on the test clock: a sleep ends once everything that needs a few polls had
+/// them.
+struct PatientTimer(Arc<TestClock>);
+
+impl Timer for PatientTimer {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        let clock = Arc::clone(&self.0);
+        Box::pin(async move {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            clock.advance_ms(ms);
         })
     }
 }
@@ -195,6 +216,7 @@ impl Payer {
             dispatch_fails: AtomicBool::new(false),
             gate: Semaphore::new(Semaphore::MAX_PERMITS),
             dispatch_gate: Semaphore::new(Semaphore::MAX_PERMITS),
+            dispatch_polls: AtomicUsize::new(0),
         });
         let wallet = load(&w, &servers, &store, app_id).await;
         Self {
@@ -281,7 +303,8 @@ async fn load(
     env.transport = Arc::new(Dispatches(Arc::clone(servers)));
     let rail = Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>;
     let config = PaykitConfig::default();
-    Paykit::load(env, config, app_id, rail, w.timer())
+    let timer = Arc::new(PatientTimer(Arc::clone(&w.clock)));
+    Paykit::load(env, config, app_id, rail, timer)
         .await
         .unwrap()
 }
@@ -414,7 +437,7 @@ async fn test_payee_turns_late_answer_stops_the_next_payment() {
     assert_eq!(late.len(), 1);
     assert!(p.wallet.take_look_ups().is_empty());
     let late = late.remove(0);
-    let _ = late.clone().ask().await;
+    late.ask().await;
     p.wallet.look_up_answered(late).await.unwrap();
     p.servers.asked();
     let refused = done(p.turn(PayeeLookUp::default()).await).unwrap_err();
@@ -682,7 +705,9 @@ async fn test_payee_turns_grace_runs_beside_the_records() {
     p.servers.gate.forget_permits(permits);
     let began = p.w.clock.now_ms();
     let mut asking = Box::pin(ask.ask());
-    assert!((&mut asking).now_or_never().is_none());
+    for _ in 0..128 {
+        assert!((&mut asking).now_or_never().is_none());
+    }
     assert_eq!(p.w.clock.now_ms(), began + IDENTITY_GRACE_MS);
     p.servers.gate.add_permits(permits);
     let look_up = asking.await;
@@ -705,7 +730,7 @@ async fn test_payee_turns_answer_after_the_grace_stops_the_payment() {
     change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
     p.servers.dispatch_gate.add_permits(permits);
     for late in p.wallet.take_look_ups() {
-        let _ = late.ask().await;
+        late.ask().await;
     }
     let mut turn = p.public_turn(look_up).await;
     // The records are read again under the newer document.
@@ -726,7 +751,7 @@ async fn test_payee_turns_answer_the_store_did_not_take_stops_the_next_payment()
         change_shop_on_the_dispatch_only(&p.w, shop_removed(&p.w));
         p.previewed().await;
         let late = p.wallet.take_look_ups().remove(0);
-        let _ = late.clone().ask().await;
+        late.ask().await;
         p.store.fail_put_once(b"ident/");
         if by_the_host {
             p.wallet.look_up_answered(late).await.unwrap_err();
@@ -743,17 +768,36 @@ async fn test_payee_turns_answer_the_store_did_not_take_stops_the_next_payment()
     }
 }
 
-/// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under
-/// a newer document, or 10 minutes after the earlier. The answer removes the shop, and nothing
-/// is paid to it, whether the host makes the requests or the calls do.
+/// A look-up that nobody makes, as the host dropped its task or leaves the requests to the calls,
+/// doesn't use its grace up: the next payment asks anew, and bob's Dispatch confirms the copy.
 #[tokio::test]
-async fn test_payee_turns_earlier_look_up_counts_beside_a_later_one() {
-    for (apart, newer) in [(true, true), (true, false), (false, true), (false, false)] {
+async fn test_payee_turns_look_up_nobody_makes_is_asked_anew() {
+    for apart in [true, false] {
         let mut p = if apart {
             Payer::new().await
         } else {
             Payer::holding_the_wallet().await
         };
+        p.servers.dispatch_polls.store(24, Ordering::SeqCst);
+        p.previewed().await;
+        let late = p.wallet.take_look_ups();
+        assert_eq!(late.len(), usize::from(apart));
+        for late in late {
+            assert!(late.ask().now_or_never().is_none());
+        }
+        p.w.clock.advance_ms(IDENTITY_GRACE_MS);
+        let paid = p.wallet.pay_without_request(public_to_bob(&p.w)).await;
+        paid_once(&p.w, &paid.outcome);
+    }
+}
+
+/// Bob's Dispatch answers an earlier look-up while a later one still runs: the later began under
+/// a newer document, or 10 minutes after the earlier. The answer removes the shop, and nothing
+/// is paid to it.
+#[tokio::test]
+async fn test_payee_turns_earlier_look_up_counts_beside_a_later_one() {
+    for newer in [true, false] {
+        let mut p = Payer::new().await;
         let permits = p.servers.dispatch_gate.available_permits();
         p.servers.dispatch_gate.forget_permits(permits);
         p.previewed().await;
@@ -767,9 +811,7 @@ async fn test_payee_turns_earlier_look_up_counts_beside_a_later_one() {
         assert_eq!(p.wallet.take_look_ups().len(), 1);
         // The earlier one alone gets its answer.
         p.servers.dispatch_gate.add_permits(1);
-        if apart {
-            let _ = earlier.ask().await;
-        }
+        earlier.ask().await;
         let mut turn = p.turn(PayeeLookUp::default()).await;
         while let PayeeTurn::Ask(ask) = turn {
             let look_up = ask.ask().await;
@@ -781,7 +823,7 @@ async fn test_payee_turns_earlier_look_up_counts_beside_a_later_one() {
                 refused.refusal(),
                 Some(Refusal::Destination(_) | Refusal::IdentityUnavailable(_))
             ),
-            "apart {apart}, newer {newer}: {refused:?}"
+            "newer {newer}: {refused:?}"
         );
         p.unpaid().await;
     }

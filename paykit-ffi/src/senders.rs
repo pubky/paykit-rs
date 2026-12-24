@@ -122,7 +122,7 @@ impl Senders {
             let senders = self.clone();
             let _ = self.spawn(async move {
                 // Its answer counts for the next payment also when nobody waits for it now.
-                look_up.clone().ask().await;
+                look_up.ask().await;
                 let turn = senders
                     .turn(|app| Box::pin(async move { Ok(app.look_up_answered(look_up).await?) }));
                 let _ = turn.await;
