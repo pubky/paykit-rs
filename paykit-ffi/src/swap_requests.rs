@@ -363,27 +363,22 @@ async fn grant(app: &mut Paykit, queued: &QueuedMessage) -> Result<bool, AppErro
 /// was held. As that pass, this one starts no further request once a call's time budget is
 /// spent, but its first. The least tried go first, so those left get their turn next.
 ///
-/// It sends to the providers that `goes` takes. `lists_read` is whether the flush already read
-/// the lists for them.
+/// It sends to the providers that `goes` takes.
 pub(crate) async fn send_requests(
     app: &mut Paykit,
-    mut lists_read: bool,
     goes: impl Fn(&[u8; 32]) -> bool,
 ) -> Result<(), WalletError> {
     let clock = app.app().clock();
     let began_ms = clock.now_ms();
     let mut waiting = Vec::new();
-    for queued in app.app().queued_messages(PROTOCOL).await? {
-        if is_request(&queued.kind)
-            && queued.held
-            && goes(&queued.to)
-            && !from_restore(app, &queued).await?
-        {
+    for queued in waiting_requests(app).await? {
+        if goes(&queued.to) {
             waiting.push((tries(app, &queued.msg_id).await?, queued));
         }
     }
     waiting.sort_by_key(|(tries, _)| *tries);
     let mut failed = None;
+    let mut lists_read = false;
     let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
     for (tried, queued) in waiting {
@@ -394,14 +389,7 @@ pub(crate) async fn send_requests(
         if lists_read && clock.now_ms().saturating_sub(began_ms) >= DEFAULT_CALL_BUDGET_MS {
             break;
         }
-        // One read of the lists serves the pass, also one that failed.
-        let blocked = if lists_read {
-            app.counterparty_blocked_as_read(&queued.to).await
-        } else {
-            lists_read = true;
-            app.counterparty_blocked_now(&queued.to).await
-        };
-        let goes = match blocked {
+        let goes = match blocked(app, &queued.to, &mut lists_read).await {
             Ok(blocked) => may_go(app, &queued, blocked, &mut ungranted).await,
             Err(error) => Err(error.into()),
         };
@@ -430,20 +418,60 @@ pub(crate) async fn send_requests(
     failed.map_or(Ok(()), Err)
 }
 
-/// The providers [`send_requests`] may send to, for their lookups in a flush: whether one is
-/// blocked is judged on the lists as last read.
-pub(crate) async fn providers(app: &Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
+/// The providers a request may go to now, for their lookups in a flush.
+pub(crate) async fn providers(app: &mut Paykit) -> Result<BTreeSet<[u8; 32]>, PaykitError> {
     let mut providers = BTreeSet::new();
-    for queued in app.app().queued_messages(PROTOCOL).await? {
-        if is_request(&queued.kind)
-            && queued.held
-            && !from_restore(app, &queued).await?
-            && app.counterparty_blocked_as_read(&queued.to).await? != Some(true)
-        {
+    let mut lists_read = false;
+    for queued in waiting_requests(app).await? {
+        let blocked = blocked(app, &queued.to, &mut lists_read).await?;
+        if !held_back(blocked, mark(app, &queued.hash).await?) {
             providers.insert(queued.to);
         }
     }
     Ok(providers)
+}
+
+/// The requests a flush lets go: all that wait, but for those a restore still holds.
+async fn waiting_requests(app: &Paykit) -> Result<Vec<QueuedMessage>, AppError> {
+    let mut waiting = Vec::new();
+    for queued in app.app().queued_messages(PROTOCOL).await? {
+        if is_request(&queued.kind) && queued.held && !from_restore(app, &queued).await? {
+            waiting.push(queued);
+        }
+    }
+    Ok(waiting)
+}
+
+/// Whether the user blocked `provider`, `None` while the wallet's copy of the deny list can't
+/// tell. One read of the lists serves a pass over several requests, also one that failed:
+/// `lists_read` says whether the pass made it.
+async fn blocked(
+    app: &mut Paykit,
+    provider: &[u8; 32],
+    lists_read: &mut bool,
+) -> Result<Option<bool>, PaykitError> {
+    if std::mem::replace(lists_read, true) {
+        app.counterparty_blocked_as_read(provider).await
+    } else {
+        app.counterparty_blocked_now(provider).await
+    }
+}
+
+/// Why the request `hash` waits: [`WAITS`], [`WAITS_ON_EVIDENCE`] or [`RESTORED`].
+async fn mark(app: &Paykit, hash: &[u8; 32]) -> Result<Option<u8>, AppError> {
+    let mark = app.app().protocol_get(PROTOCOL, &waiting_key(hash)).await?;
+    Ok(mark.and_then(|mark| mark.first().copied()))
+}
+
+/// Whether a request with `mark` waits on, since the user `blocked` its provider or the copy of
+/// the deny list can't tell. One a restore brought back goes to a blocked provider too, with no
+/// grant.
+fn held_back(blocked: Option<bool>, mark: Option<u8>) -> bool {
+    match blocked {
+        Some(false) => false,
+        Some(true) => mark != Some(RESTORED),
+        None => true,
+    }
 }
 
 /// How many times the queued message `msg_id` was tried.
@@ -469,33 +497,29 @@ async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<Option<u64>, A
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
-/// One to a provider the user `blocked` waits, and so does any while the wallet's copy of the
-/// deny list can't tell (`None`). While the wallet reconciles after a restore, and for a request
-/// made then, the grant needs Section 9.3's evidence, and a request without it goes with no
-/// grant. Every request has its own grant, since another own app may prune the last one at any
-/// time. `ungranted` holds the providers whose grant this pass couldn't write: it tries no other
-/// for them.
+/// The deny list can hold it back ([`held_back`]). While the wallet reconciles after a restore,
+/// and for a request made then, the grant needs Section 9.3's evidence, and a request without it
+/// goes with no grant. Every request has its own grant, since another own app may prune the last
+/// one at any time. `ungranted` holds the providers whose grant this pass couldn't write: it
+/// tries no other for them.
 async fn may_go(
     app: &mut Paykit,
     queued: &QueuedMessage,
     blocked: Option<bool>,
     ungranted: &mut Vec<[u8; 32]>,
 ) -> Result<bool, WalletError> {
-    let mark = app
-        .app()
-        .protocol_get(PROTOCOL, &waiting_key(&queued.hash))
-        .await?
-        .and_then(|mark| mark.first().copied());
-    if blocked != Some(false) {
-        return Ok(blocked.is_some() && mark == Some(RESTORED));
+    let mark = mark(app, &queued.hash).await?;
+    if held_back(blocked, mark) {
+        return Ok(false);
     }
-    let grants = (mark == Some(WAITS) && !restoring(app).await?)
-        || app
-            .app()
-            .protocol_get(PROTOCOL, &asked_key(&queued.hash))
-            .await?
-            .is_some()
-        || shows_need(app, queued).await?;
+    let grants = blocked == Some(false)
+        && ((mark == Some(WAITS) && !restoring(app).await?)
+            || app
+                .app()
+                .protocol_get(PROTOCOL, &asked_key(&queued.hash))
+                .await?
+                .is_some()
+            || shows_need(app, queued).await?);
     if !grants {
         return Ok(true);
     }

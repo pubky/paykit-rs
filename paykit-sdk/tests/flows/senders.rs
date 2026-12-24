@@ -2,15 +2,18 @@
 //! messages go in turns of their own, and only the contact's own Homeserver holds them up
 //! (Dispatch spec 11).
 
-use crate::common::{draft, over_hold, request_from, store, World, HOUR_MS};
+use crate::common::{draft, over_hold, request_from, store, World, ALICE_ORIGIN, HOUR_MS};
 use crate::publishing::contacts_shop;
 use paykit_sdk::{
-    MessageDelivery, PayOutcome, Paykit, RequestRef, ResendSelection, SendAsk, SendStep, Sending,
+    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, RequestRef, ResendSelection,
+    SendAsk, SendStep, Sending,
 };
 use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS};
-use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const MINUTE_MS: u64 = 60_000;
@@ -164,7 +167,43 @@ async fn test_senders_more_messages_than_a_turn_tries_go_in_the_next() {
     assert_eq!(received(&mut wallet).await, queued[4..]);
 }
 
-/// A task that is cancelled or panics while the contact's Homeserver is asked.
+/// Contacts whose lookup fails at once, as while the device is offline, take two turns and one
+/// lookup each, however often the host asks for what there is to send. Nothing begins again
+/// before the next flush.
+#[tokio::test]
+async fn test_senders_lookups_that_fail_at_once_end() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    shop.send_apart();
+    let contacts: Vec<_> = (0..47).map(|n| nobody(&w, &format!("away{n}"))).collect();
+    for to in &contacts {
+        queue(&w, &mut shop, *to, "1").await;
+    }
+    for pass in 1..=2 {
+        let (mut open, mut turns) = (VecDeque::new(), 0);
+        loop {
+            open.extend(shop.take_sendings());
+            let Some(next) = open.pop_front() else { break };
+            turns += 1;
+            assert!(turns <= 2 * contacts.len(), "the sends don't end");
+            match shop.send_step(next).await.unwrap() {
+                SendStep::Ask(ask) => open.push_back(ask.ask().await),
+                SendStep::Again(next) => open.push_back(next),
+                SendStep::Done => {}
+            }
+        }
+        assert_eq!(turns, 2 * contacts.len());
+        for queued in shop.app().queued_messages("paykit").await.unwrap() {
+            assert_eq!(w.homeserver.identity_reads(&queued.to), pass);
+            let tried = shop.app().outbox_delivery(&queued.msg_id).await.unwrap();
+            assert_eq!(tried.map(|tried| tried.tries), Some(pass));
+        }
+        assert!(!shop.flush().await.unwrap());
+    }
+}
+
+/// A task that is cancelled or panics while the contact's Homeserver is asked. It isn't begun
+/// again for the same messages, or a host whose lookup always panics would never end.
 #[tokio::test]
 async fn test_senders_dropped_sending_frees_its_contact() {
     let w = World::new();
@@ -172,6 +211,7 @@ async fn test_senders_dropped_sending_frees_its_contact() {
     let to = wallet.identity();
     let first = queue(&w, &mut shop, to, "1").await;
     drop(asking(&mut shop).await);
+    assert!(shop.take_sendings().is_empty());
     let second = queue(&w, &mut shop, to, "2").await;
     finish_all(&mut shop).await;
     assert_eq!(received(&mut wallet).await, [first, second]);
@@ -180,6 +220,7 @@ async fn test_senders_dropped_sending_frees_its_contact() {
     w.clock.advance_ms(DOC_CACHE_MS);
     let third = queue(&w, &mut shop, to, "3").await;
     drop(asking(&mut shop).await);
+    assert!(shop.take_sendings().is_empty());
     assert!(!shop.flush().await.unwrap());
     finish_all(&mut shop).await;
     assert_eq!(received(&mut wallet).await, [third]);
@@ -227,6 +268,123 @@ async fn test_senders_sending_of_another_loaded_value_does_nothing() {
         assert_eq!(asked(&w, from, "/inbox"), 1);
         assert_eq!(w.homeserver.identity_reads(&to), reads + 1);
         assert_eq!(received(&mut wallet).await, [sent]);
+    }
+}
+
+/// A flush leaves a contact to its `Sending`, also one it could send to at once.
+#[tokio::test]
+async fn test_senders_flush_leaves_a_contact_to_its_sending() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    finish_all(&mut shop).await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    let next = sending(&mut shop);
+    let from = w.router.log().len();
+    assert!(!shop.flush().await.unwrap());
+    assert_eq!(asked(&w, from, "/inbox"), 0);
+    finish(&mut shop, next).await;
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// What a dropped task leaves is the next flush's, which itself tries what needs no lookup.
+#[tokio::test]
+async fn test_senders_flush_tries_what_a_dropped_sending_left() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    finish_all(&mut shop).await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    drop(sending(&mut shop));
+    let from = w.router.log().len();
+    assert!(!shop.flush().await.unwrap());
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert!(shop.take_sendings().is_empty());
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// A contact's Dispatch that takes as long for each message as a copy of an `identity.json`
+/// counts.
+struct SlowInbox {
+    inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
+}
+
+impl Transport for SlowInbox {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if request.method == "POST" && request.path_and_query.contains("/inbox") {
+            self.clock.advance_ms(DOC_CACHE_MS);
+        }
+        self.inner.send(request)
+    }
+}
+
+/// The copy held of the contact ends while its first message goes: the second one asks for it
+/// again, without the wallet.
+#[tokio::test]
+async fn test_senders_copy_that_ends_during_a_try_is_asked_for_again() {
+    let w = World::new();
+    let (mut shop, mut wallet) = apart(&w).await;
+    let to = wallet.identity();
+    let first = queue(&w, &mut shop, to, "1").await;
+    let second = queue(&w, &mut shop, to, "2").await;
+    let slow = SlowInbox {
+        inner: w.alice.dispatch().transport(),
+        clock: Arc::clone(&w.clock),
+    };
+    w.router.add(ALICE_ORIGIN, Arc::new(slow));
+    let next = asking(&mut shop).await.ask().await;
+    let (from, reads) = (w.router.log().len(), w.homeserver.identity_reads(&to));
+    let step = shop.send_step(next).await.unwrap();
+    let SendStep::Ask(ask) = step else {
+        panic!("the contact is looked up again: {step:?}");
+    };
+    assert_eq!(asked(&w, from, "/inbox"), 1);
+    assert_eq!(w.homeserver.identity_reads(&to), reads);
+    finish(&mut shop, ask.ask().await).await;
+    assert_eq!(received(&mut wallet).await, [first, second]);
+}
+
+/// Nobody asks for a contact whose messages are held.
+#[tokio::test]
+async fn test_senders_blocked_contact_is_not_looked_up() {
+    let w = World::new();
+    let (mut shop, wallet) = apart(&w).await;
+    let to = wallet.identity();
+    queue(&w, &mut shop, to, "1").await;
+    shop.block(&to).await.unwrap();
+    let next = sending(&mut shop);
+    let step = shop.send_step(next).await.unwrap();
+    assert!(matches!(step, SendStep::Done), "{step:?}");
+}
+
+/// A change of the deny list told between the turns: the second one reads the list before it
+/// sends (Paykit spec 8.1, "Messages already queued").
+#[tokio::test]
+async fn test_senders_deny_change_between_the_turns_is_read_before_the_send() {
+    for blocks_the_contact in [false, true] {
+        let w = World::new();
+        let (mut shop, wallet) = apart(&w).await;
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut other = w
+            .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
+            .await;
+        let to = wallet.identity();
+        queue(&w, &mut shop, to, "1").await;
+        let ask = asking(&mut shop).await;
+        let blocked = if blocks_the_contact {
+            to
+        } else {
+            nobody(&w, "one")
+        };
+        other.block(&blocked).await.unwrap();
+        shop.app_mut().receive(None).await.unwrap();
+        let from = w.router.log().len();
+        finish(&mut shop, ask.ask().await).await;
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        assert_eq!(asked(&w, from, "/inbox"), usize::from(!blocks_the_contact));
     }
 }
 
@@ -298,6 +456,88 @@ async fn test_senders_turns_of_several_contacts_read_the_lists_once() {
     }
 }
 
+/// A deny change told after a read of the lists that failed has them read again, once however
+/// many contacts wait, also where that read fails too.
+#[tokio::test]
+async fn test_senders_deny_change_after_a_failed_read_has_the_lists_read_again() {
+    for fails_again in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        shop.send_apart();
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut other = w
+            .join_with(&w.bob, "other", scopes, PaykitConfig::default(), store())
+            .await;
+        let to = wallet.identity();
+        for to in [to, nobody(&w, "one"), nobody(&w, "two")] {
+            queue(&w, &mut shop, to, "1").await;
+        }
+        w.clock.advance_ms(HOUR_MS);
+        let unanswered = || {
+            w.bob.dispatch().fail_next(Fault::Unanswered {
+                path: "/allow".into(),
+                after: 0,
+            });
+        };
+        unanswered();
+        let (mut open, from) = (shop.take_sendings(), w.router.log().len());
+        let first = open.iter().position(|next| next.to() != to).unwrap();
+        finish(&mut shop, open.remove(first)).await;
+        assert_eq!(asked(&w, from, "/allow"), 1);
+
+        other.block(&nobody(&w, "blocked")).await.unwrap();
+        shop.app_mut().receive(None).await.unwrap();
+        if fails_again {
+            unanswered();
+        }
+        let from = w.router.log().len();
+        for next in open {
+            finish(&mut shop, next).await;
+        }
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        let got = usize::from(!fails_again);
+        assert_eq!(received(&mut wallet).await.len(), got);
+    }
+}
+
+/// The lists couldn't be read while one contact's message was judged. The next flush or receive
+/// reads them, and that serves a send that was open all along: its message goes without another
+/// flush. The first contact's goes with the next flush.
+#[tokio::test]
+async fn test_senders_lists_that_a_later_call_read_serve_an_open_send() {
+    for by_flush in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        shop.send_apart();
+        let (to, away) = (wallet.identity(), nobody(&w, "away"));
+        let sent = queue(&w, &mut shop, to, "1").await;
+        let waits = queue(&w, &mut shop, away, "1").await;
+        w.clock.advance_ms(HOUR_MS);
+        w.bob.dispatch().fail_next(Fault::Unanswered {
+            path: "/allow".into(),
+            after: 0,
+        });
+        let mut open = shop.take_sendings();
+        let first = open.iter().position(|next| next.to() == away).unwrap();
+        finish(&mut shop, open.remove(first)).await;
+        assert_eq!(shop.sending_to(&waits), None);
+
+        let from = w.router.log().len();
+        if by_flush {
+            shop.flush().await.unwrap();
+        } else {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        finish(&mut shop, open.remove(0)).await;
+        assert_eq!(received(&mut wallet).await, [sent], "flush: {by_flush}");
+        shop.flush().await.unwrap();
+        assert_eq!(shop.sending_to(&waits), Some(away));
+    }
+}
+
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
 /// `identity.json` it has to read again.
 async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {
@@ -335,26 +575,38 @@ async fn test_senders_proof_of_a_payment_goes_after_the_call() {
     assert_eq!(asked(&w, from, "/inbox"), 2);
 }
 
+/// A message another call tried since it was noted isn't tried again, unless a call asked for
+/// it once more after that.
 #[tokio::test]
 async fn test_senders_message_tried_since_it_was_noted_is_not_tried_again() {
-    let w = World::new();
-    let (mut wallet, _shop, _) = paid(&w).await;
-    let ask = asking(&mut wallet).await;
-    // The flush of another protocol tries the acceptance, which the payee's Dispatch refuses,
-    // and the proof.
-    w.bob.dispatch().fail_next(Fault::Error {
-        path: "/inbox".into(),
-        code: ErrorCode::NotAdmitted,
-        current: serde_json::Value::Null,
-    });
-    let from = w.router.log().len();
-    wallet.app_mut().flush_outbox().await.unwrap();
-    assert_eq!(asked(&w, from, "/inbox"), 2);
-    finish(&mut wallet, ask.ask().await).await;
-    assert_eq!(asked(&w, from, "/inbox"), 2);
-    wallet.flush().await.unwrap();
-    finish_all(&mut wallet).await;
-    assert_eq!(asked(&w, from, "/inbox"), 3);
+    for asked_again in [false, true] {
+        let w = World::new();
+        let (mut wallet, _shop, _) = paid(&w).await;
+        let ask = asking(&mut wallet).await;
+        // The flush of another protocol tries the acceptance, which the payee's Dispatch
+        // refuses, and the proof.
+        w.bob.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::NotAdmitted,
+            current: serde_json::Value::Null,
+        });
+        let from = w.router.log().len();
+        wallet.app_mut().flush_outbox().await.unwrap();
+        assert_eq!(asked(&w, from, "/inbox"), 2);
+        if asked_again {
+            let queued = wallet.app().queued_messages("paykit").await.unwrap();
+            let [refused] = queued.try_into().unwrap();
+            wallet
+                .flush_message_in_delivery(&refused.msg_id)
+                .await
+                .unwrap();
+        }
+        finish(&mut wallet, ask.ask().await).await;
+        assert_eq!(asked(&w, from, "/inbox"), 2 + usize::from(asked_again));
+        wallet.flush().await.unwrap();
+        finish_all(&mut wallet).await;
+        assert_eq!(asked(&w, from, "/inbox"), 3);
+    }
 }
 
 /// A host that looked a contact up itself, and holds the answer, sends to it without asking

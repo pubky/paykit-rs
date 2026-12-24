@@ -11,7 +11,7 @@ use crate::{
 use paykit_sdk::{Paykit, SendStep, Sending};
 use pubky_dispatch_client::{app::RecipientLookup, transport::BoxFuture};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -37,17 +37,59 @@ pub(crate) struct Senders {
     turns: mpsc::UnboundedSender<Job>,
     /// Set, or left by its sender, once the wallet closes: every task ends then.
     closing: watch::Receiver<bool>,
-    open: Arc<Mutex<HashMap<[u8; 32], Task>>>,
+    open: Arc<Mutex<HashMap<Sends, Task>>>,
     lookups: Arc<Semaphore>,
     lookups_of_unreached: Arc<Semaphore>,
 }
 
-/// The task that sends to one contact.
+/// What a task sends.
+#[derive(PartialEq, Eq, Hash)]
+enum Sends {
+    /// The messages to a contact.
+    Messages([u8; 32]),
+    /// The swap requests to a provider that wait for their reply grant.
+    SwapRequests([u8; 32]),
+}
+
+/// A task that sends to one contact.
 struct Task {
-    /// Loses its sender when the task ends, however it ends.
+    /// Loses its sender, in [`Running`], when the task ends, however it ends.
     ended: watch::Receiver<()>,
     /// Told when a call waits for the task, whose lookup then waits for no place.
     waited_for: Arc<Notify>,
+}
+
+impl Task {
+    fn is_running(&self) -> bool {
+        self.ended.has_changed().is_ok()
+    }
+}
+
+/// A [`Task`]'s own side of it, held for as long as it may still send.
+struct Running {
+    _end: watch::Sender<()>,
+    waited_for: Arc<Notify>,
+}
+
+/// The swap requests of one flush.
+#[must_use = "its tasks go on, but their failures are told to no one"]
+pub(crate) struct SwapRequests {
+    /// How those went whose provider needed no lookup.
+    sent: Result<(), WalletError>,
+    /// One for each of the other providers.
+    tasks: Vec<JoinHandle<Option<Result<(), WalletError>>>>,
+}
+
+impl SwapRequests {
+    /// Wait until every provider had its turn. Returns the first failure.
+    pub(crate) async fn finish(self) -> Result<(), WalletError> {
+        let mut sent = self.sent;
+        for task in self.tasks {
+            let ended = task.await.ok().flatten();
+            sent = sent.and(ended.unwrap_or(Err(WalletError::Closed)));
+        }
+        sent
+    }
 }
 
 impl Senders {
@@ -67,27 +109,33 @@ impl Senders {
     /// Start a task for each contact that has messages to send and no task yet. The worker
     /// does it after every use of `app`, before the caller has its answer.
     pub(crate) fn start(&self, app: &mut Paykit) {
-        let mut open = self.open();
-        open.retain(|_, task| task.ended.has_changed().is_ok());
         for sending in app.take_sendings() {
-            let (end, ended) = watch::channel(());
-            let waited_for = Arc::new(Notify::new());
-            let task = Task {
-                ended,
-                waited_for: Arc::clone(&waited_for),
-            };
-            open.insert(sending.to(), task);
+            let running = self.begin(Sends::Messages(sending.to()));
             let senders = self.clone();
             // The worker runs on the runtime, so there is one.
-            let _ = self.spawn(async move {
-                let _end = end;
-                senders.send(sending, &waited_for).await;
-            });
+            let _ = self.spawn(async move { senders.send(sending, running).await });
+        }
+    }
+
+    /// Note a task that begins.
+    fn begin(&self, sends: Sends) -> Running {
+        let (end, ended) = watch::channel(());
+        let waited_for = Arc::new(Notify::new());
+        let task = Task {
+            ended,
+            waited_for: Arc::clone(&waited_for),
+        };
+        let mut open = self.open();
+        open.retain(|_, task| task.is_running());
+        open.insert(sends, task);
+        Running {
+            _end: end,
+            waited_for,
         }
     }
 
     /// Send a contact's messages. A step that fails leaves them queued for the next flush.
-    async fn send(&self, sending: Sending, waited_for: &Notify) {
+    async fn send(&self, sending: Sending, running: Running) {
         let lookups = if sending.unreached() {
             &self.lookups_of_unreached
         } else {
@@ -100,7 +148,7 @@ impl Senders {
                 Ok(SendStep::Ask(ask)) => {
                     let _place = tokio::select! {
                         place = lookups.acquire() => Some(place),
-                        () = waited_for.notified() => None,
+                        () = running.waited_for.notified() => None,
                     };
                     Some(ask.ask().await)
                 }
@@ -110,12 +158,42 @@ impl Senders {
         }
     }
 
+    /// In a flush: send the swap requests that wait for their reply grant. Those to a provider
+    /// that has to be looked up go in a task of its own, the others at once. A provider that has
+    /// a task of an earlier flush is left to it.
+    pub(crate) async fn send_swap_requests(
+        &self,
+        app: &mut Paykit,
+    ) -> Result<SwapRequests, WalletError> {
+        let mut known = BTreeSet::new();
+        let mut lookups = Vec::new();
+        for provider in swap_requests::providers(app).await? {
+            let task = Sends::SwapRequests(provider);
+            if self.open().get(&task).is_some_and(Task::is_running) {
+                continue;
+            }
+            match app.app_mut().recipient_lookup(&provider).await? {
+                Some(lookup) => lookups.push((provider, lookup)),
+                None => {
+                    known.insert(provider);
+                }
+            }
+        }
+        let sent = swap_requests::send_requests(app, |to| known.contains(to)).await;
+        let mut tasks = Vec::new();
+        for (provider, lookup) in lookups {
+            tasks.push(self.send_swap_requests_to(provider, lookup)?);
+        }
+        Ok(SwapRequests { sent, tasks })
+    }
+
     /// Look the swap provider up, then send it the requests that wait for their reply grant.
-    pub(crate) fn send_swap_requests(
+    fn send_swap_requests_to(
         &self,
         provider: [u8; 32],
         lookup: RecipientLookup,
     ) -> Result<JoinHandle<Option<Result<(), WalletError>>>, WalletError> {
+        let running = self.begin(Sends::SwapRequests(provider));
         let senders = self.clone();
         self.spawn(async move {
             let copy = {
@@ -124,18 +202,21 @@ impl Senders {
             };
             let turn = senders.turn(move |app| {
                 Box::pin(async move {
+                    // It ends with the turn, so the next flush leaves no request to it that the
+                    // turn didn't see.
+                    let _running = running;
                     app.refuse_removed()?;
                     let _held = app.app_mut().take_recipient(copy).await?;
-                    swap_requests::send_requests(app, true, |to| *to == provider).await
+                    swap_requests::send_requests(app, |to| *to == provider).await
                 })
             });
             turn.await
         })
     }
 
-    /// Wait until the task that sends to `to` has ended, if there is one.
-    pub(crate) async fn finish(&self, to: &[u8; 32]) {
-        let task = self.open().get(to).map(|task| {
+    /// Wait until the task that sends the messages to `to` has ended, if there is one.
+    pub(crate) async fn finish(&self, to: [u8; 32]) {
+        let task = self.open().get(&Sends::Messages(to)).map(|task| {
             task.waited_for.notify_one();
             task.ended.clone()
         });
@@ -156,7 +237,7 @@ impl Senders {
         }
     }
 
-    fn open(&self) -> MutexGuard<'_, HashMap<[u8; 32], Task>> {
+    fn open(&self) -> MutexGuard<'_, HashMap<Sends, Task>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

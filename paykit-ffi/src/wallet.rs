@@ -156,7 +156,7 @@ impl NativeWallet {
         });
         let (mut sent, to) = sent.await?;
         if let Some(to) = to {
-            self.senders.finish(&to).await;
+            self.senders.finish(to).await;
             let (msg_id, delivery) = sent.message();
             // It is queued, whatever this read says: an error here would have the host send it
             // twice.

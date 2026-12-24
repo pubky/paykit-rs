@@ -244,23 +244,21 @@ async fn test_list_delivery_receiving_and_paying_read_no_other_contact() {
         .await;
     assert!(w.router.log().len() > polls, "the first read was made");
     nobody_read("the first payment after a restore");
-    // The end of a restore resumes the payments, which flushes twice, at most four messages
-    // each time, however many contacts there are.
+    // Its end resumes the payments, and leaves the withdrawals to the flushes.
     wallet.finish_restore().await.unwrap();
-    let tried = read("the end of a restore");
-    assert!(tried <= 8, "the end of a restore read {tried}");
+    nobody_read("the end of a restore");
     let options = over_hold(&wallet, &requests[2]).await;
     let paid = wallet.pay_request(&requests[2], options).await.outcome;
     assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
-    assert_eq!(read("the payment after a restore"), tried);
+    nobody_read("the payment after a restore");
     wallet.receive(None).await.unwrap();
-    assert_eq!(read("the receive after a restore"), tried);
+    nobody_read("the receive after a restore");
     let queued = wallet.app().queued_messages("paykit").await.unwrap();
     for to in &contacts {
         assert!(queued.iter().any(|queued| queued.to == *to));
     }
 
-    // The flushes read the others, at most four a call and each once.
+    // The flushes read them, at most four a call and each once.
     let mut more = true;
     while more {
         let before = read("the flushes");

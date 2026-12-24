@@ -185,6 +185,18 @@ impl Paykit {
         Ok(report)
     }
 
+    /// Send the batches kept from earlier calls to the own Dispatch, and try no message, so
+    /// the caller waits for no counterparty. The steps before a flush run as there
+    /// ([`Paykit::send_outbox`]): what the carried lists owe is recorded, and what a restore
+    /// holds past its deadline is given up. A batch that can't be sent now stays kept.
+    pub(crate) async fn send_kept_batches(&mut self) -> Result<()> {
+        self.require_first_read()?;
+        Box::pin(self.carried_lists_owed()).await?;
+        Box::pin(self.give_up_expired_held()).await?;
+        Box::pin(self.note_service_time()).await?;
+        Ok(Box::pin(self.app.send_kept_batches()).await?)
+    }
+
     /// Before the client delivers, keep the highest verified service time as `sv` and make
     /// the delivery operation observe one when a held message waits for it (Paykit spec
     /// 8.1, [`crate::send_holds::DeliveryClock`]).
