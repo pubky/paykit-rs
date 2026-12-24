@@ -1052,6 +1052,8 @@ impl Paykit {
     }
 
     /// Stop sharing with this counterparty. A fresh, empty list supersedes what it may hold.
+    /// Lists still queued are taken back, and when none has ever left the app nothing is sent
+    /// (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
     /// Choosing the counterparty again ends this withdrawal.
@@ -1081,8 +1083,7 @@ impl Paykit {
         };
         if prior.chosen {
             // The current list's delivery and acceptance settle under the choice it was sent
-            // for. A chosen counterparty's list is never empty, so the fresh withdrawal always
-            // goes, and the write erases the endpoints.
+            // for. The write erases the endpoints and owes the withdrawal.
             self.unknown_issue(&mut prior).await?;
             let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
             self.local_put(&at, &left).await?;
@@ -1481,6 +1482,11 @@ impl Paykit {
             None => BTreeMap::new(),
         };
         if let Some(issue) = prior.as_mut() {
+            // After a restore the empty version always goes, and what the backup carried is
+            // decided with the other messages it did (Paykit spec 7.2).
+            if recipient.withdraw && !recipient.await_repeat_time {
+                self.take_back_lists(issue).await?;
+            }
             if issue.delivery == FirstDelivery::Open
                 && recipient.answers.first(issue).is_none()
                 && self.take_delivery_duty(&issue.id).await?.is_some()
@@ -1504,6 +1510,12 @@ impl Paykit {
         ))
         .await?
         else {
+            // The counterparty can hold no version, so it is as one never chosen.
+            if recipient.withdraw {
+                self.local_delete(&key::list_recipient(&recipient.recipient))
+                    .await?;
+                return Ok(None);
+            }
             // Another copy of the app reserved a newer version since.
             if reason == IssueFor::Answer {
                 self.leave_requests(&mut recipient).await?;
@@ -1656,7 +1668,8 @@ impl Paykit {
 
     /// Reserve a new version of a Private Payment List for its chosen recipient. The signed
     /// message enters the outbox in the same client commit as the applied counter. `None`,
-    /// with nothing signed, when it would repeat a version that is no longer the app's newest.
+    /// with nothing signed, when it would repeat a version that is no longer the app's newest,
+    /// or withdraw from a counterparty that can hold no version.
     async fn reserve_private_list(
         &mut self,
         choice: &mut ListRecipient,
@@ -1698,10 +1711,13 @@ impl Paykit {
                 prior.payable_after(accepted)
             }
             None if counter == 0 && generation == 1 && !choice.await_repeat_time => {
-                Payable::Until(0)
+                Payable::NeverSent
             }
             _ => Payable::Unknown,
         };
+        if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
+            return Ok(None);
+        }
         if choice.await_repeat_time {
             // A repeat after the backup advances no permanent counter. This covering read
             // supplies the upper bound on the missing hour independently of fresh issues.

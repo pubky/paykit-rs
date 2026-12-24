@@ -1572,10 +1572,10 @@ pub(crate) async fn send_list_request(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Published {
     pub(crate) version: paykit_lib::ListVersion,
-    id: String,
+    pub(crate) id: String,
     hash: [u8; 32],
     pub(crate) repeats: usize,
-    withdrawn: bool,
+    pub(crate) withdrawn: bool,
 }
 
 /// That the newest list signed to `to`, unless a hold keeps it, had a try: a look at the lists
@@ -1927,7 +1927,7 @@ async fn test_publication_request_for_an_unchanged_offer_uses_the_active_generat
 
 /// Two installations of the same publisher separately choose the payer. The second can
 /// advance the shared counter without giving its signed list to the first installation.
-async fn contemporaneous_publishers(
+pub(crate) async fn contemporaneous_publishers(
     w: &World,
 ) -> (
     Paykit,
@@ -2784,37 +2784,6 @@ async fn retry_after_two_moves(restored_withdraws: bool) {
             (&issue.msg_id, issue.message_hash),
             (&delivered[1].id, delivered[1].hash)
         );
-    }
-}
-
-#[tokio::test]
-async fn test_publication_stops_retrying_when_its_only_older_offer_never_reached_the_payer() {
-    for receive_before_withdrawal in [true, false] {
-        let w = World::new();
-        let buyer = w.wallet("wallet").await;
-        let payer = buyer.identity();
-        let mut shop = w.shop().await;
-        shop.app_mut().invite(&payer).await.unwrap();
-        shop.app_mut().hold_queued(&payer).await.unwrap();
-        shop.publish_list_to(payer, offered("lno1never"))
-            .await
-            .unwrap();
-        let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
-        let held = shop.app().shared_record(&key).await.unwrap().unwrap();
-        let first = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
-        assert!(shop
-            .app_mut()
-            .withdraw_message("paykit", &first.msg_id)
-            .await
-            .unwrap());
-        if receive_before_withdrawal {
-            shop.receive(None).await.unwrap();
-        }
-        assert_eq!(give_up_withdrawal(&mut shop, payer).await.counter, 2);
-        w.clock.advance_ms(crate::common::HOUR_MS);
-        shop.receive(None).await.unwrap();
-        assert_eq!(w.record_writes(&w.bob, &key), 2);
-        assert!(published(&shop, &buyer).await.is_empty());
     }
 }
 
@@ -5227,7 +5196,7 @@ async fn shop_on_a_failing_outbox(
     (shop, wallet, store)
 }
 
-async fn queued(shop: &Paykit) -> usize {
+pub(crate) async fn queued(shop: &Paykit) -> usize {
     shop.app().queued_messages("paykit").await.unwrap().len()
 }
 
