@@ -7,15 +7,17 @@
 use std::sync::Arc;
 
 use paykit_lib::collections::Collection;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail,
-    RailDeclaration, Refusal, RequestRef,
+    AppScopes, CommitOutcome, PayOptions, PayOutcome, Paykit, PaykitBackup, PaykitConfig,
+    PaykitError, Rail, RailDeclaration, Refusal, RequestRef,
 };
 use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_core::records::DAY_MS;
 
 use super::floor_rewrite::allowance;
 use super::{
@@ -23,9 +25,10 @@ use super::{
     shown_generation,
 };
 use crate::common::{request_from, store, FinishRestore, World};
+use crate::credit_once::selling;
 use crate::not_here::moved_some;
 use crate::period_payments::{
-    by_policy, by_user, february, january, march, monthly, subscribed_to,
+    by_policy, by_user, details, february, january, march, monthly, subscribed_to,
 };
 
 fn early() -> PayOptions {
@@ -646,6 +649,43 @@ async fn test_billing_periods_after_a_loss_go_by_their_own_date_where_records_we
         "{automatic:?}"
     );
     assert_eq!(executions(&w), 2);
+}
+
+#[tokio::test]
+async fn test_billing_periods_from_before_a_loss_take_no_details_once_old() {
+    // January ended 30 days ago and its payee's record isn't here. Where the loss is from
+    // after its end, the record may have been moved and the history record that says so be
+    // lost (Paykit spec 6.1, "Histories").
+    let end = january().ends_at;
+    for (lost_at, refused) in [(end + 60_000, true), (START_MS + DAY_MS, false)] {
+        let w = World::new();
+        let mut shop = w.join(&w.alice, "shop", selling()).await;
+        let pay = AppScopes::new().pay().build().unwrap();
+        let mut wallet = w.join(&w.bob, "wallet", pay).await;
+        wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+        shop.app_mut().invite(&w.bob_id()).await.unwrap();
+        let request = request_from(&mut shop, w.bob_id(), monthly()).await;
+        wallet.receive(None).await.unwrap();
+        wallet.accept_subscription(&request).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sale = shop.payee_activity().await.unwrap()[0].record;
+        w.clock.set_ms(lost_at);
+        declare_loss(&w);
+        follow_loss(&mut shop).await;
+        w.clock.set_ms(end + MOVED_AFTER_MS);
+        shop.receive(None).await.unwrap();
+        let until = end + MOVED_AFTER_MS + DAY_MS;
+        let sent = shop
+            .send_period_details(&sale, details(january(), "lnbc1january", until))
+            .await;
+        if refused {
+            let error = sent.unwrap_err();
+            let held = matches!(error.refusal(), Some(Refusal::HeldForUser(_)));
+            assert!(held, "{error:?}");
+        } else {
+            sent.unwrap();
+        }
+    }
 }
 
 /// Record `generation` as the newest provider loss the app knows of.

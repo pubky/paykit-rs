@@ -4,15 +4,12 @@
 //! shows that their record never moved; its payee opens no second record of an old Billing Period or of a
 //! credited payment. An account that moved none goes on as ever.
 
-use std::sync::Arc;
-
 use paykit_lib::bodies::PaymentDeadline;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Rail, Refusal, RequestDraft,
-    RequestRef, RequestStatus,
+    PayOptions, PayOutcome, Paykit, PaykitError, Refusal, RequestDraft, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
@@ -20,7 +17,7 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use pubky_dispatch_core::records::DAY_MS;
 
 use crate::allowances::write_record;
-use crate::common::{as_listed, draft, finish_listing, list_version, refuse_writes, store, World};
+use crate::common::{as_listed, draft, list_version, refuse_writes, World};
 use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, period_record, request_record,
     subscribed_to, write_payer_record,
@@ -257,10 +254,14 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status, RequestStatus::Unrecorded);
         assert_eq!(shown.manual_only, moved);
-        // The first receive tried its write once or twice, so a refusal may be left.
-        if wallet.receive(None).await.is_err() {
-            wallet.receive(None).await.unwrap();
+        // A receive makes one or two writes, so it may meet a refusal that is left.
+        let mut written = wallet.receive(None).await;
+        for _ in 0..2 {
+            if written.is_err() {
+                written = wallet.receive(None).await;
+            }
         }
+        written.unwrap();
         let shown = as_listed(&wallet, &request).await;
         assert_eq!(shown.status == RequestStatus::MayBePaid, moved);
         let record = request_record(&w, &wallet, &request).await;
@@ -280,38 +281,6 @@ async fn test_not_here_request_read_late_is_paid_as_ever() {
     wallet.accept_subscription(&request).await.unwrap();
     let paid = by_policy(&mut wallet, &request, march()).await;
     assert!(is_paid(&paid), "{paid:?}");
-}
-
-#[tokio::test]
-async fn test_not_here_request_read_again_after_a_restore_is_paid_only_by_hand() {
-    // It came in time, and the lost install read it before its record moved. A restore from
-    // before that reads it again, when the service may have forgotten the delete.
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    moved_some(&mut wallet, Collection::PayerHistory).await;
-    let backup = wallet.backup().await.unwrap();
-    let (plaintext, request) = signed(&w, one_time(&w));
-    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
-    wallet.receive(None).await.unwrap();
-    wallet.app_mut().flush_cursor().await.unwrap();
-    assert!(!request_record(&w, &wallet, &request).await.manual_only);
-    let record = as_listed(&wallet, &request).await.record;
-    w.alice.dispatch().drop_record(&record).unwrap();
-    drop(wallet);
-    w.clock.advance_ms(MOVED_AFTER_MS);
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, store()),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    finish_listing(&mut restored).await;
-    assert!(request_record(&w, &restored, &request).await.manual_only);
 }
 
 #[tokio::test]

@@ -127,8 +127,8 @@ async fn test_over_a_delete_paid_copy_still_says_paid() {
 
 /// An app finds its own payment made after the record moved. It keeps that to itself: it shows
 /// the request paid, sends the proof, makes no new attempt, and writes nothing into the record,
-/// whose file may hold more. With `claim_gone`, the claim that listed the attempt `failed` was
-/// deleted before.
+/// whose file may hold more. The method said before that it failed, or, with `claim_gone`,
+/// nothing for so long that its claim is deleted and its journal entry goes with this answer.
 async fn own_payment_found_paid(claim_gone: bool) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -136,28 +136,32 @@ async fn own_payment_found_paid(claim_gone: bool) {
     let start = w.clock.now_ms();
     let (request, attempt) =
         handed_off_with(&w, &mut wallet, &mut shop, paid_after_failure::undated()).await;
-    w.rail.settle(&attempt, false);
-    let failed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(failed[..], [PayOutcome::Failed { .. }]),
-        "{failed:?}"
-    );
     if claim_gone {
         w.clock.set_ms(start + MAX_CLAIM_AGE_MS / 2);
         renew_all(&w, &mut [("wallet", &mut wallet)], &mut shop).await;
         w.clock.set_ms(start + MAX_CLAIM_AGE_MS + DAY_MS);
         finish_listing(&mut wallet).await;
+    } else {
+        w.rail.settle(&attempt, false);
+        let failed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(failed[..], [PayOutcome::Failed { .. }]),
+            "{failed:?}"
+        );
     }
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
     let target = moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
-    w.rail.complete_after_failure(&attempt);
+    if claim_gone {
+        w.rail.settle(&attempt, true);
+    } else {
+        w.rail.complete_after_failure(&attempt);
+    }
     let before = executions(&w);
     let paid = wallet.resume_payments().await.unwrap();
     assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
-    let received = shop.receive(None).await.unwrap();
-    assert_eq!(received.applied.len(), 1, "{received:?}");
-    // An entry of the journal goes 400 days after it was made, unless it waits for a receipt.
-    wallet.resume_payments().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sale = shop.payee_activity().await.unwrap().remove(0);
+    assert_eq!(sale.status, PayeeStatus::ProofReceived);
     let journaled = holds(&wallet, &crate::local_state::journal(&attempt)).await;
     assert_eq!(journaled, !claim_gone);
     assert!(held(&wallet, &target).await.deleted);
@@ -194,7 +198,9 @@ async fn test_over_a_delete_owed_acceptance_is_not_placed() {
         let attempt = paid.unwrap().attempt_id();
         let natural = natural_key::request_record(&request.payee, &request.request_hash);
         let mut record = request_record(&w, &wallet, &request).await;
-        assert!(record.response.take().is_some());
+        let accepted = record.response.take().unwrap();
+        let accepted = &accepted.message().msg_id;
+        record.msg_ids.retain(|msg_id| msg_id != accepted);
         write_payer_record(&mut wallet, &natural, &record).await;
         let journal = crate::local_state::journal(&attempt);
         let mut entry = crate::local_state::held_json(&wallet, &journal).await;

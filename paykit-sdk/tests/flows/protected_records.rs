@@ -2268,14 +2268,12 @@ async fn test_protected_provider_move_chain_gap_holds_list_in_same_receive() {
 }
 
 #[tokio::test]
-async fn test_protected_disappeared_live_records_held_under_missing_history() {
+async fn test_protected_disappeared_live_records_count_as_deleted() {
     // Paykit spec 6, "A record that disappears": when a held live `payment_lists` or
     // `payer_activity` record is reported absent by the service with no delete and no covering
-    // provider loss, the app keeps its held copy and holds the key under Missing history:
-    // - A newer incoming Private Payment List is held rather than written at `{0, 0}` over the
-    //   old copy's `used` marks; explicit `confirm_held_list` places it while retaining known
-    //   `used` marks.
-    // - `pay_request` on the disappeared `payer_activity` record refuses rather than treating
+    // provider loss, its delete is one the service forgot, and the app keeps its held copy:
+    // - A newer incoming Private Payment List is written over the delete.
+    // - `reject_request` on the disappeared `payer_activity` record refuses rather than treating
     //   the disappeared record as never written (`Fresh::Missing`).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2340,8 +2338,7 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
         }
     ));
 
-    // Deliver a newer list from Bob: `list_effect` must hold it rather than rebuilding at
-    // `{0, 0}` on top of the disappeared record.
+    // Deliver a newer list from Bob: it takes the place of the deleted one.
     w.list_to_alice(
         &mut shop,
         &[wallet.app_id()],
@@ -2350,19 +2347,6 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
     .await;
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    assert!(
-        w.alice.dispatch().record(&list_key).is_none(),
-        "newer list over a disappeared payment_lists record must not auto-write at {{0, 0}}"
-    );
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0].version, paykit_lib::ListVersion::new(1, 2).unwrap());
-
-    // Explicit `confirm_held_list` recreates the record with the confirmed list and clears hold.
-    wallet
-        .confirm_held_list(&held[0], UserConfirmed::new())
-        .await
-        .unwrap();
     assert!(wallet.held_lists().await.unwrap().is_empty());
     assert!(w.alice.dispatch().record(&list_key).is_some());
 
