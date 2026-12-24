@@ -6,7 +6,7 @@ use crate::error::{PaykitError, Result};
 use crate::rail::ProofCheck;
 use crate::receive::{keep_local, local, Fail};
 use crate::records::KeptMessage;
-use crate::state::{self, key, Tx};
+use crate::state::{self, key, StateKey, Tx};
 use crate::Paykit;
 use paykit_lib::bodies::{PaymentProof, PrivatePaymentListRequest};
 use paykit_lib::records::StoredMessage;
@@ -15,6 +15,7 @@ use pubky_dispatch_client::app::{
     AppError, Delivery, ReceiveContext, ReceiveReport, Refusal, WontDeliver,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// A list request held, or a proof that counts as one.
 #[derive(Clone, Deserialize, Serialize)]
@@ -57,6 +58,30 @@ struct KeptProof {
     version: ListVersion,
     endpoint: String,
     message: KeptMessage,
+}
+
+impl KeptProof {
+    /// The message is bound as every kept message is: a proof from `recipient`, accepted, of
+    /// a payment to this app from the version and endpoint it is kept for.
+    fn check(&self, recipient: &[u8; 32], binder: &state::Binder<'_>) -> Result<()> {
+        self.message
+            .check_members(&StateKey::ListRecipient(*recipient))?;
+        let message = self.message.stored(binder.identity())?;
+        let Body::PaymentProof(proof) = message.body() else {
+            return Err(PaykitError::corrupt());
+        };
+        if message.sender() != *recipient
+            || message.accepted_at().is_none()
+            || binder
+                .app_id()
+                .is_some_and(|app| proof.payment_app_id != app)
+            || proof.list_version != Some(self.version)
+            || proof.payment_endpoint_identifier.as_str() != self.endpoint
+        {
+            return Err(PaykitError::corrupt());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -135,7 +160,22 @@ impl Answers {
             .map(|arrived| (arrived.version, arrived.id.as_str(), arrived.hash))
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    /// Check what is held of `recipient`: one request naming each version, one proof for each
+    /// version and endpoint, and every proof a message kept from `recipient`.
+    pub(super) fn check(&self, recipient: &[u8; 32], binder: &state::Binder<'_>) -> Result<()> {
+        let mut named = HashSet::new();
+        let mut proven = HashSet::new();
+        if !self.hints.iter().all(|hint| named.insert(hint.version))
+            || !self
+                .proofs
+                .iter()
+                .all(|kept| proven.insert((kept.version, kept.endpoint.as_str())))
+        {
+            return Err(PaykitError::corrupt());
+        }
+        for kept in &self.proofs {
+            kept.check(recipient, binder)?;
+        }
         if let Some(arrived) = &self.arrived {
             pubky_dispatch_core::json::check_uuid_v4(&arrived.id)?;
         }
@@ -295,7 +335,8 @@ impl Answers {
             .hints
             .iter()
             .filter(|hint| newest.needs_newer(hint))
-            .map(|hint| hint.version)
+            // A version above the newest one is none this app signed.
+            .map(|hint| hint.version.filter(|named| *named <= newest.version))
             .reduce(|earlier, later| later.or(earlier))
             .map(|named| named.unwrap_or(newest.version)))
     }
@@ -754,6 +795,8 @@ pub(super) mod tests {
     use super::super::withdrawal::{tests::issue, Payable};
     use super::super::DAY;
     use super::*;
+    use crate::testkit::{object, Party, NOW};
+    use serde_json::json;
 
     /// Hold a list request that names no version.
     pub(in crate::publish) fn ask(answers: &mut Answers) {
@@ -883,6 +926,13 @@ pub(super) mod tests {
             answers.word_after(&list, 2 * DAY).unwrap(),
             Some(version(4))
         );
+        // A version above the newest one is none this app signed: it counts as naming none.
+        answers.clear_requests();
+        answers.note(hint(Some(9), 3), Some(version(5)));
+        assert_eq!(
+            answers.word_after(&list, 2 * DAY).unwrap(),
+            Some(version(5))
+        );
     }
 
     #[test]
@@ -929,5 +979,115 @@ pub(super) mod tests {
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), None);
         list.payment_shows(version(4));
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn test_list_answers_bind_each_kept_proof_as_a_kept_message() {
+        let shop = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let buyer = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let other = Party::new("carol", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let body = |app: &Party, counter: u64, endpoint: &str| {
+            object(json!({
+                "attempt_id": "mAFdg5_0tVNjmrgiTUZW4g",
+                "payment_app_id": pubky_dispatch_core::enc::app_id(&app.keys.signing_public()),
+                "payment_endpoint_identifier": endpoint,
+                "list_version": {"generation": 1, "counter": counter},
+                "amount": {"asset": "btc", "value": "0.1"},
+                "proof": {"rail": "fake", "tx": "t1"},
+            }))
+        };
+        let sent = |from: &Party, app: &Party, counter: u64, endpoint: &str| {
+            let body = body(app, counter, endpoint);
+            from.message(&shop, "paykit.payment_proof", vec![], body)
+        };
+        let lightning = "btc-lightning-bolt12";
+        let good = sent(&buyer, &shop, 5, lightning);
+        let Body::PaymentProof(proof) = good.body() else {
+            panic!("not a proof");
+        };
+        let row = |counter: u64, stored: &StoredMessage| {
+            let mut row = ListRecipient::restored(buyer.id()).unwrap();
+            row.answers.keep_proof(version(counter), proof, stored);
+            row
+        };
+        let keys = state::TestKeyDerivation {
+            identity: shop.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(shop.id(), &shop.cert, &keys);
+        let at = key::list_recipient(&buyer.id());
+        let reads =
+            |bytes: &[u8]| state::restored::<ListRecipient>(at.as_bytes(), bytes, &binder).is_ok();
+
+        // Another version at one endpoint, and another endpoint of one version, count apart.
+        let mut held = row(5, &good);
+        for (counter, endpoint) in [(4, lightning), (5, "btc-bitcoin-p2wpkh")] {
+            let stored = sent(&buyer, &shop, counter, endpoint);
+            let Body::PaymentProof(proof) = stored.body() else {
+                panic!("not a proof");
+            };
+            held.answers.keep_proof(version(counter), proof, &stored);
+        }
+        held.answers.hints = vec![hint(Some(5), 1), hint(Some(4), 2), hint(None, 3)];
+        let held = state::encode(&held).unwrap();
+        assert!(reads(&held));
+
+        let mut tampered: serde_json::Value = serde_json::from_slice(&held).unwrap();
+        let plaintext = &mut tampered["d"]["answers"]["proofs"][0]["message"]["plaintext"];
+        let mut bytes = pubky_dispatch_core::enc::unb64(plaintext.as_str().unwrap()).unwrap();
+        // The first byte of the signature, after the sender's App ID.
+        bytes[16] ^= 1;
+        *plaintext = json!(pubky_dispatch_core::enc::b64(&bytes));
+        assert!(!reads(&serde_json::to_vec(&tampered).unwrap()));
+
+        let ask = PrivatePaymentListRequest {
+            app_id: Some(shop.app_id()),
+            held_version: None,
+        };
+        let kind = Kind::PrivatePaymentListRequest.as_str();
+        let another_kind = buyer.message(&shop, kind, vec![], ask.to_body().unwrap());
+        let body = body(&shop, 5, lightning);
+        let unaccepted = buyer.message_accepted(&shop, "paykit.payment_proof", body, NOW, None);
+        let of_message = |message: KeptMessage| {
+            let mut changed = row(5, &good);
+            changed.answers.proofs[0].message = message;
+            changed
+        };
+        let mut endpoint = row(5, &good);
+        endpoint.answers.proofs[0].endpoint = "btc-bitcoin-p2wpkh".into();
+        let mut doubled = row(5, &good);
+        doubled
+            .answers
+            .proofs
+            .push(doubled.answers.proofs[0].clone());
+        let mut twice_named = row(5, &good);
+        twice_named.answers.hints = vec![hint(Some(5), 1), hint(Some(5), 2)];
+        let accepted: Vec<_> = [
+            ("another kind", of_message(KeptMessage::of(&another_kind))),
+            (
+                "another counterparty",
+                row(5, &sent(&other, &shop, 5, lightning)),
+            ),
+            ("another app", row(5, &sent(&buyer, &other, 5, lightning))),
+            ("another version", row(4, &good)),
+            ("another endpoint", endpoint),
+            ("no acceptance time", row(5, &unaccepted)),
+            ("a feed seq", of_message(KeptMessage::taken(&good, 1))),
+            (
+                "missing history",
+                of_message(KeptMessage::of_held_list(&good, true)),
+            ),
+            ("a doubled proof", doubled),
+            ("a doubled request", twice_named),
+        ]
+        .into_iter()
+        .filter(|(_, row)| reads(&state::encode(row).unwrap()))
+        .map(|(case, _)| case)
+        .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 }

@@ -250,12 +250,12 @@ pub(crate) struct ListRecipient {
 }
 
 impl ListRecipient {
-    pub(crate) fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self, binder: &state::Binder<'_>) -> Result<()> {
         if self.chosen == self.endpoints.is_empty() || (self.chosen && self.withdraw) {
             return Err(crate::PaykitError::corrupt());
         }
         self.endpoints()?;
-        self.answers.check()
+        self.answers.check(&self.recipient, binder)
     }
 
     /// The revision of the list this counterparty is owed, derived from its endpoints on
@@ -358,11 +358,15 @@ pub(crate) struct ListReservation {
 
 impl ListReservation {
     pub(crate) fn check(&self) -> Result<()> {
-        ListVersion::new(self.generation, self.counter)?;
+        let version = ListVersion::new(self.generation, self.counter)?;
         if self.revision.is_some() && self.withdrawal.is_some()
             || self.revision.is_none() && self.single_use
             || self.confirmed && self.delivery != FirstDelivery::Unknown
             || self.withdrawal.is_some_and(|w| w.first > w.issued)
+            // The word is about a version signed before this one.
+            || self.word.is_some_and(|word| word >= version)
+            // A withdrawal offers nothing to pay: nothing waits on it or is paid from it.
+            || self.revision.is_none() && (self.word.is_some() || self.paid)
         {
             return Err(crate::PaykitError::corrupt());
         }
@@ -1742,8 +1746,11 @@ impl Paykit {
         let at = key::list_reservation(&recipient);
         // The host's next set in place of a single-use one answers what the counterparty
         // asked, as an answer the app signs does (Paykit spec 8.4, "Answering a list request").
+        // A withdrawal offers nothing to pay, so no version waits on it.
         let word = match previous {
-            Some(prior) if reason == IssueFor::Answer || prior.single_use => {
+            Some(prior)
+                if revision.is_some() && (reason == IssueFor::Answer || prior.single_use) =>
+            {
                 choice.answers.word_after(prior, now)?
             }
             _ => None,
@@ -2097,29 +2104,62 @@ mod tests {
 
     #[test]
     fn test_publication_recipient_endpoints_match_its_choice() {
+        let binder = state::Binder::unblinded([8; 32]);
         let chosen =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
-        assert!(chosen.check().is_ok() && chosen.chosen && chosen.revision().is_some());
+        assert!(chosen.check(&binder).is_ok() && chosen.chosen && chosen.revision().is_some());
         let withdrawn = ListRecipient::choose(Some(chosen), [2; 32], BTreeMap::new()).unwrap();
-        assert!(withdrawn.check().is_ok() && !withdrawn.chosen && withdrawn.endpoints.is_empty());
-        assert!(ListRecipient::restored([2; 32]).unwrap().check().is_ok());
+        assert!(
+            withdrawn.check(&binder).is_ok() && !withdrawn.chosen && withdrawn.endpoints.is_empty()
+        );
+        assert!(ListRecipient::restored([2; 32])
+            .unwrap()
+            .check(&binder)
+            .is_ok());
         // A stored choice that disagrees with its endpoints, either way, is corrupt.
         let mut empty = ListRecipient::restored([2; 32]).unwrap();
         empty.chosen = true;
-        assert!(empty.check().is_err());
+        assert!(empty.check(&binder).is_err());
         let mut unchosen =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         unchosen.chosen = false;
-        assert!(unchosen.check().is_err());
+        assert!(unchosen.check(&binder).is_err());
         // A chosen counterparty is owed its list, never also a withdrawal.
         let mut both =
             ListRecipient::new([2; 32], set("btc-lightning-bolt12", "lno1first", false)).unwrap();
         both.withdraw = true;
-        assert!(both.check().is_err());
+        assert!(both.check(&binder).is_err());
         let mut malformed = ListRecipient::new([2; 32], set("bad/id", "lno1first", false)).unwrap();
-        assert!(malformed.check().is_err());
+        assert!(malformed.check(&binder).is_err());
         malformed.endpoints = set("btc-lightning-bolt12", "", false);
-        assert!(malformed.check().is_err());
+        assert!(malformed.check(&binder).is_err());
+    }
+
+    #[test]
+    fn test_publication_word_is_about_an_earlier_list_and_never_on_a_withdrawal() {
+        let word = |generation, counter| Some(ListVersion::new(generation, counter).unwrap());
+        // Version {1, 2}, a withdrawal.
+        let withdrawal = || super::withdrawal::tests::issue(Payable::Until(0));
+        assert!(withdrawal().check().is_ok());
+        let mut waiting = withdrawal();
+        waiting.word = word(1, 1);
+        assert!(waiting.check().is_err());
+        let mut paid = withdrawal();
+        paid.paid = true;
+        assert!(paid.check().is_err());
+
+        let list = |generation, about| {
+            let mut list = withdrawal();
+            (list.revision, list.withdrawal) = (Some([8; 16]), None);
+            (list.generation, list.word, list.paid) = (generation, about, true);
+            list.check().is_ok()
+        };
+        assert!(list(1, word(1, 1)));
+        // An earlier generation's version, whatever its counter.
+        assert!(list(2, word(1, 9)));
+        assert!(!list(1, word(1, 2)));
+        assert!(!list(1, word(1, 3)));
+        assert!(!list(1, word(2, 1)));
     }
 
     #[test]

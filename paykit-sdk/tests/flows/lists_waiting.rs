@@ -35,8 +35,16 @@ async fn waiting(w: &World, shop: &Paykit) -> Vec<([u8; 32], ListWaitReason)> {
 
 /// Bob's shop, which shared the single-use payload `lno1first` with alice's wallet.
 async fn shared(w: &World) -> (Paykit, Paykit) {
+    shared_on(w, store()).await
+}
+
+/// As [`shared`], the shop on `kept`.
+async fn shared_on(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
     let mut buyer = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes, PaykitConfig::default(), kept)
+        .await;
     shop.app_mut().invite(&buyer.identity()).await.unwrap();
     shop.publish_list_to(buyer.identity(), reserved("lno1first"))
         .await
@@ -1125,4 +1133,80 @@ async fn test_lists_waiting_bounds_the_asks_of_a_counterparty_that_refuses_every
     }
     // The one on its word, and the one in place of it as the first that didn't arrive.
     assert_eq!(published, 2);
+}
+
+/// What `shop` keeps of the list it signed last for `payer`, as stored.
+async fn signed_last(shop: &Paykit, payer: &[u8; 32]) -> serde_json::Value {
+    let at = format!("lres/{}", pubky_dispatch_core::enc::b64(payer));
+    let held = shop.app().protocol_get("paykit", at.as_bytes()).await;
+    let held = serde_json::from_slice::<serde_json::Value>(&held.unwrap().unwrap()).unwrap();
+    held["d"].clone()
+}
+
+/// `shop` loaded again from `kept`, reading what it keeps of its lists.
+async fn reads_after_a_reload(w: &World, shop: Paykit, kept: Arc<dyn StateStore>) {
+    let app_id = shop.app_id();
+    drop(shop);
+    let mut shop = w
+        .load_on_clock(&w.bob, kept, app_id, Arc::clone(&w.clock))
+        .await;
+    waiting(w, &shop).await;
+    shop.receive(None).await.unwrap();
+}
+
+/// The service refuses the next message to the wallet, so the list sent in it never arrives.
+fn refuse_the_next_list(w: &World) {
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+}
+
+#[tokio::test]
+async fn test_lists_waiting_takes_no_unsigned_version_as_the_counterpartys_word() {
+    // The second list never arrives, and the counterparty then asks naming a version that was
+    // never signed. The next list goes on its word about the newest one.
+    let w = World::new();
+    let kept = store();
+    let (mut shop, mut buyer) = shared_on(&w, Arc::clone(&kept)).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    shop.receive(None).await.unwrap();
+    refuse_the_next_list(&w);
+    shop.publish_list_to(payer, reserved("lno1second"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    request_list(&mut buyer, &mut shop, publisher, Some(version(9))).await;
+    shop.publish_list_to(payer, reserved("lno1third"))
+        .await
+        .unwrap();
+    let word = signed_last(&shop, &payer).await["word"].clone();
+    assert_eq!(word, serde_json::json!({"generation": 1, "counter": 2}));
+    reads_after_a_reload(&w, shop, kept).await;
+}
+
+#[tokio::test]
+async fn test_lists_waiting_keeps_no_word_on_a_withdrawal() {
+    // The second list went on the counterparty's word and never arrives. The withdrawal in its
+    // place waits on nothing.
+    let w = World::new();
+    w.rail.declare_no_payer(true);
+    let kept = store();
+    let (mut shop, buyer) = shared_on(&w, Arc::clone(&kept)).await;
+    let payer = buyer.identity();
+    unpaid_proof_naming(&w, shop.app_id(), version(1), "t1");
+    shop.receive(None).await.unwrap();
+    refuse_the_next_list(&w);
+    shop.publish_list_to(payer, reserved("lno1second"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let word = signed_last(&shop, &payer).await["word"].clone();
+    assert_eq!(word, serde_json::json!({"generation": 1, "counter": 1}));
+    shop.withdraw_list_from(payer).await.unwrap();
+    let withdrawal = signed_last(&shop, &payer).await;
+    assert!(withdrawal["revision"].is_null());
+    assert!(withdrawal["word"].is_null());
+    reads_after_a_reload(&w, shop, kept).await;
 }
