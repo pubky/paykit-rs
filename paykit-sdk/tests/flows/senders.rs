@@ -690,7 +690,8 @@ async fn test_senders_look_up_of_a_sender_keeps_them_as_unreached() {
     assert!(next.to() == from && next.unreached());
     finish(&mut wallet, next).await;
     assert_eq!(received(&mut wallet).await.len(), 1);
-    // The proof goes, so the contact has answered.
+    // The two messages go in a turn of the contact's own, so they have answered.
+    w.clock.advance_ms(DOC_CACHE_MS);
     wallet.flush().await.unwrap();
     finish_all(&mut wallet).await;
     assert!(wallet
