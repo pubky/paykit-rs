@@ -9193,12 +9193,16 @@ impl Paykit {
     /// is resolved only from a history that survives a restore. A repeat on an idempotent
     /// method passes every check a first handoff does.
     ///
-    /// **Messages.** For a host that sends apart ([`Paykit::send_apart`]), the acceptances and
-    /// proofs of these payments go after the call. So it waits for no counterparty but the payee
-    /// of an open payment it repeats, whose `identity.json` and endpoints are read again.
-    /// Without that it also waits for the payee it sends a proof to, and the proof of a payment
-    /// that a batch kept from an earlier call ended goes with the next [`Paykit::flush`]. Other
-    /// queued messages wait for a flush.
+    /// **Messages.** What was queued before the call waits for the next [`Paykit::flush`]. What
+    /// sends the acceptances and proofs of these payments depends on the host:
+    ///
+    /// - One that sends apart ([`Paykit::send_apart`]) sends them all right after the call, with
+    ///   [`Paykit::take_sendings`]. The call waits for no counterparty but the payee of an open
+    ///   payment it repeats, whose `identity.json` and endpoints are read again.
+    /// - For another host the call itself sends those of a payment it takes a step further, and
+    ///   waits for that payee too. The proof of a payment that is over once a batch kept from an
+    ///   earlier call is applied is only queued: the next [`Paykit::flush`] sends it. So such a
+    ///   host flushes after every resume.
     ///
     /// **Journal pruning** (Paykit spec 7.1, 7.2; Dispatch spec 6.3). After every payment's own
     /// work, a resume drops the `Finished` and `Abandoned` entries past their claim's window:
