@@ -2866,6 +2866,7 @@ impl Paykit {
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
+            period.being_paid_here = status == Some(RequestStatus::BeingPaidHere);
             // An open attempt may still pay the period too, whichever own app made it.
             period.may_be_paid = matches!(
                 status,

@@ -118,6 +118,11 @@ pub struct PeriodView {
     /// "Ending"), and for a `failed` attempt of another own app, whose own payment method
     /// alone answers for it (Paykit spec 7.1). Never set on the payee's side.
     pub may_be_paid: bool,
+    /// The payer's: this app is paying the period now, as a one-time request shows with
+    /// [`crate::RequestStatus::BeingPaidHere`]: its own attempt is open, and no restore left it
+    /// in doubt (Paykit spec 7.2). [`PeriodView::may_be_paid`] is set then too. Never set on
+    /// the payee's side.
+    pub being_paid_here: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
     /// the payee's receipt before it holds the proof (Paykit wire 4.11).
@@ -140,6 +145,7 @@ impl PeriodView {
             details: Vec::new(),
             paid: false,
             may_be_paid: false,
+            being_paid_here: false,
             credited: false,
             receipt: None,
             allowance: None,
@@ -361,6 +367,7 @@ fn period_view(
         details,
         paid: record.shows_paid(),
         may_be_paid: false,
+        being_paid_here: false,
         credited: receipt.is_some(),
         receipt,
         allowance: None,

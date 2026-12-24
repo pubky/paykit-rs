@@ -49,9 +49,9 @@ impl From<HomeserverError> for TransportError {
 }
 /// Use the authenticated session for the given identity on every write, every deletion, and
 /// every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
-/// `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer` and
-/// `WalletHost::take_over_signing`). A read under `/pub/` never depends on that session
-/// ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
+/// `WalletHost::approve_own_enrollment`, `WalletHost::restore_own_signer`,
+/// `WalletHost::take_over_signing` and `WalletHost::start_account_again`). A read under `/pub/`
+/// never depends on that session ([`WalletHomeserver::get`]). Return null only for a confirmed absent file; an authentication
 /// or authorization refusal must return [`HomeserverError::Refused`], never null. A successful
 /// write or deletion is already durable.
 ///
