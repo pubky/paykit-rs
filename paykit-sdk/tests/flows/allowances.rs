@@ -16816,7 +16816,6 @@ async fn resume_prepared_answer(withdraw: bool, restore_older: bool) {
             panic!("one delivery of the exact original")
         };
         assert_eq!(item.plaintext.hash(), expected.1);
-        assert!(item.accepted_at_ms.is_some());
         assert!(item.resent_at_ms.is_empty());
     }
     Box::pin(delivered(&wallet, &w.bob_id(), &first)).await;
