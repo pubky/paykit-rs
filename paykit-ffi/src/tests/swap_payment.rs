@@ -909,7 +909,17 @@ fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
         ));
         buyer.put(|record| record["unfunded"] = json!(true)).await?;
         assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        // Nor does its funding deadline: only the user's word ends it.
         world.advance_ms(FUND_MS);
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(waits(buyer.fail(&attempt).await), "the user ends it");
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        buyer
+            .put(|record| record["user_resolved"] = json!(true))
+            .await?;
         assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
         buyer.assert_never_paid(&attempt).await
     });
@@ -2425,6 +2435,11 @@ fn test_swap_outcome_without_a_contract() {
             earlier_funding_ruled_out: true,
             ..none.clone()
         };
+        let spent = |spend| SwapFacts {
+            spend: Some(spend),
+            ..none.clone()
+        };
+        let (refunded, paid_other) = (spent(SwapSpend::Refunded), spent(SwapSpend::PaidOther));
         let resolved = json!({"user_resolved": true, "uploaded": true});
         let disputed = json!({"disputed": true, "uploaded": true});
         for (read, change, facts, answer) in [
@@ -2446,6 +2461,10 @@ fn test_swap_outcome_without_a_contract() {
             (&forked, resolved.clone(), &none, Unavailable),
             (&forked, resolved.clone(), &ruled_out, Failed),
             (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // The chain shows the end of a lockup whose contract the loss cut.
+            (&expired, json!({"uploaded": true}), &refunded, Failed),
+            (&expired, json!({"uploaded": true}), &paid_other, Failed),
+            (&upload(&expired), resolved.clone(), &paid_other, Failed),
             // Nor does a disputed record, whose dropped copies may name another attempt too.
             (&expired, disputed.clone(), &none, Unavailable),
             (

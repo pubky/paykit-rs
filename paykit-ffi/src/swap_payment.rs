@@ -351,6 +351,9 @@ impl NativeWallet {
                 if record.contract.is_none() {
                     return Err(later("the swap's record holds no contract yet"));
                 }
+                if awaits_the_user(record) {
+                    return Err(own_failure(SWAP_NOT_FUNDABLE));
+                }
                 if read.unfunded() {
                     return stop(app, &attempt, &read, "the swap was recorded unfunded").await;
                 }
@@ -470,7 +473,9 @@ impl NativeWallet {
     ///
     /// `RetryLater` without such proof: the provider may still answer, the swap may still be
     /// funded, or its record awaits its recovery after a provider loss or holds conflicting
-    /// copies, which any newer write to it settles, also once the attempt ended.
+    /// copies, which any newer write to it settles, also once the attempt ended. A `disputed`
+    /// record's funding deadline is no proof either: its attempt waits until the user resolves
+    /// the swap (`user_resolved`).
     ///
     /// `NeedsUser` with `swap_resolved` for a swap with no contract that the user resolved,
     /// and with `swap_record_unreadable` for a record this version can't read,
@@ -548,6 +553,7 @@ const NO_COMMIT: &str = "no commit was made for the attempt";
 /// (swap spec Section 6, "Final, then compacted").
 const COMPACTED: &str = "the swap ended long ago";
 const AWAITS_RECOVERY: &str = "the swap's record waits for its recovery";
+const AWAITS_THE_USER: &str = "the swap's record is disputed until the user resolves it";
 
 /// A [`SwapPayment`], checked against the endpoint the quote delivers to.
 enum Opening {
@@ -1056,18 +1062,30 @@ async fn fail(
     })
 }
 
+/// Whether only evidence of payment, a confirmed spend of the lockup or the user's word ends the
+/// attempt of `record`: a disputed one, whose funding deadline ends nothing (routing Section 4.2
+/// items 5 and 6).
+fn awaits_the_user(record: &SwapRecord) -> bool {
+    disputed(record) && !record.user_resolved
+}
+
 /// Stop before funding the swap of `read`, whose record holds its contract: `unfunded` is recorded
-/// first, so a restored wallet reads it, then the attempt fails.
+/// first, so a restored wallet reads it, then the attempt fails. `RetryLater` on a disputed
+/// record, also one that the write itself found disputed, until the user resolves the swap.
 async fn stop(
     app: &mut Paykit,
     attempt: &AttemptId,
     read: &ReadSwap,
     reason: &str,
 ) -> Result<SwapFunding, WalletError> {
-    if let Some(member) = record_unfunded(app, read).await? {
-        return Ok(SwapFunding::Conflict { member });
+    if awaits_the_user(&read.record) {
+        return Err(later(AWAITS_THE_USER));
     }
-    fail(app, attempt, reason).await
+    match record_unfunded(app, read).await? {
+        Err(member) => Ok(SwapFunding::Conflict { member }),
+        Ok(Some(written)) if awaits_the_user(&written) => Err(later(AWAITS_THE_USER)),
+        Ok(_) => fail(app, attempt, reason).await,
+    }
 }
 
 /// The answer for an attempt that ended with nothing started, its swap recorded unfunded when
@@ -1096,7 +1114,7 @@ async fn ended(
         Some(read) if pays(app, &read.record, attempt).await? => {
             let record = &read.record;
             if record.contract.is_some() {
-                if let Some(member) = record_unfunded(app, &read).await? {
+                if let Err(member) = record_unfunded(app, &read).await? {
                     return Ok(SwapFunding::Conflict { member });
                 }
                 false
@@ -1126,18 +1144,24 @@ async fn ended(
     Ok(SwapFunding::Unfunded { outcome })
 }
 
-/// Set `unfunded` in the record; a member set once in the way is returned. Over an upload that
-/// carries it already, the write makes the record live again with it.
-async fn record_unfunded(app: &mut Paykit, read: &ReadSwap) -> Result<Option<String>, WalletError> {
+/// Set `unfunded` in the record, and return the record it wrote, if it had to; a member set once
+/// in the way is the inner error. Over an upload that carries it already, the write makes the
+/// record live again with it.
+async fn record_unfunded(
+    app: &mut Paykit,
+    read: &ReadSwap,
+) -> Result<Result<Option<SwapRecord>, String>, WalletError> {
     if read.record.unfunded && !read.upload {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let record = &read.record;
     let mut mine = record.clone();
     mine.unfunded = true;
     match write_record(app, Some(record.clone()), mine, false).await? {
-        SwapWrite::Written { .. } => Ok(None),
-        SwapWrite::Conflict { member } => Ok(Some(member)),
+        SwapWrite::Written { json } => serde_json::from_str(&json)
+            .map(|written| Ok(Some(written)))
+            .map_err(|_| WalletError::invalid("record")),
+        SwapWrite::Conflict { member } => Ok(Err(member)),
         SwapWrite::FenceClosed | SwapWrite::AwaitsRecovery { .. } => Err(later(AWAITS_RECOVERY)),
     }
 }
