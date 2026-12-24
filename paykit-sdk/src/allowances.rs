@@ -2408,7 +2408,17 @@ impl Paykit {
             Box::pin(self.local_delete(&mark)).await?;
         }
         // The reply placement step can create a proved withdrawal. Deliver it
-        // here, after that read and its conditional write have finished.
+        // here, after that read and its conditional write have finished. The queue is
+        // listed, with every message's holds, only while such an end is kept.
+        let mut withdrawn = std::collections::BTreeMap::new();
+        for (_, origin) in self.local_scan::<EndOrigin>(key::END_ORIGINS).await? {
+            if origin.cause == EndCause::ProviderLoss {
+                withdrawn.insert(origin.msg_id, origin.message_hash);
+            }
+        }
+        if withdrawn.is_empty() {
+            return Ok(());
+        }
         for queued in self
             .app
             .queued_messages(crate::protocol::BACKUP_NAME)
@@ -2417,15 +2427,9 @@ impl Paykit {
             if queued.kind == "paykit.allowance_end"
                 && queued.kept_batch.is_none()
                 && !queued.resend
+                && withdrawn.get(&queued.msg_id) == Some(&queued.hash)
             {
-                let origin = self
-                    .local_get::<EndOrigin>(&key::end_origin(&queued.msg_id))
-                    .await?;
-                if origin.is_some_and(|o| {
-                    o.cause == EndCause::ProviderLoss && o.message_hash == queued.hash
-                }) {
-                    Box::pin(self.delivered(&queued.msg_id)).await;
-                }
+                Box::pin(self.delivered(&queued.msg_id)).await;
             }
         }
         Ok(())
