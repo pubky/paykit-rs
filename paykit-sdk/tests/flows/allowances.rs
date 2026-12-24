@@ -17142,7 +17142,7 @@ async fn test_allowances_end_and_executor_notice_wait_under_a_renewal_paykit_ref
         ]
     };
     assert_eq!(verdicts(&wallet).await, both(true));
-    // Renewed with a permission its scopes don't derive, which Paykit refuses: neither the
+    // Renewed without a permission its scopes need, which its app refuses: neither the
     // user's end nor its executor notice goes (Paykit spec 3.1 to 3.3, 7.2).
     let scopes = AppScopes::new().pay().allowance().build().unwrap();
     let app_id = wallet.app_id();

@@ -607,15 +607,15 @@ cargo test -p paykit-browser --test vectors -- --nocapture test_vector_set_every
 | File | Cases |
 | --- | --- |
 | `allowance_usage.json` | 35 |
-| `documents.json` | 54 |
+| `documents.json` | 55 |
 | `encoding.json` | 17 |
 | `identifiers.json` | 29 |
 | `keys.json` | 12 |
-| `messages.json` | 90 |
+| `messages.json` | 91 |
 | `periods.json` | 25 |
 | `sealed.json` | 127 |
 | `signatures.json` | 7 |
-| All nine files | 396 |
+| All nine files | 398 |
 
 A case is one element of a file's case lists, or one case the file writes as a single object;
 members that are data of a case are not counted. The target names each checked file's case

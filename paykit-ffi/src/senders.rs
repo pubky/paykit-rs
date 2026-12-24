@@ -180,7 +180,11 @@ impl Senders {
                 }
             }
         }
-        let sent = swap_requests::send_requests(app, |to| known.contains(to)).await;
+        let sent = match swap_requests::send_requests(app, |to| known.contains(to)).await {
+            // The call's own answer, so that the worker looks for the app's removal ([`job`]).
+            Err(error) if error.refuses_app() => return Err(error),
+            sent => sent,
+        };
         let mut tasks = Vec::new();
         for (provider, lookup) in lookups {
             tasks.push(self.send_swap_requests_to(provider, lookup)?);

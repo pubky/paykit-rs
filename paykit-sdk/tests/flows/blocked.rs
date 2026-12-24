@@ -5916,7 +5916,7 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
         .unwrap()
         .1;
     assert_eq!(verdict(&shop, &list).await, Some(true));
-    // Renewed with a permission its scopes don't derive, which Paykit refuses: the list
+    // Renewed without a permission its scopes need, which its app refuses: the list
     // doesn't go (Paykit spec 3.1 to 3.3, 7.2).
     let scopes = AppScopes::new().request().build().unwrap();
     let app_id = shop.app_id();

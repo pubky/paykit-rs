@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
-/// The stack of every runtime thread. The deepest wallet flow needs under 0.5 MiB in a
-/// release build and under 1.9 MiB in a debug one; 4 MiB leaves room for either.
+/// The stack of every runtime thread. The deepest of the SDK's flow tests, its own frames
+/// included, needs under 0.6 MiB in a release build and under 1.75 MiB in a debug one, on
+/// Linux x86_64; 4 MiB leaves room for either.
 pub(crate) const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a wallet command waits for the host's `pay` before it records the payment as
