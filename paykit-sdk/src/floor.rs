@@ -969,8 +969,9 @@ impl Paykit {
     /// Start the continuity copy of what this app has seen of the floor from what it keeps,
     /// every member from its one source: the generation from `fk`, and the version of a lower
     /// floor the client refused from the client's flagged write of the record it holds
-    /// ([`Paykit::floor_refused_lower`]). Used wherever the copy starts again: a load, a
-    /// restore, and a receive that failed after commits the copy may not have followed.
+    /// ([`Paykit::floor_refused_lower`]). The bound of the `missed` items' hold starts again
+    /// with them, from `mh`. Used wherever the copy starts again: a load, a restore, and a
+    /// receive that failed after commits the copy may not have followed.
     pub(crate) async fn start_floor_seen(&mut self) -> Result<()> {
         let seen_in = self.floor_kept().await?.seen_in;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
@@ -978,7 +979,9 @@ impl Paykit {
             Some(held) if held.flagged => self.floor_refused_lower(&key).await?,
             _ => None,
         };
+        let missed_bound = self.missed_bound().await?;
         self.protocol.keep_floor_seen(seen_in, refused_lower);
+        self.protocol.keep_missed_bound(missed_bound);
         Ok(())
     }
 
