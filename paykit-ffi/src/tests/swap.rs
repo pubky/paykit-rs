@@ -251,6 +251,7 @@ async fn commit_and_record(world: &World) -> TestResult {
     // A record before its commit holds nothing that follows it, and when its quote was checked.
     for (member, value) in [
         ("funding_started", json!(true)),
+        ("disputed", json!(true)),
         ("final_at", json!("2026-12-18T12:00:00.000Z")),
         ("quote_checked_at", Value::Null),
         ("v", json!(2)),
@@ -1147,10 +1148,9 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     assert!(!settled.divergent);
     let after: Value = serde_json::from_str(&settled.json)?;
     if matches!(end, End::Compacted) {
-        // Final whatever the other copy showed: it only gains the txid.
+        // Final whatever the other copy showed: it only gains the txid, no mark.
         let mut kept: Value = serde_json::from_str(&conflicted.json)?;
         kept["observed"]["claim_txid"] = mine["observed"]["claim_txid"].clone();
-        kept["paykit"] = after["paykit"].clone();
         assert_eq!(after, kept);
         return Ok(());
     }
@@ -1162,6 +1162,16 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         after["observed"]["claim_txid"],
         mine["observed"]["claim_txid"]
     );
+
+    // A write built on an older read doesn't bring the user's mark.
+    let written = write(&conflicted.json, &mine).await;
+    assert!(
+        matches!(written, Ok(SwapWrite::Written { .. })),
+        "{written:?}"
+    );
+    let settled = read().await?.ok_or("no record")?;
+    let after: Value = serde_json::from_str(&settled.json)?;
+    assert_eq!(after["paykit"], Value::Null);
 
     // The host can't clear the mark, and the user marks the record as it is now.
     let mut marked = after.clone();
@@ -1199,6 +1209,23 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         compact[member] = json!(false);
     }
     compact["observed"]["claim_txid"] = Value::Null;
+    // One that shows another swap, or another end, replaces nothing.
+    for (member, value) in [("dir", json!("submarine")), ("owner_ref", json!("other"))] {
+        let mut other = compact.clone();
+        other[member] = value;
+        let refused = write(&other.to_string(), &other).await?;
+        assert!(
+            matches!(&refused, SwapWrite::Conflict { member: named } if named == member),
+            "{member}: {refused:?}"
+        );
+    }
+    let mut other = compact.clone();
+    other["compacted"]["contract"] = Value::Null;
+    let refused = write(&other.to_string(), &other).await?;
+    assert!(
+        matches!(&refused, SwapWrite::Conflict { member } if member == "contract"),
+        "{refused:?}"
+    );
     let written = write(&compact.to_string(), &compact).await;
     assert!(
         matches!(written, Ok(SwapWrite::Written { .. })),
@@ -1213,6 +1240,57 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         mine["observed"]["claim_txid"]
     );
     Ok(())
+}
+
+/// After a provider loss, the compacted copy the host read before replaces an upload, marked or
+/// not, whole, also one with no contract, and the host marks none disputed.
+async fn compacted_over_upload(world: &World, before: Option<fn(&mut Value)>) -> TestResult {
+    let (wallet, provider, ..) = lost_wallet(world, before).await?;
+    upload(&wallet).await;
+    let read = || wallet.swap_read_record(pubky_id(&provider), QID.into());
+    let uploaded = read().await?.ok_or("no record")?;
+    assert!(uploaded.upload_current && !uploaded.divergent);
+    let mut compact: Value = serde_json::from_str(&uploaded.json)?;
+    compact["failed_back"] = json!(true);
+    contract(&mut compact);
+    compacted(&mut compact);
+    // Marked by the first write over it, where it holds a contract.
+    if before.is_some() {
+        let mut mine: Value = serde_json::from_str(&uploaded.json)?;
+        mine["disputed"] = json!(true);
+        mine["observed"]["claim_txid"] = json!("cd".repeat(32));
+        let written = wallet
+            .swap_write_record(Some(uploaded.json), mine.to_string())
+            .await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        let marked: Value = serde_json::from_str(&read().await?.ok_or("no record")?.json)?;
+        assert_eq!(marked["uploaded"], json!(true));
+        assert_ne!(marked["disputed"], json!(true));
+    }
+    let written = wallet
+        .swap_write_record(Some(compact.to_string()), compact.to_string())
+        .await?;
+    assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+    let after: Value = serde_json::from_str(&read().await?.ok_or("no record")?.json)?;
+    if before.is_some() {
+        compact["observed"]["claim_txid"] = json!("cd".repeat(32));
+    }
+    assert_eq!(after, compact);
+    Ok(())
+}
+
+#[test]
+fn test_swap_record_compacted_copy_replaces_an_upload() {
+    run(Backend::Scripted, async |world: &World| {
+        compacted_over_upload(world, Some(contract)).await
+    });
+}
+
+#[test]
+fn test_swap_record_compacted_copy_replaces_an_upload_with_no_contract() {
+    run(Backend::Scripted, async |world: &World| {
+        compacted_over_upload(world, None).await
+    });
 }
 
 /// Compacts `record`, final since then.

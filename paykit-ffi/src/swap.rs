@@ -272,6 +272,7 @@ impl NativeWallet {
                     || record.failed_back
                     || record.user_resolved
                     || record.uploaded
+                    || disputed(&record)
                     || !record
                         .quote_checked_at
                         .as_deref()
@@ -622,7 +623,8 @@ impl NativeWallet {
     /// input), and the host sets its `final_at` only on evidence of payment, a claim or refund
     /// with 6 confirmations, or `user_resolved`. A compacted copy is final whatever the others
     /// show: the current one stays as it is, and one the host read before, as `read`, replaces
-    /// the record whole. Both only gain the txids and the preimage of the other.
+    /// a disputed, uploaded or rebuilt record whole. Both only gain the txids and the preimage
+    /// of the other.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
@@ -709,7 +711,9 @@ pub(crate) async fn write_record(
                 .as_ref()
                 .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
         let merges = stored != read || carries_pair;
-        let replaces = marked && holds_compacted;
+        let lacks =
+            |s: &SwapRecord| marked || over_upload || s.uploaded || s.recovered == Some(true);
+        let replaces = holds_compacted && !compacted && stored.as_ref().is_some_and(lacks);
         if marked && mine.compacted.is_some() && !replaces {
             return Err(WalletError::invalid("compacted"));
         }
@@ -746,6 +750,14 @@ pub(crate) async fn write_record(
             } else {
                 own_change(rules, &mine, &base)
             };
+            if compacted {
+                // Final as it is: it only gains what was seen since.
+                mine = SwapRecord {
+                    observed: mine.observed,
+                    preimage: mine.preimage,
+                    ..stored.clone()
+                };
+            }
             mark_disputed(&mut mine, marked, Some(stored));
             if let Some(member) = awaits_recovery(stored, &mine, over_upload) {
                 return Ok(SwapWrite::AwaitsRecovery { member });
@@ -814,9 +826,9 @@ fn names_attempt(link: &PaykitLink) -> bool {
     link.attempt_id.is_some()
 }
 
-/// Let the compacted copy `mine` replace the disputed `stored` whole, with each txid and
-/// preimage only `stored` holds (Section 6, `disputed`). The member that shows them to be of
-/// different swaps, or of different ends, is returned.
+/// Let the compacted copy `mine` replace the disputed, uploaded or rebuilt `stored` whole, with
+/// each txid and preimage only `stored` holds (Section 6, `disputed`). The member that shows them
+/// to be of different swaps, or of different ends, is returned.
 fn replace_whole(stored: &SwapRecord, mine: &mut SwapRecord) -> Option<&'static str> {
     if stored.dir != mine.dir {
         return Some("dir");
@@ -1354,9 +1366,11 @@ fn merged(
 
 /// The record `json` holds, `None` for one of a version whose rules this app doesn't know.
 pub(crate) fn known_record(json: &[u8]) -> Option<SwapRecord> {
-    serde_json::from_slice(json)
-        .ok()
-        .filter(|record: &SwapRecord| record.v == 1)
+    let mut record: SwapRecord = serde_json::from_slice(json).ok()?;
+    // A disputed record counts as an upload in every rule (Section 6, `disputed`), also where
+    // its writer left that out.
+    record.uploaded |= disputed(&record);
+    (record.v == 1).then_some(record)
 }
 
 /// The swap's record as the Dispatch holds it, `None` once deleted. A record this app can't

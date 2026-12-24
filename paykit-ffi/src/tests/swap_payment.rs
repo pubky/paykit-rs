@@ -895,6 +895,43 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
     });
 }
 
+/// What a disputed record says ends nothing: a copy that is gone may have shown more. It counts
+/// as an upload also where its writer left that out.
+#[test]
+fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer.put(|record| record["disputed"] = json!(true)).await?;
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        buyer.put(|record| record["unfunded"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        world.advance_ms(FUND_MS);
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// Nor does its refusal, or its quote's end with no contract.
+#[test]
+fn test_swap_payment_refused_on_a_disputed_record_waits() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer.refuse(world, &commit, "quote_expired", false).await?;
+        buyer.put(|record| record["disputed"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        world.advance_ms(VALID_MS);
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
 /// A commit whose answer was lost stands in the swap's record: the same commit made again is
 /// `swap_quote_used`, and the record names the attempt, which goes on with that swap.
 #[test]

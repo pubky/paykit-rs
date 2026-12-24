@@ -112,7 +112,7 @@ pub fn swap_payment_outcome(
     match &record.paykit {
         Some(link) if link.attempt_id.as_ref() == Some(&attempt_id) => {}
         // Another of the conflicting copies may name the attempt.
-        _ if read.divergent => return Ok(Unavailable),
+        _ if read.divergent && doubted => return Ok(Unavailable),
         // Disputed, or rebuilt after a provider loss, it may be the swap of any attempt until
         // the user marks it as paying none. Any other names its attempt from its first write on.
         None if record.recovered == Some(true) || disputed(record) => return Ok(Unavailable),
