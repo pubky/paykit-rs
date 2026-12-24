@@ -40,6 +40,17 @@ async fn lose(shop: &mut Paykit, key: Vec<u8>) {
         .unwrap();
 }
 
+/// Take `members` out of the value of `row`, a record held.
+fn without(row: &mut serde_json::Value, members: &[&str]) {
+    let held = row["content"]["Value"].as_str().unwrap();
+    let held = held.strip_prefix(':').unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(held).unwrap();
+    for member in members {
+        assert!(value.as_object_mut().unwrap().remove(*member).is_some());
+    }
+    row["content"]["Value"] = format!(":{value}").into();
+}
+
 /// Bob's app restored from `backup` onto `device`, which has taken in his records.
 async fn restored(
     w: &World,
@@ -605,13 +616,7 @@ async fn test_credit_once_lookup_row_without_its_receipt_refuses_the_credit() {
     let [(receipt, _)] = rows(&shop, "rc/").await.try_into().unwrap();
     lose(&mut shop, receipt).await;
     edit_held(&base, &shop.app_id(), &first, |row| {
-        let held = row["content"]["Value"].as_str().unwrap();
-        let held = held.strip_prefix(':').unwrap();
-        let mut value: serde_json::Value = serde_json::from_str(held).unwrap();
-        for member in ["receipt", "settlement_id"] {
-            assert!(value.as_object_mut().unwrap().remove(member).is_some());
-        }
-        row["content"]["Value"] = format!(":{value}").into();
+        without(row, &["receipt", "settlement_id"]);
     });
     for refused in [
         shop.verify_payment(&second).await.map(|_| ()),
@@ -769,6 +774,93 @@ async fn test_credit_once_restored_app_finds_the_receipts_kept() {
         assert!(credited_elsewhere_told(&shop, &second).await, "{case}");
         assert_eq!(credited(&shop).await, vec![first], "{case}");
     }
+}
+
+#[tokio::test]
+async fn test_credit_once_receipt_in_two_records_is_found_at_the_one_kept() {
+    // Another own app wrote the credited record of a payment without a request a second time,
+    // under a settlement its proof isn't of. The till, restored in place, keeps the signed
+    // receipt once, at the record it took first, and finds it there and by both settlements.
+    // The other record, once it shows no receipt, is credited nothing.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.rail.next(Behaviour::InSettlement(SETTLEMENT));
+    paid(&w, &mut wallet, &mut shop).await;
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    let genuine = shop.payee_activity().await.unwrap()[0].record;
+    assert!(shop.confirm_payment(&genuine).await.unwrap().is_some());
+    let (scopes, config, device) = (selling(), Default::default(), store());
+    let mut till = w
+        .join_with(&w.bob, "till", scopes, config, Arc::clone(&device))
+        .await;
+    till.receive(None).await.unwrap();
+    let false_id = named(&w, OTHER);
+    let mut value = value_of(&shop, &genuine).await;
+    value["settlement_id"] = b64(&false_id).into();
+    let target = payee_target(
+        Collection::PayeeActivity,
+        &natural_key::payee_payment_record(&endpoint(FIRST_ON), &false_id),
+    );
+    let value = serde_json::to_vec(&value).unwrap();
+    inject_raw_value(&w.bob, "shop", &mut shop, &target, &value).await;
+    let copied = shop.app().record_key(&target).unwrap();
+    till.receive(None).await.unwrap();
+    let found_by = |of: Vec<(Vec<u8>, Vec<u8>)>| of.into_iter().map(|(key, _)| key);
+    let before: Vec<_> = found_by(rows(&till, "rcr/").await).collect();
+    assert_eq!(before, [format!("rcr/{}", b64(&genuine)).into_bytes()]);
+    let backup = till.backup().await.unwrap();
+    drop(till);
+    let mut till = restored(&w, &device, &backup).await;
+    let after: Vec<_> = found_by(rows(&till, "rcr/").await).collect();
+    assert_eq!(after, before);
+    assert_eq!(rows(&till, "rc/").await.len(), 1);
+    assert_eq!(rows(&till, "rcs/").await.len(), 2);
+    edit_held(&device, &till.app_id(), &copied, |row| {
+        without(row, &["receipt"]);
+    });
+    let credit = till.verify_payment(&copied).await;
+    assert!(matches!(credit, Ok(None)), "{credit:?}");
+}
+
+#[tokio::test]
+async fn test_credit_once_restore_finds_a_receipt_by_what_its_kept_copy_names() {
+    // The backup's copy of a receipt names another settlement for its proof than the copy on
+    // the device, which a restore in place keeps. A request paid in the settlement only the
+    // backup named is credited, and one paid in the receipt's own is refused.
+    let w = World::new();
+    let base = store();
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    let mut wallet = w.wallet("wallet").await;
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    credited_without_a_mark(&w.bob, &mut shop, &first).await;
+    let [(key, kept)] = rows(&shop, "rc/").await.try_into().unwrap();
+    let mut row: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(row["d"]["named"], b64(&named(&w, SETTLEMENT)));
+    row["d"]["named"] = b64(&named(&w, OTHER)).into();
+    let changed = LocalWrite::Put {
+        key: key.clone(),
+        value: serde_json::to_vec(&row).unwrap(),
+    };
+    shop.app_mut()
+        .protocol_commit("paykit", &[changed])
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    let installed = LocalWrite::Put { key, value: kept };
+    shop.app_mut()
+        .protocol_commit("paykit", &[installed])
+        .await
+        .unwrap();
+    drop(shop);
+    let mut shop = restored(&w, &base, &backup).await;
+    assert_eq!(rows(&shop, "rcs/").await.len(), 1);
+    refused_as_credited_elsewhere(&mut shop, &second).await;
+    assert!(shop.confirm_payment(&other).await.unwrap().is_some());
 }
 
 #[tokio::test]
