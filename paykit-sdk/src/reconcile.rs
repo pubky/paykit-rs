@@ -217,14 +217,21 @@ impl Paykit {
         }
         periods.sort_unstable();
         periods.dedup();
+        // Each request by its payee and hash, the first record that holds it.
+        let mut requests = HashMap::new();
+        if !periods.is_empty() {
+            for record in records {
+                if let Some((stored, body)) = request_of(record) {
+                    requests
+                        .entry((record.counterparty, stored.hash()))
+                        .or_insert((record, body));
+                }
+            }
+        }
         for (payee, request_hash, start) in periods {
             // The period of a request the app holds, by its recurrence; a start that names
             // no Billing Period of it is no period's (Paykit wire 5.3).
-            let Some((record, body)) = records.iter().find_map(|record| {
-                let (stored, body) = request_of(record)?;
-                (stored.hash() == request_hash && record.counterparty == payee)
-                    .then_some((record, body))
-            }) else {
+            let Some(&(record, body)) = requests.get(&(payee, request_hash)) else {
                 continue;
             };
             let period = match body
