@@ -616,6 +616,96 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_history_proof_is_credited_by_hand_only_once_its_record_may_be_moved() {
+        use crate::state::Tx;
+        use paykit_lib::kinds::Kind;
+        use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+        use pubky_dispatch_client::app::FeedPosition;
+        use pubky_dispatch_client::clock::Clock;
+
+        let w = crate::testkit::Dispatches::new();
+        let scopes = || crate::AppScopes::new();
+        let mut shop = w
+            .join(&w.bob, "shop", scopes().request().build().unwrap())
+            .await;
+        let wallet = w
+            .join(&w.alice, "wallet", scopes().pay().build().unwrap())
+            .await;
+        let start = w.clock.now_ms();
+        let rule = AnchoredRule::new(start, 1, Unit::Month).unwrap();
+        let schedule = Recurrence::new(rule, start, None).unwrap();
+        let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+        // A one-time request and a monthly one, and a proof kept for each.
+        for (seq, schedule) in [(1, None), (2, Some(schedule))] {
+            let mut endpoints = std::collections::BTreeMap::new();
+            let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11");
+            let endpoint = endpoint.unwrap();
+            let payload = crate::PaymentEndpointPayload::new("lnbc1invoice").unwrap();
+            endpoints.insert(endpoint.clone(), payload);
+            let mut draft = crate::RequestDraft::new(
+                paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new("1").unwrap(),
+                    asset: paykit_lib::Asset::new("btc").unwrap(),
+                },
+                paykit_lib::PaymentReference::new("order-1").unwrap(),
+                crate::RequestDestination::Endpoints(endpoints),
+            );
+            if let Some(schedule) = schedule {
+                draft = draft.with_recurrence(schedule);
+            }
+            let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await;
+            let request = sent.unwrap().request.unwrap();
+            let body = paykit_lib::bodies::PaymentProof {
+                attempt_id: paykit_lib::AttemptId::from_bytes([9; 16]),
+                billing_period: schedule.map(|_| period),
+                payment_endpoint_identifier: endpoint,
+                payment_app_id: shop.app_id(),
+                list_version: None,
+                amount: None,
+                allowance_id: None,
+                label: None,
+                payment_reference: None,
+                proof: object(serde_json::json!({ "preimage": "00" })),
+            }
+            .to_body(1)
+            .unwrap();
+            let refs = vec![request.request_hash];
+            let signed = wallet.sign(shop.identity(), Kind::PaymentProof, refs, body);
+            let plaintext = signed.unwrap().plaintext().clone();
+            let opaque = paykit_lib::kinds::OPAQUE_MEMBERS;
+            let message = pubky_dispatch_core::message::Message::parse(plaintext.json(), opaque);
+            let proof = StoredMessage::from_received(
+                shop.identity(),
+                wallet.app.cert().clone(),
+                plaintext,
+                message.unwrap(),
+                Some(start),
+            )
+            .unwrap();
+            let position = FeedPosition { generation: 1, seq };
+            let id = &proof.message().msg_id;
+            let kept = key::kept_reply(&wallet.identity(), &[seq as u8; 32], id);
+            let mut tx = Tx::default();
+            tx.put(&kept, &KeptMessage::taken_at(&proof, position))
+                .unwrap();
+            shop.local_commit(tx).await.unwrap();
+        }
+
+        // The request's record is here, and the period's was never written.
+        assert!(shop.credits_by_hand().await.unwrap().is_empty());
+        w.clock
+            .set_ms(period.ends_at + paykit_lib::history::MOVED_AFTER_MS);
+        assert!(shop.credits_by_hand().await.unwrap().is_empty());
+        // Now the period's may have been moved.
+        let mut tx = Tx::default();
+        tx.put(key::RECORDS_UNLISTED, &true).unwrap();
+        shop.local_commit(tx).await.unwrap();
+        let by_hand = shop.credits_by_hand().await.unwrap();
+        assert_eq!(by_hand.len(), 1);
+        assert_eq!(by_hand[0].activity.billing_period, Some(period));
+    }
+
     #[test]
     fn test_history_record_of_each_side_and_label() {
         let label = Label::parse("shop1").unwrap();

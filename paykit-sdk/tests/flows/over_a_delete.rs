@@ -2,9 +2,8 @@
 //! spec 6.1). An app that holds a copy keeps it: a payer never pays on it automatically, and by
 //! hand only over the doubt that it may already be paid. A message for it is kept, and nothing
 //! written, since the record's file may hold more than the copy ("Joining"); a payee's user may
-//! credit a kept proof by hand. An app that holds
-//! none opens a request's record again for payment by hand only, whatever its date ("A request
-//! that arrives").
+//! credit a kept proof by hand. An app that holds none opens a request's record again for payment
+//! by hand only, whatever its date ("A request that arrives").
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
