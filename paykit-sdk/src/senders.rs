@@ -44,6 +44,19 @@ struct Noted {
     open: Weak<()>,
 }
 
+impl Noted {
+    /// Whether a [`Sending`] is out for the contact.
+    fn is_open(&self) -> bool {
+        self.open.strong_count() > 0
+    }
+
+    /// Whether the messages are to be tried without another flush: not once the contact's
+    /// [`Sending`] was dropped, until one is noted again.
+    fn is_coming(&self) -> bool {
+        self.due || self.is_open()
+    }
+}
+
 impl Senders {
     fn note(&mut self, owed: OutboxDelivery, time: CarriedTime) {
         if owed.unreached {
@@ -186,7 +199,7 @@ impl Paykit {
         } = &mut self.senders;
         let free = noted
             .iter_mut()
-            .filter(|(_, noted)| noted.due && noted.open.strong_count() == 0);
+            .filter(|(_, noted)| noted.due && !noted.is_open());
         free.map(|(to, noted)| {
             let open = Arc::new(());
             noted.open = Arc::downgrade(&open);
@@ -203,10 +216,11 @@ impl Paykit {
     }
 
     /// The contact whose [`Sending`] is to try the message `msg_id`, for a host that waits for
-    /// that try; `None` once it was made, or when none is due.
+    /// that try; `None` once it was made, or when none is due, as after that `Sending` was
+    /// dropped.
     pub fn sending_to(&self, msg_id: &str) -> Option<[u8; 32]> {
-        let mut noted = self.senders.noted.iter();
-        noted
+        let mut coming = self.senders.noted.iter().filter(|(_, n)| n.is_coming());
+        coming
             .find(|(_, noted)| noted.messages.iter().any(|(id, _)| id == msg_id))
             .map(|(to, _)| *to)
     }
@@ -267,14 +281,13 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
         // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
-        // isn't made again for each contact, but once for each change told, and it says nothing
-        // any more after a later call, as a flush or a receive, read them.
+        // isn't made again for each contact, but once for each change told.
         let mut time = self.senders.time;
         let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
         if told.is_some() {
             time.observed = None;
         }
-        time.failed &= told == self.senders.told && self.lists_read_at().await?.is_none();
+        time.failed &= told == self.senders.told;
         self.senders.told = told;
         self.protocol.delivery.carry(time);
         self.note_service_time().await?;
@@ -337,8 +350,7 @@ impl Paykit {
     /// Whom [`Paykit::flush`] leaves alone: those with messages to send apart. A contact whose
     /// [`Sending`] was dropped is the flush's again.
     pub(crate) fn sending_apart_to(&mut self) -> BTreeSet<[u8; 32]> {
-        let dropped = |noted: &Noted| !noted.due && noted.open.strong_count() == 0;
-        self.senders.forget(|_, noted| dropped(noted));
+        self.senders.forget(|_, noted| !noted.is_coming());
         self.senders.noted.keys().copied().collect()
     }
 
@@ -373,7 +385,7 @@ mod tests {
     use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 
     /// A host whose tasks always end early leaves nothing behind for good: the next flush takes
-    /// all of it over, wherever each task ended.
+    /// all of it over, wherever each task ended. Until then no try of its messages is to come.
     #[tokio::test]
     async fn test_senders_flush_takes_over_all_that_cut_off_sends_left() {
         let w = Dispatches::new();
@@ -381,6 +393,7 @@ mod tests {
         let mut shop = Box::pin(w.join(&w.bob, "shop", scopes)).await;
         shop.send_apart();
         let seeds = Seeds::default();
+        let mut queued = Vec::new();
         for contact in 0..12 {
             let to = TestIdentity::new(&seeds, &format!("contact-{contact}")).public();
             let endpoints = [(
@@ -395,7 +408,8 @@ mod tests {
                 PaymentReference::new("order-1").unwrap(),
                 RequestDestination::Endpoints(endpoints.into()),
             );
-            Box::pin(shop.send_request(to, draft)).await.unwrap();
+            let sent = Box::pin(shop.send_request(to, draft)).await.unwrap();
+            assert_eq!(shop.sending_to(&sent.msg_id), Some(to));
             let sending = shop.take_sendings().pop().unwrap();
             match contact % 3 {
                 0 => drop(sending),
@@ -407,12 +421,17 @@ mod tests {
                     drop(ask.ask().await);
                 }
             }
+            assert_eq!(shop.sending_to(&sent.msg_id), None);
+            queued.push((sent.msg_id, to));
         }
         assert_eq!(shop.senders.noted.len(), 12);
         Box::pin(shop.flush()).await.unwrap();
         // What is noted now is this flush's own, for the host's next sends.
         assert!(shop.senders.noted.values().all(|noted| noted.due));
         while Box::pin(shop.flush()).await.unwrap() {}
+        for (msg_id, to) in &queued {
+            assert_eq!(shop.sending_to(msg_id), Some(*to));
+        }
         for sending in shop.take_sendings() {
             let mut next = Some(sending);
             while let Some(sending) = next {
