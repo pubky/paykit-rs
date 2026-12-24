@@ -1456,6 +1456,12 @@ impl Paykit {
     /// (Paykit spec 8.1, How fresh the deny list is). What the read shows is kept first
     /// ([`Paykit::keep_floor_view`]), its divergence included.
     ///
+    /// The floor is permanent, so the Dispatch refuses every delete of it, and only a service
+    /// that breaks its own rules can show one. While an unauthenticated delete is what this app
+    /// read last, with no floor ever seen, the floor counts as unread and holds (Paykit wire
+    /// 5.6); a `404` after it gains such a service nothing over a `404` from the start, which an
+    /// app that never saw a floor takes as no floor.
+    ///
     /// # Errors
     ///
     /// A store failure, the client's alarm, or the rollback alarm for a floor seen live that
