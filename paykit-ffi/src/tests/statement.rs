@@ -258,7 +258,7 @@ pub(super) async fn reopen_faulty(
 }
 
 /// Receive until the commit that `store` answers as unknown.
-async fn receive_until_unknown(wallet: &NativeWallet) -> TestResult {
+pub(super) async fn receive_until_unknown(wallet: &NativeWallet) -> TestResult {
     for _ in 0..8 {
         match Box::pin(wallet.receive()).await {
             Ok(report) => assert!(!report.stopped, "the commit was not answered as unknown"),
