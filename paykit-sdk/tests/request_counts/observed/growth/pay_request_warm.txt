@@ -10,24 +10,23 @@ history: N = 2, 8N = 16 items
 
 axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
-  requests: 6 at N, 6 at 8N
-  rounds: 6 at N, 6 at 8N
-  store calls: 178 at N, 178 at 8N
-  entries read or scanned: 87 at N, 87 at 8N
-  store bytes scanned: 61203 at N, 61203 at 8N
+  requests: 3 at N, 3 at 8N
+  rounds: 3 at N, 3 at 8N
+  store calls: 130 at N, 130 at 8N
+  entries read or scanned: 63 at N, 63 at 8N
+  store bytes scanned: 58491 at N, 58491 at 8N
   reads by key family (calls; entries; bytes):
-    chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
-    cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
-    hw/: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 13820 at N, 13820 at 8N
+    clwrite/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 116 at N, 116 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 888 at 8N
+    hw/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5508 at N, 5508 at 8N
     ident/: 9 at N, 9 at 8N; 7 at N, 7 at 8N; 3991 at N, 4007 at 8N
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 13 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31962 at N, 31962 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -50,32 +49,31 @@ axis: records
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324114 at 8N
+    rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 219894 at N, 219894 at 8N
     sent/: 5 at N, 5 at 8N; 10 at N, 10 at 8N; 10215 at N, 10215 at 8N
   verdict: flat
 
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
-  requests: 6 at N, 6 at 8N
-  rounds: 6 at N, 6 at 8N
-  store calls: 178 at N, 178 at 8N
-  entries read or scanned: 97 at N, 167 at 8N
-  store bytes scanned: 69993 at N, 131525 at 8N
+  requests: 3 at N, 3 at 8N
+  rounds: 3 at N, 3 at 8N
+  store calls: 130 at N, 130 at 8N
+  entries read or scanned: 73 at N, 143 at 8N
+  store bytes scanned: 67281 at N, 128813 at 8N
   reads by key family (calls; entries; bytes):
-    chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
-    cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
-    hw/: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 13820 at N, 13820 at 8N
+    clwrite/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 116 at N, 116 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 888 at 8N
+    hw/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5508 at N, 5508 at 8N
     ident/: 9 at N, 9 at 8N; 7 at N, 7 at 8N; 4007 at N, 4023 at 8N
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31962 at N, 31964 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -98,32 +96,31 @@ axis: messages
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324114 at 8N
+    rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 219894 at N, 219894 at 8N
     sent/: 5 at N, 5 at 8N; 20 at N, 90 at 8N; 19005 at N, 80535 at 8N
   verdict: known gap: the store work grows with unrelated history, in sent/
 
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
-  requests: 6 at N, 6 at 8N
-  rounds: 6 at N, 6 at 8N
-  store calls: 178 at N, 178 at 8N
-  entries read or scanned: 111 at N, 279 at 8N
-  store bytes scanned: 112421 at N, 471061 at 8N
+  requests: 3 at N, 3 at 8N
+  rounds: 3 at N, 3 at 8N
+  store calls: 130 at N, 130 at 8N
+  entries read or scanned: 87 at N, 255 at 8N
+  store bytes scanned: 109709 at N, 468349 at 8N
   reads by key family (calls; entries; bytes):
-    chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 472 at 8N
-    cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1243 at 8N
-    hw/: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 13820 at N, 13820 at 8N
+    clwrite/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 116 at N, 118 at 8N
+    cursor: 8 at N, 8 at 8N; 8 at N, 8 at 8N; 888 at N, 904 at 8N
+    hw/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5508 at N, 5508 at 8N
     ident/: 9 at N, 9 at 8N; 7 at N, 7 at 8N; 3991 at N, 4007 at 8N
     keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31962 at N, 31972 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -146,8 +143,8 @@ axis: journal
     p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/uc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 28 at N, 28 at 8N; 28 at N, 28 at 8N; 324114 at N, 324366 at 8N
+    rcdiv/: 12 at N, 12 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 19 at N, 19 at 8N; 19 at N, 19 at 8N; 219894 at N, 220062 at 8N
     sent/: 5 at N, 5 at 8N; 30 at N, 170 at 8N; 30645 at N, 173655 at 8N
   verdict: known gap: the store work grows with unrelated history, in p/paykit/j/, sent/

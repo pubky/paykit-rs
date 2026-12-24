@@ -369,8 +369,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Messages,
-        store_calls: [178, 178],
-        entries: [97, 167],
+        store_calls: [130, 130],
+        entries: [73, 143],
         families: &["sent/"],
         reason: "before money moves, queueing the acceptance has the Dispatch client \
                  authenticate every message copy it keeps from the last 30 days (`sent/`, its \
@@ -380,8 +380,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [178, 178],
-        entries: [111, 279],
+        store_calls: [130, 130],
+        entries: [87, 255],
         families: &["p/paykit/j/", "sent/"],
         reason: "an ordinary one-time payment reads the whole payment journal \
                  (`p/paykit/j/`), again for this app's earlier attempts of the obligation \
