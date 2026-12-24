@@ -861,11 +861,12 @@ pub struct Paykit {
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
     /// floor).
     pub(crate) floor_rewrite_due: bool,
-    /// Whether the continuity copy of what this app has seen of the floor may hold what a
-    /// read told it of a commit that never applied: set before every client read, cleared
-    /// once the read ends well or the copy started again from what the app keeps
-    /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
-    /// leaves it set, and the next read starts the copy again first.
+    /// Whether the continuity copy of what this app has seen of the floor, and of the bound
+    /// of the `missed` items' hold, may hold what a read told it of a commit that never
+    /// applied: set before every client read, cleared once the read ends well or the copy
+    /// started again from what the app keeps ([`Paykit::start_floor_seen`]). A read that
+    /// failed, or whose future was dropped, leaves it set, and the next read starts the copy
+    /// again first.
     pub(crate) floor_seen_unsettled: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
@@ -2698,6 +2699,7 @@ mod tests {
         assert_send(&wallet.spam_count(&key));
         assert_send(&wallet.send_request(key, draft));
         assert_send(&wallet.message_delivery(""));
+        assert_send(&wallet.retry_delivery(""));
         assert_send(&wallet.payee_activity());
         assert_send(&wallet.verify_payment(&key));
         assert_send(&wallet.confirm_payment(&key));

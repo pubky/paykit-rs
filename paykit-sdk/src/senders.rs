@@ -313,8 +313,10 @@ impl Paykit {
 
     async fn send_step_inner(&mut self, mut sending: Sending) -> Result<SendStep> {
         let to = sending.to;
-        if let Err(refused) = self.may_send() {
-            // It sends nothing, but the contact's own message may be another protocol's.
+        self.refuse_removed()?;
+        if let Err(refused) = self.refresh_own() {
+            // Paykit refuses the certificate. It sends nothing, but the contact's own message
+            // may be another protocol's.
             if let Some(copy) = sending.copy.take() {
                 sending.looked_up = Some(self.app.take_recipient(copy).await?);
             }
@@ -326,6 +328,7 @@ impl Paykit {
                 None => Ok(SendStep::Done),
             };
         }
+        self.require_first_read()?;
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
         // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
@@ -377,11 +380,6 @@ impl Paykit {
             noted.messages = left;
         }
         Ok(step)
-    }
-
-    fn may_send(&mut self) -> Result<()> {
-        self.refresh_own()?;
-        Ok(self.require_first_read()?)
     }
 
     /// What to ask for `from`, whose message waits for their newest `identity.json`.

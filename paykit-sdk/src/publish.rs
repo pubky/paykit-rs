@@ -1866,6 +1866,7 @@ mod tests {
 
     fn record(publication: &ListPublicationRecord, writer: [u8; 16]) -> SharedRecord {
         SharedRecord {
+            deleted: false,
             key: [4; 32],
             collection: COLLECTION.into(),
             policy: target(
