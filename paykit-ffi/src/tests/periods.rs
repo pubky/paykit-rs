@@ -1,6 +1,7 @@
 //! Recurring requests, period pricing and Allowance funding (Paykit spec 8.2, 8.3).
 
 use super::{
+    finish_sends,
     method::Account,
     refusal::categorized,
     signer,
@@ -174,6 +175,13 @@ impl Wallets {
         })
     }
 
+    /// `reader`, one of the two wallets, reads what the other sent.
+    pub(super) async fn read(&self, reader: &NativeWallet) -> TestResult {
+        finish_sends(&self.payer).await?;
+        finish_sends(&self.seller).await?;
+        receive(reader).await
+    }
+
     pub(super) fn first(&self) -> TestResult<BillingPeriod> {
         Ok(PeriodRef::from(self.schedule.first()?).into())
     }
@@ -210,7 +218,7 @@ impl Wallets {
                 Box::pin(async move { Ok(app.send_request(buyer, draft).await?) })
             })
             .await?;
-        receive(&self.payer).await?;
+        self.read(&self.payer).await?;
         Ok(sent.request.ok_or("missing signed request")?.into())
     }
 
@@ -237,7 +245,7 @@ impl Wallets {
                 })
             })
             .await?;
-        receive(&self.payer).await?;
+        self.read(&self.payer).await?;
         let key = self
             .payer
             .lend(async |app| app.allowances().await)
@@ -259,7 +267,7 @@ impl Wallets {
     }
 
     async fn sale(&self, id: &RequestId) -> TestResult<paykit_sdk::PayeeActivity> {
-        receive(&self.seller).await?;
+        self.read(&self.seller).await?;
         self.seller
             .lend(async |app| app.payee_activity().await)
             .await??
@@ -409,14 +417,14 @@ async fn manual_period(world: &World) -> TestResult {
     )?;
     assert_eq!(w.account.count(), 0);
 
-    receive(&w.seller).await?;
+    w.read(&w.seller).await?;
     let message = w
         .seller
         .send_period_details(sale.into(), details(period.clone()))
         .await?;
     check_uuid_v4(&message.msg_id)?;
     assert!(matches!(message.delivery, MessageDelivery::Accepted { .. }));
-    receive(payer).await?;
+    w.read(payer).await?;
     let accepted = w.request(&id).await?;
     assert!(matches!(
         accepted.status,
@@ -517,7 +525,7 @@ async fn manual_period(world: &World) -> TestResult {
     assert_eq!(*w.account.checked_parties.lock().unwrap(), parties);
     let checked_for = *w.account.checked_for.lock().unwrap();
     assert_eq!(checked_for, Some(crate::PaidFor::BillingPeriod));
-    receive(payer).await?;
+    w.read(payer).await?;
     let confirmed = w.request(&id).await?;
     let [view] = confirmed.periods.as_slice() else {
         return Err("missing paid period".into());
@@ -632,7 +640,7 @@ async fn automatic_price(world: &World) -> TestResult {
         value: "0.0001".into(),
     }]);
     let message = w.seller.send_period_details(record.into(), price).await?;
-    receive(payer).await?;
+    w.read(payer).await?;
     let request = w.request(&id).await?;
     let [occurrence] = request.periods.as_slice() else {
         return Err("missing priced period".into());
@@ -830,7 +838,7 @@ fn test_period_payments_validate_bounds_and_require_lookup() {
 async fn running_pay(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
-    receive(&w.payer).await?;
+    w.read(&w.payer).await?;
     // The host's `pay` is entered and keeps running after the wallet stops waiting for it.
     {
         let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));
@@ -1148,7 +1156,7 @@ async fn listed_request_terms(world: &World) -> TestResult {
             )
             .await?;
         let hash = sent.request.ok_or("missing signed request")?.request_hash;
-        receive(&w.payer).await?;
+        w.read(&w.payer).await?;
         let created_at_ms = world.now_ms();
         let paid_to = |destination: &crate::RequestDestination| {
             matches!(destination, crate::RequestDestination::Endpoints { endpoints }
@@ -1237,10 +1245,10 @@ async fn listed_stop_reason(world: &World) -> TestResult {
                     w.seller
                         .cancel_sent_request(record.into(), reason.clone())
                         .await?;
-                    receive(&w.payer).await?;
+                    w.read(&w.payer).await?;
                 } else {
                     w.payer.cancel_request(id.clone(), reason.clone()).await?;
-                    receive(&w.seller).await?;
+                    w.read(&w.seller).await?;
                 }
                 let shown = if recurring {
                     let mut views = w.payer.recurring_requests().await?.entries;
@@ -1324,8 +1332,8 @@ async fn listed_crossing_cancellation(world: &World) -> TestResult {
         w.seller
             .cancel_sent_request(record.into(), Some("sold out".into()))
             .await?;
-        receive(&w.payer).await?;
-        receive(&w.seller).await?;
+        w.read(&w.payer).await?;
+        w.read(&w.seller).await?;
 
         if recurring {
             let view = w.request(&id).await?;

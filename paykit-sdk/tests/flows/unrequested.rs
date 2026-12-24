@@ -846,6 +846,7 @@ async fn test_unrequested_paid_with_its_outcome_unwritten_is_no_error() {
         paykit_sdk::Stage::RailPaid
     );
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
