@@ -109,7 +109,7 @@ pub(super) enum Reply {
 #[derive(Clone, Copy)]
 struct Newest {
     version: ListVersion,
-    /// It expired, or the client gave it up before it was seen to arrive: it never goes again.
+    /// It expired, or the client gave it up: it never goes again.
     spent: bool,
     /// A newer version may go now.
     replaceable: bool,
@@ -275,7 +275,8 @@ impl Answers {
     /// What `issue`, the version signed last, leaves to the requests at the service time `now`.
     fn newest(&self, issue: &ListReservation, now: u64) -> Result<Newest> {
         let expired = now >= issue.expires;
-        let given_up = issue.delivery != FirstDelivery::Open && self.first(issue).is_none();
+        // Also once a message of the counterparty showed that it arrived after all.
+        let given_up = issue.delivery != FirstDelivery::Open;
         Ok(Newest {
             version: issue.version()?,
             spent: expired || given_up,
@@ -723,24 +724,17 @@ impl Paykit {
     pub(super) async fn repeat_list(
         &mut self,
         recipient: &mut ListRecipient,
-        issue: &ListReservation,
+        issue: &mut ListReservation,
         report: Option<&ReceiveReport>,
     ) -> Result<()> {
         self.refuse_while_sends_held(&recipient.recipient).await?;
         match self.app.delivery(&issue.id).await? {
             Some(Delivery::Accepted { .. }) => {}
-            Some(_) => return Ok(()),
-            // The client dropped its copy of the accepted list, so nothing sends it again: no
-            // repeat is owed any more, neither one begun nor one a request held asks for.
-            None => {
-                let now = self.service_time().ok_or_else(counter_unavailable)?;
-                let newest = recipient.answers.newest(issue, now)?;
-                recipient.answers.repeat = None;
-                recipient.answers.take_repeat_hints(newest);
-                return self
-                    .local_put(&key::list_recipient(&recipient.recipient), recipient)
-                    .await;
+            // It dropped its copy of the list, or a repeat of it was refused for good.
+            None | Some(Delivery::Failed { .. }) => {
+                return self.end_repeats(recipient, issue).await
             }
+            Some(_) => return Ok(()),
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
@@ -764,6 +758,7 @@ impl Paykit {
             .find(|sent| sent.msg_id == issue.id && sent.plaintext.hash() == issue.hash)
             .and_then(|sent| sent.resent_at_ms.last().copied());
         let at = key::list_recipient(&recipient.recipient);
+        let asked = recipient.answers.hints.clone();
         let due = recipient
             .answers
             .prepare_repeat(issue, now, latest, last_repeat)?;
@@ -781,12 +776,28 @@ impl Paykit {
         match self.send_again(&issue.id).await {
             Ok(_) => {}
             Err(AppError::Refused(Refusal::WontDeliver(WontDeliver::GivenUp))) => {
-                recipient.answers.repeat = None;
-                self.local_put(&at, recipient).await?;
+                recipient.answers.hints = asked;
+                self.end_repeats(recipient, issue).await?;
             }
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    /// The client sends `issue`, which arrived, no more. That is kept with it as an unknown
+    /// delivery is, so a later receive judges the requests held as after any version given up
+    /// (Paykit spec 8.4, "Answering a list request").
+    async fn end_repeats(
+        &mut self,
+        recipient: &mut ListRecipient,
+        issue: &mut ListReservation,
+    ) -> Result<()> {
+        recipient.answers.repeat = None;
+        issue.delivery = FirstDelivery::Unknown;
+        let mut tx = Tx::default();
+        tx.put(&key::list_recipient(&recipient.recipient), &*recipient)?
+            .put(&key::list_reservation(&recipient.recipient), &*issue)?;
+        self.local_commit(tx).await
     }
 }
 
@@ -912,13 +923,13 @@ pub(super) mod tests {
         assert!(answers.repeats(&list, 2 * DAY).unwrap());
         assert!(answers.prepare_repeat(&list, 2 * DAY, None, None).unwrap());
         assert!(answers.hints.is_empty());
-        // One that expired, or was given up before it arrived, never goes again.
+        // One that expired or was given up never goes again.
         answers.clear_requests();
         answers.note(hint(Some(4), 2), Some(version(5)));
         assert!(!answers.repeats(&list, 31 * DAY).unwrap());
         assert_eq!(answers.owes_newer(&list, 31 * DAY).unwrap(), Some(false));
-        list.delivery = FirstDelivery::Undelivered;
-        assert!(answers.repeats(&list, 2 * DAY).unwrap());
+        list.delivery = FirstDelivery::Unknown;
+        assert!(!answers.repeats(&list, 2 * DAY).unwrap());
         answers.arrived = None;
         assert!(!answers.repeats(&list, 2 * DAY).unwrap());
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));

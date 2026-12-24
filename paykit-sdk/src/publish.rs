@@ -1370,7 +1370,7 @@ impl Paykit {
             Box::pin(self.ask_of_list_payments(&mut recipient, prior)).await?;
         }
         let mut reason = IssueFor::Change;
-        if let Some(prior) = prior.as_ref() {
+        if let Some(prior) = prior.as_mut() {
             let same_choice = prior.choice == recipient.choice;
             let same_list = same_choice && prior.revision == revision;
             // A raw receive can settle the conditional publication before Paykit resumes. One

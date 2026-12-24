@@ -54,6 +54,8 @@ impl Payable {
 /// What the client reported about a list's first delivery (Pubky Dispatch spec 11).
 /// `Undelivered` proves the recipient never got it. `Unknown` means it may have: no
 /// replacement follows without the user's confirmation (Paykit spec 8.4, 9).
+/// A list that arrived, which is kept apart, is `Unknown` once the client sends it no more
+/// ([`Paykit::repeat_list`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FirstDelivery {
