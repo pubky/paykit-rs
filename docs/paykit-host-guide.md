@@ -71,19 +71,27 @@ Paykit layer and installs the payment journal with the client state. The
 `*_with_protocols` constructors allow other protocols on the same App ID. Keep
 the exact Paykit protocol instance supplied to the registration closure.
 
-In Kotlin and Swift, pass `WalletScopes` to `prepareEnrollment`. Choose the
-roles this app needs. A request scope covers every sale, while `requestLabels`
-limits the app to the named labels. The SDK derives required scopes and Dispatch
-permissions. Keep the same scope set and authentication request when resuming
+In Kotlin and Swift, pass the same `WalletScopes` to `beginEnrollment` and
+`prepareEnrollment`. Choose the roles this app needs. A request scope covers every
+sale, while `requestLabels` limits the app to the named labels. The SDK derives
+required scopes and Dispatch permissions. Keep the same scope set and authentication request when resuming
 a pending enrollment (Paykit spec 3.1, 3.2).
 A host that holds the identity key approves its own request with
 `approveOwnEnrollment`. The `paykit-ffi` README gives the steps.
 
+With its approval, an app asks for one private folder of the user's Homeserver for
+each of its roles, where the identity's apps keep the history of its payments (Paykit
+spec 3.4). The scopes decide which: a payer's, a payee's or a label's, and one for the
+settlement marks of every app that receives payments. The host names none of them:
+`beginEnrollment` returns them in `capabilities`, after the app's record, and in Rust
+`RequestedScopes::capabilities` does. Put that value in the sign-in link and pass it to
+`prepareEnrollment`. It is part of the one approval, so ask the user nothing more. A user
+may decline a folder in a signer that allows it, and the wallet works without it.
+
 An app that also edits or reads other files on the user's Homeserver, such as the
 user's public profile, asks for them in that same request, so the user approves
-once. Add each file or folder to the `capabilities` you pass to
-`prepareEnrollment`, after the app's record, joined by `,`: `path:rw` to read and
-write it, `path:r` to read it. A path that ends in `/` is a folder with
+once. Add each file or folder to those `capabilities`, joined by `,`: `path:rw` to
+read and write it, `path:r` to read it. A path that ends in `/` is a folder with
 everything in it. For example:
 
 - `/pub/pubky.app/profile.json:rw`
@@ -97,13 +105,14 @@ everything in it. For example:
 The sign-in link must carry the same `capabilities` as the signed request. Ask
 only for what the app uses: the user sees each path, and each one makes the link
 and its QR code longer. `prepareEnrollment` refuses a path in the Dispatch's own
-folders, one that covers another and more than 32 in all as `InvalidInput`, field
+folders, one that covers another, more than 32 in all and a value without one of
+the capabilities `beginEnrollment` returns for these scopes, as `InvalidInput`, field
 `capabilities` (Dispatch spec 3.4, Dispatch wire 3.9 step 3). A signer may let the
 user decline a path and approve the rest. So read what was granted from the
 capabilities of the Pubky session the sign-in returns, never from what the app
-asked for: a path missing there was declined. Then switch off what needs it, and
-keep the wallet. To ask again, start a new sign-in when the user next wants that
-feature.
+asked for: a path missing there was declined. Then switch off what of your app needs
+it, and keep the wallet. To ask again, start a new sign-in when the user next wants
+that feature.
 
 Pass an optional `WalletConfig` to `WalletHost` for join, load and restore.
 Each omitted setting keeps the SDK default. Use `sellingLabel` for the label on
@@ -1728,8 +1737,8 @@ lists the backup left out) and `AppEvent::ListsDiffer` (Dispatch spec 12.5, 12.6
 Use the app-wide `App::ack_events` only after the
 other responsible protocols have handled their duties too.
 
-No app can delete an activity record or a Private Payment List in v0.2 (Paykit
-spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+No app of this version deletes an activity record or a Private Payment List, so the
+wallet never writes a deleted one back (Paykit spec 6). A
 payee's wallet also keeps its own copy of each receipt it issued or verified:
 `Paykit::retained_payee_receipts` lists them for the payment history. A payer's
 wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.

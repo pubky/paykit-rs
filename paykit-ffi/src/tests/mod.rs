@@ -43,6 +43,14 @@ const FURTHER_PATHS: &str = "/pub/pubky.app/profile.json:rw,/pub/pubky.app/blobs
     /pub/pubky.app/files/:rw,/pub/social/v1/profile.json:rw,/pub/social/v1/files/:rw,\
     /priv/social/v1/_migrated.json:r,/pub/paykit/:rw";
 
+/// The scopes of a wallet that only pays.
+fn paying() -> WalletScopes {
+    WalletScopes {
+        pay: true,
+        ..Default::default()
+    }
+}
+
 async fn approval(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let open = || WalletEnrollment::new(Arc::new(storage::DeviceStore::open(root.path())));
@@ -52,11 +60,11 @@ async fn approval(world: &World) -> TestResult {
     let other_identity = world.identity("other")?.public();
     let host = open();
     let reference = vec![1; 16];
-    let first = host.begin_enrollment(reference.clone()).await?;
+    let first = host.begin_enrollment(reference.clone(), paying()).await?;
     let mut auth = AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", first.app_record_path),
+        caps: first.capabilities.clone(),
         secret: [9; 32],
     };
     let prepare = async |host: &WalletEnrollment, reference: Vec<u8>, auth: &AuthRequest| {
@@ -66,10 +74,7 @@ async fn approval(world: &World) -> TestResult {
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            paying(),
         )
         .await
     };
@@ -80,7 +85,12 @@ async fn approval(world: &World) -> TestResult {
         // A path named twice, and one that covers the Dispatch's own folder.
         format!("{},{}", auth.caps, auth.caps),
         format!("{},/pub/:rw", auth.caps),
+        // Without the folder of a scope it asks for, and with that folder read only (Paykit
+        // spec 3.4).
+        auth.caps.replace(",/priv/paykit/v1/payer/:rw", ""),
+        auth.caps.replace("/payer/:rw", "/payer/:r"),
     ] {
+        assert_ne!(caps, auth.caps);
         invalid.caps = caps;
         assert!(matches!(
             prepare(&host, reference.clone(), &invalid).await,
@@ -92,7 +102,7 @@ async fn approval(world: &World) -> TestResult {
     auth.caps = format!("{backup}:rw,{},{FURTHER_PATHS}", auth.caps);
     let original = prepare(&host, reference.clone(), &auth).await?;
     let mut reordered = auth.clone();
-    reordered.caps = format!("{}:rw,{backup}:rw,{FURTHER_PATHS}", first.app_record_path);
+    reordered.caps = format!("{},{backup}:rw,{FURTHER_PATHS}", first.capabilities);
     assert!(matches!(
         prepare(&host, reference.clone(), &reordered).await,
         Err(WalletError::EnrollmentConflict)
@@ -107,9 +117,9 @@ async fn approval(world: &World) -> TestResult {
     let accepted = buyer.approve(restored).await?;
     assert_eq!(accepted.caps, auth.caps);
     let other_ref = vec![2; 16];
-    let other_info = host.begin_enrollment(other_ref.clone()).await?;
+    let other_info = host.begin_enrollment(other_ref.clone(), paying()).await?;
     let mut other_auth = auth.clone();
-    other_auth.caps = format!("{}:rw", other_info.app_record_path);
+    other_auth.caps = other_info.capabilities;
     let wrong = prepare(&host, other_ref, &other_auth).await?;
     let separate_doc = serde_json::from_slice(&wrong.signed_request)?;
     let separate = other.review(&separate_doc, &other_auth)?;
@@ -140,7 +150,7 @@ async fn approval(world: &World) -> TestResult {
         )
         .await?;
     assert!(matches!(
-        open().begin_enrollment(reference.clone()).await,
+        open().begin_enrollment(reference.clone(), paying()).await,
         Err(WalletError::Storage {
             failure: StorageError::InUse
         })
@@ -201,27 +211,27 @@ async fn test_enrollment_recovers_an_acquisition_applied_without_its_reply() -> 
     let root = tempfile::tempdir()?;
     let open = || WalletEnrollment::new(Arc::new(storage::DeviceStore::open(root.path())));
     let reference = vec![37; 16];
-    let original = open().begin_enrollment(reference.clone()).await?;
+    let original = open().begin_enrollment(reference.clone(), paying()).await?;
     let lost = root.path().join("acquired-without-answer");
     let withheld = root.path().join("hold-release");
     std::fs::write(&lost, [])?;
     std::fs::write(&withheld, [])?;
     assert!(matches!(
-        open().begin_enrollment(reference.clone()).await,
+        open().begin_enrollment(reference.clone(), paying()).await,
         Err(WalletError::Storage {
             failure: StorageError::Unknown
         })
     ));
     std::fs::remove_file(&lost)?;
     assert!(matches!(
-        open().begin_enrollment(reference.clone()).await,
+        open().begin_enrollment(reference.clone(), paying()).await,
         Err(WalletError::Storage {
             failure: StorageError::InUse
         })
     ));
     std::fs::remove_file(&withheld)?;
     assert_eq!(
-        open().begin_enrollment(reference).await?.app_id,
+        open().begin_enrollment(reference, paying()).await?.app_id,
         original.app_id
     );
     Ok(())

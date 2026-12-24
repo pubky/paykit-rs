@@ -255,7 +255,8 @@ impl From<paykit_sdk::StopSubject> for StopSubject {
 pub struct SettlementMark {
     /// Bytes 2 to 13 of the settlement's tag (`derive::mark_settlement_tag`).
     pub settlement: Vec<u8>,
-    /// The occurrence kind used for the settlement mark.
+    /// The occurrence's kind: 1 a one-time request, 2 a Billing Period, 3 a payment without a
+    /// request, any other a kind of a later version.
     pub occurrence_kind: u8,
     /// The occurrence's tag (`derive::occurrence_tag`).
     pub occurrence: Vec<u8>,
@@ -331,7 +332,7 @@ impl NativeWallet {
                             .into_iter()
                             .map(|mark| SettlementMark {
                                 settlement: mark.settlement.into(),
-                                occurrence_kind: mark.kind.code(),
+                                occurrence_kind: mark.kind,
                                 occurrence: mark.occurrence.into(),
                             })
                             .collect(),

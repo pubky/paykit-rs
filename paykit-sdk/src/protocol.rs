@@ -3510,8 +3510,8 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Option<PutBack>, StoreFailure> {
         // `block_floor` is permanent (Paykit wire 5.1, 5.6): the client refuses a delete of it,
         // so none comes here.
-        // Neither `payment_lists` nor activity records are ever deleted in v0.2, since their
-        // policies name `paykit_prune` (Paykit spec 6, "No deletes in v0.2"): nothing is put back.
+        // The client takes no delete of an activity or `payment_lists` record
+        // (`delete_forbidden`), so none of these comes here either: nothing is put back.
         let _ = (deletion, cx);
         Ok(None)
     }
@@ -3525,7 +3525,7 @@ impl Protocol for PaykitProtocol {
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
     /// The version is judged by the mark of what the app saw. The client refuses every
     /// delete of an activity or `payment_lists` record that it is asked to make or reads now
-    /// (`delete_forbidden`; Paykit spec 6, "No deletes in v0.2"), but a copy written before
+    /// (`delete_forbidden`; Paykit spec 6), but a copy written before
     /// deletes were refused can still hold one deleted. For activity records the client
     /// counts a create over a record it holds deleted as built on what it holds, so such a
     /// write is judged against the mark from before the delete: stricter than the wire

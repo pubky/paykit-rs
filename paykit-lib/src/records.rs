@@ -2912,16 +2912,20 @@ impl ListPublicationRecord {
     }
 }
 
-/// The most marks a `settlements` bucket holds (Paykit wire 5.7).
-pub const MAX_SETTLEMENT_MARKS: usize = 9_000;
+/// The most marks a `settlements` bucket holds (Paykit wire 5.7): the round number under the
+/// 8,547 whose JSON fits the 262,140 bytes of the largest value (Dispatch wire 6.2).
+pub const MAX_SETTLEMENT_MARKS: usize = 8_500;
 
 /// The bytes of one settlement mark: the settlement's tag (12 bytes), the occurrence's kind
-/// (1 byte) and the occurrence's tag (8 bytes) (Paykit wire 5.7).
-pub const SETTLEMENT_MARK_LEN: usize = SETTLEMENT_TAG_LEN + 1 + OCCURRENCE_TAG_LEN;
+/// (1 byte), the occurrence's tag (8 bytes) and the day (2 bytes) (Paykit wire 5.7).
+pub const SETTLEMENT_MARK_LEN: usize = MARK_DAY_AT + 2;
 
-/// The kind of occurrence a settlement mark names (Paykit wire 5.7): what the settlement was
-/// credited to. Ordered as their bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Where a mark's day starts, after the settlement's tag, the kind and the occurrence's tag.
+const MARK_DAY_AT: usize = SETTLEMENT_TAG_LEN + 1 + OCCURRENCE_TAG_LEN;
+
+/// The kinds of occurrence this version credits a settlement to (Paykit wire 5.7). A mark can
+/// name another kind, of a later version ([`SettlementMark::kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OccurrenceKind {
     /// `1`: a one-time request.
     OneTimeRequest,
@@ -2940,17 +2944,6 @@ impl OccurrenceKind {
             Self::PaymentWithoutRequest => 3,
         }
     }
-
-    /// The kind of a mark's byte; `None` for any other byte, which names an occurrence no
-    /// writer produces.
-    pub fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::OneTimeRequest),
-            2 => Some(Self::BillingPeriod),
-            3 => Some(Self::PaymentWithoutRequest),
-            _ => None,
-        }
-    }
 }
 
 /// One settlement mark of a `settlements` bucket (Paykit wire 5.7): a settlement the identity
@@ -2958,59 +2951,81 @@ impl OccurrenceKind {
 /// label or settlement ID, since every payee app reads every bucket (Paykit spec 3.1, 12).
 ///
 /// Marks compare in the byte order of their encoding ([`SettlementMark::to_bytes`]), the
-/// order a bucket holds them in.
+/// order a bucket holds them in. The members hold every byte, so a mark is written again as it
+/// was read, also one of a kind this version doesn't know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SettlementMark {
     /// Bytes 2 to 13 of the settlement's tag ([`crate::derive::mark_settlement_tag`]).
     pub settlement: [u8; SETTLEMENT_TAG_LEN],
-    /// What the settlement was credited to.
-    pub kind: OccurrenceKind,
+    /// The kind of what the settlement was credited to: an [`OccurrenceKind::code`], or another
+    /// byte, of a later version. The settlement of such a mark is credited all the same, to
+    /// another occurrence than any this version knows.
+    pub kind: u8,
     /// The occurrence's tag ([`crate::derive::occurrence_tag`]).
     pub occurrence: [u8; OCCURRENCE_TAG_LEN],
+    /// The day of the credit or, if that is later, of the payment: whole days since 1 January
+    /// 1970 UTC. It decides no credit. It is kept for a later version, which can then tell the
+    /// marks old enough to move out of the bucket.
+    pub day: u16,
 }
+
+/// The milliseconds of a day.
+const DAY_MS: u64 = 86_400_000;
 
 impl SettlementMark {
     /// The mark of a settlement, by its full tag ([`crate::derive::settlement_tag`]), credited
-    /// to the occurrence of `kind` whose tag is `occurrence`.
+    /// to the occurrence of `kind` whose tag is `occurrence`. `dated_ms`, in Unix milliseconds,
+    /// is the later of the payment's verified time and the service time of the credit: the mark
+    /// keeps its day, or the last day it can name, in 2149, for a later one.
     pub fn new(
         settlement_tag: &[u8; 32],
         kind: OccurrenceKind,
         occurrence: [u8; OCCURRENCE_TAG_LEN],
+        dated_ms: u64,
     ) -> Self {
         Self {
             settlement: mark_settlement_tag(settlement_tag),
-            kind,
+            kind: kind.code(),
             occurrence,
+            day: u16::try_from(dated_ms / DAY_MS).unwrap_or(u16::MAX),
         }
     }
 
-    /// The mark's 21 bytes: settlement tag, kind, occurrence tag.
+    /// Whether the mark names the occurrence of `kind` whose tag is `occurrence`.
+    pub fn names(&self, kind: OccurrenceKind, occurrence: &[u8; OCCURRENCE_TAG_LEN]) -> bool {
+        self.kind == kind.code() && self.occurrence == *occurrence
+    }
+
+    /// What was credited to what: the mark without its day. Two marks alike in it are the same
+    /// credit, which two apps can date differently around a provider loss (Paykit wire 5.7,
+    /// Seen marks).
+    fn credit(&self) -> (&[u8; SETTLEMENT_TAG_LEN], u8, &[u8; OCCURRENCE_TAG_LEN]) {
+        (&self.settlement, self.kind, &self.occurrence)
+    }
+
+    /// The mark's 23 bytes: settlement tag, kind, occurrence tag, and the day, big-endian.
     pub fn to_bytes(&self) -> [u8; SETTLEMENT_MARK_LEN] {
         let mut out = [0; SETTLEMENT_MARK_LEN];
         out[..SETTLEMENT_TAG_LEN].copy_from_slice(&self.settlement);
-        out[SETTLEMENT_TAG_LEN] = self.kind.code();
-        out[SETTLEMENT_TAG_LEN + 1..].copy_from_slice(&self.occurrence);
+        out[SETTLEMENT_TAG_LEN] = self.kind;
+        out[SETTLEMENT_TAG_LEN + 1..MARK_DAY_AT].copy_from_slice(&self.occurrence);
+        out[MARK_DAY_AT..].copy_from_slice(&self.day.to_be_bytes());
         out
     }
 
-    /// The mark of 21 bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Invalid`] for a kind other than 1, 2 or 3, which names an occurrence no writer
-    /// produces.
-    pub fn from_bytes(bytes: &[u8; SETTLEMENT_MARK_LEN]) -> Result<Self> {
-        let kind = OccurrenceKind::from_code(bytes[SETTLEMENT_TAG_LEN])
-            .ok_or_else(|| bad(SETTLEMENTS, "marks", "a mark of an unknown kind"))?;
+    /// The mark of 23 bytes. Any 23 bytes are a mark: a kind this version doesn't know is kept
+    /// (Paykit wire 5.7, Kinds).
+    pub fn from_bytes(bytes: &[u8; SETTLEMENT_MARK_LEN]) -> Self {
         let mut settlement = [0; SETTLEMENT_TAG_LEN];
         settlement.copy_from_slice(&bytes[..SETTLEMENT_TAG_LEN]);
         let mut occurrence = [0; OCCURRENCE_TAG_LEN];
-        occurrence.copy_from_slice(&bytes[SETTLEMENT_TAG_LEN + 1..]);
-        Ok(Self {
+        occurrence.copy_from_slice(&bytes[SETTLEMENT_TAG_LEN + 1..MARK_DAY_AT]);
+        Self {
             settlement,
-            kind,
+            kind: bytes[SETTLEMENT_TAG_LEN],
             occurrence,
-        })
+            day: u16::from_be_bytes([bytes[MARK_DAY_AT], bytes[MARK_DAY_AT + 1]]),
+        }
     }
 }
 
@@ -3021,7 +3036,7 @@ enum MarkAdded {
     Added(SettlementBucket),
     /// The bucket already holds this mark of the settlement.
     Marked(SettlementMark),
-    /// The bucket holds 9,000 marks and none of the settlement.
+    /// The bucket holds 8,500 marks and none of the settlement.
     Full,
 }
 
@@ -3104,9 +3119,10 @@ impl SeenMarks {
 /// `twice` lists the settlements the merged marks name with two occurrences, each once, in
 /// ascending order: the merge keeps the lower mark, and the app shows its user that each may
 /// be credited twice. `show_writer` is whether the current write raises a seen mark to a
-/// higher mark of its settlement, or drops a seen mark while holding fewer than 9,000 marks:
+/// higher mark of its settlement, or drops a seen mark while holding fewer than 8,500 marks:
 /// the app shows that write with its writer. A full write lacking seen marks isn't shown, as
-/// they may be marks that didn't fit.
+/// they may be marks that didn't fit. Two marks that differ in their day alone are the same
+/// credit: the merge keeps the lower, the earlier day, and tells nothing of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeenMerge {
     /// The current write holds every seen mark, or a lower mark of its settlement, and every
@@ -3126,7 +3142,7 @@ pub enum SeenMerge {
         /// Whether the current write is shown with its writer.
         show_writer: bool,
     },
-    /// The marks to hold exceed 9,000 (Over capacity). The app keeps every seen mark, those
+    /// The marks to hold exceed 8,500 (Over capacity). The app keeps every seen mark, those
     /// that don't fit too, and tells its host once per bucket (`SettlementBucketFull`).
     OverCapacity {
         /// The full bucket to write at the current write's version: the current write's
@@ -3212,7 +3228,7 @@ pub enum CreditDecision {
 
 /// A `settlements` bucket record value, read and bound at its bucket's key (Paykit wire 5.7):
 /// the marks of the settlements of one bucket that any own payee app has credited, labelled
-/// or not, in strictly ascending order of settlement tag, at most 9,000.
+/// or not, in strictly ascending order of settlement tag, at most 8,500.
 ///
 /// Security: this library builds a bucket only from a value bound at its key
 /// ([`SettlementBucket::bind`]), from a merge of such buckets, or from
@@ -3248,14 +3264,14 @@ struct SettlementsOut {
     marks: String,
 }
 
-/// Check marks as a bucket holds them: at least one, at most 9,000, in strictly ascending
+/// Check marks as a bucket holds them: at least one, at most 8,500, in strictly ascending
 /// settlement-tag order.
 fn check_marks(marks: &[SettlementMark]) -> Result<()> {
     if marks.is_empty() {
         return Err(bad(SETTLEMENTS, "marks", "no mark"));
     }
     if marks.len() > MAX_SETTLEMENT_MARKS {
-        return Err(bad(SETTLEMENTS, "marks", "more than 9,000 marks"));
+        return Err(bad(SETTLEMENTS, "marks", "more than 8,500 marks"));
     }
     for pair in marks.windows(2) {
         match pair[0].settlement.cmp(&pair[1].settlement) {
@@ -3296,9 +3312,9 @@ impl SettlementBucket {
     }
 
     /// Read a `settlements` bucket value as bucket `bucket` (Paykit wire 5.7). Refuses every
-    /// value no writer produces: malformed or unordered marks, none, more than 9,000,
-    /// repeated settlements or unknown occurrence kinds. Members it doesn't know are kept as
-    /// read (Dispatch wire 1.1).
+    /// value no writer produces: malformed or unordered marks, none, more than 8,500, or a
+    /// settlement named twice. Marks of a kind it doesn't know (Paykit wire 5.7, Kinds) and
+    /// members it doesn't know (Dispatch wire 1.1) are kept as read.
     fn read(json: &[u8], bucket: u16) -> Result<Self> {
         let map = parse_object(json, SETTLEMENTS)?;
         let obj = Obj::new(&map, SETTLEMENTS);
@@ -3309,10 +3325,7 @@ impl SettlementBucket {
             return Err(bad(SETTLEMENTS, "marks", "not a whole number of marks"));
         }
         let (chunks, _) = bytes.as_chunks::<SETTLEMENT_MARK_LEN>();
-        let marks = chunks
-            .iter()
-            .map(SettlementMark::from_bytes)
-            .collect::<Result<Vec<_>>>()?;
+        let marks = chunks.iter().map(SettlementMark::from_bytes).collect();
         let (unknown, _) = UnknownMembers::read(&map, &SETTLEMENTS_SHAPE);
         let read = Self {
             bucket,
@@ -3332,7 +3345,7 @@ impl SettlementBucket {
     }
 
     /// The bucket with `mark` added in its place, the members it doesn't know kept; or the
-    /// bucket's mark of its settlement; or [`MarkAdded::Full`] when it holds 9,000 marks.
+    /// bucket's mark of its settlement; or [`MarkAdded::Full`] when it holds 8,500 marks.
     fn add(&self, mark: SettlementMark) -> MarkAdded {
         match self
             .marks
@@ -3350,10 +3363,10 @@ impl SettlementBucket {
 
     /// Decide a credit of the settlement whose full tag is `settlement_tag`
     /// ([`crate::derive::settlement_tag`]) to the occurrence of `kind` whose tag is
-    /// `occurrence`, from its bucket's current write and every mark the app has seen in that
-    /// bucket (Paykit wire 5.7, Reading, Full; Paykit spec 8.1 step 4). The bucket and the
-    /// mark derive from the tag, so the mark is never written into another bucket. The only
-    /// way this library writes a mark no value read held.
+    /// `occurrence`, dated `dated_ms` ([`SettlementMark::new`]), from its bucket's current write
+    /// and every mark the app has seen in that bucket (Paykit wire 5.7, Reading, Full; Paykit
+    /// spec 8.1 step 4). The bucket and the mark derive from the tag, so the mark is never
+    /// written into another bucket. The only way this library writes a mark no value read held.
     ///
     /// In order: a mark of the settlement the bucket or
     /// the seen marks hold makes it [`CreditDecision::Marked`]. An absent bucket the app has
@@ -3375,10 +3388,13 @@ impl SettlementBucket {
     /// # Errors
     ///
     /// [`Error::Validation`] when `seen` holds the marks of another bucket.
+    // Each input is a separate part of the decision, the first four those of the mark.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide_credit(
         settlement_tag: &[u8; 32],
         kind: OccurrenceKind,
         occurrence: [u8; OCCURRENCE_TAG_LEN],
+        dated_ms: u64,
         own: &[u8; 32],
         naming_key: &NamingKey,
         current: CurrentBucket<'_>,
@@ -3386,7 +3402,7 @@ impl SettlementBucket {
     ) -> Result<CreditDecision> {
         let bucket = settlement_bucket(settlement_tag);
         seen.same_bucket(bucket)?;
-        let mark = SettlementMark::new(settlement_tag, kind, occurrence);
+        let mark = SettlementMark::new(settlement_tag, kind, occurrence, dated_ms);
         let read = match current {
             CurrentBucket::Absent | CurrentBucket::AbsentAfterLoss => Some(Self::new(bucket)),
             CurrentBucket::Unopened => None,
@@ -3409,7 +3425,7 @@ impl SettlementBucket {
         let Some(read) = read else {
             return Ok(CreditDecision::NeedsUser);
         };
-        // Over capacity the merged marks are 9,000 already, so the mark doesn't fit: Full.
+        // Over capacity the merged marks are 8,500 already, so the mark doesn't fit: Full.
         let merge = read.merge_marks(&seen.marks);
         let base = Self {
             marks: merge.marks,
@@ -3427,14 +3443,14 @@ impl SettlementBucket {
     }
 
     /// The marks of this write merged with `seen`: the lower of two marks of one settlement,
-    /// and over 9,000 the write's settlements, then the other seen marks in ascending byte
+    /// and over 8,500 the write's settlements, then the other seen marks in ascending byte
     /// order while places remain.
     fn merge_marks(&self, seen: &[SettlementMark]) -> MarkMerge {
         let full = self.marks.len() >= MAX_SETTLEMENT_MARKS;
         let show_writer = seen.iter().any(|mark| match self.find(&mark.settlement) {
             // A full write may lack seen marks that didn't fit: it isn't shown for that.
             None => !full,
-            Some(held) => held > mark,
+            Some(held) => held.credit() > mark.credit(),
         });
         let mut all = self.marks.clone();
         all.extend_from_slice(seen);
@@ -3445,7 +3461,7 @@ impl SettlementBucket {
         for mark in all {
             match marks.last() {
                 Some(last) if last.settlement == mark.settlement => {
-                    if twice.last() != Some(&mark.settlement) {
+                    if last.credit() != mark.credit() && twice.last() != Some(&mark.settlement) {
                         twice.push(mark.settlement);
                     }
                 }
@@ -4505,12 +4521,21 @@ mod tests {
         ));
     }
 
+    /// The day of every mark a test doesn't date: 1 January 2026.
+    const DAY: u16 = 20_454;
+
     fn mark(settlement: u8, kind: OccurrenceKind, occurrence: u8) -> SettlementMark {
         SettlementMark {
             settlement: [settlement; SETTLEMENT_TAG_LEN],
-            kind,
+            kind: kind.code(),
             occurrence: [occurrence; OCCURRENCE_TAG_LEN],
+            day: DAY,
         }
+    }
+
+    /// `mark`, dated `day`.
+    fn on(day: u16, mark: SettlementMark) -> SettlementMark {
+        SettlementMark { day, ..mark }
     }
 
     /// The bucket every settlement test reads.
@@ -4546,14 +4571,14 @@ mod tests {
     #[test]
     fn test_settlement_bucket_reads_the_wire_example() {
         let example =
-            br#"{"v":1,"marks":"fMwzZXxKU-r3TUswAdLhLnFb3qh7uLRaxJvmJjPm0NJwAoHqru5D8S_X"}"#;
+            br#"{"v":1,"marks":"fMwzZXxKU-r3TUswAdLhLnFb3qh7T-a4tFrEm-YmM-bQ0nACgequ7kPxL9dQIA"}"#;
         let bucket = read(example).unwrap();
-        let kinds: Vec<OccurrenceKind> = bucket.marks().iter().map(|m| m.kind).collect();
+        let marks: Vec<_> = bucket.marks().iter().map(|m| (m.kind, m.day)).collect();
         assert_eq!(
-            kinds,
+            marks,
             [
-                OccurrenceKind::OneTimeRequest,
-                OccurrenceKind::BillingPeriod
+                (OccurrenceKind::OneTimeRequest.code(), 20_454),
+                (OccurrenceKind::BillingPeriod.code(), 20_512),
             ]
         );
         assert_eq!(bucket.to_json().unwrap(), example);
@@ -4564,18 +4589,139 @@ mod tests {
         let marks = [
             mark(1, OccurrenceKind::PaymentWithoutRequest, 0),
             mark(2, OccurrenceKind::OneTimeRequest, 9),
-            mark(2, OccurrenceKind::BillingPeriod, 1),
-            mark(2, OccurrenceKind::BillingPeriod, 2),
+            on(255, mark(2, OccurrenceKind::BillingPeriod, 1)),
+            on(256, mark(2, OccurrenceKind::BillingPeriod, 1)),
+            on(0, mark(2, OccurrenceKind::BillingPeriod, 2)),
         ];
         for pair in marks.windows(2) {
             assert!(pair[0] < pair[1]);
             assert!(pair[0].to_bytes() < pair[1].to_bytes());
         }
         for m in marks {
-            assert_eq!(SettlementMark::from_bytes(&m.to_bytes()).unwrap(), m);
-            assert_eq!(OccurrenceKind::from_code(m.kind.code()), Some(m.kind));
+            assert_eq!(SettlementMark::from_bytes(&m.to_bytes()), m);
         }
-        assert_eq!(mark(0, OccurrenceKind::BillingPeriod, 0).to_bytes()[12], 2);
+        let bytes = on(0x4fe6, mark(0, OccurrenceKind::BillingPeriod, 7)).to_bytes();
+        assert_eq!(bytes[12], 2);
+        assert_eq!(bytes[20..], [7, 0x4f, 0xe6]);
+    }
+
+    /// A mark's day is the whole days since 1970 of the time it is dated, and the last day it
+    /// can name for any later time (Paykit wire 5.7).
+    #[test]
+    fn test_settlement_mark_day_is_that_of_the_time_given() {
+        const FIRST_OF_2026_MS: u64 = 1_767_225_600_000;
+        let day = |dated_ms| {
+            SettlementMark::new(&[1; 32], OccurrenceKind::OneTimeRequest, [1; 8], dated_ms).day
+        };
+        for (dated_ms, expected) in [
+            (0, 0),
+            (FIRST_OF_2026_MS - 1, DAY - 1),
+            (FIRST_OF_2026_MS, DAY),
+            (FIRST_OF_2026_MS + DAY_MS - 1, DAY),
+            (u64::from(u16::MAX) * DAY_MS, u16::MAX),
+            (u64::from(u16::MAX) * DAY_MS + DAY_MS, u16::MAX),
+            (u64::MAX, u16::MAX),
+        ] {
+            assert_eq!(day(dated_ms), expected, "{dated_ms}");
+        }
+    }
+
+    /// A mark of a kind this version doesn't know leaves its bucket valid, is written again as
+    /// it was read, and keeps its settlement credited to another occurrence (Paykit wire 5.7,
+    /// Kinds).
+    #[test]
+    fn test_settlement_mark_of_an_unknown_kind_is_kept_and_counts_as_credited() {
+        let known = mark(1, OccurrenceKind::OneTimeRequest, 1);
+        for kind in [0, 4, 255] {
+            let unknown = SettlementMark {
+                kind,
+                ..mark(CREDITED, OccurrenceKind::OneTimeRequest, 9)
+            };
+            let value = marks_value(&[known.to_bytes(), unknown.to_bytes()].concat());
+            let bucket = read(&value).unwrap();
+            assert_eq!(bucket.marks(), [known, unknown]);
+            assert_eq!(bucket.to_json().unwrap(), value);
+            // A credit of another settlement, a merge and a write back keep its bytes.
+            let MarkAdded::Added(added) = bucket.add(mark(9, OccurrenceKind::BillingPeriod, 1))
+            else {
+                panic!("the mark is added")
+            };
+            assert_eq!(added.find(&unknown.settlement), Some(&unknown));
+            let SeenMerge::WriteBack { bucket: back, .. } =
+                bucket_of(vec![known]).merged_with(&bucket).unwrap()
+            else {
+                panic!("the seen mark is written back")
+            };
+            assert_eq!(back, bucket);
+            // Its settlement is credited, to no occurrence this version knows, whether the
+            // bucket shows the mark or the app has only seen it.
+            let at = At::new();
+            for (current, seen) in [
+                (
+                    CurrentBucket::Opened {
+                        json: &value,
+                        key: &at.key,
+                    },
+                    vec![],
+                ),
+                (CurrentBucket::Absent, vec![unknown]),
+            ] {
+                assert_eq!(at.decide(current, &seen), CreditDecision::Marked(unknown));
+            }
+            assert!(!unknown.names(OccurrenceKind::OneTimeRequest, &unknown.occurrence));
+        }
+    }
+
+    /// Two marks that differ in their day alone are one credit: the merge keeps the earlier
+    /// day, names no settlement credited twice and shows no writer. Another occurrence is
+    /// still told, whatever the days (Paykit wire 5.7, Seen marks).
+    #[test]
+    fn test_settlement_marks_of_one_credit_on_two_days_are_no_conflict() {
+        let earlier = mark(1, OccurrenceKind::OneTimeRequest, 1);
+        let later = on(DAY + 40, earlier);
+        assert_eq!(
+            bucket_of(vec![earlier])
+                .merged_with_seen(&seen_of(&[earlier, later]))
+                .unwrap(),
+            SeenMerge::Holds { twice: Vec::new() }
+        );
+        assert_eq!(
+            bucket_of(vec![later])
+                .merged_with_seen(&seen_of(&[earlier]))
+                .unwrap(),
+            SeenMerge::WriteBack {
+                bucket: bucket_of(vec![earlier]),
+                twice: Vec::new(),
+                show_writer: false,
+            }
+        );
+        let other = on(DAY - 40, mark(1, OccurrenceKind::OneTimeRequest, 2));
+        assert_eq!(
+            bucket_of(vec![other])
+                .merged_with_seen(&seen_of(&[earlier, later]))
+                .unwrap(),
+            SeenMerge::WriteBack {
+                bucket: bucket_of(vec![earlier]),
+                twice: vec![earlier.settlement],
+                show_writer: true,
+            }
+        );
+    }
+
+    /// The largest value a record holds (Dispatch wire 6.2).
+    const LARGEST_VALUE: usize = 262_140;
+
+    /// A full bucket fits the largest value, and so would no round number of marks above it
+    /// (Paykit wire 5.7, Full).
+    #[test]
+    fn test_settlement_bucket_full_of_marks_fits_the_largest_value() {
+        let full = even(MAX_SETTLEMENT_MARKS as u64).to_json().unwrap();
+        assert_eq!(full.len(), 260_685);
+        assert!(full.len() <= LARGEST_VALUE);
+        let value = |marks: usize| marks_value(&vec![0; marks * SETTLEMENT_MARK_LEN]).len();
+        assert_eq!(value(MAX_SETTLEMENT_MARKS), full.len());
+        assert!(value(8_547) <= LARGEST_VALUE);
+        assert!(value(8_548) > LARGEST_VALUE);
     }
 
     #[test]
@@ -4585,9 +4731,9 @@ mod tests {
             mark(1, OccurrenceKind::OneTimeRequest, 1),
         ]);
         let json = bucket.to_json().unwrap();
-        // A mark is 28 characters of base64url in the value.
+        // Two marks are 46 bytes, 62 characters of base64url in the value.
         let text = String::from_utf8(json.clone()).unwrap();
-        assert_eq!(text.len(), r#"{"v":1,"marks":""}"#.len() + 56);
+        assert_eq!(text.len(), r#"{"v":1,"marks":""}"#.len() + 62);
         assert_eq!(read(&json).unwrap(), bucket);
         let later = format!(
             r#"{{"v":1,"marks":"{}","note":{{"by":"a later version"}}}}"#,
@@ -4612,10 +4758,6 @@ mod tests {
         let one = mark(1, OccurrenceKind::OneTimeRequest, 1).to_bytes();
         let two = mark(2, OccurrenceKind::BillingPeriod, 2).to_bytes();
         let twice = mark(1, OccurrenceKind::BillingPeriod, 2).to_bytes();
-        let mut kind0 = one;
-        kind0[12] = 0;
-        let mut kind4 = one;
-        kind4[12] = 4;
         let over: Vec<u8> = (0..=MAX_SETTLEMENT_MARKS as u64)
             .flat_map(|i| numbered(i).to_bytes())
             .collect();
@@ -4629,14 +4771,12 @@ mod tests {
                 marks_value(&[one, one].concat()),
                 "a settlement named twice",
             ),
-            (marks_value(&one[..20]), "not a whole number of marks"),
+            (marks_value(&one[..22]), "not a whole number of marks"),
             (
                 marks_value(&[&one[..], &two[..1]].concat()),
                 "not a whole number of marks",
             ),
-            (marks_value(&kind0), "a mark of an unknown kind"),
-            (marks_value(&kind4), "a mark of an unknown kind"),
-            (marks_value(&over), "more than 9,000 marks"),
+            (marks_value(&over), "more than 8,500 marks"),
             (br#"{"v":1,"marks":"AA=="}"#.to_vec(), "not base64url"),
             (br#"{"v":1,"marks":1}"#.to_vec(), "marks"),
             (br#"{"v":1}"#.to_vec(), "marks"),
@@ -4647,7 +4787,7 @@ mod tests {
             let error = read(&value).unwrap_err();
             assert!(error.to_string().contains(rule), "{rule}: {error}");
         }
-        // 9,000 marks are a full bucket, which reads.
+        // 8,500 marks are a full bucket, which reads.
         let full = read(&marks_value(
             &over[..MAX_SETTLEMENT_MARKS * SETTLEMENT_MARK_LEN],
         ))
@@ -4755,8 +4895,9 @@ mod tests {
         settlement[4..].copy_from_slice(&number.to_be_bytes());
         SettlementMark {
             settlement,
-            kind: OccurrenceKind::OneTimeRequest,
+            kind: OccurrenceKind::OneTimeRequest.code(),
             occurrence: [0; OCCURRENCE_TAG_LEN],
+            day: DAY,
         }
     }
 
@@ -4804,7 +4945,7 @@ mod tests {
         // A full write that raises a seen mark is shown, and the lower mark written back.
         let lower = numbered(2);
         let mut higher = lower;
-        higher.kind = OccurrenceKind::BillingPeriod;
+        higher.kind = OccurrenceKind::BillingPeriod.code();
         let mut with_higher: Vec<_> = full.marks().to_vec();
         with_higher[1] = higher;
         let current = bucket_of(with_higher);
@@ -4947,6 +5088,7 @@ mod tests {
                 &full_tag(BUCKET, CREDITED),
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                u64::from(DAY) * DAY_MS,
                 &self.own,
                 &self.nk,
                 current,
@@ -5145,6 +5287,7 @@ mod tests {
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                u64::from(DAY) * DAY_MS,
                 &at.own,
                 &at.nk,
                 CurrentBucket::Absent,
@@ -5162,6 +5305,7 @@ mod tests {
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                u64::from(DAY) * DAY_MS,
                 &at.own,
                 &at.nk,
                 CurrentBucket::Opened {

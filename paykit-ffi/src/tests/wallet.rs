@@ -116,7 +116,9 @@ pub(super) async fn enrolled_wallet(
     let other_id = world.identity("other-buyer")?.public();
     let reference = vec![11; 16];
     let prepare = || WalletEnrollment::new(Arc::new(DeviceStore::open(root)));
-    let info = prepare().begin_enrollment(reference.clone()).await?;
+    let info = prepare()
+        .begin_enrollment(reference.clone(), scopes.clone())
+        .await?;
     // A pending signer decision needs only the enrollment store. Even a busy
     // installed namespace must not replace that decision with a writer error.
     let physical = DeviceStore::open(root);
@@ -132,7 +134,7 @@ pub(super) async fn enrolled_wallet(
     let auth = AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [9; 32],
     };
     let original = prepare_scopes(&prepare(), &reference, &auth, scopes).await?;
@@ -1061,12 +1063,16 @@ async fn prepare_scopes(
         .await
 }
 
-async fn enrollment_auth(owner: &WalletEnrollment, reference: &[u8]) -> TestResult<AuthRequest> {
-    let info = owner.begin_enrollment(reference.to_vec()).await?;
+async fn enrollment_auth(
+    owner: &WalletEnrollment,
+    reference: &[u8],
+    scopes: WalletScopes,
+) -> TestResult<AuthRequest> {
+    let info = owner.begin_enrollment(reference.to_vec(), scopes).await?;
     Ok(AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [9; 32],
     })
 }
@@ -1152,7 +1158,7 @@ async fn certificate_scopes(world: &World) -> TestResult {
     ];
     for (index, (scopes, expected)) in cases.into_iter().enumerate() {
         let reference = [u8::try_from(index)?; 16];
-        let auth = enrollment_auth(&owner, &reference).await?;
+        let auth = enrollment_auth(&owner, &reference, scopes.clone()).await?;
         let request = prepare_scopes(&owner, &reference, &auth, scopes).await?;
         let signed = serde_json::from_slice(&request.signed_request)?;
         let review = signer.review(&signed, &auth)?;
@@ -1185,8 +1191,14 @@ async fn enrollment_retry(_world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let open = || WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = [2; 16];
-    let auth = enrollment_auth(&open(), &reference).await?;
     let none = WalletScopes::default();
+    let mut asked = WalletScopes {
+        pay: true,
+        request_labels: vec!["one".into(), "two".into()],
+        extensions: vec!["paykit-cap".into(), "paykit-shop".into()],
+        ..none.clone()
+    };
+    let auth = enrollment_auth(&open(), &reference, asked.clone()).await?;
     for (scopes, field_name) in [
         (none.clone(), "scopes"),
         (
@@ -1216,21 +1228,15 @@ async fn enrollment_retry(_world: &World) -> TestResult {
             matches!(prepare_scopes(&open(), &reference, &auth, scopes).await, Err(WalletError::InvalidInput { field }) if field == field_name)
         );
     }
-    let mut scopes = WalletScopes {
-        pay: true,
-        request_labels: vec!["one".into(), "two".into()],
-        extensions: vec!["paykit-cap".into(), "paykit-shop".into()],
-        ..none
-    };
-    let original = prepare_scopes(&open(), &reference, &auth, scopes.clone()).await?;
-    scopes.contacts = true;
-    scopes.extensions.reverse();
-    scopes.request_labels.reverse();
-    let retried = prepare_scopes(&open(), &reference, &auth, scopes.clone()).await?;
+    let original = prepare_scopes(&open(), &reference, &auth, asked.clone()).await?;
+    asked.contacts = true;
+    asked.extensions.reverse();
+    asked.request_labels.reverse();
+    let retried = prepare_scopes(&open(), &reference, &auth, asked.clone()).await?;
     assert_eq!(retried.signed_request, original.signed_request);
-    scopes.extensions = vec!["paykit-shop".into(), "paykit-other".into()];
+    asked.extensions = vec!["paykit-shop".into(), "paykit-other".into()];
     assert!(matches!(
-        prepare_scopes(&open(), &reference, &auth, scopes).await,
+        prepare_scopes(&open(), &reference, &auth, asked).await,
         Err(WalletError::EnrollmentConflict)
     ));
     Ok(())

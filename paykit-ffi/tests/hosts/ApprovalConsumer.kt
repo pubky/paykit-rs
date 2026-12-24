@@ -24,10 +24,11 @@ internal suspend fun checkAppApproval(fixture: CheckoutFixture) {
             val clientKey = ByteArray(32) { 8 }
             val signIn = ByteArray(32) { 9 }
             val signerId = WalletEnrollment(store).use { owner ->
-                val paths = owner.beginEnrollment(reference).appRecordPath + ":rw," +
-                    "/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
+                val scopes = WalletScopes(pay = true)
+                val paths = owner.beginEnrollment(reference, scopes).capabilities +
+                    ",/pub/pubky.app/files/:rw,/priv/social/v1/_migrated.json:r"
                 val request = owner.prepareEnrollment(reference, "wallet.example", clientKey, paths, signIn,
-                    WalletScopes(pay = true))
+                    scopes)
                 val own = host.approveOwnEnrollment(identity, owned.dispatchOrigin(), request.signedRequest,
                     "wallet.example", clientKey, paths, signIn)
                 check(own.caps == paths)

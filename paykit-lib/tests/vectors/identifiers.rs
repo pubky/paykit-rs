@@ -190,12 +190,10 @@ fn derived(keys: &Keys) -> Vec<(Place<'static>, Value)> {
 }
 
 const POLICIES_DESCRIPTION: &str = "Wire 1.5, Dispatch wire 1.5: the policies of Paykit's \
-collections, each with its read scope, its write scopes, any delete scope or permanent \
-generation, and its policy hash, \
+collections, each with its read scope, its write scopes, any permanent generation, and its policy hash, \
 hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., write_scope_n, ...)), \
 hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its canonical \
-name, a delete-scoped policy appending two more parts, \"delete-scope\" and delete_scope, \
-a permanent policy appending two more parts, \"permanent\" and u64(generation), \
+name, a permanent policy appending two more parts, \"permanent\" and u64(generation), \
 zero for a null generation, and, last, \
 the policies of paykit.payee_activity and paykit.payee_history for requests labelled shop1.";
 
