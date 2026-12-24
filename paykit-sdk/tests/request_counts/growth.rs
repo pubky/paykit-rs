@@ -311,8 +311,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [221, 221],
-        entries: [37, 65],
+        store_calls: [209, 209],
+        entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
@@ -320,8 +320,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [221, 221],
-        entries: [37, 65],
+        store_calls: [209, 209],
+        entries: [34, 62],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
@@ -329,8 +329,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [221, 221],
-        entries: [35, 49],
+        store_calls: [209, 209],
+        entries: [32, 46],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
         tracking: None,
