@@ -1098,18 +1098,19 @@ fn test_lookups_of_senders_end_before_a_flush_does() {
     run(Backend::Service, flush_waits_for_the_senders);
 }
 
-/// More senders wrote than are looked up at once. One flush waits for them all, also for those
-/// whose look-up began only as another's ended.
-async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
-    const PLACES: usize = 32;
-    let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+/// `count` shops that sell to the wallet, whose Homeservers are silent from now on.
+async fn silent_sellers(
+    world: &World,
+    host: &crate::WalletHost,
+    homes: &Homes,
+    wallet: &NativeWallet,
+    count: usize,
+) -> TestResult<Vec<Paykit>> {
     let own = crate::fixed(wallet.identity().await?, "identity")?;
     let mut sellers = Vec::new();
-    for n in 0..PLACES + 2 {
+    for n in 0..count {
         let (name, scopes) = (format!("seller-{n}"), AppScopes::new().request());
-        let seller = joined(world, &host, &name, scopes, Default::default());
+        let seller = joined(world, host, &name, scopes, Default::default());
         let (seller, mut app) = Box::pin(seller).await?;
         Box::pin(app.allow_connect(&own)).await?;
         Box::pin(receive(&mut app)).await?;
@@ -1119,6 +1120,98 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     let silent = sellers.iter().map(Paykit::identity);
     homes.silent.lock().unwrap().extend(silent);
     world.advance_ms(DOC_CACHE_MS);
+    Ok(sellers)
+}
+
+/// The seller's request is on the wallet's feed, and the wallet looks the seller up: the
+/// look-up `asked` of a silent Homeserver.
+async fn looked_up(
+    seller: &mut Paykit,
+    wallet: &NativeWallet,
+    homes: &Homes,
+    asked: usize,
+) -> TestResult {
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    Box::pin(seller.send_request(own, draft("looked up").try_into()?)).await?;
+    soon(Box::pin(wallet.receive())).await?;
+    homes.asked(asked).await;
+    Ok(())
+}
+
+/// A message to a contact whose servers are silent begins to go while a flush waits for a
+/// look-up. The flush ends with the look-up.
+async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 1)).await?;
+    Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    // The flush had its turn once the next call has answered.
+    let mut flushing = Box::pin(wallet.flush());
+    assert!(!ended(&mut flushing).await);
+    assert!(soon(wallet.payments()).await?.is_empty());
+    assert!(!ended(&mut flushing).await);
+    let asking = ask(&wallet, silent, "later");
+    homes.asked(2).await;
+    homes.gate.add_permits(1);
+    soon(flushing).await?;
+    assert_eq!(
+        homes.waiting.load(Ordering::SeqCst),
+        1,
+        "the message goes on"
+    );
+    homes.gate.close();
+    soon(asking).await??;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_flush_waits_for_no_message_that_begins_later() {
+    run(Backend::Scripted, flush_waits_for_no_later_send);
+    run(Backend::Service, flush_waits_for_no_later_send);
+}
+
+/// A sender is looked up while a wait for another's look-up goes on. Once the time of the wait
+/// is over it ends with the first one.
+async fn wait_ends_with_its_time(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 2)).await?;
+    Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let mut waiting = Box::pin(wallet.senders.finish_all(Duration::ZERO));
+    assert!(!ended(&mut waiting).await);
+    Box::pin(looked_up(&mut sellers[1], &wallet, &homes, 2)).await?;
+    assert!(!ended(&mut waiting).await);
+    homes.gate.add_permits(1);
+    soon(waiting).await;
+    assert_eq!(
+        homes.waiting.load(Ordering::SeqCst),
+        1,
+        "the second goes on"
+    );
+    homes.gate.close();
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_that_keep_coming_hold_no_flush_past_its_time() {
+    run(Backend::Scripted, wait_ends_with_its_time);
+    run(Backend::Service, wait_ends_with_its_time);
+}
+
+/// More senders wrote than are looked up at once. One flush waits for them all, also for those
+/// whose look-up began only as another's ended.
+async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResult {
+    const PLACES: usize = 32;
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
+    let own = crate::fixed(wallet.identity().await?, "identity")?;
+    let sellers = silent_sellers(world, &host, &homes, &wallet, PLACES + 2);
+    let mut sellers = Box::pin(sellers).await?;
     let mut sent = BTreeSet::new();
     for seller in &mut sellers {
         let draft = draft("many").try_into()?;

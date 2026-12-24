@@ -20,7 +20,7 @@ use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::parties::Asking;
 use pubky_dispatch_harness::{Backend, World};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
-use std::{error::Error, path::Path, sync::Arc};
+use std::{error::Error, path::Path, sync::Arc, time::Duration};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -203,7 +203,7 @@ impl NativeWallet {
         if first.senders_awaited == 0 {
             return Ok(first);
         }
-        self.senders.finish_all().await;
+        self.senders.finish_all(Duration::MAX).await;
         let mut report = Box::pin(self.receive()).await?;
         report.events.splice(..0, first.events);
         report.applied.splice(..0, first.applied);

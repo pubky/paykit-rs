@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use paykit_sdk::{
-    AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal, RequestedScopes,
+    AppScopes, MessageDelivery, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail, Refusal,
+    RequestedScopes,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
@@ -16,7 +17,7 @@ use pubky_dispatch_core::records::{AppCert, ListedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
-use crate::common::{store, FinishRestore, World};
+use crate::common::{draft, store, FinishRestore, World};
 
 /// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
 /// certificate, and its app refuses it (Paykit wire 3.1).
@@ -278,6 +279,41 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
         .events
         .iter()
         .any(|event| matches!(event, AppEvent::ProtocolDeferred { .. })));
+}
+
+/// A message queued before the app took a certificate Paykit refuses stays queued, and nothing
+/// reaches its recipient's servers.
+#[tokio::test]
+async fn test_certificate_paykit_refuses_sends_no_message_queued_before() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    wallet.receive(None).await.unwrap();
+    wallet.send_apart(true);
+    let request = draft("1", w.clock.now_ms());
+    let sent = wallet.send_request(w.bob_id(), request).await.unwrap();
+    list(&w, me, &old, &refused);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.certificate_refused().is_some());
+    assert!(wallet.messages_to_send().contains(&sent.msg_id));
+
+    let (requests, reads) = (
+        w.router.log().len(),
+        w.homeserver.identity_reads(&w.bob_id()),
+    );
+    let ended = wallet.send_now().await;
+    assert_eq!(w.router.log().len(), requests);
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    assert!(is_cert_refused(&ended.unwrap_err()));
+    let delivery = wallet.message_delivery(&sent.msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
+        "{delivery:?}"
+    );
 }
 
 #[tokio::test]

@@ -11,14 +11,12 @@ use crate::{
     MessageDelivery, WalletError,
 };
 use paykit_sdk::Paykit;
-use pubky_dispatch_client::{
-    app::{PeerWork, DEFAULT_CALL_BUDGET_MS},
-    transport::BoxFuture,
-};
+use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
     collections::{BTreeSet, HashSet},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -197,15 +195,15 @@ impl Senders {
 
     /// Wait until the tasks there are now have ended. Of those that start meanwhile, only the
     /// look-ups that received messages wait for count: each that ends makes room for the next.
-    /// It waits for no further ones once the time of a call's sends is over.
-    pub(crate) async fn finish_all(&self) {
+    /// It waits for no further ones once `budget` is over.
+    pub(crate) async fn finish_all(&self, budget: Duration) {
         let began = Instant::now();
         let mut tasks = self.running(|_| true);
         while !tasks.is_empty() {
             for mut ended in tasks {
                 while ended.changed().await.is_ok() {}
             }
-            let over = began.elapsed().as_millis() >= u128::from(DEFAULT_CALL_BUDGET_MS);
+            let over = began.elapsed() >= budget;
             tasks = self.running(|task| task.looks_up && !over);
         }
     }

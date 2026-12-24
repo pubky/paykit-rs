@@ -8,10 +8,12 @@ use crate::common::{
 };
 use crate::publishing::contacts_shop;
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PeerAnswer, PeerAsk, PeerWork,
-    RequestRef, ResendSelection, LISTS_REFRESH_MS,
+    AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, PaykitError, PeerAnswer, PeerAsk,
+    PeerWork, RequestRef, ResendSelection, LISTS_REFRESH_MS,
 };
-use pubky_dispatch_client::app::{AppEvent, Delivery, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS};
+use pubky_dispatch_client::app::{
+    AppError, AppEvent, Delivery, Refusal as ClientRefusal, DOC_CACHE_MS, UNDELIVERABLE_QUICK_MS,
+};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
@@ -523,6 +525,45 @@ async fn test_sends_service_time_verified_between_the_steps_ends_the_message() {
 
 /// However many contacts a call leaves messages for, their steps read the lists once, as the
 /// call would have, and after a read that failed not before the next flush.
+/// The wallet follows the loss of its provider with a message still to send: nothing goes to
+/// the contact before the first read of the new service's feed (Dispatch spec 12.6), and the
+/// next flush sends it.
+#[tokio::test]
+async fn test_sends_wait_for_the_first_read_after_a_provider_loss() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    let mut other = w
+        .join(&w.bob, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    other.app_mut().allow_connect(&w.alice_id()).await.unwrap();
+    crate::common::finish_listing(&mut wallet).await;
+    wallet.send_apart(true);
+    let id = queue(&w, &mut wallet, w.bob_id(), "1").await;
+    let _next = crate::provider_loss::declare_loss(&w);
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.app_mut().follow_provider().await.unwrap();
+    assert!(wallet.messages_to_send().contains(&id));
+
+    let (from, reads) = (
+        w.router.log().len(),
+        w.homeserver.identity_reads(&w.bob_id()),
+    );
+    let ended = wallet.send_now().await;
+    assert_eq!(asked(&w, from, BOB_ORIGIN), 0);
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    assert!(matches!(
+        ended,
+        Err(PaykitError::Client(AppError::Refused(
+            ClientRefusal::NotNow(_)
+        )))
+    ));
+    crate::common::finish_listing(&mut wallet).await;
+    wallet.flush().await.unwrap();
+    wallet.send_now().await.unwrap();
+    assert_eq!(received(&mut other).await, [id]);
+}
+
 #[tokio::test]
 async fn test_sends_steps_of_several_contacts_read_the_lists_once() {
     for fails in [false, true] {

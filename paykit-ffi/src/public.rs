@@ -2,9 +2,12 @@
 
 use crate::{NativeWallet, WalletError};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use pubky_dispatch_client::{app::Publication, transport::TransportError};
+use pubky_dispatch_client::{
+    app::{Publication, DEFAULT_CALL_BUDGET_MS},
+    transport::TransportError,
+};
 use pubky_dispatch_core::http::ErrorCode;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 /// A public Payment Endpoint in the app's signed record (Paykit spec 4).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -324,7 +327,8 @@ impl NativeWallet {
         });
         let (tried, swaps) = turn.await?;
         self.senders.wait_for(tried).await;
-        self.senders.finish_all().await;
+        let budget = Duration::from_millis(DEFAULT_CALL_BUDGET_MS);
+        self.senders.finish_all(budget).await;
         if let Some(swaps) = swaps {
             swaps.finish().await?;
         }
