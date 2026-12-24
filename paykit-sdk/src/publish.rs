@@ -483,6 +483,9 @@ impl RestoredPublications {
                 std::cmp::Ordering::Equal => {
                     held.predecessors = held.predecessors.union(issue.predecessors);
                     held.delivery = held.delivery.with(issue.delivery);
+                    // A payment either side saw to show stays shown.
+                    held.paid |= issue.paid;
+                    held.word = held.word.and(issue.word);
                     if issue.withdrawal.is_none() {
                         held.withdrawal = None;
                     }
@@ -2176,6 +2179,37 @@ mod tests {
         assert!(!list(1, word(1, 2)));
         assert!(!list(1, word(1, 3)));
         assert!(!list(1, word(2, 1)));
+    }
+
+    #[test]
+    fn test_publication_restore_keeps_a_payment_either_side_saw() {
+        let binder = state::Binder::unblinded([8; 32]);
+        let list = |word: Option<u64>, paid| {
+            let mut list = super::withdrawal::tests::issue(Payable::Until(0));
+            (list.revision, list.withdrawal) = (Some([8; 16]), None);
+            list.word = word.map(|counter| ListVersion::new(1, counter).unwrap());
+            list.paid = paid;
+            list
+        };
+        let at = key::list_reservation(&list(None, false).recipient);
+        let both = |sides: [&ListReservation; 2]| {
+            let mut restored = RestoredPublications::default();
+            for side in sides {
+                let stored = state::encode(side).unwrap();
+                restored.applied(at.as_bytes(), &stored, &binder).unwrap();
+            }
+            let floor = restored.floors.into_values().next().unwrap();
+            (floor.word.is_some(), floor.paid)
+        };
+        let before = list(Some(1), false);
+        assert_eq!(both([&before, &before]), (true, false));
+        for (after, kept) in [
+            (list(None, false), (false, false)),
+            (list(Some(1), true), (true, true)),
+        ] {
+            assert_eq!(both([&before, &after]), kept);
+            assert_eq!(both([&after, &before]), kept);
+        }
     }
 
     #[test]

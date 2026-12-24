@@ -93,6 +93,10 @@ pub(super) struct Answers {
     /// The unconfirmed proofs that decide whether a newer version goes
     /// ([`ListReservation::awaits_payment_to`]).
     proofs: Vec<KeptProof>,
+    /// The newest version a payment to a single-use endpoint of showed. A payment counts once,
+    /// so no word is about this version or an older one again ([`Answers::word_after`]).
+    #[serde(deserialize_with = "Option::deserialize")]
+    paid_through: Option<ListVersion>,
     arrived: Option<Arrived>,
     last_repeat: Option<u64>,
     repeat: Option<Repeat>,
@@ -185,12 +189,13 @@ impl Answers {
         Ok(())
     }
 
-    /// Restoring two snapshots keeps what each knows to have arrived or gone again. A restored
-    /// request never chooses a recipient, and no proof counts for the withdrawal a restore
-    /// owes.
+    /// Restoring two snapshots keeps what each knows to have arrived, gone again or been paid.
+    /// A restored request never chooses a recipient, and no proof counts for the withdrawal a
+    /// restore owes.
     pub(super) fn retain_history(&mut self, other: Self) {
         self.clear_requests();
         self.last_repeat = self.last_repeat.max(other.last_repeat);
+        self.paid_through = self.paid_through.max(other.paid_through);
         if other.arrived.as_ref().is_some_and(|incoming| {
             self.arrived
                 .as_ref()
@@ -317,8 +322,9 @@ impl Answers {
 
     /// The version the counterparty's word is about, when only that word brings the next
     /// version after `issue`, signed last (Paykit spec 8.4, "Answering a list request"): the
-    /// version a request names, or `issue`'s for one naming none. `None` when the next one goes
-    /// for another reason: a payment that shows, the renewal due, or the host's own choice.
+    /// version a request names, or `issue`'s for one naming none, or naming a version whose
+    /// payment counted already. `None` when the next one goes for another reason: a payment that
+    /// shows, the renewal due, or the host's own choice.
     pub(super) fn word_after(
         &self,
         issue: &ListReservation,
@@ -337,7 +343,10 @@ impl Answers {
             .iter()
             .filter(|hint| newest.needs_newer(hint))
             // A version above the newest one is none this app signed.
-            .map(|hint| hint.version.filter(|named| *named <= newest.version))
+            .map(|hint| {
+                hint.version
+                    .filter(|named| *named <= newest.version && Some(*named) > self.paid_through)
+            })
             .reduce(|earlier, later| later.or(earlier))
             .map(|named| named.unwrap_or(newest.version)))
     }
@@ -641,6 +650,8 @@ impl Paykit {
             for proof in &recipient.answers.proofs {
                 if issue.awaits_payment_to(proof.version) && self.list_payment_shows(proof).await? {
                     issue.payment_shows(proof.version);
+                    recipient.answers.paid_through =
+                        recipient.answers.paid_through.max(Some(proof.version));
                 }
             }
         }
@@ -990,6 +1001,52 @@ pub(super) mod tests {
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), None);
         list.payment_shows(version(4));
         assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn test_list_answers_count_a_payment_once() {
+        // Version 5 was given up, and the payment to version 4 brought it.
+        let (mut list, mut answers) = arrived();
+        list.delivery = FirstDelivery::Undelivered;
+        answers.arrived = None;
+        answers.paid_through = Some(version(4));
+        for named in [Some(3), Some(4), Some(5), None] {
+            answers.clear_requests();
+            answers.note(hint(named, 1), Some(version(5)));
+            assert!(answers.owes_newer(&list, 2 * DAY).unwrap().is_some());
+            assert_eq!(
+                answers.word_after(&list, 2 * DAY).unwrap(),
+                Some(version(5)),
+                "{named:?}"
+            );
+        }
+        // A payment to a version after the one paid last still counts.
+        answers.paid_through = Some(version(3));
+        answers.clear_requests();
+        answers.note(hint(Some(4), 1), Some(version(5)));
+        assert_eq!(
+            answers.word_after(&list, 2 * DAY).unwrap(),
+            Some(version(4))
+        );
+    }
+
+    #[test]
+    fn test_list_answers_keep_the_newest_version_paid() {
+        let paid = |counter: Option<u64>| Answers {
+            paid_through: counter.map(version),
+            ..Answers::default()
+        };
+        for (held, other) in [(Some(4), Some(2)), (Some(2), Some(4)), (None, Some(4))] {
+            let mut answers = paid(held);
+            answers.retain_history(paid(other));
+            assert_eq!(answers.paid_through, Some(version(4)));
+            answers.clear_requests();
+            assert_eq!(answers.paid_through, Some(version(4)));
+        }
+        let mut stored = serde_json::to_value(paid(None)).unwrap();
+        assert!(serde_json::from_value::<Answers>(stored.clone()).is_ok());
+        stored.as_object_mut().unwrap().remove("paid_through");
+        assert!(serde_json::from_value::<Answers>(stored).is_err());
     }
 
     #[test]
