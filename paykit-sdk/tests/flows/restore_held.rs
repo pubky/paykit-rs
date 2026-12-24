@@ -1448,7 +1448,12 @@ async fn test_restore_held_stop_waits_for_the_listing() {
         .join(
             &w.bob,
             "shop",
-            AppScopes::new().request().allowance().build().unwrap(),
+            AppScopes::new()
+                .allowance_execute()
+                .request()
+                .manage_contacts()
+                .build()
+                .unwrap(),
         )
         .await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;

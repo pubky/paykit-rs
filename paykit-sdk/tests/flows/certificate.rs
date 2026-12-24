@@ -1632,14 +1632,25 @@ async fn test_certificate_restored_payee_ends_reconcile_and_requests() {
 /// renewed to hold `paykit_request` too, with the scope keys it needs, and listed: the wallet's
 /// next read takes it. Returns the wallet, on `base`, and the renewed certificate.
 async fn renewed_to_read_more_on(w: &World, base: Arc<dyn StateStore>) -> (Paykit, AppCert) {
-    let (wallet, wider, _) = renewed_to_read_more_with_seller_wallet(w, base).await;
+    let wider = AppScopes::new().pay().request();
+    let (wallet, wider, _) = renewed_to_read_more_with_seller_wallet(w, base, wider).await;
     (wallet, wider)
 }
 
-/// [`renewed_to_read_more_on`], with the seller wallet that sent the request.
+/// Scopes that read more collections than the client lists in one read.
+fn scopes_past_one_read() -> AppScopes {
+    AppScopes::new()
+        .allowance_execute()
+        .request()
+        .manage_contacts()
+}
+
+/// [`renewed_to_read_more_on`] with the scopes `wider`, and the seller wallet that sent the
+/// request.
 async fn renewed_to_read_more_with_seller_wallet(
     w: &World,
     base: Arc<dyn StateStore>,
+    wider: AppScopes,
 ) -> (Paykit, AppCert, Paykit) {
     let mut wallet = w.wallet_on("wallet", base).await;
     let me = wallet.app_id();
@@ -1657,12 +1668,7 @@ async fn renewed_to_read_more_with_seller_wallet(
     wallet.receive(None).await.unwrap();
     assert!(wallet.payee_activity().await.unwrap().is_empty());
     let old = wallet.app().cert().clone();
-    let wider = renew(
-        w,
-        me,
-        &AppScopes::new().pay().request().build().unwrap(),
-        1_000,
-    );
+    let wider = renew(w, me, &wider.build().unwrap(), 1_000);
     // The signer stores a bundle with the scope keys the renewed certificate needs.
     let epoch = w.alice.dispatch().identity_doc().unwrap().data_epoch();
     let parts = pubky_dispatch_core::records::seal_bundle_parts(
@@ -1994,7 +2000,8 @@ async fn test_certificate_renewal_reading_more_listing_refused_holds_reads_until
     // The client's listing the wider certificate owes is refused for good: the read is
     // refused, and the records stay unlisted until a later read lists them.
     let w = World::new();
-    let (mut wallet, wider) = renewed_to_read_more(&w).await;
+    let (mut wallet, wider, _) =
+        renewed_to_read_more_with_seller_wallet(&w, store(), scopes_past_one_read()).await;
     wallet.receive(None).await.unwrap();
     w.alice
         .dispatch()
@@ -3155,7 +3162,8 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
     let w = World::new();
     let base = store();
     let (wallet, wider, seller_wallet) =
-        renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base)).await;
+        renewed_to_read_more_with_seller_wallet(&w, Arc::clone(&base), scopes_past_one_read())
+            .await;
     let me = wallet.app_id();
     drop(wallet);
     let sale = seller_wallet
@@ -3911,12 +3919,7 @@ async fn wallet_with_multiple_listing_pages(w: &World, storage: Arc<dyn StateSto
     w.join_with(
         &w.alice,
         "wallet",
-        AppScopes::new()
-            .allowance_execute()
-            .request()
-            .manage_contacts()
-            .build()
-            .unwrap(),
+        scopes_past_one_read().build().unwrap(),
         PaykitConfig::default(),
         storage,
     )

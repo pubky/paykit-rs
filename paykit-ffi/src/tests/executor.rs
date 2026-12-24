@@ -118,6 +118,12 @@ struct Parties {
 
 impl Parties {
     async fn open(world: &World) -> TestResult<Self> {
+        Box::pin(Self::open_with(world, false)).await
+    }
+
+    /// [`Self::open`], the payer also a payee with `sells`: it then reads more collections
+    /// than the client lists in one read.
+    async fn open_with(world: &World, sells: bool) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(Account::open(directory.path(), world.clock().clone()));
         let (host, payer, _, signer) = Box::pin(enrolled_wallet(
@@ -126,6 +132,7 @@ impl Parties {
             account.clone(),
             WalletScopes {
                 pay: true,
+                request: sells,
                 allowance: true,
                 allowance_execute: true,
                 manage_contacts: true,
@@ -662,7 +669,7 @@ fn test_allowance_resume_confirms_both_holds_after_a_restore() {
 /// listing, seconds after the restore, and the restore is clean all the same (Dispatch spec
 /// 12.4, "The held cursor"), so no request waits for the user.
 async fn restored_after_payment(world: &World) -> TestResult {
-    let mut p = Box::pin(Parties::open(world)).await?;
+    let mut p = Box::pin(Parties::open_with(world, true)).await?;
     let record = Box::pin(p.accept()).await?;
     let request = Box::pin(p.checkout("1")).await?;
     let result = p
