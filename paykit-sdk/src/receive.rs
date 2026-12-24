@@ -3764,7 +3764,9 @@ impl Paykit {
     /// Confirm a held Private Payment List over an absent `payment_lists` key (Paykit spec 6,
     /// "Missing history"): after showing the user that an earlier list from this publisher may
     /// have been used up or withdrawn across a provider loss or unverified chain stretch,
-    /// places the exact held list `shown` at version `{0, 0}` and clears its hold.
+    /// places the exact held list `shown` at version `{0, 0}` and clears its hold. A list from
+    /// before a provider loss stays one: only its reusable endpoints are paid, by hand
+    /// (Paykit spec 6, A list from before a provider loss).
     ///
     /// Never overwrites an existing `payment_lists` record (readable, unreadable, deleted, or
     /// divergent); the write is conditional on `{0, 0}` so a concurrent write by another own
