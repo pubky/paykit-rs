@@ -2316,7 +2316,7 @@ impl Paykit {
         // A certificate the read took, any other than the one the records were listed under,
         // a narrower one included: they are listed now, or stay unlisted for the next
         // receive or write (`Paykit::list_under_new_cert`).
-        let records_unlisted = on_heap(|| self.list_under_new_cert()).await?;
+        let (records_unlisted, mut listing) = on_heap(|| self.list_under_new_cert()).await?;
         // A `missed` item this read took waits for its read of the lists, whether or not its
         // raise can be written and whatever the app's scopes: it is made now, its records listed,
         // before any ask (Paykit wire 5.6, Raising).
@@ -2366,7 +2366,8 @@ impl Paykit {
         // A higher floor or a divergence the reads showed is kept (`crate::floor`). The
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
-        on_heap(|| self.keep_held_floor()).await?;
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        on_heap(|| self.keep_held_floor_listed(Some(&listing))).await?;
         // The records opened in this read are checked against the floor as the read left it:
         // one opened while the floor needed rewriting counts as dated before it (Paykit wire
         // 5.6, Rewriting the floor). Then a floor that needs rewriting is written again; that
@@ -2402,7 +2403,8 @@ impl Paykit {
         // executor notices, and the consent list drops every Allowance seen ended, rejected or
         // conflicted (Paykit spec 8.3). After a `missed` item, every Allowance on it is to be confirmed
         // again, as after a restore. An executor notice's target goes once its notice has.
-        on_heap(|| self.place_allowance_stops()).await?;
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        on_heap(|| self.place_allowance_stops(&listing)).await?;
         on_heap(|| self.send_owed_ends()).await?;
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
@@ -2421,12 +2423,14 @@ impl Paykit {
         // read's stops are placed, so a counterparty's stop it brought counts (Paykit spec
         // 7.2). The gate is the one predicate every decision goes through.
         let mut decided = (0, 0);
-        if on_heap(|| self.held_decisions_open(&report)).await? {
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        if self.held_decisions_open(&report, &listing) {
             decided = on_heap(|| self.decide_held_messages(&report)).await?;
         }
         // Open records resolve re-send requests and locally held answers. After a restore,
         // signed records also identify outgoing messages whose outcome the host must check.
-        if on_heap(|| self.unlisted()).await?.is_none()
+        on_heap(|| self.update_listing(&mut listing)).await?;
+        if listing.unlisted(self.app.cert()).is_none()
             && on_heap(|| self.scope_keys_awaited()).await?.is_none()
         {
             on_heap(|| self.queue_restore_asks()).await?;

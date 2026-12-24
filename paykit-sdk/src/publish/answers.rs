@@ -257,6 +257,11 @@ impl Answers {
         !self.hints.is_empty()
     }
 
+    /// Whether a repeat of the list was begun and isn't known to have ended.
+    pub(super) fn owes_repeat(&self) -> bool {
+        self.repeat.is_some()
+    }
+
     pub(super) fn clear_hints(&mut self) {
         self.hints.clear();
         self.repeat = None;
@@ -970,8 +975,24 @@ impl Paykit {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Hold a list request that names no version.
+    pub(in crate::publish) fn ask(answers: &mut Answers) {
+        let mut request = hint(1, 7);
+        request.version = None;
+        answers.note(request, None);
+    }
+
+    /// Begin a repeat of `issue`, with no request held any more.
+    pub(in crate::publish) fn begin_repeat(answers: &mut Answers, issue: &ListReservation) {
+        answers.repeat = Some(Repeat {
+            id: issue.id.clone(),
+            hash: issue.hash,
+            previous: None,
+        });
+    }
 
     fn version(counter: u64) -> ListVersion {
         ListVersion::new(1, counter).unwrap()
