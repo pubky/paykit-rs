@@ -1068,8 +1068,8 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
         None if !grows => Ok(()),
         None => Err(format!(
             "{at}: an action on a single record does more store work as unrelated history \
-             grows: {measured}. Fix the code that reads the history: GROWTH_GAPS \
-             (request_counts/growth.rs) changes only when a growth closes."
+             grows: {measured}. Fix the code that reads the history: no growth \
+             is added to GROWTH_GAPS (request_counts/growth.rs)."
         )),
         Some(_) if !grows => Err(format!(
             "{at}: the growth stopped: the store calls and entries are the same at N and at \
@@ -1093,8 +1093,9 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
                 .map_or_else(String::new, |issue| format!(", tracked in {issue}"));
             Err(format!(
                 "{at}: the growth changed: {measured}, against the {recorded} its entry \
-                 records ({}{tracked}). Worse: fix the code that reads the history. Better: \
-                 update the entry in GROWTH_GAPS in the same pull request.",
+                 records ({}{tracked}). If N and 8N are further apart now, fix the code \
+                 that reads the history. Otherwise update the entry in GROWTH_GAPS in the same \
+                 pull request.",
                 gap.reason
             ))
         }
