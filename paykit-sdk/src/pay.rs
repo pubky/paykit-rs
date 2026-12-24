@@ -2406,6 +2406,20 @@ pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> 
     !restored || declaration.history_survives_restore
 }
 
+/// Whether the method's history still answers for `entry`'s handoff at the device clock `now`:
+/// it keeps one, for the entry's age ([`retained`]), and it vouches for the entry
+/// ([`history_vouches`]). Only then does a resume still ask about a finished handoff, and
+/// only then may a receive leave the question to the resume.
+pub(crate) fn history_covers(
+    declaration: &RailDeclaration,
+    entry: &JournalEntry,
+    now: u64,
+) -> bool {
+    declaration.history
+        && retained(declaration.history_retention_ms, entry.journaled_at_ms, now)
+        && history_vouches(declaration, entry.restored_for_history())
+}
+
 /// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
 /// the method gave, and whether it was its own answer to the handoff
 /// ([`crate::Rail::handoff_answer`]) or one read from its history ([`crate::Rail::payment_by`]).
@@ -10442,13 +10456,7 @@ impl Paykit {
             if !asks && !own_paid {
                 continue;
             }
-            let kept = declaration.history
-                && retained(
-                    declaration.history_retention_ms,
-                    entry.journaled_at_ms,
-                    self.now(),
-                )
-                && history_vouches(&declaration, entry.restored_for_history());
+            let kept = history_covers(&declaration, &entry, self.now());
             // The method's own answer to the handoff, such as a late `pay` answer a binding
             // keeps, needs no history: a `Paid` one is taken past the window too, so the
             // payment is journaled with its proof before the question is let go (Paykit spec

@@ -277,16 +277,19 @@ impl Paykit {
     /// is one the resume still asks for, or one that can't come. This installation's journal
     /// must hold the attempt, since the resume asks only for what is journaled, and:
     ///
-    /// - the resume still asks: the entry is open, or finished with the method's history still
-    ///   to be asked (Paykit spec 7.2, "What a payment method declares");
+    /// - the resume still asks and can be answered: the entry is open, or finished with the
+    ///   method's history still to be asked, and that history still covers it
+    ///   ([`crate::pay::history_covers`]; Paykit spec 7.2, "What a payment method declares");
     /// - or no payment started for it, so the method has none to show;
-    /// - or a confirmed resume counted it spent (`counted`), which is asked nothing (Paykit
-    ///   spec 8.3, Resuming on confirmation);
-    /// - or the method answers no such read: it gives no complete history, and keeps none or
-    ///   one with a retention ([`Paykit::own_attempts_inventory`]).
+    /// - or the method gives no complete history, and that read's own lookups ask nothing of
+    ///   it: a confirmed resume counted it spent (`counted`; Paykit spec 8.3, Resuming on
+    ///   confirmation), or the method keeps no history or one with a retention
+    ///   ([`Paykit::own_attempts_inventory`]).
     ///
-    /// Any other attempt, such as another installation's or one made after the backup a restore
-    /// took, is learned paid only by that read, which is what shows its request paid.
+    /// A complete history can show an attempt paid after the lookups' retention passed, and one
+    /// a confirmed resume counted. Those, another installation's attempts and those made after
+    /// the backup a restore took are learned paid only by that read, which is what shows
+    /// their request paid.
     async fn resume_learns(
         &self,
         attempt: &AttemptId,
@@ -297,14 +300,12 @@ impl Paykit {
             return Ok(false);
         };
         let declared = self.rail.declaration();
-        let answers = super::declares_complete_history(&declared)
-            || declared.history && declared.history_retention_ms.is_none();
-        Ok(!answers
-            || counted.contains(attempt)
-            || entry.open()
-            || entry.failed_by_method
-            || entry.ask_method
-            || entry.no_payment_started())
+        let own_lookups = declared.history && declared.history_retention_ms.is_none();
+        let read_asks = super::declares_complete_history(&declared)
+            || own_lookups && !counted.contains(attempt);
+        let resume_asks = (entry.open() || entry.failed_by_method || entry.ask_method)
+            && crate::pay::history_covers(&declared, &entry, self.now());
+        Ok(!read_asks || resume_asks || entry.no_payment_started())
     }
 
     /// The obligation of the activity's own request or occurrence with the ledger's
