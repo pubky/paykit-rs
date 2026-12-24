@@ -3098,6 +3098,9 @@ impl Paykit {
         let Some(held) = self.app.shared_record(&key).await? else {
             return Ok(Fresh::Missing);
         };
+        if held.flagged || held.not_taken || held.different_write_at_held_version {
+            return Ok(Fresh::Unreadable);
+        }
         let own_write = Condition::RecordVersion {
             key,
             version: held.version,
