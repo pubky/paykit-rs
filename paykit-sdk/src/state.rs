@@ -1277,16 +1277,22 @@ impl SettledObligation {
         })
     }
 
-    /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof,
-    /// which alone names the generation it is from.
+    /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof, at an
+    /// app that follows `generation`. The view of a service not lost since is of the history
+    /// followed now, so it counts as seen at that generation; the view of a lost one names no
+    /// generation, which its proof alone does then (Dispatch spec 12.6).
     pub(crate) fn from_evidence(
         evidence: &pubky_dispatch_client::app::ClaimEvidence,
+        generation: u64,
     ) -> Option<Self> {
         if evidence.view.status != pubky_dispatch_core::claims::ClaimStatus::Settled
             && evidence.settled_proof.is_none()
         {
             return None;
         }
+        let shown = (evidence.view.status == pubky_dispatch_core::claims::ClaimStatus::Settled
+            && !evidence.view_lost)
+            .then_some(generation);
         let proof_state = evidence
             .settled_proof
             .as_ref()
@@ -1315,7 +1321,7 @@ impl SettledObligation {
         };
         Some(Self {
             deletable_from_ms,
-            settled_at_generation: proof_state.map(|(_, _, generation)| generation),
+            settled_at_generation: proof_state.map(|(_, _, generation)| generation).max(shown),
         })
     }
 
@@ -1363,6 +1369,19 @@ impl SettledObligation {
             (Some(a), Some(b)) => Some(a.merge(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
+        }
+    }
+
+    /// Whether the history the app follows at `generation` showed the claim SETTLED, `lost` being
+    /// the generation the newest provider loss ended: every generation up to it is of a service
+    /// lost since, which the one followed now never answers for (Dispatch spec 10.1, 12.6).
+    /// `None` where that isn't known: the mark names no generation, or the app still follows a
+    /// service declared lost.
+    pub(crate) fn shown_since_loss(&self, generation: u64, lost: Option<u64>) -> Option<bool> {
+        let seen = self.settled_at_generation?;
+        match lost {
+            Some(lost) if lost >= generation => None,
+            lost => Some(lost.is_none_or(|lost| seen > lost)),
         }
     }
 
@@ -6132,6 +6151,66 @@ mod tests {
         ] {
             assert_eq!(at(one).merge(at(other)), at(kept));
             assert_eq!(at(other).merge(at(one)), at(kept));
+        }
+    }
+
+    #[test]
+    fn test_settled_obligation_seen_at_the_generation_followed_unless_its_service_is_lost() {
+        use pubky_dispatch_client::app::{ClaimEvidence, ObligationDeadline};
+        use pubky_dispatch_core::claims::{ClaimStatus, ClaimView};
+        let seen = |status, view_lost| {
+            let kept = ClaimEvidence {
+                view: ClaimView {
+                    claim_key: [1; 32],
+                    status,
+                    owner: None,
+                    attempt_id: None,
+                    step: 2,
+                    attempts: Vec::new(),
+                    tombstone: false,
+                    deadline: Some(1_000),
+                    divergent: false,
+                    next_possibly_duplicate: false,
+                    rebuilt: false,
+                },
+                settled_proof: None,
+                own_deadline: ObligationDeadline::NotKnown,
+                keep_until_ms: None,
+                gone: false,
+                view_lost,
+            };
+            SettledObligation::from_evidence(&kept, 2).map(|mark| mark.settled_at_generation)
+        };
+        assert_eq!(seen(ClaimStatus::Settled, false), Some(Some(2)));
+        assert_eq!(seen(ClaimStatus::Settled, true), Some(None));
+        assert_eq!(seen(ClaimStatus::Free, false), None);
+    }
+
+    #[test]
+    fn test_settled_obligation_shown_since_loss_by_the_generation_named() {
+        // The generation named, the one followed, the newest one lost.
+        for (seen, followed, lost, shown) in [
+            (Some(1), 1, None, Some(true)),
+            // A service key changed in place loses nothing.
+            (Some(1), 2, None, Some(true)),
+            (Some(2), 3, Some(1), Some(true)),
+            (Some(1), 2, Some(1), Some(false)),
+            (Some(1), 3, Some(2), Some(false)),
+            (Some(2), 3, Some(2), Some(false)),
+            // The app still follows the service declared lost.
+            (Some(1), 1, Some(1), None),
+            (None, 1, None, None),
+            (None, 2, Some(1), None),
+        ] {
+            let mark = SettledObligation {
+                deletable_from_ms: None,
+                settled_at_generation: seen,
+            };
+            assert_eq!(
+                mark.shown_since_loss(followed, lost),
+                shown,
+                "{seen:?}, {followed}, {lost:?}"
+            );
         }
     }
 }

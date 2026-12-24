@@ -4999,9 +4999,10 @@ impl Paykit {
     /// later shown FREE or gone stays paid. Nothing is written where neither shows the claim
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
-    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says, once a restore dropped the client's evidence, that this service held the claim
-    /// SETTLED where the proof kept is still a lost one's ([`Paykit::settled_before_a_loss`]).
+    /// `read` is the claim as the Dispatch followed now has just shown it, if it was read, which
+    /// counts also where the client kept another view. The mark names the generation followed
+    /// then, since only it says, once a restore dropped the client's evidence, that this service
+    /// held the claim SETTLED ([`Paykit::settled_claim_rolled_back`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -5015,7 +5016,7 @@ impl Paykit {
             .claim_evidence(claim_key)
             .await?
             .as_ref()
-            .and_then(crate::state::SettledObligation::from_evidence);
+            .and_then(|kept| crate::state::SettledObligation::from_evidence(kept, generation));
         let Some(seen) = crate::state::SettledObligation::merge_opt(shown, kept) else {
             return Ok(());
         };
@@ -5027,6 +5028,30 @@ impl Paykit {
             crate::state::SettledObligation::merge_opt(existing, Some(seen)).unwrap_or(seen);
         if existing != Some(merged) {
             self.local_put(&slot, &merged).await?;
+        }
+        Ok(())
+    }
+
+    /// Keep in each SETTLED mark from before the newest provider loss that a service since showed
+    /// its claim SETTLED too ([`Paykit::keep_settled_mark`]). The client tells no change of a
+    /// claim that one shows just as the lost one did, such as from another app's upload
+    /// (Dispatch spec 12.6 step 3). An app whose identity names no loss reads nothing.
+    pub(crate) async fn keep_settled_marks_since_loss(&mut self) -> Result<()> {
+        let Some(lost) = self.app.own_identity().body().recovery_from else {
+            return Ok(());
+        };
+        let now = self.service_time();
+        for (key, mark) in self
+            .local_scan::<crate::state::SettledObligation>(key::SETTLED_OBLIGATION)
+            .await?
+        {
+            // Past its bound the mark raises no alarm, whichever service it names.
+            if mark.settled_at_generation > Some(lost) || mark.deletable(now) {
+                continue;
+            }
+            let claim_key = pubky_dispatch_core::enc::unb64_array::<32>(&key)
+                .map_err(|_| PaykitError::corrupt())?;
+            self.keep_settled_mark(&claim_key, None).await?;
         }
         Ok(())
     }
@@ -5066,34 +5091,30 @@ impl Paykit {
         state::local_put(&slot, &mark)
     }
 
-    /// Whether the SETTLED claim `kept` shows is known to come from a service lost since, so
-    /// that a FREE view of it isn't a rollback by the service followed now, which never held
-    /// it (Dispatch spec 10.1, 12.6): the service that showed the view is lost, and a proof of
-    /// its own shows the claim settled. Without a proof the loss of the claim raises the alarm.
-    ///
-    /// The obligation's `mark` can still know more than the client's evidence, which a restore
-    /// doesn't keep. After one the app may read the lost service again, before it follows the
-    /// loss, though it had seen the claim SETTLED at the next one: a FREE view there is that
-    /// one's rollback. So no sighting in the mark may be of the history the app follows now
-    /// ([`Paykit::history_start`]).
-    async fn settled_before_a_loss(
+    /// Whether the service followed now went back on the SETTLED claim of `mark`, which it shows
+    /// FREE, or doesn't show with `shown` unset (Paykit spec 7.2, Kept proofs; Dispatch spec
+    /// 10.1): not once it may have deleted the tombstone (Dispatch spec 6.3), nor where only a
+    /// service lost since showed the claim SETTLED, which this one may never have held (Dispatch
+    /// spec 12.6). The mark says which one did: a restore keeps it, and not the client's
+    /// evidence. Where it can't say, a FREE claim is taken for a rollback, and a missing one isn't.
+    fn settled_claim_rolled_back(
         &self,
-        kept: Option<&ClaimEvidence>,
         mark: crate::state::SettledObligation,
-    ) -> Result<bool> {
-        if !kept.is_some_and(|kept| kept.view_lost && kept.settled_proof.is_some()) {
-            return Ok(false);
-        }
-        let start = self.history_start().await?;
-        let seen = mark.settled_at_generation;
-        Ok(start.is_some_and(|start| seen.is_some_and(|seen| seen < start)))
+        shown: bool,
+    ) -> bool {
+        let lost = self.app.own_identity().body().recovery_from;
+        !mark.deletable(self.service_time())
+            && mark
+                .shown_since_loss(self.app.cursor().generation, lost)
+                .unwrap_or(shown)
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
-    /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
-    /// bound, unless a service lost since settled it ([`Paykit::settled_before_a_loss`]);
+    /// raising a rollback alarm if a FREE view, or none, appears before the kept tombstone's
+    /// deletion bound, unless a service lost since settled it
+    /// ([`Paykit::settled_claim_rolled_back`]);
     /// another open attempt is another wallet's; a pinned deadline other than this app's may
     /// already be paid, with no confirmation passing it. Otherwise the doubt,
     /// `earlier`'s with the claim's and a provider loss's for `request`, or its Billing Period
@@ -5117,7 +5138,7 @@ impl Paykit {
         by: Initiator,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         const SETTLED_CLAIM_ROLLBACK: &str =
-            "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
+            "Paykit spec 7.2: claim shown FREE or missing within the retention of its SETTLED mark";
         // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
         // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
         // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
@@ -5125,6 +5146,9 @@ impl Paykit {
         let kept_settled = self
             .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
             .await?;
+        let generation = self.app.cursor().generation;
+        let from_evidence =
+            |kept: &ClaimEvidence| crate::state::SettledObligation::from_evidence(kept, generation);
         let before_evidence = self.app.claim_evidence(obligation).await?;
         let view = self.app.read_claim(obligation).await?.map(|read| read.view);
         if let Some(view) = &view {
@@ -5133,17 +5157,10 @@ impl Paykit {
                 let settled = crate::state::SettledObligation::merge_opt(
                     kept_settled,
                     crate::state::SettledObligation::merge_opt(
-                        before_evidence
-                            .as_ref()
-                            .and_then(crate::state::SettledObligation::from_evidence),
+                        before_evidence.as_ref().and_then(from_evidence),
                         crate::state::SettledObligation::merge_opt(
-                            fresh_evidence
-                                .as_ref()
-                                .and_then(crate::state::SettledObligation::from_evidence),
-                            crate::state::SettledObligation::from_view(
-                                view,
-                                self.app.cursor().generation,
-                            ),
+                            fresh_evidence.as_ref().and_then(from_evidence),
+                            crate::state::SettledObligation::from_view(view, generation),
                         ),
                     ),
                 );
@@ -5158,21 +5175,14 @@ impl Paykit {
         }
         let settled = crate::state::SettledObligation::merge_opt(
             kept_settled,
-            before_evidence
-                .as_ref()
-                .and_then(crate::state::SettledObligation::from_evidence),
+            before_evidence.as_ref().and_then(from_evidence),
         );
         if let Some(settled) = settled {
             if kept_settled != Some(settled) {
                 self.local_put(&key::settled_obligation(obligation), &settled)
                     .await?;
             }
-            if view.is_some()
-                && !settled.deletable(self.service_time())
-                && !self
-                    .settled_before_a_loss(before_evidence.as_ref(), settled)
-                    .await?
-            {
+            if self.settled_claim_rolled_back(settled, view.is_some()) {
                 let alarm = self
                     .app
                     .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
