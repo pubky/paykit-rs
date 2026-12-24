@@ -122,7 +122,7 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AllowanceId, AttemptId, Body};
 
-use crate::journal::{JournalEntry, PaymentView};
+use crate::journal::{AttemptFacts, JournalEntry, PaymentView, Stage};
 use pubky_dispatch_client::app::{
     App, DeliveryView, LocalView, LocalWrite, ReceiveContext, RecordTarget, RestoreContext,
 };
@@ -143,7 +143,7 @@ use crate::loss::LossBoundary;
 use crate::marks::{DropMark, KeyWaitMark};
 use crate::notices::KeptNotice;
 use crate::notices::SettlementSubject;
-use crate::pay::ListAsk;
+use crate::pay::{prune_bound, EntryFacts, ListAsk};
 use crate::paykit::Paykit;
 use crate::protocol::{MissedItemMark, QueuedAsk};
 use crate::receive::{Fail, QueuedAnswer};
@@ -318,7 +318,7 @@ impl Paykit {
     /// The value at protocol key `key`, read whole and bound to it ([`Stored::bind`]): `Err`
     /// for a store failure, and a corrupt store for a value that doesn't read, isn't its
     /// family's, or names another key than `key`. Never `None` for one that doesn't bind.
-    pub(crate) async fn local_get<T: Stored>(&self, key: &str) -> Result<Option<T>> {
+    pub(crate) async fn local_get<T: BoundRead>(&self, key: &str) -> Result<Option<T>> {
         match self
             .app
             .protocol_get(crate::protocol::BACKUP_NAME, key.as_bytes())
@@ -2069,6 +2069,7 @@ fn entry_names_key(entry: &JournalEntry, family: &StateKey, binder: &Binder<'_>)
 pub(crate) struct ListedEntry {
     attempt: AttemptId,
     entry: JournalEntry,
+    facts: AttemptFacts,
 }
 
 impl ListedEntry {
@@ -2083,12 +2084,67 @@ impl ListedEntry {
     }
 
     /// An entry as read from the journal.
-    #[cfg(test)]
     pub(crate) fn of(entry: JournalEntry) -> Result<Self> {
+        let attempt = entry.attempt()?;
         Ok(Self {
-            attempt: entry.attempt()?,
+            facts: AttemptFacts::of(&attempt),
+            attempt,
             entry,
         })
+    }
+
+    /// The entry through the method's word of its attempt, `facts`
+    /// ([`JournalEntry::with_facts`]).
+    pub(crate) fn with_facts(self, facts: Option<StoredFacts>) -> Result<Self> {
+        let Some(facts) = facts.map(StoredFacts::into_facts) else {
+            return Ok(self);
+        };
+        Ok(Self {
+            entry: self.entry.with_facts(Some(&facts))?,
+            facts,
+            ..self
+        })
+    }
+
+    /// Whether the entry is of a payment that is over, `Finished` or `Abandoned`: no work of
+    /// it is left.
+    pub(crate) fn over(&self) -> bool {
+        matches!(self.entry.stage, Stage::Finished | Stage::Abandoned)
+    }
+
+    /// How the entry stands, for what a resume does and returns.
+    pub(crate) fn standing(&self) -> EntryFacts {
+        EntryFacts::of(self.attempt, &self.entry, &self.facts)
+    }
+
+    /// From when the entry may be pruned ([`prune_bound`]), `None` for one that is kept. One
+    /// the user resolved as paid with no claim to settle and without a deadline is: nothing
+    /// else stops a second payment.
+    pub(crate) fn prune_from(&self) -> Option<u64> {
+        let entry = &self.entry;
+        if entry.user_paid && entry.deadline.is_none() {
+            return None;
+        }
+        prune_bound(
+            entry.stage,
+            entry.failed_by_method
+                || entry.ask_method
+                || entry.failed_on_claim
+                || entry.unpaid_under_allowance(),
+            entry.deadline,
+            entry.journaled_at_ms,
+        )
+    }
+
+    /// Whether what the method said of the attempt outlives its entry. A strong sighting of
+    /// the payment stays until the Allowance ledger no longer lists the attempt
+    /// (`Paykit::ledger_dropped`); an attempt made under no Allowance is in no ledger. The
+    /// doubt a running payment left stays for as long as the claim lists the attempt and is
+    /// not settled: the check before a new payment reads it, and only that end retires it
+    /// (`Paykit::retire_doubts`).
+    pub(crate) fn facts_outlive_it(&self) -> bool {
+        self.entry.allowance.is_some() && self.facts.keeps_sighting()
+            || self.facts.running_seen.is_some()
     }
 
     /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
@@ -2105,10 +2161,7 @@ impl BoundRead for ListedEntry {
         entry_names_key(&entry, family, binder)?;
         let keys = binder.keys()?;
         entry.check_bound(|input| keys.blind(input))?;
-        Ok(Self {
-            attempt: entry.attempt()?,
-            entry,
-        })
+        Self::of(entry)
     }
 }
 

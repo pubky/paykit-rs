@@ -2,15 +2,17 @@
 //! in full, their messages' signatures included, and of every other one that it reads and
 //! pays the claim it names. So a payment never verifies the earlier payments again, and no
 //! entry that could be of its obligation is passed over. The lists verify an entry's
-//! signatures once for the bytes they show, and only where they show more than that a payment
-//! is over.
+//! signatures once for the bytes they show, and a resume only where it does something about
+//! the payment.
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::claims::RECONCILIATION_MS;
 use pubky_dispatch_core::enc::{b64, unb64};
+use pubky_dispatch_core::records::DAY_MS;
 use serde_json::Value;
 
 use crate::common::{draft, request_from, World};
@@ -228,6 +230,124 @@ async fn test_journal_checks_payment_takes_no_entry_as_checked_by_a_list() {
     let checked = checked_by_a_second_attempt(false).await;
     assert!(checked > 0);
     assert_eq!(checked_by_a_second_attempt(true).await, checked);
+}
+
+/// Whether `told` says that the payment of `attempt` was made.
+fn paid(told: &PayOutcome, attempt: AttemptId) -> bool {
+    matches!(told, PayOutcome::Paid { attempt_id, .. } if *attempt_id == attempt)
+}
+
+/// Resume over a journal that stops it: a corrupt store, with nothing handed to the payment
+/// method.
+async fn assert_resume_stopped(w: &World, wallet: &mut Paykit, why: &str) {
+    let before = w.rail.all_pay_calls();
+    let error = wallet.resume_payments().await.unwrap_err();
+    assert!(corrupt(&error), "{why}: {error:?}");
+    assert_eq!(w.rail.all_pay_calls(), before, "{why}");
+}
+
+#[tokio::test]
+async fn test_journal_checks_resume_only_looks_at_a_payment_that_is_over() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    let paid = pay(&mut wallet, &request).await.unwrap();
+    let key = journal(&paid.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    let start = wallet.journal_checks();
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_eq!(wallet.resume_payments().await.unwrap(), resumed, "{at}");
+        // The entry is left as it was: nothing takes it for checked.
+        assert_eq!(held_json(&wallet, &key).await, forged(&entry, at));
+    }
+    assert_eq!(wallet.journal_checks(), start);
+    let mut wrong = entry.clone();
+    wrong["d"]["obligation"] = Value::from(b64(&[7; 32]));
+    put(&mut wallet, &key, &wrong).await;
+    assert_resume_stopped(&w, &mut wallet, "another claim").await;
+    put_bytes(&mut wallet, &key, Vec::new()).await;
+    assert_resume_stopped(&w, &mut wallet, "unreadable").await;
+}
+
+#[tokio::test]
+async fn test_journal_checks_resume_stops_at_a_bad_signature_of_a_payment_still_open() {
+    // Whatever stands beside it, and before the method is asked about it: the answer would
+    // be taken for a payment the entry doesn't prove.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let requests = requests(&w, &mut wallet, &mut shop, 2).await;
+    pay(&mut wallet, &requests[0]).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let pending = pay(&mut wallet, &requests[1]).await.unwrap();
+    assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+    let attempt = pending.attempt_id();
+    let key = journal(&attempt);
+    let entry = held_json(&wallet, &key).await;
+    w.rail.settle(&attempt, true);
+    let asked = w.rail.lookups_asked(&attempt);
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_resume_stopped(&w, &mut wallet, at).await;
+        assert_eq!(w.rail.lookups_asked(&attempt), asked, "{at}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(|told| paid(told, attempt)),
+        "{resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_journal_checks_resume_reads_a_failed_payment_in_full_before_asking_about_it() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    w.rail.next(Behaviour::Fail);
+    let failed = pay(&mut wallet, &request).await.unwrap();
+    assert!(matches!(failed, PayOutcome::Failed { .. }), "{failed:?}");
+    let attempt = failed.attempt_id();
+    let key = journal(&attempt);
+    let entry = held_json(&wallet, &key).await;
+    w.rail.complete_after_failure(&attempt);
+    let asked = w.rail.lookups_asked(&attempt);
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_resume_stopped(&w, &mut wallet, at).await;
+        assert_eq!(w.rail.lookups_asked(&attempt), asked, "{at}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(|told| paid(told, attempt)),
+        "{resumed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_journal_checks_resume_reads_an_entry_in_full_before_pruning_it() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    let paid = pay(&mut wallet, &request).await.unwrap();
+    let key = journal(&paid.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    w.clock.advance_ms(DAY_MS + RECONCILIATION_MS + 1_000);
+    wallet.receive(None).await.unwrap();
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_resume_stopped(&w, &mut wallet, at).await;
+        assert_eq!(held_json(&wallet, &key).await, forged(&entry, at));
+    }
+    put(&mut wallet, &key, &entry).await;
+    wallet.resume_payments().await.unwrap();
+    assert!(held(&wallet, &key).await.is_none());
 }
 
 /// Put `value` at `key` of Paykit's state, as it is.
