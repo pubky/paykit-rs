@@ -197,24 +197,18 @@ impl Paykit {
         self.refresh_own()?;
         self.require_first_read()?;
         let _delivery = self.delivery_operation();
-        // The time goes on, aged by the device clock as within one call, unless a deny change
-        // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
-        // isn't made again for each contact, but once for each change told.
-        let mut time = self.sends.time;
-        let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
-        if told.is_some() {
-            time.observed = None;
-        }
-        time.failed &= told == self.sends.told;
-        self.sends.told = told;
+        // The time goes on, aged by the device clock as within one call. When an answer verified
+        // a higher one since, the hook reads that from the store.
+        let time = self.sends.time;
         self.protocol.delivery.carry(time);
-        self.note_service_time().await?;
+        if time.observed.map(|(at_ms, _)| at_ms) < self.service_time() {
+            self.note_service_time().await?;
+        }
         self.protocol.delivery.note_held_back(true);
         let step = self.app.peer_step(work, answer).await;
         let held_back = self.protocol.delivery.note_held_back(false);
         let mut ask = step?;
-        // They may wait only for a service time, or for a fresh copy of the lists.
-        if !held_back.is_empty() && self.observe_for_delivery().await? {
+        if !held_back.is_empty() && self.observe_for_held_back().await? {
             for msg_id in &held_back {
                 self.app.flush_message_apart(msg_id).await?;
             }
@@ -224,6 +218,22 @@ impl Paykit {
         }
         self.sends.keep_time(self.protocol.delivery.carried());
         Ok(ask)
+    }
+
+    /// Whether a message the hook held back in this step may go now: it may have waited only
+    /// for a service time, or for a fresh copy of the lists. A deny change told makes the copy
+    /// old, so the lists are read again whatever time is known (Paykit spec 8.1). A read of
+    /// them that failed isn't made again for each contact, but once for each change told.
+    async fn observe_for_held_back(&mut self) -> Result<bool> {
+        let told = self.local_get::<u64>(key::LISTS_TOLD).await?;
+        let mut time = self.protocol.delivery.carried();
+        if told.is_some() {
+            time.observed = None;
+        }
+        time.failed &= told == self.sends.told;
+        self.sends.told = told;
+        self.protocol.delivery.carry(time);
+        self.observe_for_delivery().await
     }
 
     /// Read the feed. The senders whose messages wait for their newest `identity.json` are the

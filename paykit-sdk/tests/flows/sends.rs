@@ -493,6 +493,34 @@ async fn test_sends_window_that_ends_between_the_steps_ends_the_message() {
     }
 }
 
+/// A higher service time that a call of the client verified between the steps counts, although
+/// the device clock stood still: the message's window has ended by it (Paykit spec 8.1).
+#[tokio::test]
+async fn test_sends_service_time_verified_between_the_steps_ends_the_message() {
+    let w = World::new();
+    let wallet = w.wallet("wallet").await;
+    let kept = store();
+    let app_id = contacts_shop(&w, kept.clone()).await.app_id();
+    let device = w.device_clock(w.clock.now_ms());
+    let mut shop = w.load_on_clock(&w.bob, kept, app_id, device.clone()).await;
+    shop.send_apart(true);
+    let mut lasting = draft("1", w.clock.now_ms());
+    lasting.proposal_expires_at_ms = None;
+    let sent = shop.send_request(wallet.identity(), lasting).await.unwrap();
+    for clock in [&w.clock, &device] {
+        clock.advance_ms(30 * 24 * HOUR_MS - 6 * MINUTE_MS);
+    }
+    let (work, ask) = asking(&mut shop).await;
+    let from = w.router.log().len();
+    w.clock.advance_ms(7 * MINUTE_MS);
+    shop.app_mut().receive(None).await.unwrap();
+    finish(&mut shop, &work, Some(ask.ask().await)).await;
+    assert_eq!(asked(&w, from, "/inbox"), 0);
+    let delivery = shop.message_delivery(&sent.msg_id).await.unwrap();
+    let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
+    assert!(!accepted, "{delivery:?}");
+}
+
 /// However many contacts a call leaves messages for, their steps read the lists once, as the
 /// call would have, and after a read that failed not before the next flush.
 #[tokio::test]
@@ -635,9 +663,9 @@ async fn test_sends_flush_reads_the_outbox_once() {
         shop.send_now().await.unwrap();
         costs.push((less(noted, before), less(counts(), noted)));
     }
-    // Each contact's two steps read 35 values by key. The rest is one read of the lists, for the
-    // service time that a message is judged by: 28 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (28 + 35 * contacts, 3, 4);
+    // Each contact's two steps read 31 values by key. The rest is one read of the lists, for the
+    // service time that a message is judged by: 30 reads, 3 scans and 4 commits.
+    let sent = |contacts: u64| (30 + 31 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 

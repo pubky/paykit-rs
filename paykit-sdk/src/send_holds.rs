@@ -389,13 +389,15 @@ impl DeliveryClock {
         }
     }
 
-    /// Let the current operation, which just began, go on with what an earlier one knew.
+    /// Let the current operation go on with `time`, such as what an earlier one knew, and with
+    /// nothing else it knows of the service time.
     pub(crate) fn carry(&self, time: CarriedTime) {
-        if let Some((at_ms, then)) = time.observed {
-            self.observe(at_ms, then);
-        }
-        if time.failed {
-            self.read_failed();
+        if let Ok(mut state) = self.state.lock() {
+            let op = state.current;
+            state.observed = op
+                .zip(time.observed)
+                .map(|(op, (at_ms, then))| (op, at_ms, then));
+            state.failed = op.filter(|_| time.failed);
         }
     }
 
