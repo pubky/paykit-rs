@@ -1823,6 +1823,29 @@ fn test_swap_write_record_rebuilt_as_disputed_marks_what_another_device_wrote() 
     });
 }
 
+/// A contract rebuilt as recovered where another device uploaded it stands as uploaded.
+#[test]
+fn test_swap_write_record_rebuilt_contract_stands_as_another_device_uploaded_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        let stored = buyer.read().await?;
+        let mine = with(
+            serde_json::to_value(&stored)?,
+            json!({"recovered": true, "observed": {"funding_txid": TXID, "claim_txid": null}}),
+        );
+        let written = buyer.wallet.swap_write_record(None, mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        let kept = buyer.read().await?;
+        assert_eq!(kept.recovered, stored.recovered);
+        assert!(kept.uploaded);
+        assert_eq!(kept.observed.funding_txid.as_deref(), Some(TXID));
+        Ok(())
+    });
+}
+
 /// A compacted copy rebuilt with no `read` replaces what another device wrote meanwhile, as it
 /// is, and then takes a lockup seen late.
 #[test]
@@ -1853,6 +1876,14 @@ fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote()
                 assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
                 assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
             }
+        }
+        // The other way round it stays as it is, whatever the rebuilt record says.
+        for mark in [json!({"disputed": true}), json!({"recovered": true})] {
+            let mine = with(with(held.clone(), mark), json!({"user_resolved": true}));
+            let written = buyer.wallet.swap_write_record(None, mine.to_string());
+            let written = written.await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+            assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
         }
         let written = buyer
             .write(|record| record["observed"]["funding_txid"] = json!(TXID))

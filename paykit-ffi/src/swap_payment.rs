@@ -639,6 +639,7 @@ fn delivered(dir: Dir, amount_sat: kinds::Sats, paid: Option<&PaymentAmount>) ->
 /// stopped, ended or resolved, nor one a provider loss may have overtaken (swap spec Section 6).
 pub(crate) fn fundable(record: &SwapRecord) -> bool {
     record.recovered == Some(false)
+        && record.compacted.is_none()
         && !record.uploaded
         && !record.unfunded
         && !record.user_resolved

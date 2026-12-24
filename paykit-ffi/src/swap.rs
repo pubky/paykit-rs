@@ -624,8 +624,8 @@ impl NativeWallet {
     /// device wrote the record meanwhile. A disputed record is never compacted (invalid
     /// input), and the host sets its `final_at` only on evidence of payment, a claim or refund
     /// with 6 confirmations, or `user_resolved`. A compacted copy is final whatever the others
-    /// show: the current one stays as it is, and one the host read before, as `read`, replaces
-    /// a disputed, uploaded or rebuilt record whole. Both only gain the txids and the preimage
+    /// show: the current one stays as it is, and one the host read before, as `read`, or
+    /// rebuilds with none replaces a disputed, uploaded or rebuilt record whole. Both only gain the txids and the preimage
     /// of the other.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
@@ -682,7 +682,8 @@ pub(crate) async fn write_record(
     let was_uploaded = mine.uploaded || read.as_ref().is_some_and(|read| read.uploaded);
     // Rebuilt from another store, whose copies may have shown more (Section 9.2). A record
     // another device wrote meanwhile takes the mark too.
-    let rebuilds_disputed = read.is_none() && disputed(&mine);
+    let rebuilds = read.is_none();
+    let rebuilds_disputed = rebuilds && disputed(&mine);
     let mut last = None;
     for _ in 0..WRITE_ROUNDS {
         let held = fresh(app, &target).await?;
@@ -721,8 +722,10 @@ pub(crate) async fn write_record(
         let merges = stored != read || carries_pair;
         let lacks =
             |s: &SwapRecord| marked || over_upload || s.uploaded || s.recovered == Some(true);
+        // A merge of an earlier round may have dropped the compaction as stale.
+        let holds_compacted = holds_compacted && mine.compacted.is_some();
         // One rebuilt from another store is final as it is too (Section 9.2).
-        let rebuilds_compacted = stored.is_none() && mine.compacted.is_some();
+        let rebuilds_compacted = holds_compacted && stored.is_none();
         let replaces = holds_compacted && !compacted && stored.as_ref().is_some_and(lacks);
         if marked && mine.compacted.is_some() && !replaces {
             return Err(WalletError::invalid("compacted"));
@@ -733,9 +736,18 @@ pub(crate) async fn write_record(
                     member: member.into(),
                 });
             }
+        } else if let Some(stored) = stored.as_ref().filter(|_| rebuilds && compacted) {
+            // The other device's copy is final: it only gains what this one holds.
+            let mut kept = stored.clone();
+            if let Some(member) = replace_whole(&mine, &mut kept, stored.uploaded) {
+                return Ok(SwapWrite::Conflict {
+                    member: member.into(),
+                });
+            }
+            mine = kept;
         } else if let Some(stored) = &stored {
             // The contract stands as another device recorded it.
-            if rebuilds_disputed && stored.holds_contract() && mine.holds_contract() {
+            if rebuilds && stored.holds_contract() && mine.recovered == Some(true) {
                 mine.recovered = stored.recovered;
             }
             // The user marks a disputed record as it is now, never through a merge.
@@ -799,8 +811,7 @@ pub(crate) async fn write_record(
         }
         read = stored.clone();
         let value = serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
-        // A compacted record is past every deadline: a late txid is only seen.
-        let fence = if whole || compacted {
+        let fence = if whole {
             None
         } else {
             fence_of(stored.as_ref(), &mine, funds)?
@@ -924,6 +935,10 @@ fn fence_of(
     }
     if funding && !mine.holds_contract() {
         return Err(WalletError::invalid("contract"));
+    }
+    // A compacted record is past every deadline: its owner saw a late lockup.
+    if stored.is_some_and(|stored| stored.compacted.is_some()) {
+        return Ok(None);
     }
     // A recovery may bring a lockup seen on chain, but nobody funds a recovered contract.
     let recovery = mine.uploaded || mine.recovered == Some(true);
