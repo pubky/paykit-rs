@@ -18,23 +18,15 @@ use serde_json::json;
 
 use crate::common::{store, FinishRestore, World};
 
-/// `paykit_pay` with one Dispatch permission its scopes don't derive: the Dispatch takes such a
-/// certificate, and Paykit refuses it (Paykit wire 3.1).
+/// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
+/// certificate, and its app refuses it (Paykit wire 3.1).
 fn refused_scopes() -> RequestedScopes {
     refused(AppScopes::new().pay().build().unwrap())
 }
 
-/// `scopes` with one Dispatch permission they don't derive, which Paykit refuses.
+/// `scopes` without the last Dispatch permission they need, which the app refuses as its own.
 pub(crate) fn refused(mut scopes: RequestedScopes) -> RequestedScopes {
-    let extra = Permission::ALL
-        .into_iter()
-        .find(|p| !scopes.permissions.contains(p))
-        .unwrap();
-    scopes.permissions.push(extra);
-    // Each once, in the Dispatch's fixed order (Dispatch wire 3.1).
-    scopes
-        .permissions
-        .sort_by_key(|p| Permission::ALL.iter().position(|q| q == p));
+    scopes.permissions.pop().unwrap();
     scopes
 }
 
@@ -256,6 +248,31 @@ async fn test_certificate_renewal_paykit_refuses_holds_entries_and_refuses_calls
     );
     assert_eq!(wallet.requests().await.unwrap().len(), 1);
     assert_eq!(wallet.certificate_refused(), None);
+}
+
+#[tokio::test]
+async fn test_certificate_renewal_with_more_than_its_scopes_need_taken() {
+    // What a later signer may add, a permission and a scope this version doesn't know, holds
+    // back nothing the app has the scopes for (Paykit wire 3.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let mut scopes = AppScopes::new().pay().build().unwrap();
+    scopes.scopes.push("paykit_future".into());
+    assert!(!scopes.permissions.contains(&Permission::ListsManage));
+    scopes.permissions = Permission::ALL.to_vec();
+    let renewed = renew(&w, me, &scopes, 1_000);
+    wallet.receive(None).await.unwrap();
+    list(&w, me, &old, &renewed);
+    let summary = wallet.receive(None).await.unwrap();
+    assert_eq!(summary.certificate_refused, None);
+    assert_eq!(wallet.app().cert().hash(), renewed.hash());
+    request_to(&w, me);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.requests().await.unwrap().len(), 1);
+    wallet.flush().await.unwrap();
 }
 
 #[tokio::test]

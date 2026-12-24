@@ -15,7 +15,7 @@
 - The workspace root `Cargo.toml` pins resolver `2`, registers the members and holds the shared package metadata in `[workspace.package]`. `vendor/` holds the workspace's crate patch.
 - **`paykit-lib`** holds Paykit's formats and rules, on `pubky-dispatch-core`. It is pure: no I/O, no clock, no global state, no async; time is always passed in. It covers:
   - Paykit's scopes, and the table of the Dispatch permissions each needs;
-  - checking a certificate's `permissions` against its Paykit scopes;
+  - checking an app's own certificate, and the scopes each use of another app's certificate needs;
   - Paykit's labels and derivations;
   - its message kinds and their bodies;
   - its collections, their policies and their binding rules;
@@ -107,6 +107,6 @@ These rules apply to everything that goes into this repository: code, comments, 
 - Never commit real keys or secrets; stub them with env vars or fixture files ignored by git. Test keys come from the vector sets.
 - Treat certificate and scope checks, message checks, claims, Allowance evaluation and destination checks as sensitive: add comments describing assumptions about encryption, access control and durability to aid auditing.
 - Secret keys never appear in `Debug` output, logs or error text, and are zeroized when dropped. Key storage is the Dispatch's rule (Dispatch spec 3.1), behind the host app's `StateStore`.
-- Identity management is the Dispatch's, in `pubky-dispatch-signer`. Paykit gives the signer only its side of approval: the scopes an app asks for and the permissions they need (Paykit spec 3.2). Paykit's verifiers derive that list again and refuse a certificate whose `permissions` differ.
+- Identity management is the Dispatch's, in `pubky-dispatch-signer`. Paykit gives the signer only its side of approval: the scopes an app asks for and the permissions they need (Paykit spec 3.2). An app refuses its own certificate when a permission or a required scope is missing; a reader of another app's certificate checks only the scopes that use names.
 - Payment rails are outside Paykit. The SDK uses a narrow rail interface (pay an endpoint with an idempotency key; read the verified payment time) and never interprets Payment Endpoint Payloads.
 - Identifiers are validated at construction and keep their inner field private, with no escape hatch that bypasses validation. A Payment Endpoint Identifier is ASCII letters and digits, `-`, `_` and `.`, at most 64 characters, and never `.`, `..` or `private` (Paykit wire 1.4).

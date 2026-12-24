@@ -239,13 +239,6 @@ fn usable(r: &pubky_dispatch_client::app::SharedRecord, label: Option<&Label>) -
         && r.policy == Collection::PayeeActivity.policy(label)
 }
 
-pub(crate) fn held_on_receive(
-    cx: &ReceiveContext<'_>,
-    record: &[u8; 32],
-) -> std::result::Result<bool, Fail> {
-    Ok(state::cx_get::<CreditHold>(cx, &key::credit_hold(record))?.is_some())
-}
-
 /// Durably retain a verified receipt whenever a payee app issues or observes one in
 /// `paykit.payee_activity` (Paykit spec 6, "Verified receipts"; Paykit wire 5).
 ///
