@@ -1244,9 +1244,8 @@ struct GatheredLists {
     paused_lists: Vec<[u8; 32]>,
     paused_held_records: Vec<[u8; 32]>,
     offered: bool,
-    left_to_the_user: bool,
     live: bool,
-    expired: bool,
+    outdated: bool,
     used_up: bool,
     device_clock_behind: bool,
 }
@@ -5711,11 +5710,13 @@ impl Paykit {
     /// 4.5), are handed to the payment method, which chooses ([`Paykit::choose`]). In
     /// [`PaymentMode::Public`], the endpoints of the payee's public endpoints instead, from
     /// its current apps' records ([`crate::app_records`]), with the same restrictions. With
-    /// no usable list, missing, expired or used up, the payee is asked for its current one
-    /// ([`Paykit::ask_for_lists`]) and the refusal is [`Refusal::WaitingForList`]; a list in
-    /// use that offers no endpoint the payment may use is [`Refusal::NoDestination`]; lists
-    /// in use whose endpoints the method pays none of, and no expired or used-up list, are
-    /// [`Refusal::UnsupportedEndpoint`], without asking. The list of an app the payee's
+    /// no usable list, missing, expired, used up or from before a provider loss with no
+    /// endpoint left to pay ([`crate::loss::ListsBeforeLoss`]), the payee is asked for its
+    /// current one ([`Paykit::ask_for_lists`]) and the refusal is [`Refusal::WaitingForList`];
+    /// a list in use that offers no endpoint the payment may use is
+    /// [`Refusal::NoDestination`]; lists in use whose endpoints the method pays none of, and
+    /// no list expired, used up or from before a loss, are [`Refusal::UnsupportedEndpoint`],
+    /// without asking. The list of an app the payee's
     /// `identity.json` lists in `apps`, paused as divergent ([`Paykit::confirm_divergent`]),
     /// with no other list to pay, is [`Refusal::Divergent`] naming its record, whatever
     /// certificate it was signed under, and its app isn't asked; the list of an app that
@@ -5758,8 +5759,8 @@ impl Paykit {
                 .ok_or_else(Named::not_offered);
         }
         // Endpoints the conversion terms leave unusable refuse the payment for that, unless a
-        // list has expired or is used up: a newer list may serve then, and the payee is asked
-        // for it as below.
+        // list has expired, is used up or is from before a provider loss: a newer list may
+        // serve then, and the payee is asked for it as below.
         let unusable_by_terms = match self.choose(
             payee,
             lists.gathered,
@@ -6112,9 +6113,10 @@ impl Paykit {
         // may use, and whether there is such a list.
         let mut offered = false;
         let mut live = false;
-        // Whether some app's list has expired, which its current one may replace, and whether
-        // one expired only by the service's time, the device clock behind it.
-        let mut expired = false;
+        // Whether some app's list has expired or is from before a provider loss, which its
+        // current one may replace, and whether one expired only by the service's time, the
+        // device clock behind it.
+        let mut outdated = false;
         let mut device_clock_behind = false;
         // The endpoints of the lists in use that the payment may use, in the order above and
         // then by identifier. A single-use endpoint used at a list's version consumes that
@@ -6124,11 +6126,6 @@ impl Paykit {
         // up when the payment can use none of its endpoints, so a newer one is asked for.
         let mut gathered = Vec::new();
         let mut used_up = false;
-        // Whether an automatic payment left an endpoint out because its list's record is
-        // doubtful, as when an app removed since put it back after a provider loss: it may be
-        // an older list, or lack its `used` marks. No automatic attempt relies on such a write
-        // (Dispatch spec 10.3 check 2, 12.2); the user may still pay it by hand.
-        let mut left_to_the_user = false;
         // The obligation being paid: none for a payment without a request, whose own is new.
         let paying = pricing.request.map(|request| {
             let period_start = pricing.period.map_or(0, |period| period.start_secs());
@@ -6138,6 +6135,7 @@ impl Paykit {
         let confirmed = (pricing.by == Initiator::User)
             .then_some(options.may_be_paid_confirmed.as_ref())
             .flatten();
+        let before_loss = self.lists_before_loss().await?;
         for record in lists {
             let Body::PrivatePaymentList(list) = record.list.body() else {
                 continue;
@@ -6164,11 +6162,10 @@ impl Paykit {
             let accepted = record.list.accepted_at().unwrap_or(0);
             let until = list.usable_until(accepted);
             if clocks.past(until) {
-                expired = true;
+                outdated = true;
                 device_clock_behind |= until > clocks.device;
                 continue;
             }
-            live = true;
             // Every endpoint of a list carries its record and the version of the write it
             // was read from: the attempt is conditioned on it, and its batch marks a
             // single-use endpoint used.
@@ -6177,13 +6174,23 @@ impl Paykit {
                 .find(|(a, _, _)| *a == record.app_id)
                 .map(|(_, v, doubtful)| (*v, *doubtful))
                 .ok_or_else(PaykitError::corrupt)?;
+            // A list from before a provider loss may be used up or replaced, its record
+            // lacking that: the user may pay its reusable endpoints by hand, nothing else is
+            // paid from it, and its publisher is asked for a newer one (Paykit spec 6, A list
+            // from before a provider loss). So is one in a removed app's doubtful record,
+            // brought back after a loss (Dispatch spec 10.3 check 2, 12.2).
+            let old = doubtful || before_loss.contains(&record.list);
+            outdated |= old;
+            if old && pricing.by == Initiator::Automatic {
+                continue;
+            }
+            live |= !old;
             for (id, endpoint) in &list.payment_endpoints {
                 if !wanted(id) {
                     continue;
                 }
                 offered = true;
-                if doubtful && pricing.by == Initiator::Automatic {
-                    left_to_the_user = true;
+                if old && endpoint.single_use {
                     continue;
                 }
                 let destination = Destination::new(
@@ -6250,9 +6257,8 @@ impl Paykit {
             paused_lists,
             paused_held_records,
             offered,
-            left_to_the_user,
             live,
-            expired,
+            outdated,
             used_up,
             device_clock_behind,
         })
@@ -6380,23 +6386,22 @@ impl Paykit {
             paused_lists,
             paused_held_records,
             offered,
-            left_to_the_user,
             live,
-            expired,
+            outdated,
             used_up,
             device_clock_behind,
             ..
         } = lists;
         if let Some(error) = unusable_by_terms {
-            if !expired && !used_up {
+            if !outdated && !used_up {
                 return Err(error);
             }
         }
         // Lists in use that offer only endpoints the method doesn't pay, and no app's list
-        // expired or used up to ask again: a newer list needn't differ, so the payee isn't
-        // asked. A list used up is asked again whatever the method pays of it (Paykit spec
-        // 8.4, "No usable list").
-        let unsupported_only = offered && !expired && !used_up;
+        // expired, from before a provider loss or used up to ask again: a newer list needn't
+        // differ, so the payee isn't asked. A list used up is asked again whatever the method
+        // pays of it (Paykit spec 8.4, "No usable list").
+        let unsupported_only = offered && !outdated && !used_up;
         // A list still in use with no endpoint the payment may use isn't missing, expired or
         // used up: a newer one needn't differ, so the payee isn't asked, unless another list
         // is used up.
@@ -6422,10 +6427,6 @@ impl Paykit {
             on_heap(|| self.refuse_while_paused(&paused_lists)).await?;
         }
         if unsupported_only {
-            // The user pays it by hand, or a new list from the payee ends it.
-            if left_to_the_user {
-                return Err(AutomaticHold::Paused.refusal().into());
-            }
             return Err(unsupported("the payee's Private Payment List endpoints"));
         }
         // A list expired only by the service's time tells the user the device clock is
