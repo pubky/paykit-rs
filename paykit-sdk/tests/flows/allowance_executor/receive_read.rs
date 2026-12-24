@@ -447,7 +447,8 @@ async fn prepared(app: &Paykit) -> bool {
 #[tokio::test]
 async fn test_allowance_receive_follows_up_a_pending_ledger_write() {
     // A reservation's batch gets no answer beside a failed entry, whether it was applied or
-    // never arrived: the next receive still reads the ledger in full.
+    // never arrived: the next receive still reads the ledger in full, and nothing of the
+    // reservation stays prepared.
     for applied in [true, false] {
         let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
         world.rail.set_history_payer(shop.identity());
@@ -483,7 +484,7 @@ async fn test_allowance_receive_follows_up_a_pending_ledger_write() {
             read_in_a_receive(&world, &mut payer).await > 0,
             "applied: {applied}"
         );
-        assert_eq!(prepared(&payer).await, !applied);
+        assert!(!prepared(&payer).await, "applied: {applied}");
     }
 }
 
@@ -573,17 +574,19 @@ async fn no_longer_asked(
     complete: bool,
 ) -> (World, Paykit, Paykit, [u8; 32], AttemptId, RequestRef) {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let history = if complete { &payer } else { &shop };
+    world.rail.set_history_payer(history.identity());
+    let (id, request) = Box::pin(open_attempt(&world, &mut payer, &mut shop, &key, "7")).await;
+    // Only now: an executor whose method keeps its history for a time alone doesn't pay.
     if complete {
-        world.rail.set_history_payer(payer.identity());
         world.rail.keep_complete_history_beside_retention();
-    } else {
-        world.rail.set_history_payer(shop.identity());
     }
     let declared = world.rail.declaration();
-    world
-        .rail
-        .set_declaration(declared.with_history_retention_ms(24 * HOUR_MS));
-    let (id, request) = Box::pin(open_attempt(&world, &mut payer, &mut shop, &key, "7")).await;
+    world.rail.set_declaration(
+        declared
+            .with_history_retention_ms(24 * HOUR_MS)
+            .with_history_survives_restore(complete),
+    );
     let obligation = only_ledger(&payer).await.0.entries[0].obligation;
     Box::pin(payer.resolve_attempt(&obligation, id, Resolution::Failed, UserConfirmed::new()))
         .await
@@ -620,6 +623,7 @@ async fn test_allowance_receive_leaves_an_attempt_a_confirmed_resume_counted_unr
     let (world, mut payer, shop, key, id, _) = Box::pin(no_longer_asked(false)).await;
     let mut declared = world.rail.declaration();
     declared.history_retention_ms = None;
+    declared.history_survives_restore = true;
     world.rail.set_declaration(declared);
     world.rail.set_history_payer(shop.identity());
     let backup = Box::pin(payer.backup()).await.unwrap();
