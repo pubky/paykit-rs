@@ -498,8 +498,9 @@ impl Paykit {
 
     /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
-    /// keeps for the record (Paykit spec 8.1, 8.3). A payer's cancellation of a request this
-    /// identity sent stops no payment of its own.
+    /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
+    /// no payment of this identity, whatever becomes of it: a payer's, of a request this
+    /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4).
     async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
         if let Some(id) = crate::allowances::named_allowance(stop.body()) {
             let target = crate::allowances::allowance_target(&stop.sender(), id);
@@ -507,12 +508,17 @@ impl Paykit {
             return Ok(Box::pin(self.stopped_as(&record)).await?.is_some()
                 || Box::pin(self.allowance_stopped(&record)).await?);
         }
+        if !crate::requests::payee_cancels(stop) {
+            return Ok(true);
+        }
         let Some(request) = named_request(stop) else {
             return Ok(false);
         };
         let target = ActivityTarget::payer(natural_key::request_record(&stop.sender(), &request));
         let record = self.held_activity(&target).await?;
-        if record.as_ref().is_some_and(crate::requests::cancelled) {
+        if record.as_ref().is_some_and(crate::requests::cancelled)
+            || !crate::requests::stop_applies(stop, record.as_ref())
+        {
             return Ok(true);
         }
         let sale = ActivityTarget::payee(
