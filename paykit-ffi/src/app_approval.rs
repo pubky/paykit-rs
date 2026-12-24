@@ -438,9 +438,10 @@ fn unreached(error: &SignerError) -> bool {
         SignerError::Dispatch(
             ClientError::Dispatch { code, .. } | ClientError::BodyUnread { code, .. },
         ) => matches!(code.retry(), Retry::Yes),
-        // A code the pinned client doesn't know, by its status (Dispatch wire 7.6).
-        SignerError::Dispatch(answer @ ClientError::UnknownCode { .. }) => {
-            answer.retry() == Some(Retry::Yes)
+        // A code the pinned client doesn't know, by its status (Dispatch wire 7.6): as
+        // `unavailable` where that asks for a later try, but a `429`, which is a limit.
+        SignerError::Dispatch(answer @ ClientError::UnknownCode { status, .. }) => {
+            *status != 429 && answer.retry().is_some()
         }
         _ => false,
     }

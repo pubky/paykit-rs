@@ -11992,8 +11992,8 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
             status,
         }) => *status >= 500,
         AppError::Dispatch(
-            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { .. },
-        ) => answer.retry() == Some(pubky_dispatch_core::http::Retry::Yes),
+            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { status, .. },
+        ) => *status != 429 && answer.retry().is_some(),
         other => matches!(
             other.code(),
             Some(ErrorCode::Unavailable | ErrorCode::Staged)
