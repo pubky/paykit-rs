@@ -75,17 +75,15 @@ async fn test_wallets_one_rejects_the_other_cannot_pay() {
     phone.receive(None).await.unwrap();
 
     // The phone still holds the request record as it was: the wallet's rejection changed
-    // it, so the phone's attempt, conditioned on the version it read, fails.
+    // it, so the phone's attempt, conditioned on the version it read, fails, and the record
+    // read again says why.
     wallet.reject_request(&request, None).await.unwrap();
     let raced = phone
         .pay_request(&request, PayOptions::default())
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
-        "{raced:?}"
-    );
+    assert_eq!(raced.refusal(), Some(&Refusal::Rejected));
     phone.receive(None).await.unwrap();
     let refused = phone
         .pay_request(&request, PayOptions::default())
