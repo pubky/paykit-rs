@@ -642,6 +642,19 @@ Also exercise ordinary admission without an invitation and refusal when the send
 
 Every queued delivery and re-send is judged by the current per-message send rule before transmission, including retries, generic flush, payment resume, kept-batch resolution, reload and restore; blocked or unknown recipients retain the held kinds, including automatic Allowance ends for crossing withdrawals, while eligible user-initiated ends, other permitted stopping and payment-outcome messages and list withdrawals remain deliverable; a confirmed blocked subscription acceptance requires its exact durable confirmation and a fresh known deny decision for its original delivery only; durable origin evidence, role and effect, durable holds, failed hold updates, replay expiry and release after an unblock follow Section 8.1, Messages already queued.
 
+### Newly added contact
+
+When the user adds a contact in this app and no app of the contact can receive a Private Payment List from it, the app sends the contact one `resend_request`, tries it once, and nothing waits for it (Section 9).
+
+Required runtime cases:
+
+- The contact's app sent a request before the user added the contact, and this identity's Dispatch refused it. After the user adds the contact, the request arrives with the next sending pass of the contact's app, however long its retry would still have waited.
+- `accepted_from` and `accepted_until` of the ask are equal and are the app's service time. The contact's app sends nothing again that this identity's inbox had accepted before.
+- The contact's Dispatch refuses the ask, or doesn't answer: adding the contact succeeds all the same, and the ask is withdrawn after that one try.
+- An app of the contact can receive a Private Payment List from this app: no `resend_request` is sent for adding it.
+- The kept peers come from a restore, or another own app added the contact: this app sends none.
+- The deny list holds the contact, or the app doesn't know its copy yet: none is sent (Section 3.1, Outbound authorization).
+
 ## Private lists, restore and handoff
 
 ### List request limits
