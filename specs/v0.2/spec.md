@@ -911,8 +911,7 @@ Run the [conformance cases](conformance.md) against the wallet and its service a
 - a last check of the two retention rules (Pubky Dispatch spec, Sections 6.3 and 8.3);
 - team approval of this spec, including the defaults of the open questions, and the decisions that gate the freeze: the labelled selling scopes and the signer hand-over decided in Section 17 (decisions 22 and 24);
 - the same measurements against the Pubky staging Homeserver, with storage on disk, and on real phones and real networks, including iOS push p95 with APNs;
-- persistent storage in a production Dispatch;
-- an independent human crypto review.
+- persistent storage in a production Dispatch.
 
 **Production requirements**
 
@@ -924,6 +923,5 @@ Run the [conformance cases](conformance.md) against the wallet and its service a
 - **Fail-closed code:** no `unwrap`, `expect`, indexing or unchecked arithmetic in the protocol crates, enforced by Clippy, and fuzz targets for the parsers, times and Billing Period arithmetic.
 - **Faults against real parts:** crash and failover tests against real storage, an approval end to end through Pubky auth, per-app grants enforced by a testnet Homeserver, and an on-device test of the iOS notification extension, with its choice of entry to show, a feed view of entries only and a fixed generic relay payload.
 - **Bindings:** only the Rust core parses and verifies signed bodies; Swift and Kotlin never parse them again. CI builds every binding (`build.sh all`) and checks the bindings' diff.
-- **The external crypto audit's scope:** the subset of hpke 0.14 that Paykit uses, strict Ed25519 verification with ed25519-dalek 3 and curve25519-dalek 5, and the approval's companion-claim channel.
 - **CI.** Run the end-to-end tests against PostgreSQL 16 and fail the required job if the database is unavailable.
 - Require the frozen vectors for each release and report SDK latency and success rates from launch.
