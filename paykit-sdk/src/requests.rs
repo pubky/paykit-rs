@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::history::CreditByHand;
+use crate::history::{from_the_start, CreditByHand};
 use crate::pay::{BlockedPayment, WriteStamp};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
@@ -2902,13 +2902,10 @@ impl Paykit {
         let payee = record.counterparty;
         let hash = stored.hash();
         let mut paid_under = std::collections::HashMap::new();
-        // The periods whose record was there from the start ([`Paykit::record_may_be_moved`]).
-        let mut from_the_start = std::collections::HashSet::new();
+        let mut manual_only = std::collections::HashMap::new();
         for (key, period) in &periods {
             paid_under.insert(*key, self.paid_under(period)?);
-            if !period.manual_only {
-                from_the_start.insert(*key);
-            }
+            manual_only.insert(*key, period.manual_only);
         }
         let mut periods = crate::periods::period_views(periods, record);
         for period in &mut periods {
@@ -2938,7 +2935,12 @@ impl Paykit {
         // doubt ([`Paykit::payment_may_be_moved`]); an old one-time request opened again over the
         // place of one is itself in doubt (Paykit spec 6.1, "Not here").
         let may_be_moved = self
-            .record_may_be_moved(stored, None, !record.manual_only, Initiator::User)
+            .record_may_be_moved(
+                stored,
+                None,
+                from_the_start(held, record.manual_only),
+                Initiator::User,
+            )
             .await?;
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
@@ -2957,7 +2959,10 @@ impl Paykit {
                 )
             );
             if status.is_none() {
-                let here = from_the_start.contains(&period.record);
+                let held = self.app.shared_record(&period.record).await?;
+                let here = manual_only
+                    .get(&period.record)
+                    .is_some_and(|manual_only| from_the_start(held.as_ref(), *manual_only));
                 period.may_be_paid = may_be_moved
                     || self
                         .record_may_be_moved(stored, Some(named), here, Initiator::User)

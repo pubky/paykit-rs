@@ -7,6 +7,7 @@
 
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
+use paykit_lib::history::MOVED_AFTER_MS;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
@@ -17,9 +18,11 @@ use pubky_dispatch_client::app::{
     Collection as DispatchCollection, RecordContent, RecordTarget, SharedRecord,
 };
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_client::testing::{AppSpec, TestSigner};
 use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut};
 use pubky_dispatch_core::records::DAY_MS;
+use pubky_dispatch_core::sealed::SealedValue;
 
 use crate::common::{as_listed, endpoint, finish_listing, request_from, World};
 use crate::credit_once::selling;
@@ -704,4 +707,98 @@ async fn test_over_a_delete_request_an_app_never_held_opens_for_payment_by_hand(
     assert!(request_record(&w, &tablet, &request).await.manual_only);
     let paid = pay(&mut tablet, &request, PayOptions::default()).await;
     assert!(is_paid(&paid), "{paid:?}");
+}
+
+/// Another own app of alice's deletes the record `wallet` holds at `natural`, sealed at a data
+/// epoch whose key the wallet doesn't get: it can't tell yet that the write is a delete.
+async fn deleted_unopened(w: &World, wallet: &mut Paykit, natural: &[u8]) -> RecordTarget {
+    let target = target(Collection::PayerActivity, natural);
+    let before = held(wallet, &target).await;
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let epoch = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+    let app = wallet.app();
+    let read_scope = target.collection.policy.read_scope.as_str();
+    let collection = app.collection_id(&target.collection.name);
+    let blinded_key = app.naming_key().record_blind(&collection, natural);
+    let key = w.alice.identity().key().scope_key(epoch, read_scope);
+    let sealed = SealedValue::seal(&key, &w.alice_id(), epoch, read_scope, &before.key, &[]);
+    let mover = w.alice.identity().app_keys("mover");
+    w.alice
+        .register_app(&mover, &AppSpec::new(&[read_scope]))
+        .unwrap();
+    let delete = OpKind::RecordPut(RecordPut {
+        key: before.key,
+        collection,
+        policy: target.collection.policy.clone(),
+        expected_version: before.version,
+        value_sealed: sealed.unwrap(),
+        id_inputs: IdInputs { blinded_key },
+    });
+    w.alice.dispatch().app_op(&mover, delete).unwrap();
+    // The wallet gets the keys of the next epoch alone: it can write, but not open the delete.
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let cert = wallet.app().cert().clone();
+    crate::unrequested::store_bundle_from(w, wallet.app_id(), &cert, epoch + 1);
+    wallet.receive(None).await.unwrap();
+    let copy = held(wallet, &target).await;
+    assert!(copy.not_taken && !copy.deleted && copy.content.value().is_some());
+    target
+}
+
+/// A delete the app can't take yet doesn't show its copy as deleted, nor is the copy the record as
+/// it is now: once its subject is old it isn't shown as open. Nothing is paid on it, by hand
+/// either, until the key of the delete comes. It is then paid over the doubt of any delete.
+#[tokio::test]
+async fn test_over_a_delete_not_taken_yet_leaves_an_old_copy_in_doubt() {
+    for (after_ms, shows) in [
+        (0, RequestStatus::Open),
+        (MOVED_AFTER_MS, RequestStatus::MayBePaid),
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), 0, false).await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(after_ms);
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        let target = deleted_unopened(&w, &mut wallet, &natural).await;
+        assert_eq!(as_listed(&wallet, &request).await.status, shows);
+        let mut paid = pay(&mut wallet, &request, PayOptions::default()).await;
+        if shows == RequestStatus::MayBePaid {
+            paid = pay(&mut wallet, &request, moved_doubt(&paid)).await;
+        }
+        assert!(matches!(paid, Err(PaykitError::Conflict(_))), "{paid:?}");
+        assert_eq!(executions(&w), 0);
+
+        let cert = wallet.app().cert().clone();
+        crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, 1);
+        wallet.receive(None).await.unwrap();
+        assert!(held(&wallet, &target).await.deleted);
+        let paid = pay(&mut wallet, &request, PayOptions::default()).await;
+        let paid = pay(&mut wallet, &request, moved_doubt(&paid)).await;
+        assert!(is_paid(&paid), "{paid:?}");
+        assert_eq!(executions(&w), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_over_a_delete_not_taken_yet_pays_nothing_automatically() {
+    for deleted in [None, Some("request"), Some("period")] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let mut period = ActivityRecord::new(ActivitySide::Payer, request.payee);
+        period.request_hash = Some(request.request_hash);
+        period.billing_period = Some(january());
+        let natural = period_natural(&request, january());
+        write_payer_record(&mut wallet, &natural, &period).await;
+        let of_the_request = natural_key::request_record(&request.payee, &request.request_hash);
+        match deleted {
+            Some("request") => drop(deleted_unopened(&w, &mut wallet, &of_the_request).await),
+            Some(_) => drop(deleted_unopened(&w, &mut wallet, &natural).await),
+            None => {}
+        }
+        let paid = by_policy(&mut wallet, &request, january()).await;
+        assert_eq!(is_paid(&paid), deleted.is_none(), "{deleted:?}: {paid:?}");
+        assert_eq!(executions(&w), u64::from(deleted.is_none()));
+    }
 }

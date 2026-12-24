@@ -143,6 +143,14 @@ pub(crate) fn read_deleted(held: &SharedRecord) -> bool {
     held.deleted || held.content == RecordContent::Deleted
 }
 
+/// Whether the payer's record the app holds as `held`, with or without `manual_only`, was there
+/// from the start ([`Paykit::record_may_be_moved`]). Not so with the mark, nor under a write at
+/// the Dispatch that the app doesn't take: that may be the delete of the moved record, for which
+/// the app has no date, certificate or key yet (Dispatch spec 8.2).
+pub(crate) fn from_the_start(held: Option<&SharedRecord>, manual_only: bool) -> bool {
+    !manual_only && held.is_some_and(|held| !held.not_taken)
+}
+
 /// The history record that speaks for the record at `target`, under the same label, with the
 /// side whose listing shows it; `None` for a record that never moves.
 fn history_of(own: &[u8; 32], target: &RecordTarget) -> Option<(RecordTarget, RecordSide)> {
@@ -242,6 +250,8 @@ impl Paykit {
         let deleted = held.as_ref().is_some_and(read_deleted);
         let old = old(date_ms, self.now(), self.service_time());
         let history = match history_of(&self.identity(), target) {
+            // Its delete may be the write the app doesn't take ([`from_the_start`]).
+            Some(_) if old && held.is_some_and(|held| held.not_taken) => true,
             Some((record, side)) if old => {
                 let key = self.app.record_key(&record)?;
                 self.app.shared_record(&key).await?.is_some() || self.side_unlisted(side).await?
@@ -269,8 +279,7 @@ impl Paykit {
 
     /// Whether the payer's record of `request`, or of its Billing Period `period`, may have
     /// been moved, for a payment `by`: a payment, a rejection or a cancellation may be in it
-    /// (Paykit spec 6.1, "Not here"). `from_the_start` is whether the app holds the record
-    /// without `manual_only`.
+    /// (Paykit spec 6.1, "Not here"). `from_the_start`: [`from_the_start`] of the record.
     ///
     /// Such a record was there from the start. One with the mark may have been opened over the
     /// place of a moved one, as the record of an old request sent again is, or written back by
@@ -318,10 +327,11 @@ impl Paykit {
         by: Initiator,
     ) -> Result<bool> {
         for record in period.map(|_| None).into_iter().chain([period]) {
-            let held = self
-                .held_activity(&occurrence_target(request, record))
-                .await?;
-            let from_the_start = held.is_some_and(|held| !held.manual_only);
+            let target = occurrence_target(request, record);
+            let held = self.app.shared_record(&self.activity_key(&target)?).await?;
+            let read = self.read_activity(&target, held.as_ref());
+            let from_the_start =
+                read.is_some_and(|read| from_the_start(held.as_ref(), read.manual_only));
             if self
                 .record_may_be_moved(request, record, from_the_start, by)
                 .await?
