@@ -312,14 +312,10 @@ pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_r
 /// A swap's record this build can't read, such as one a newer app wrote.
 pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
     (Category::NeedsUser, "swap_record_unreadable");
-/// Conflicting copies of a swap's record, where the one read, or the record a write would leave,
-/// shows the swap's end: no wait settles them.
-pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
-    (Category::NeedsUser, "swap_copies_conflict");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
     LABEL_TAKEN,
@@ -329,7 +325,6 @@ pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     SWAP_NOT_FUNDABLE,
     SWAP_RESOLVED,
     SWAP_RECORD_UNREADABLE,
-    SWAP_COPIES_CONFLICT,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.
