@@ -324,7 +324,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "send_request_warm",
         axis: Axis::Messages,
-        store_calls: [151, 151],
+        store_calls: [153, 153],
         entries: [85, 225],
         families: &["sent/"],
         reason: SENT_ON_SEND,
@@ -333,7 +333,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "send_request_warm",
         axis: Axis::Journal,
-        store_calls: [151, 151],
+        store_calls: [153, 153],
         entries: [105, 385],
         families: &["sent/"],
         reason: SENT_ON_SEND,
@@ -342,7 +342,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [228, 228],
+        store_calls: [229, 229],
         entries: [43, 71],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -351,7 +351,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [228, 228],
+        store_calls: [229, 229],
         entries: [49, 119],
         families: &["p/paykit/oc/", "proct/", "sent/"],
         reason: PROCT_SENT_AND_COUNTED_ON_RECEIVE,
@@ -360,7 +360,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [228, 228],
+        store_calls: [229, 229],
         entries: [53, 151],
         families: &["proct/", "sent/"],
         reason: PROCT_AND_SENT_ON_RECEIVE,
@@ -369,7 +369,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Messages,
-        store_calls: [178, 178],
+        store_calls: [182, 182],
         entries: [97, 167],
         families: &["sent/"],
         reason: "before money moves, queueing the acceptance has the Dispatch client \
@@ -380,7 +380,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [178, 178],
+        store_calls: [182, 182],
         entries: [111, 279],
         families: &["p/paykit/j/", "sent/"],
         reason: "an ordinary one-time payment reads the whole payment journal \

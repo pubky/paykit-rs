@@ -52,6 +52,7 @@ use crate::paykit::Paykit;
 use crate::publish::offers::OfferNamed;
 use crate::rail::ProofCheck;
 use crate::records::{KeptMessage, KeptOrder};
+use crate::short_list::ShortList;
 use crate::state::{key, StateKey, Tx};
 use crate::Refusal;
 
@@ -114,19 +115,17 @@ pub(crate) struct OpeningBatch {
     pub(crate) at: String,
 }
 
-/// Who a settlement stands for, read from what is shared and durable, this app's copy of the
-/// `payee_activity` records (Paykit spec 8.1 step 4; 8.4, "Who paid"): the records whose
-/// receipt is for it. It holds no state of this app's own,
-/// so it shows what another own app opened or credited as it shows this app's, and a restore
-/// loses none of it.
+/// Who a settlement stands for (Paykit spec 8.1 step 4; 8.4, "Who paid"): the records whose
+/// receipt is for it, by the verified receipts this app kept of every `payee_activity` record
+/// it took, whichever own app wrote it, and by the records that may hold one it didn't keep.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Standing {
     /// Each record that credits the settlement with a verified receipt, held live or retained
     /// (`rc/`), with the sender it names.
     pub(crate) credited: Vec<([u8; 32], [u8; 32])>,
     /// Each held record of Paykit's policy whose credit this app can't tell: a value that
-    /// doesn't open, read or bind, or a receipt of the settlement whose signed request is
-    /// unavailable.
+    /// doesn't open, read or bind, or, in a record needing care ([`Paykit::records_in_doubt`]),
+    /// a receipt of the settlement whose signed request is unavailable.
     pub(crate) unknown: Vec<[u8; 32]>,
     /// Each retained receipt of the settlement whose signed request is unavailable, by the
     /// record it names.
@@ -276,22 +275,7 @@ pub(crate) struct MethodAnswers {
     /// By proof hash and sender: whether the method states that sender paid, `None` when it
     /// can't say now.
     paid_by: std::collections::BTreeMap<([u8; 32], [u8; 32]), Option<bool>>,
-    /// By settlement: who it stands for ([`Standing`]), cleared whenever this app opens a
-    /// record.
-    standing: std::collections::BTreeMap<SettlementId, Standing>,
-    /// The retained receipts (`rc/`), read once ([`Paykit::retained_index`]), cleared with
-    /// the standing and by every write of a retained receipt.
-    retained: Option<Vec<crate::deletions::RetainedEntry>>,
-    /// Whose each record held is, as the last pass for a standing opened them, for the
-    /// credit's pause check after it ([`Paykit::refuse_credit_while_paused`]), cleared with
-    /// the standing.
-    counterparties: Option<RecordCounterparties>,
 }
-
-/// Every `payee_activity` record held, in the order the client lists them, with its
-/// counterparty: `None` for one that doesn't open or bind, a delete among them, which may be
-/// of any.
-pub(crate) type RecordCounterparties = Vec<([u8; 32], Option<[u8; 32]>)>;
 
 /// What this app's own payment method states of who paid a payment without a request it
 /// confirms ([`Paykit::who_paid`]; Paykit spec 7.2, "What a payment method declares"; 8.4,
@@ -372,8 +356,8 @@ pub(crate) fn unrequested_proof(
     }
 }
 
-/// How a held `payee_activity` record of Paykit's policy enters a settlement's standing,
-/// before its value is read ([`Paykit::standing_with`]).
+/// How a `payee_activity` record in doubt, of Paykit's policy, enters a settlement's standing,
+/// before its value is read ([`Paykit::standing_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StandingEntry {
     /// Deleted: it credits no one.
@@ -392,7 +376,7 @@ enum StandingEntry {
 /// not taken or disputed), or a value that doesn't parse. Such a record says nothing of
 /// who is credited, and its credit, where it is of the settlement, can't be told; any
 /// other error, a store failure or an alarm among them, ends the read
-/// ([`Paykit::standing_with`]).
+/// ([`Paykit::standing_of`]).
 pub(crate) fn says_nothing(error: &PaykitError) -> bool {
     matches!(error, PaykitError::Refused(_) | PaykitError::Lib(_))
 }
@@ -635,49 +619,27 @@ impl Paykit {
     }
 
     /// Who `settlement` is credited to ([`Standing`]): the one answer every credit
-    /// ([`Paykit::confirm_payment`]) asks (Paykit spec 6, "Verified receipts"; 8.1 step 4),
-    /// on `index`, the retained receipts already read, so a credit that reads them for its
-    /// own occurrence too reads them once. Read from this app's copy of the
-    /// `payee_activity` records and the verified receipts it retained (`rc/`), read only,
-    /// which stand for a record a provider loss or a restore took from the copy.
+    /// ([`Paykit::confirm_payment`]) asks (Paykit spec 6, "Verified receipts"; 8.1 step 4).
     ///
-    /// A record credits the settlement when it holds a verified receipt
-    /// ([`Paykit::verified_credit`]) and is of the settlement ([`Paykit::of_settlement`]),
-    /// marked or not; so does a retained receipt. The settlement's mark is the credit's own
-    /// check ([`Paykit::settlement_credit`]). A record holding a different write at its held
-    /// version is counted for no one, as by every other reader of a record's value, and
-    /// listed for the credit's check. Kept for the rest of the receive, until a writer
-    /// forgets it ([`Paykit::standing_changed`]), with whose each record is
-    /// ([`Paykit::kept_counterparties`]).
-    pub(crate) async fn standing_with(
-        &self,
-        settlement: &SettlementId,
-        index: &[crate::deletions::RetainedEntry],
-    ) -> Result<Standing> {
-        if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
-            return Ok(known);
-        }
+    /// The app keeps the verified receipt of each `payee_activity` record in the commit that
+    /// takes the record (`rc/`, [`crate::deletions::observe_receipt`]), so the receipts kept of
+    /// the settlement ([`Paykit::receipts_of_settlement`]) name every record that credits it,
+    /// marked or not, also one a provider loss or a restore took from the copy. The settlement's
+    /// mark is the credit's own check ([`Paykit::settlement_credit`]). The records in doubt
+    /// ([`Paykit::records_in_doubt`]) may hold a receipt the app didn't keep, so each is judged
+    /// by itself: one crediting the settlement with a verified receipt
+    /// ([`Paykit::receipt_status`], [`Paykit::of_settlement`]) counts as one kept does. A
+    /// record holding a different write at its held version is counted for no one, as by every
+    /// other reader of a record's value, and listed for the credit's check. No other record is
+    /// read.
+    pub(crate) async fn standing_of(&mut self, settlement: &SettlementId) -> Result<Standing> {
         let mut standing = Standing::default();
-        let mut counterparties = RecordCounterparties::new();
-        for held in self
-            .app
-            .records_of(paykit_lib::collections::Collection::PayeeActivity.name())
-            .await?
-        {
-            // Opened once, for the standing and for the pause check after it, which takes
-            // the counterparty of a disputed record too.
-            let opened = match self.bound_payee_record(&held) {
-                Err(error) if !says_nothing(&error) => return Err(error),
-                opened => opened.ok(),
-            };
-            let counterparty = opened.as_ref().map(|(_, bound)| bound.counterparty);
-            counterparties.push((held.key, counterparty));
-            if paykit_lib::collections::Collection::PayeeActivity
-                .policy_label(&held.policy)
-                .is_none()
-            {
+        for held in self.records_in_doubt().await? {
+            let Some(label) =
+                paykit_lib::collections::Collection::PayeeActivity.policy_label(&held.policy)
+            else {
                 continue;
-            }
+            };
             match standing_entry(held.different_write_at_held_version, &held.content) {
                 // A deleted record decides nothing: a receipt retained of it stands for it.
                 StandingEntry::Skipped => continue,
@@ -691,20 +653,24 @@ impl Paykit {
                 }
                 StandingEntry::Read => {}
             }
-            let Some((target, bound)) = opened else {
-                standing.unknown.push(held.key);
-                continue;
+            let bound = match self.bound_payee_record(&held) {
+                Ok((_, bound)) => bound,
+                Err(error) if says_nothing(&error) => {
+                    standing.unknown.push(held.key);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             // The settlement is matched first: a record of another settlement is never
             // checked for a credit, so nothing of its own, such as a parent request held
             // flagged, reaches this settlement's answer. One without a receipt credits
             // nothing.
-            if bound.receipt.is_none() || !self.of_settlement(&bound, settlement) {
+            if !self.credits_settlement(&bound, settlement) {
                 continue;
             }
-            match self.verified_credit(&target, &bound).await {
+            match self.receipt_status(&bound, label.as_ref()).await {
                 Ok(crate::receipts::ReceiptBinding::Verified) => {
-                    standing.credited.push((held.key, bound.counterparty));
+                    standing.add_credit(held.key, bound.counterparty);
                 }
                 Ok(crate::receipts::ReceiptBinding::MissingRequest) => {
                     standing.unknown.push(held.key);
@@ -714,57 +680,54 @@ impl Paykit {
                 Err(error) => return Err(error),
             }
         }
-        // A retained receipt is matched to the settlement before it is checked, as a live
-        // record; one whose own check is refused says nothing.
-        for entry in index.iter() {
-            if !self.of_settlement(&entry.activity, settlement) {
-                continue;
-            }
-            let Some(status) = self.retained_status(entry, says_nothing).await? else {
+        for entry in self.receipts_of_settlement(settlement).await? {
+            let Some(status) = self.retained_status(&entry).await? else {
                 continue;
             };
-            let record = entry.record();
             match status {
                 crate::receipts::ReceiptBinding::Verified => {
-                    standing.add_credit(record, entry.activity.counterparty);
+                    standing.add_credit(entry.record(), entry.activity.counterparty);
                 }
                 crate::receipts::ReceiptBinding::MissingRequest => {
-                    standing.retained_unknown.push(record);
+                    standing.retained_unknown.push(entry.record());
                 }
                 crate::receipts::ReceiptBinding::Invalid => {}
             }
         }
-        self.with_answers(|a| {
-            a.standing.insert(settlement.clone(), standing.clone());
-            a.counterparties = Some(counterparties);
-        });
         Ok(standing)
     }
 
-    /// Start a credit attempt from nothing: every answer of the method, the standing and the
-    /// retained receipts kept so far go. They belong to one prepared attempt, so a retry of
-    /// a credit after a conflict asks again and never credits on an answer the method has
-    /// since changed (Paykit spec 8.4, "Who paid"). Called where each attempt begins.
+    /// The `payee_activity` records held whose receipt, if any, the app may not have kept
+    /// (Paykit spec 8.1 step 4): those the client lists as needing care, whose value isn't
+    /// open, whose version isn't proven, whose latest write wasn't taken or that have
+    /// divergent uploads, and those whose value opens but doesn't read
+    /// ([`ShortList::UnreadRecords`]). None in ordinary use.
+    pub(crate) async fn records_in_doubt(
+        &self,
+    ) -> Result<Vec<pubky_dispatch_client::app::SharedRecord>> {
+        let mut records = self
+            .app
+            .records_needing_care(paykit_lib::collections::Collection::PayeeActivity.name())
+            .await?;
+        for record in self.short_list(ShortList::UnreadRecords).await? {
+            if records.iter().any(|held| held.key == record) {
+                continue;
+            }
+            records.extend(self.app.shared_record(&record).await?);
+        }
+        Ok(records)
+    }
+
+    /// Start a credit attempt from nothing: every answer of the method kept so far goes. They
+    /// belong to one prepared attempt, so a retry of a credit after a conflict asks again and
+    /// never credits on an answer the method has since changed (Paykit spec 8.4, "Who paid").
+    /// Called where each attempt begins.
     pub(crate) fn prepare_again(&self) {
         self.with_answers(|a| {
             *a = MethodAnswers {
                 in_receive: a.in_receive,
                 ..MethodAnswers::default()
             }
-        });
-    }
-
-    /// Forget every settlement's standing kept for this receive: a `payee_activity` record,
-    /// so a credit, may have changed. Called by the writers, never by a reader: a batch this
-    /// app submits ([`Paykit::submit`], which every write of a payee record goes through,
-    /// openings, placements, kept replies and credits alike), answered or not, as a refused
-    /// write is followed by a read of the record; and the receive's read, which imports the
-    /// records other own apps wrote and sends again the batches the client keeps.
-    pub(crate) fn standing_changed(&self) {
-        self.with_answers(|a| {
-            a.standing.clear();
-            a.retained = None;
-            a.counterparties = None;
         });
     }
 
@@ -876,30 +839,13 @@ impl Paykit {
     }
 
     /// [`Paykit::begin_method_answers`] for one credit outside a receive
-    /// ([`Paykit::confirm_payment`], [`Paykit::verify_payment`]), so the call reads the
-    /// settlement's standing and the retained receipts once and asks the method once per
-    /// proof. `None` inside a receive, whose guard keeps them already.
+    /// ([`Paykit::confirm_payment`], [`Paykit::verify_payment`]), so the call asks the method
+    /// once per proof. `None` inside a receive, whose guard keeps them already.
     pub(crate) fn begin_call_answers(&self) -> Option<AnswersGuard> {
         if self.method_answers.lock().is_some() {
             return None;
         }
         Some(self.begin_method_answers(false))
-    }
-
-    /// Whose each record held is, if the standing of this credit attempt opened them and no
-    /// record may have changed since.
-    pub(crate) fn kept_counterparties(&self) -> Option<RecordCounterparties> {
-        self.with_answers(|a| a.counterparties.clone()).flatten()
-    }
-
-    /// The retained receipts kept for this receive or call, if read already.
-    pub(crate) fn kept_retained(&self) -> Option<Vec<crate::deletions::RetainedEntry>> {
-        self.with_answers(|a| a.retained.clone()).flatten()
-    }
-
-    /// Keep `index`, the retained receipts just read, for this receive or call.
-    pub(crate) fn keep_retained(&self, index: &[crate::deletions::RetainedEntry]) {
-        self.with_answers(|a| a.retained = Some(index.to_vec()));
     }
 
     /// Whether `one` is past its 30 days with the copy of the payee side listed: it is given
@@ -1287,26 +1233,6 @@ mod tests {
             standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
             StandingEntry::Unknown
         );
-    }
-
-    #[tokio::test]
-    async fn test_settlement_standing_forgets_whose_its_records_are_with_itself() {
-        // Whose each record is serves the pause check of the same attempt only: what forgets
-        // a standing forgets it too, a record that may have changed as well as a new attempt
-        // (Paykit spec 8.1 step 4).
-        use crate::Paykit;
-        let dispatches = crate::testkit::Dispatches::new();
-        let selling = crate::AppScopes::new().request().build().unwrap();
-        let shop = dispatches.join(&dispatches.bob, "shop", selling).await;
-        let settlement = super::SettlementId::new(vec![7; 32]).unwrap();
-        let _answers = shop.begin_call_answers();
-        for forget in [Paykit::standing_changed, Paykit::prepare_again] {
-            assert_eq!(shop.kept_counterparties(), None);
-            shop.standing_with(&settlement, &[]).await.unwrap();
-            assert_eq!(shop.kept_counterparties(), Some(Vec::new()));
-            forget(&shop);
-        }
-        assert_eq!(shop.kept_counterparties(), None);
     }
 
     #[test]

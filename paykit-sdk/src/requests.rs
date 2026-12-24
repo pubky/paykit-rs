@@ -1303,15 +1303,14 @@ impl Paykit {
     /// Without fixed endpoints, the method verifies the destination itself.
     ///
     /// **One payment, one occurrence**, as in v0.1: a payment whose settlement this app has
-    /// credited to another request, Billing Period or payment without a request, of any
-    /// payer, is `None` too: that record's receipt is for the settlement the record names,
-    /// and also for the one the payment method names now for its proof (Paykit wire 5.3,
-    /// Settlement credited). The proof checked stays in its record and gets no receipt. Its
-    /// settlement is the one the payment method names ([`crate::Rail::settlement_id`]):
-    /// whether one transaction can pay two occurrences is the method's rule, not Paykit's. A
-    /// proof without a receipt,
-    /// such as late evidence, credits nothing. When two occurrences present one
-    /// settlement, either may be credited.
+    /// credited to another request, Billing Period or payment without a request, of any payer, is
+    /// `None` too: that record's receipt is for the settlement the record names, and also for the
+    /// one the payment method named for its proof when the app took it, or names now if it
+    /// couldn't then (Paykit wire 5.3, Settlement credited). The proof checked stays in its record
+    /// and gets no receipt. Its settlement is the one the payment method names
+    /// ([`crate::Rail::settlement_id`]): whether one transaction can pay two occurrences is the
+    /// method's rule, not Paykit's. A proof without a receipt, such as late evidence, credits
+    /// nothing. When two occurrences present one settlement, either may be credited.
     ///
     /// Only a `None` for a settlement credited to another occurrence raises
     /// [`crate::NoticeKind::SettlementCreditedElsewhere`], naming this record and its proof,
@@ -1356,9 +1355,8 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        // One read of the settlement's standing and one answer of the method per proof for
-        // the rest of the call, begun after the first read, whose receive keeps and then
-        // forgets its own.
+        // One answer of the method per proof for the rest of the call, begun after the first
+        // read, whose receive keeps and then forgets its own.
         let _answers = self.begin_call_answers();
         // A record not open yet opens with its earliest waiting proof that may open it,
         // the proof alone, before the check (Paykit spec 8.4, "Opened once verified").
@@ -1699,24 +1697,11 @@ impl Paykit {
         if bound.receipt.is_none() {
             // Who the settlement is credited to, the one answer of it, for the retained
             // receipts of other occurrences beside this one's own.
-            // The retained receipts are read once, for the standing and for this occurrence's
-            // own.
-            let index = self.retained_index().await?;
             let standing = match settlement_id.as_ref() {
-                Some(settlement) => self.standing_with(settlement, &index).await?,
+                Some(settlement) => on_heap(|| self.standing_of(settlement)).await?,
                 None => crate::waiting::Standing::default(),
             };
-            match on_heap(|| {
-                self.retained_credit(
-                    record,
-                    bound.receipt.as_ref().map(|r| r.hash()),
-                    &index,
-                    &standing,
-                    crate::waiting::says_nothing,
-                )
-            })
-            .await?
-            {
+            match on_heap(|| self.retained_credit(record, &standing)).await? {
                 RetainedCredit::ThisOccurrence => return Ok(None),
                 RetainedCredit::OtherOccurrence => {
                     self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
@@ -1888,7 +1873,7 @@ impl Paykit {
 
     /// Whether another `payee_activity` record than `record` credits `settlement` from
     /// any payer, held live or by a retained receipt: the settlement's one answer of who it
-    /// is credited to ([`Paykit::standing_with`], Paykit spec 6 and 8.1 step 4), by its
+    /// is credited to ([`Paykit::standing_of`], Paykit spec 6 and 8.1 step 4), by its
     /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
     /// its copy may lack records, it cannot tell whether another occurrence was credited. A
     /// record holding a different write at its held version refuses the credit, unless its key
@@ -2030,9 +2015,8 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        // One read of the settlement's standing and one answer of the method per proof for
-        // each prepared attempt: a submitted batch forgets the standing, and a retry starts
-        // from nothing.
+        // One answer of the method per proof for each prepared attempt: a retry starts from
+        // nothing.
         let _answers = self.begin_call_answers();
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;

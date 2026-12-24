@@ -2007,9 +2007,6 @@ impl Paykit {
         if received.is_ok() || self.start_floor_seen().await.is_ok() {
             self.floor_seen_unsettled = false;
         }
-        // The read imports the records other own apps wrote, and sends again the batches the
-        // client keeps: a credit may have changed (Paykit spec 8.4).
-        self.standing_changed();
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received

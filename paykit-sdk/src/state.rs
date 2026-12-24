@@ -34,6 +34,10 @@
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
 //! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made, whether the method's history listed the attempt (`history_listed`) and the doubt a payment it showed running left (`running_seen`); of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, facts a `ps/` record names, which go no sooner than it, and facts keeping `running_seen`, which go once `Paykit::retire_doubts` ends that doubt; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
+//! | `rq/<request record key>` | the signed request of a recurring request, which the receipts kept (`rc/`) of its Billing Periods are checked against (`deletions.rs`, Paykit spec 6, "Verified receipts"); written in the commit that takes its request record, whichever of the records comes first, and never changed or deleted; a restore takes it from both copies | |
+//! | `rcs/<settlement hash>`, `rcr/<record key>` | the receipts kept (`rc/`) of a settlement, and those of a record, by receipt hash: what a credit reads instead of every receipt or record (`deletions/lookup.rs`, Paykit spec 8.1 step 4); written in the commit that keeps the receipt, and built again by a restore. A row naming a receipt that isn't kept is a corrupt store | |
+//! | `rcu/<receipt hash>`, `rcu` | the receipts kept whose settlement the payment method couldn't name yet, asked about again at each credit, and their number (`short_list.rs`) | |
+//! | `ur/<record key>`, `ur` | the `payee_activity` records held whose value opens but doesn't read, whose credit can't be told, and their number (`short_list.rs`); noted as the client takes the record, never restored, a restore's listing taking every record again | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
@@ -149,15 +153,16 @@ use crate::paykit::Paykit;
 use crate::protocol::{MissedItemMark, QueuedAsk};
 use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
+use crate::short_list::ShortList;
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 8. A record of another version, such as
+/// The schema version of Paykit's local records: 9. A record of another version, such as
 /// state an earlier development build or release candidate wrote, is refused where it is
 /// read, as a stored value that doesn't read; no earlier format is read or converted. Every
 /// way in refuses such state before it reads or writes anything else of Paykit's
 /// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
 /// an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 8;
+pub(crate) const LOCAL_VERSION: u32 = 9;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -323,7 +328,7 @@ impl Paykit {
     /// The value at protocol key `key`, read whole and bound to it ([`Stored::bind`]): `Err`
     /// for a store failure, and a corrupt store for a value that doesn't read, isn't its
     /// family's, or names another key than `key`. Never `None` for one that doesn't bind.
-    pub(crate) async fn local_get<T: Stored>(&self, key: &str) -> Result<Option<T>> {
+    pub(crate) async fn local_get<T: BoundRead>(&self, key: &str) -> Result<Option<T>> {
         match self
             .app
             .protocol_get(crate::protocol::BACKUP_NAME, key.as_bytes())
@@ -760,6 +765,11 @@ pub(crate) fn cx_get<T: Stored>(
         .map_err(|_| Fail::corrupt())
 }
 
+/// Whether a value is held at `key`, through the receive context, unread.
+pub(crate) fn cx_holds(cx: &ReceiveContext<'_>, key: &str) -> std::result::Result<bool, Fail> {
+    Ok(cx.local_get(key.as_bytes())?.is_some())
+}
+
 /// [`cx_get`] for a marker whose damage must hold rather than fail: `Some(None)` when a
 /// value is held at `key` but doesn't read or bind to it.
 pub(crate) fn cx_get_or_damaged<T: Stored>(
@@ -831,7 +841,7 @@ pub(crate) fn bound_view_scan<T: BoundRead>(
 }
 
 /// A value of a backup's Paykit layer at `key`, bound to it as every runtime read binds it.
-pub(crate) fn restored<T: Stored>(key: &[u8], value: &[u8], binder: &Binder<'_>) -> Result<T> {
+pub(crate) fn restored<T: BoundRead>(key: &[u8], value: &[u8], binder: &Binder<'_>) -> Result<T> {
     bound(key, value, binder)
 }
 
@@ -987,6 +997,8 @@ impl Stored for u64 {
             | StateKey::ServiceTime => Ok(()),
             // A generation recovered at follows another.
             StateKey::LossRecorded if *self > 0 => Ok(()),
+            // An empty short list keeps no number.
+            StateKey::ShortList(_) if *self > 0 => Ok(()),
             _ => corrupt(),
         }
     }
@@ -1166,6 +1178,7 @@ impl Stored for bool {
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
             | StateKey::CancelledRequest(_)
+            | StateKey::ShortListed(..)
                 if *self =>
             {
                 Ok(())
@@ -2371,6 +2384,43 @@ impl BoundRead for crate::deletions::RetainedEntry {
     }
 }
 
+impl sealed::Sealed for crate::deletions::RequestEvidence {}
+impl Stored for crate::deletions::RequestEvidence {
+    fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
+        let StateKey::KeptRequest(record) = family else {
+            return corrupt();
+        };
+        self.checked(record, binder).map(|_| ())
+    }
+}
+
+impl sealed::Sealed for crate::deletions::KeptRequest {}
+/// A signed request with its record as its check read it, so none is read twice. Any that
+/// fails is a corrupt store: a receipt is never judged as if its request said nothing.
+impl BoundRead for crate::deletions::KeptRequest {
+    fn read_at(_: &str, family: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let StateKey::KeptRequest(record) = family else {
+            return Err(PaykitError::corrupt());
+        };
+        let evidence = crate::deletions::RequestEvidence::read_bytes(bytes, binder)?;
+        let activity = evidence
+            .checked(record, binder)
+            .map_err(|_| PaykitError::corrupt())?;
+        Ok(Self { evidence, activity })
+    }
+}
+
+impl sealed::Sealed for crate::deletions::ReceiptsOf {}
+impl Stored for crate::deletions::ReceiptsOf {
+    fn bind(&self, key: &str, _: &StateKey, _: &Binder<'_>) -> Result<()> {
+        if self.stands_at(key) {
+            Ok(())
+        } else {
+            corrupt()
+        }
+    }
+}
+
 impl sealed::Sealed for crate::deletions::CreditHold {}
 impl Stored for crate::deletions::CreditHold {
     fn bind(&self, key: &str, _: &StateKey, _: &Binder<'_>) -> Result<()> {
@@ -2718,6 +2768,7 @@ pub(crate) mod key {
     use super::num;
 
     pub(crate) const RETAINED_RECEIPTS: &str = "rc/";
+    pub(crate) const KEPT_REQUESTS: &str = "rq/";
     pub(crate) const CREDIT_HOLDS: &str = "ch/";
     pub(crate) const SETTLEMENT_NOTICES: &str = "nt/settlement/";
     pub(crate) const SETTLEMENT_MARKS: &str = "sm/";
@@ -2738,6 +2789,18 @@ pub(crate) mod key {
     pub(crate) const RECEIPT_BATCHES: &str = "ri/";
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
+    }
+    /// The signed request kept of the request record `record`.
+    pub(crate) fn kept_request(record: &[u8; 32]) -> String {
+        format!("{KEPT_REQUESTS}{}", b64(record))
+    }
+    /// The receipts kept of the settlement `id` ([`crate::deletions::ReceiptsOf`]).
+    pub(crate) fn receipts_of_settlement(id: &[u8]) -> String {
+        format!("rcs/{}", b64(&pubky_dispatch_core::enc::hash(id)))
+    }
+    /// The receipts kept that `record` was credited with ([`crate::deletions::ReceiptsOf`]).
+    pub(crate) fn receipts_of_record(record: &[u8; 32]) -> String {
+        format!("rcr/{}", b64(record))
     }
     pub(crate) fn credit_hold(record: &[u8; 32]) -> String {
         format!("{CREDIT_HOLDS}{}", b64(record))
@@ -3447,6 +3510,16 @@ pub(crate) enum StateKey {
     },
     /// A signed receipt, bound to its record and signed receipt hash.
     RetainedReceipt([u8; 32]),
+    /// `rq/<request record key>`: the signed request of a recurring request.
+    KeptRequest([u8; 32]),
+    /// `rcs/<settlement hash>`: the receipts kept of a settlement.
+    ReceiptsOfSettlement([u8; 32]),
+    /// `rcr/<record key>`: the receipts kept of a record.
+    ReceiptsOfRecord([u8; 32]),
+    /// The number of a short list's members.
+    ShortList(ShortList),
+    /// A member of a short list.
+    ShortListed(ShortList, [u8; 32]),
     /// A credit restriction on a record from the previous installation.
     CreditHold([u8; 32]),
     /// `j/<attempt ID>`: a journal entry.
@@ -3841,6 +3914,9 @@ impl StateKey {
                 .is_ok()
                 .then(|| s.to_owned())
         };
+        if let Some(list) = ShortList::ALL.into_iter().find(|l| l.name() == text) {
+            return Some(Self::ShortList(list));
+        }
         Some(match text {
             "ld" => Self::ListDiscovery,
             "ct" => Self::CursorTime,
@@ -3872,6 +3948,9 @@ impl StateKey {
             "fb" => Self::FloorBatch,
             _ => {
                 let (family, rest) = text.split_once('/')?;
+                if let Some(list) = ShortList::ALL.into_iter().find(|l| l.name() == family) {
+                    return Some(Self::ShortListed(list, b64_32(rest)?));
+                }
                 match family {
                     "lrec" => Self::ListRecipient(b64_32(rest)?),
                     "lp" => {
@@ -3912,6 +3991,9 @@ impl StateKey {
                         }
                     }
                     "rc" => Self::RetainedReceipt(b64_32(rest)?),
+                    "rq" => Self::KeptRequest(b64_32(rest)?),
+                    "rcs" => Self::ReceiptsOfSettlement(b64_32(rest)?),
+                    "rcr" => Self::ReceiptsOfRecord(b64_32(rest)?),
                     "ri" | "ir" => {
                         let (record, rest) = rest.split_once('/')?;
                         let (hash, id) = rest.split_once('/')?;
@@ -4441,7 +4523,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 8, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 9, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4490,7 +4572,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":8,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":9,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -5047,7 +5129,8 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":7,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":9,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":8,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":10,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
@@ -5058,8 +5141,8 @@ mod tests {
         assert!(!other_version_held([(ct, current.as_slice())]));
         for other in [
             br#"{"v":3,"d":7}"#.as_slice(),
-            br#"{"v":7,"d":7}"#,
-            br#"{"v":9,"d":7}"#,
+            br#"{"v":8,"d":7}"#,
+            br#"{"v":10,"d":7}"#,
         ] {
             assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
         }
@@ -5077,7 +5160,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_raw_batch_ids_and_damage_to_their_reads() {
         // Sixteen bytes that also read as an envelope of another version.
-        let id = br#"{"v":9,"d":1234}"#;
+        let id = br#"{"v":8,"d":1234}"#;
         assert_eq!(id.len(), 16);
         let off = key::offline_batch(&AttemptId::from_bytes([5; 16]));
         assert!(!other_version_held([(off.as_bytes(), id.as_slice())]));
@@ -5112,12 +5195,12 @@ mod tests {
             // Any other length is the applied record, judged by its envelope.
             assert!(!other_version_held([(
                 at,
-                br#"{"v":8,"d":{"applied":1}}"#.as_slice()
+                br#"{"v":9,"d":{"applied":1}}"#.as_slice()
             )]));
             for other in [
                 br#"{"v":3,"d":{"applied":1}}"#.as_slice(),
-                br#"{"v":7,"d":{"applied":1}}"#,
-                br#"{"v":9,"d":{"applied":1}}"#,
+                br#"{"v":8,"d":{"applied":1}}"#,
+                br#"{"v":10,"d":{"applied":1}}"#,
             ] {
                 assert!(other_version_held([(at, other)]));
             }
@@ -5127,7 +5210,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_batch_ids_of_any_length_to_their_reads() {
         // Two IDs' worth of bytes that also read as an envelope of another version.
-        let ids = br#"{"v":9,"d":"abcdefghijklmnopqr"}"#;
+        let ids = br#"{"v":8,"d":"abcdefghijklmnopqr"}"#;
         assert_eq!(ids.len(), 32);
         let publication = PublicationKey {
             recipient: [1; 32],
@@ -5174,7 +5257,7 @@ mod tests {
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":8,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":9,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -5182,7 +5265,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":8}"#,
+            br#"{"v":9}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {
@@ -5306,6 +5389,23 @@ mod tests {
                 },
             ),
             (key::journal(&attempt), StateKey::Journal(attempt)),
+            (key::kept_request(&pubky), StateKey::KeptRequest(pubky)),
+            (
+                key::receipts_of_settlement(&[5; 32]),
+                StateKey::ReceiptsOfSettlement(pubky_dispatch_core::enc::hash(&[5; 32])),
+            ),
+            (
+                key::receipts_of_record(&pubky),
+                StateKey::ReceiptsOfRecord(pubky),
+            ),
+            (
+                ShortList::UnnamedReceipts.name().into(),
+                StateKey::ShortList(ShortList::UnnamedReceipts),
+            ),
+            (
+                ShortList::UnreadRecords.entry(&pubky),
+                StateKey::ShortListed(ShortList::UnreadRecords, pubky),
+            ),
             (
                 key::attempt_facts(&attempt),
                 StateKey::AttemptFacts(attempt),

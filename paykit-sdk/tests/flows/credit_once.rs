@@ -3,6 +3,8 @@
 //! names the settlement its receipt is for (Paykit wire 5.3, Settlement credited), so a
 //! method that can't say now which settlement an earlier proof names hides no credit.
 
+mod lookup;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -778,28 +780,6 @@ async fn credits(w: &World, shop: &mut Paykit, wallet: &mut Paykit, count: u8) {
 }
 
 #[tokio::test]
-async fn test_credit_once_reads_each_earlier_sale_and_receipt_once() {
-    // A credit looks through every earlier sale and every receipt retained, since one of
-    // them may be of the same settlement (Paykit spec 6, "Verified receipts"), each once:
-    // the pause check after it opens no sale again. So each earlier credited sale costs the
-    // next credit one opening of its record and one read of its receipt.
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let mut wallet = w.wallet("wallet").await;
-    let mut costs = Vec::new();
-    for n in 1..=4 {
-        let (_, record) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, [n; 32]).await;
-        let (binds, reads) = (shop.activity_binds(), shop.activity_reads());
-        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
-        costs.push((shop.activity_binds() - binds, shop.activity_reads() - reads));
-    }
-    for pair in costs.windows(2) {
-        assert_eq!(pair[1].0 - pair[0].0, 1, "records opened: {costs:?}");
-        assert_eq!(pair[1].1 - pair[0].1, 2, "with receipts read: {costs:?}");
-    }
-}
-
-#[tokio::test]
 async fn test_credit_once_retained_receipts_verify_each_certificate_once() {
     // The receipts a shop retained share the certificates of its own and of one payer: a
     // fresh handle verifies each once, and none on a repeat read.
@@ -842,18 +822,21 @@ fn edit_roles(row: &mut serde_json::Value, edit: impl FnOnce(String) -> String) 
 }
 
 #[tokio::test]
-async fn test_credit_once_damaged_retained_receipt_refuses_every_credit() {
-    // A retained receipt that doesn't read, isn't what its key names or fails a check may be
-    // of any settlement: no sale is credited while the shop holds one, whatever its damage,
-    // and the credit goes once the receipt reads again (Paykit spec 6, "Verified receipts").
+async fn test_credit_once_damaged_retained_receipt_refuses_the_credits_of_its_settlement() {
+    // A retained receipt that doesn't read, isn't what its key names or fails a check still
+    // stands at its settlement's look-up row: nothing paid in the settlement is judged while
+    // the shop holds one, whatever its damage, and another settlement is credited all the
+    // same (Paykit spec 6, "Verified receipts"; 8.1 step 4).
     use pubky_dispatch_client::app::{AppError, LocalWrite};
     use pubky_dispatch_client::store::StoreError;
     use pubky_dispatch_core::enc::b64;
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
-    credits(&w, &mut shop, &mut wallet, 1).await;
-    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    credited_without_a_mark(&w.bob, &mut shop, &first).await;
+    let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
     let rows = shop.app().protocol_scan("paykit", b"rc/").await.unwrap();
     let [(at, good)] = rows.as_slice() else {
         panic!("one retained receipt: {}", rows.len());
@@ -938,13 +921,18 @@ async fn test_credit_once_damaged_retained_receipt_refuses_every_credit() {
             );
         }
         assert!(!credited(&shop).await.contains(&second), "{name}");
+        assert!(
+            shop.verify_payment(&other).await.unwrap().is_some(),
+            "{name}"
+        );
         let mended = swap(&key, at, good.clone());
         shop.app_mut()
             .protocol_commit("paykit", &mended)
             .await
             .unwrap();
     }
-    assert!(shop.confirm_payment(&second).await.unwrap().is_some());
+    refused_as_credited_elsewhere(&mut shop, &second).await;
+    assert!(shop.confirm_payment(&other).await.unwrap().is_some());
 }
 
 #[tokio::test]

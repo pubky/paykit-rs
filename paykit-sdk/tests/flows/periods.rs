@@ -85,7 +85,11 @@ async fn requested(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> Request
 
 /// Alice's wallet accepts bob's monthly request, and the shop reads the acceptance. Returns
 /// the request and the shop's record of it.
-async fn subscribed(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> (RequestRef, [u8; 32]) {
+pub(crate) async fn subscribed(
+    w: &World,
+    shop: &mut Paykit,
+    wallet: &mut Paykit,
+) -> (RequestRef, [u8; 32]) {
     let request = requested(w, shop, wallet).await;
     wallet.accept_subscription(&request).await.unwrap();
     shop.receive(None).await.unwrap();
@@ -5615,7 +5619,7 @@ async fn test_periods_retention_rejects_a_signed_receipt_for_a_different_period_
 }
 
 /// Alice's payment to the fixed invoice with the proof and receipt signed by both apps.
-async fn signed_period_payment(
+pub(crate) async fn signed_period_payment(
     w: &World,
     shop: &Paykit,
     wallet: &Paykit,
