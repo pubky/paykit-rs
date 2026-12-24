@@ -1194,7 +1194,9 @@ itself. After any other error the call changed nothing. Until it is recorded, th
 subscription shows `RequestStatus::Cancelled` with no `stopped_by`, and another of the
 user's wallets may still pay it. Show that state as being cancelled, not as done, until
 `stopped_by` is set. A `PaykitError::Conflict` means that the user's other wallets kept
-writing the request through 3 tries: nothing was cancelled, so call it again.
+writing the request through 3 tries: nothing was cancelled, so call it again. When the
+user cancels again while the first cancellation still waits, the call finishes that one
+and answers `Refusal::Cancelled`, or names its batch again.
 
 ## Blocked counterparties
 
