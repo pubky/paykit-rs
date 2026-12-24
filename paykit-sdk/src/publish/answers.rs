@@ -1,81 +1,44 @@
-//! A publisher's bounded replies to one chosen recipient (Paykit spec 8.4).
+//! A publisher's replies to one chosen recipient (Paykit spec 8.4, "Answering a list request").
 
-use super::{
-    counter_unavailable, target, ListRecipient, ListReservation, COLLECTION, DAY, HOUR, SCOPE,
-};
+use super::offers::{ListOffer, OfferNamed};
+use super::{counter_unavailable, FirstDelivery, ListRecipient, ListReservation, HOUR, SCOPE};
 use crate::error::{PaykitError, Result};
+use crate::rail::ProofCheck;
 use crate::receive::{keep_local, local, Fail};
-use crate::state::{self, key};
+use crate::records::KeptMessage;
+use crate::state::{self, key, StateKey, Tx};
 use crate::Paykit;
-use paykit_lib::bodies::{PaymentProof, PrivatePaymentListRequest, PRIVATE_LIST_MAX_AGE_MS};
+use paykit_lib::bodies::{PaymentProof, PrivatePaymentListRequest};
 use paykit_lib::records::StoredMessage;
-use paykit_lib::{Kind, ListVersion};
+use paykit_lib::{Body, Kind, ListVersion};
 use pubky_dispatch_client::app::{
     AppError, Delivery, ReceiveContext, ReceiveReport, Refusal, WontDeliver,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
-const DAILY: usize = 4;
-const OTHER: usize = 16;
-
+/// A list request held, or a proof that counts as one.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Hint {
+    /// The version it names.
     version: Option<ListVersion>,
-    id: String,
+    /// The hash of its message. It names the request, not a place in the feed: a feed starts
+    /// again after a provider loss (Dispatch spec 12.6).
     hash: [u8; 32],
-    at: u64,
+    /// The newest version went again for this request, which names none and still waits for a
+    /// newer one.
+    resent: bool,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RequestsAnswered {
-    /// The signed hash of each request the version answers. It names them, not a place in the
-    /// feed: a feed starts again after a provider loss (Dispatch spec 12.6).
-    requests: Vec<[u8; 32]>,
-    named: Vec<ListVersion>,
-    last: Option<Hint>,
-    requested: bool,
-}
-
-impl RequestsAnswered {
-    pub(super) fn check(&self) -> Result<()> {
-        match &self.last {
-            Some(last)
-                if self.requests.contains(&last.hash)
-                    && last.version.is_none_or(|v| self.named.contains(&v)) =>
-            {
-                pubky_dispatch_core::json::check_uuid_v4(&last.id)?;
-            }
-            None if self.requests.is_empty() && self.named.is_empty() && !self.requested => {}
-            _ => return Err(PaykitError::corrupt()),
-        }
-        Ok(())
-    }
-
-    fn answers(&self, hint: &Hint) -> bool {
-        self.requests.contains(&hint.hash)
-    }
-}
-
+/// The newest version known to have arrived.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Offer {
+struct Arrived {
     version: ListVersion,
     id: String,
     hash: [u8; 32],
     first: u64,
-    expires: u64,
-    answered: Option<u64>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct LastAnswer {
-    request: Hint,
-    version: ListVersion,
-    id: String,
-    hash: [u8; 32],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,83 +50,52 @@ struct Repeat {
     previous: Option<u64>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+/// The latest proof of a payment to one single-use endpoint of `version`, which the payment
+/// method hasn't confirmed yet.
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Answers {
-    hints: Vec<Hint>,
-    offers: Vec<Offer>,
-    other: Vec<(ListVersion, u64)>,
-    daily: Vec<(ListVersion, u64)>,
-    last: Option<LastAnswer>,
-    last_repeat: Option<u64>,
-    repeat: Option<Repeat>,
+struct KeptProof {
+    version: ListVersion,
+    endpoint: String,
+    message: KeptMessage,
 }
 
-/// A verified permanent counter advanced beyond this installation's per-recipient
-/// answer history before it published again. The missing publications could have spent the
-/// hourly/daily or named-version bounds. The service read its own version was built on
-/// dates that uncertainty.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct MissingAnswers {
-    through: ListVersion,
-    seen: u64,
-    possible: usize,
-}
-
-impl MissingAnswers {
-    pub(super) fn check(&self, current: ListVersion) -> Result<()> {
-        if !(1..=DAILY).contains(&self.possible) || self.through >= current {
+impl KeptProof {
+    /// The message is bound as every kept message is: a proof from `recipient`, accepted, of
+    /// a payment to this app from the version and endpoint it is kept for.
+    fn check(&self, recipient: &[u8; 32], binder: &state::Binder<'_>) -> Result<()> {
+        self.message
+            .check_members(&StateKey::ListRecipient(*recipient))?;
+        let message = self.message.stored(binder.identity())?;
+        let Body::PaymentProof(proof) = message.body() else {
+            return Err(PaykitError::corrupt());
+        };
+        if message.sender() != *recipient
+            || message.accepted_at().is_none()
+            || binder
+                .app_id()
+                .is_some_and(|app| proof.payment_app_id != app)
+            || proof.list_version != Some(self.version)
+            || proof.payment_endpoint_identifier.as_str() != self.endpoint
+        {
             return Err(PaykitError::corrupt());
         }
         Ok(())
     }
+}
 
-    pub(super) fn after(
-        prior: Option<&ListReservation>,
-        generation: u64,
-        counter: u64,
-        seen: u64,
-        accepted: bool,
-    ) -> Result<Option<Self>> {
-        let inherited = prior.and_then(|issue| issue.missing);
-        let known = prior
-            .filter(|r| r.generation == generation)
-            .map_or(0, |r| r.counter);
-        let skipped = counter.saturating_sub(known);
-        let uncertain = prior.is_some_and(|r| r.answer.requested && !accepted);
-        if skipped == 0 && !uncertain {
-            return Ok(inherited);
-        }
-        let through = if skipped > 0 {
-            ListVersion::new(generation, counter)?
-        } else {
-            let issue = prior.ok_or_else(PaykitError::corrupt)?;
-            ListVersion::new(issue.generation, issue.counter)?
-        };
-        let outstanding = inherited
-            .filter(|gap| seen < gap.seen.saturating_add(DAY))
-            .map_or(0, |gap| gap.possible);
-        let count = skipped.min(DAILY as u64) as usize + usize::from(uncertain);
-        Ok(Some(Self {
-            through,
-            seen,
-            possible: DAILY.min(count + outstanding),
-        }))
-    }
-
-    fn holds(self, hint: &Hint, now: u64) -> bool {
-        hint.version.is_some_and(|named| {
-            // An offer that already existed can remain tracked until 30 days after
-            // expiry. Other arbitrary named pairs are remembered for 30 days.
-            let retained = if named <= self.through {
-                2 * PRIVATE_LIST_MAX_AGE_MS
-            } else {
-                PRIVATE_LIST_MAX_AGE_MS
-            };
-            now < self.seen.saturating_add(retained)
-        })
-    }
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Answers {
+    /// The latest request that names no version, the latest that names the newest one, and
+    /// the latest that names another, each until it is answered.
+    hints: Vec<Hint>,
+    /// The unconfirmed proofs that decide whether a newer version goes
+    /// ([`ListReservation::awaits_payment_to`]).
+    proofs: Vec<KeptProof>,
+    arrived: Option<Arrived>,
+    last_repeat: Option<u64>,
+    repeat: Option<Repeat>,
 }
 
 pub(super) enum Reply {
@@ -172,84 +104,99 @@ pub(super) enum Reply {
     Repeat,
 }
 
-impl Answers {
-    pub(super) fn issues(&self) -> impl Iterator<Item = (ListVersion, &str, [u8; 32])> {
-        self.offers
-            .iter()
-            .map(|offer| (offer.version, offer.id.as_str(), offer.hash))
-            .chain(
-                self.last
-                    .iter()
-                    .map(|answer| (answer.version, answer.id.as_str(), answer.hash)),
-            )
+/// What the newest version leaves to the requests held (Paykit spec 8.4, "Answering a list
+/// request").
+#[derive(Clone, Copy)]
+struct Newest {
+    version: ListVersion,
+    /// It expired, or the client gave it up before it was seen to arrive: it never goes again.
+    spent: bool,
+    /// A newer version may go now.
+    replaceable: bool,
+}
+
+impl Newest {
+    /// Whether only a newer version answers `hint`.
+    fn needs_newer(self, hint: &Hint) -> bool {
+        self.spent || hint.version.is_none_or(|named| named == self.version)
     }
 
-    pub(super) fn check(&self) -> Result<()> {
-        if self.daily.len() > DAILY
-            || self.other.len() > OTHER
-            || self
-                .offers
-                .windows(2)
-                .any(|pair| pair[0].version >= pair[1].version)
-            || self.hints.len() > self.offers.len().saturating_add(OTHER + 2)
-            || self
-                .hints
+    /// Whether this version sent again answers `hint`, or serves it while it waits.
+    fn serves(self, hint: &Hint) -> bool {
+        !self.spent
+            && match hint.version {
+                Some(named) => named != self.version,
+                None => !self.replaceable && !hint.resent,
+            }
+    }
+}
+
+impl ListReservation {
+    fn version(&self) -> Result<ListVersion> {
+        Ok(ListVersion::new(self.generation, self.counter)?)
+    }
+
+    /// Whether a payment to a single-use endpoint of `version` decides when a newer version
+    /// than this one goes: this version, and the one the counterparty's word was about while
+    /// only that word brought this one (Paykit spec 8.4, "Answering a list request").
+    fn awaits_payment_to(&self, version: ListVersion) -> bool {
+        !self.paid && (self.word == Some(version) || self.version().ok() == Some(version))
+    }
+
+    /// The payment method confirmed a payment to a single-use endpoint of `version`.
+    fn payment_shows(&mut self, version: ListVersion) {
+        if self.version().ok() == Some(version) {
+            self.paid = true;
+        } else {
+            self.word = None;
+        }
+    }
+}
+
+impl Answers {
+    pub(super) fn issues(&self) -> impl Iterator<Item = (ListVersion, &str, [u8; 32])> {
+        self.arrived
+            .iter()
+            .map(|arrived| (arrived.version, arrived.id.as_str(), arrived.hash))
+    }
+
+    /// Check what is held of `recipient`: one request naming each version, one proof for each
+    /// version and endpoint, and every proof a message kept from `recipient`.
+    pub(super) fn check(&self, recipient: &[u8; 32], binder: &state::Binder<'_>) -> Result<()> {
+        let mut named = HashSet::new();
+        let mut proven = HashSet::new();
+        if !self.hints.iter().all(|hint| named.insert(hint.version))
+            || !self
+                .proofs
                 .iter()
-                .map(|hint| hint.version)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != self.hints.len()
+                .all(|kept| proven.insert((kept.version, kept.endpoint.as_str())))
         {
             return Err(PaykitError::corrupt());
         }
-        for offer in &self.offers {
-            pubky_dispatch_core::json::check_uuid_v4(&offer.id)?;
+        for kept in &self.proofs {
+            kept.check(recipient, binder)?;
         }
-        for hint in &self.hints {
-            pubky_dispatch_core::json::check_uuid_v4(&hint.id)?;
+        if let Some(arrived) = &self.arrived {
+            pubky_dispatch_core::json::check_uuid_v4(&arrived.id)?;
         }
         if let Some(repeat) = &self.repeat {
             pubky_dispatch_core::json::check_uuid_v4(&repeat.id)?;
         }
-        if let Some(last) = &self.last {
-            pubky_dispatch_core::json::check_uuid_v4(&last.request.id)?;
-            pubky_dispatch_core::json::check_uuid_v4(&last.id)?;
-        }
         Ok(())
     }
 
-    /// Restoring two snapshots preserves distinct answers even when both inbox
-    /// acceptances used the same millisecond. A restored request never chooses a recipient.
+    /// Restoring two snapshots keeps what each knows to have arrived or gone again. A restored
+    /// request never chooses a recipient, and no proof counts for the withdrawal a restore
+    /// owes.
     pub(super) fn retain_history(&mut self, other: Self) {
-        self.hints.clear();
-        for offer in other.offers {
-            if let Some(known) = self.offers.iter_mut().find(|o| o.version == offer.version) {
-                known.expires = known.expires.max(offer.expires);
-                known.answered = known.answered.max(offer.answered);
-            } else {
-                self.offers.push(offer);
-            }
-        }
-        self.offers.sort_by_key(|offer| offer.version);
-        for (version, at) in other.other {
-            self.remember(version, at);
-        }
-        for (version, at) in other.daily {
-            if let Some(known) = self.daily.iter_mut().find(|(v, _)| *v == version) {
-                known.1 = known.1.max(at);
-            } else {
-                self.daily.push((version, at));
-            }
-        }
-        self.daily.sort_by_key(|(_, at)| *at);
-        self.daily.drain(..self.daily.len().saturating_sub(DAILY));
+        self.clear_requests();
         self.last_repeat = self.last_repeat.max(other.last_repeat);
-        if other.last.as_ref().is_some_and(|incoming| {
-            self.last
+        if other.arrived.as_ref().is_some_and(|incoming| {
+            self.arrived
                 .as_ref()
                 .is_none_or(|held| incoming.version > held.version)
         }) {
-            self.last = other.last;
+            self.arrived = other.arrived;
         }
     }
 
@@ -262,98 +209,42 @@ impl Answers {
         self.repeat.is_some()
     }
 
-    pub(super) fn clear_hints(&mut self) {
+    /// Drop the requests held and the proofs kept for them.
+    pub(super) fn clear_requests(&mut self) {
         self.hints.clear();
+        self.proofs.clear();
         self.repeat = None;
     }
 
-    fn note(&mut self, hint: Hint, reserved: Option<ListVersion>) {
-        self.hints
-            .retain(|previous| previous.version != hint.version);
+    /// Hold `hint`, in place of an earlier one naming the same version. `newest` is the version
+    /// signed last; of the requests naming another, all answered alike, only the latest stays.
+    fn note(&mut self, hint: Hint, newest: Option<ListVersion>) {
+        self.hints.retain(|held| held.version != hint.version);
         self.hints.push(hint);
-        // Keep all tracked offers, the unsettled original, a request naming none,
-        // and the most recent sixteen other versions from this recipient.
-        let mut others = 0;
-        self.hints.reverse();
-        self.hints.retain(|hint| {
-            if hint.version.is_none()
-                || hint.version == reserved
-                || self
-                    .offers
-                    .iter()
-                    .any(|offer| Some(offer.version) == hint.version)
-            {
-                return true;
-            }
-            others += 1;
-            others <= OTHER
-        });
-        self.hints.reverse();
-    }
-
-    fn remember(&mut self, version: ListVersion, at: u64) {
-        if let Some(offer) = self
-            .offers
-            .iter_mut()
-            .find(|offer| offer.version == version)
-        {
-            offer.answered = Some(offer.answered.map_or(at, |held| held.max(at)));
-        } else {
-            let mut latest = at;
-            self.other.retain(|(v, held)| {
-                if *v == version {
-                    latest = latest.max(*held);
-                }
-                *v != version
-            });
-            self.other.push((version, latest));
-            self.other.sort_by_key(|(_, at)| *at);
-            if self.other.len() > OTHER {
-                self.other.remove(0);
-            }
-        }
-    }
-
-    fn prune(&mut self, now: u64) {
-        self.daily.retain(|(_, at)| now < at.saturating_add(DAY));
-        self.other
-            .retain(|(_, at)| now < at.saturating_add(PRIVATE_LIST_MAX_AGE_MS));
-        // The newest that arrived stays, however old: the version after it asks for it
-        // ([`Answers::arrived_before`]).
-        let newest = self.offers.last().map(|offer| offer.version);
-        let expired = self
-            .offers
-            .extract_if(.., |offer| {
-                Some(offer.version) != newest
-                    && now >= offer.expires.saturating_add(PRIVATE_LIST_MAX_AGE_MS)
-            })
-            .filter_map(|o| Some((o.version, o.answered?)))
-            .collect::<Vec<_>>();
-        for (version, at) in expired {
-            if now < at.saturating_add(PRIVATE_LIST_MAX_AGE_MS) {
-                self.remember(version, at);
-            }
-        }
+        let other = |hint: &Hint| hint.version.is_some() && hint.version != newest;
+        let latest = self.hints.iter().rfind(|hint| other(hint)).map(|h| h.hash);
+        self.hints
+            .retain(|hint| !other(hint) || Some(hint.hash) == latest);
     }
 
     pub(super) fn first(&self, issue: &ListReservation) -> Option<u64> {
-        self.offers
-            .last()
-            .filter(|offer| {
-                offer.version.generation() == issue.generation
-                    && offer.version.counter() == issue.counter
-                    && offer.id == issue.id
-                    && offer.hash == issue.hash
+        self.arrived
+            .as_ref()
+            .filter(|arrived| {
+                arrived.version.generation() == issue.generation
+                    && arrived.version.counter() == issue.counter
+                    && arrived.id == issue.id
+                    && arrived.hash == issue.hash
             })
-            .map(|offer| offer.first)
+            .map(|arrived| arrived.first)
     }
 
     /// Whether the version before `version` arrived, or there was none in its generation.
     pub(super) fn arrived_before(&self, version: ListVersion) -> bool {
         version.counter() == 1
-            || self.offers.last().is_some_and(|offer| {
-                offer.version.generation() == version.generation()
-                    && offer.version.counter() == version.counter() - 1
+            || self.arrived.as_ref().is_some_and(|arrived| {
+                arrived.version.generation() == version.generation()
+                    && arrived.version.counter() == version.counter() - 1
             })
     }
 
@@ -363,166 +254,124 @@ impl Answers {
         first: u64,
         same_choice: bool,
     ) -> Result<bool> {
-        let version = ListVersion::new(issue.generation, issue.counter)?;
-        if self.offers.last().is_some_and(|o| o.version >= version) {
+        let version = issue.version()?;
+        if self.arrived.as_ref().is_some_and(|a| a.version >= version) {
             return Ok(false);
         }
-        self.prune(first);
         self.repeat = None;
-        if issue.answer.requested {
-            self.daily.push((version, first));
-            // The host may set a list past the bound: the latest ones decide it.
-            self.daily.sort_by_key(|(_, at)| *at);
-            self.daily.drain(..self.daily.len().saturating_sub(DAILY));
-        }
-        if let Some(request) = &issue.answer.last {
-            self.last = Some(LastAnswer {
-                request: request.clone(),
-                version,
-                id: issue.id.clone(),
-                hash: issue.hash,
-            });
-        }
-        for &named in &issue.answer.named {
-            self.remember(named, first);
-        }
         if same_choice {
-            self.hints.retain(|hint| !issue.answer.answers(hint));
+            self.hints
+                .retain(|hint| !issue.answers.contains(&hint.hash));
         }
-        let mut answered = None;
-        self.other.retain(|(named, at)| {
-            if *named == version {
-                answered = Some(*at);
-            }
-            *named != version
-        });
-        self.offers.push(Offer {
+        self.arrived = Some(Arrived {
             version,
             id: issue.id.clone(),
             hash: issue.hash,
             first,
-            expires: issue.expires,
-            answered,
         });
         Ok(true)
     }
 
-    fn needs_newer(&self, hint: &Hint, newest: ListVersion) -> bool {
-        let Some(version) = hint.version else {
-            return true;
-        };
-        if self.other.iter().any(|(named, _)| *named == version) {
-            return false;
-        }
-        self.offers
-            .iter()
-            .find(|offer| offer.version == version)
-            .is_none_or(|offer| {
-                let expires = offer
-                    .expires
-                    .min(offer.first.saturating_add(PRIVATE_LIST_MAX_AGE_MS));
-                offer.answered.is_none() && (version == newest || hint.at >= expires)
-            })
+    /// What `issue`, the version signed last, leaves to the requests at the service time `now`.
+    fn newest(&self, issue: &ListReservation, now: u64) -> Result<Newest> {
+        let expired = now >= issue.expires;
+        let given_up = issue.delivery != FirstDelivery::Open && self.first(issue).is_none();
+        Ok(Newest {
+            version: issue.version()?,
+            spent: expired || given_up,
+            replaceable: expired || issue.paid || issue.word.is_none(),
+        })
     }
 
-    /// What the requests held are owed. `newer` is false for a list whose newer version only
-    /// the host's change signs: a request that needs one then waits for it, and hides no
-    /// repeat owed to another.
-    pub(super) fn decision(
-        &mut self,
-        now: u64,
-        newest: ListVersion,
-        missing: Option<MissingAnswers>,
-        newer: bool,
-    ) -> Reply {
-        self.prune(now);
-        let capacity = newer && self.has_capacity(now, missing);
-        let mut repeat = self.repeat.is_some();
-        for hint in &self.hints {
-            if !self.needs_newer(hint, newest) {
-                repeat = true;
-            } else if capacity && !missing.is_some_and(|gap| gap.holds(hint, now)) {
-                return Reply::Newer;
-            }
-        }
-        if repeat {
+    /// What the requests held are owed after `issue`, the version signed last. `newer` is false
+    /// for a list whose newer version only the host's change signs: a request that needs one
+    /// then waits for it, and hides no repeat owed to another.
+    pub(super) fn decision(&self, issue: &ListReservation, now: u64, newer: bool) -> Result<Reply> {
+        Ok(if newer && self.owes_newer(issue, now)?.is_some() {
+            Reply::Newer
+        } else if self.repeats(issue, now)? {
             Reply::Repeat
         } else {
             Reply::Wait
-        }
+        })
     }
 
-    /// Whether the daily bound on newer versions in answer to a recipient lets another go.
-    fn has_capacity(&self, now: u64, missing: Option<MissingAnswers>) -> bool {
-        let unknown = missing
-            .filter(|gap| now < gap.seen.saturating_add(DAY))
-            .map_or(0, |gap| gap.possible);
-        self.daily.len() + unknown < DAILY
-    }
-
-    /// The requests held that `issue`, of version `newest`, answers neither as it was signed
-    /// nor sent again.
-    fn unanswered<'a>(
-        &'a self,
-        issue: &'a ListReservation,
-        newest: ListVersion,
-    ) -> impl Iterator<Item = &'a Hint> {
-        self.hints
+    /// Whether the counterparty is owed a version newer than `issue`, the version signed last,
+    /// now: `Some(true)` when it named `issue` itself as used.
+    pub(super) fn owes_newer(&self, issue: &ListReservation, now: u64) -> Result<Option<bool>> {
+        let newest = self.newest(issue, now)?;
+        Ok(self
+            .hints
             .iter()
-            .filter(move |hint| !issue.answer.answers(hint) && self.needs_newer(hint, newest))
+            .filter(|hint| newest.replaceable && newest.needs_newer(hint))
+            .map(|hint| hint.version == Some(newest.version))
+            .max())
     }
 
-    /// Whether the counterparty asked for or paid from its list since `issue` was signed, and
-    /// only a newer one answers it.
-    pub(super) fn asked_since(&self, issue: &ListReservation) -> Result<bool> {
-        let newest = ListVersion::new(issue.generation, issue.counter)?;
-        Ok(self.unanswered(issue, newest).next().is_some())
+    /// Whether `issue`, the version signed last, is to go again.
+    pub(super) fn repeats(&self, issue: &ListReservation, now: u64) -> Result<bool> {
+        let newest = self.newest(issue, now)?;
+        Ok(self.repeat.is_some() || self.hints.iter().any(|hint| newest.serves(hint)))
     }
 
-    /// Whether the counterparty is owed a version newer than `issue`, of version `newest`,
-    /// within the bounds on answers: `Some(true)` when it named `issue` itself as used. No
-    /// version that may be missing here can have answered for that one, which this copy signed
-    /// after them, so only the daily bound holds it.
-    pub(super) fn owes_newer(
-        &mut self,
-        now: u64,
+    /// The version the counterparty's word is about, when only that word brings the next
+    /// version after `issue`, signed last (Paykit spec 8.4, "Answering a list request"): the
+    /// version a request names, or `issue`'s for one naming none. `None` when the next one goes
+    /// for another reason: a payment that shows, the renewal due, or the host's own choice.
+    pub(super) fn word_after(
+        &self,
         issue: &ListReservation,
-        newest: ListVersion,
-        missing: Option<MissingAnswers>,
-    ) -> Option<bool> {
-        self.prune(now);
-        if !self.has_capacity(now, missing) {
-            return None;
+        now: u64,
+    ) -> Result<Option<ListVersion>> {
+        if issue.paid || issue.aging(now) {
+            return Ok(None);
         }
-        self.unanswered(issue, newest)
-            .filter_map(|hint| {
-                let used = hint.version == Some(newest);
-                (used || !missing.is_some_and(|gap| gap.holds(hint, now))).then_some(used)
-            })
-            .max()
+        if issue.word.is_some() {
+            // It goes in place of a version that never arrived, which counts all the same.
+            return Ok(issue.word.filter(|_| self.first(issue).is_none()));
+        }
+        let newest = self.newest(issue, now)?;
+        Ok(self
+            .hints
+            .iter()
+            .filter(|hint| newest.needs_newer(hint))
+            // A version above the newest one is none this app signed.
+            .map(|hint| hint.version.filter(|named| *named <= newest.version))
+            .reduce(|earlier, later| later.or(earlier))
+            .map(|named| named.unwrap_or(newest.version)))
     }
 
-    /// Whether sending `newest` again answers a request held.
-    pub(super) fn repeats(&self, newest: ListVersion) -> bool {
-        self.repeat.is_some()
-            || self
-                .hints
-                .iter()
-                .any(|hint| !self.needs_newer(hint, newest))
+    /// The requests the next version answers, by the hash of their messages.
+    pub(super) fn requests(&self) -> Vec<[u8; 32]> {
+        self.hints.iter().map(|hint| hint.hash).collect()
     }
 
-    /// A repeat satisfies live older or already answered hints while an independent
-    /// request for a newer issue may still be waiting for daily capacity.
-    pub(super) fn take_repeat_hints(&mut self, newest: ListVersion) -> bool {
+    /// Whether `newest` sent again serves a request held. One naming a version is answered by
+    /// it; one naming none still waits for a newer version.
+    fn take_repeat_hints(&mut self, newest: Newest) -> bool {
         let mut repeating = false;
-        for hint in std::mem::take(&mut self.hints) {
-            if self.needs_newer(&hint, newest) {
-                self.hints.push(hint);
-            } else {
-                repeating = true;
+        self.hints.retain_mut(|hint| {
+            if !newest.serves(hint) {
+                return true;
             }
-        }
+            repeating = true;
+            hint.resent = true;
+            hint.version.is_none()
+        });
         repeating
+    }
+
+    /// Keep `proof`, sent as `stored`, of a payment to a single-use endpoint of `version`, in
+    /// place of an earlier one for that endpoint.
+    fn keep_proof(&mut self, version: ListVersion, proof: &PaymentProof, stored: &StoredMessage) {
+        let endpoint = proof.payment_endpoint_identifier.as_str();
+        self.proofs
+            .retain(|kept| kept.version != version || kept.endpoint != endpoint);
+        self.proofs.push(KeptProof {
+            version,
+            endpoint: endpoint.to_owned(),
+            message: KeptMessage::of(stored),
+        });
     }
 
     pub(super) fn bound_repeat(&mut self, now: u64) {
@@ -543,12 +392,8 @@ impl Answers {
                 return Ok(true);
             }
         }
-        let version = ListVersion::new(issue.generation, issue.counter)?;
-        let repeating = self.take_repeat_hints(version);
-        let last = self
-            .last_repeat
-            .max(last_repeat)
-            .max(issue.missing.map(|gap| gap.seen));
+        let repeating = self.take_repeat_hints(self.newest(issue, now)?);
+        let last = self.last_repeat.max(last_repeat);
         if !repeating || last.is_some_and(|at| now < at.saturating_add(HOUR)) {
             return Ok(false);
         }
@@ -559,15 +404,6 @@ impl Answers {
             previous,
         });
         Ok(true)
-    }
-
-    pub(super) fn answer(&self, requested: bool) -> RequestsAnswered {
-        RequestsAnswered {
-            requests: self.hints.iter().map(|h| h.hash).collect(),
-            last: self.hints.last().cloned(),
-            named: self.hints.iter().filter_map(|h| h.version).collect(),
-            requested,
-        }
     }
 }
 
@@ -592,18 +428,19 @@ fn observe_named(
 /// A payer's proof of a payment to an endpoint of this app's list names the exact version
 /// it paid from, bound to this app and that payer (Paykit wire 4.10): like a list request
 /// naming it, it shows that version arrived (Paykit spec 9, "Deliveries of unknown
-/// outcome"), whether or not the payment is credited. One that names a single-use endpoint of
-/// the current list is owed a newer list as a request naming that version is, under the same
-/// bounds (Paykit spec 8.4, "Answering a list request"), so it is held as one.
+/// outcome"), whether or not the payment is credited. One that names a single-use endpoint
+/// counts as a request naming the newest version, and is kept until the payment method
+/// confirms its payment ([`Paykit::ask_of_list_payments`]; Paykit spec 8.4, "Answering a list
+/// request").
 pub(crate) fn note_proof(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
     proof: &PaymentProof,
 ) -> std::result::Result<(), Fail> {
-    if proof.list_version.is_none()
-        || proof.payment_app_id != cx.app_id()
-        || !cx.cert().holds_scope(SCOPE)
-    {
+    let Some(version) = proof.list_version else {
+        return Ok(());
+    };
+    if proof.payment_app_id != cx.app_id() || !cx.cert().holds_scope(SCOPE) {
         return Ok(());
     }
     let sender = stored.sender();
@@ -612,52 +449,49 @@ pub(crate) fn note_proof(
         return Ok(());
     };
     let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?;
-    if take_proof(&mut recipient, held, stored, proof)? {
+    let offer = state::cx_get::<ListOffer>(cx, &key::list_offer(&sender, version))?;
+    if take_proof(&mut recipient, held, offer, version, stored, proof)? {
         keep_local(cx, local(&at, &recipient)?);
     }
     Ok(())
 }
 
-/// What `proof`, of a payment to this app and sent as `stored`, says of the list `held`
-/// ([`note_proof`]). Whether `recipient` changed.
+/// What `proof`, of a payment to this app from `version` of its list and sent as `stored`,
+/// says of the list `held` ([`note_proof`]). `offer` is what `version` offered its sender.
+/// Whether `recipient` changed.
 fn take_proof(
     recipient: &mut ListRecipient,
     held: Option<ListReservation>,
+    offer: Option<ListOffer>,
+    version: ListVersion,
     stored: &StoredMessage,
     proof: &PaymentProof,
 ) -> std::result::Result<bool, Fail> {
-    let Some(version) = proof.list_version else {
+    let Some(issue) = held else {
         return Ok(false);
     };
     // Only a nonempty list can be paid from: a proof naming a withdrawal's version shows
     // nothing, since counters are sequential and a payer holding one version can name the
     // next without having it. Nor can one the counterparty never got be paid from.
-    let held = held.filter(|issue| {
-        issue.revision.is_some() && issue.delivery != super::FirstDelivery::Undelivered
-    });
-    let changed = observe_version(recipient, held.as_ref(), Some(version), stored)?;
-    let current = held.is_some_and(|issue| {
-        issue.choice == recipient.choice
-            && issue.revision == recipient.revision()
-            && ListVersion::new(issue.generation, issue.counter).ok() == Some(version)
-    });
+    let payable = issue.revision.is_some() && issue.delivery != FirstDelivery::Undelivered;
+    let newest = issue.version().ok() == Some(version);
+    let changed = payable && observe_version(recipient, Some(&issue), Some(version), stored)?;
     // Paying a reusable endpoint of the list uses nothing up.
-    let used = recipient
-        .endpoints
-        .get(proof.payment_endpoint_identifier.as_str())
-        .is_some_and(|endpoint| endpoint.single_use);
-    if !current || !used {
+    let used = offer.is_some_and(|offer| offer.single_use(&proof.payment_endpoint_identifier));
+    if !used || !issue.awaits_payment_to(version) || newest && !payable {
         return Ok(changed);
     }
-    recipient.answers.note(
-        Hint {
-            version: Some(version),
-            id: stored.message().msg_id.clone(),
-            hash: stored.hash(),
-            at: stored.accepted_at().ok_or_else(Fail::corrupt)?,
-        },
-        Some(version),
-    );
+    recipient.answers.keep_proof(version, proof, stored);
+    if newest && issue.choice == recipient.choice && issue.revision == recipient.revision() {
+        recipient.answers.note(
+            Hint {
+                version: Some(version),
+                hash: stored.hash(),
+                resent: false,
+            },
+            Some(version),
+        );
+    }
     Ok(true)
 }
 
@@ -727,15 +561,14 @@ pub(crate) fn note(
     let held = state::cx_get::<ListReservation>(cx, &key::list_reservation(&sender))?;
     observe_named(cx.app_id(), &mut recipient, held.as_ref(), request, stored)?;
     let reserved = held
-        .map(|r| ListVersion::new(r.generation, r.counter))
-        .transpose()?;
-    let accepted = stored.accepted_at().ok_or_else(Fail::corrupt)?;
+        .map(|issue| issue.version())
+        .transpose()
+        .map_err(|_| Fail::corrupt())?;
     recipient.answers.note(
         Hint {
             version: request.held_version,
-            id: stored.message().msg_id.clone(),
             hash: stored.hash(),
-            at: accepted,
+            resent: false,
         },
         reserved,
     );
@@ -750,13 +583,13 @@ impl Paykit {
     /// copy can't be known, and for a sender it shows blocked or flagged, the proof gives no
     /// evidence, and the payer's own list request covers it later (Paykit spec 8.1, 8.4, 9).
     pub(crate) async fn note_kept_proof(&mut self, stored: &StoredMessage) -> Result<()> {
-        let paykit_lib::Body::PaymentProof(proof) = stored.body() else {
+        let Body::PaymentProof(proof) = stored.body() else {
             return Ok(());
         };
-        if proof.list_version.is_none()
-            || proof.payment_app_id != self.app_id()
-            || !self.holds(SCOPE)
-        {
+        let Some(version) = proof.list_version else {
+            return Ok(());
+        };
+        if proof.payment_app_id != self.app_id() || !self.holds(SCOPE) {
             return Ok(());
         }
         let sender = stored.sender();
@@ -774,97 +607,79 @@ impl Paykit {
         let held = self
             .local_get::<ListReservation>(&key::list_reservation(&sender))
             .await?;
-        if take_proof(&mut recipient, held, stored, proof).map_err(|_| PaykitError::corrupt())? {
+        let offer = self
+            .local_get::<ListOffer>(&key::list_offer(&sender, version))
+            .await?;
+        if take_proof(&mut recipient, held, offer, version, stored, proof)
+            .map_err(|_| PaykitError::corrupt())?
+        {
             self.local_put(&at, &recipient).await?;
         }
         Ok(())
     }
 
-    /// Drop the requests held from `recipient`: another copy of the app replaced or withdrew
-    /// its list since, so they are that copy's to answer ([`Paykit::repeated_base`]).
-    pub(super) async fn leave_requests(&mut self, recipient: &mut ListRecipient) -> Result<()> {
-        recipient.answers.clear_hints();
-        self.local_put(&key::list_recipient(&recipient.recipient), recipient)
-            .await
-    }
-
-    /// A restore can cross a provider generation. A new counter starts at one, while
-    /// the recipient's answer limits still cover the previous generation's sends.
-    pub(super) async fn earlier_list_answers(
-        &self,
-        recipient: &ListRecipient,
-        current: Option<MissingAnswers>,
-        now: u64,
-    ) -> Result<Option<MissingAnswers>> {
-        let Some((generation, restored)) = recipient.restored_generation else {
-            return Ok(current);
-        };
-        if now >= restored.saturating_add(2 * PRIVATE_LIST_MAX_AGE_MS) {
-            return Ok(current);
+    /// Ask the payment method about the proofs kept from `recipient` while a request of its
+    /// is held, and keep in `issue`, the version signed last, what shows (Paykit spec 8.4,
+    /// "Answering a list request"). Nothing is asked about a blocked counterparty's, whose
+    /// proofs stay. No request is made to the Dispatch.
+    pub(super) async fn ask_of_list_payments(
+        &mut self,
+        recipient: &mut ListRecipient,
+        issue: &mut ListReservation,
+    ) -> Result<()> {
+        let kept = recipient.answers.proofs.len();
+        if kept == 0 {
+            return Ok(());
         }
-        let mut possible = 0usize;
-        let mut through = None;
-        if self
-            .local_get::<bool>(key::LIST_DISCOVERY)
-            .await?
-            .unwrap_or(false)
+        if self.service_time().is_some_and(|now| now >= issue.expires) {
+            recipient.answers.proofs.clear();
+        }
+        if recipient.answers.has_requests()
+            && !self.counterparty_blocked(&recipient.recipient).await?
         {
-            // The still incomplete inventory can contain an earlier key for this recipient.
-            possible = DAILY;
-            through = Some(ListVersion::new(
-                generation - 1,
-                pubky_dispatch_core::json::MAX_INT,
-            )?);
-        } else {
-            for record in self.app.records_of(COLLECTION).await? {
-                let Some(past) = record
-                    .policy
-                    .permanent
-                    .as_ref()
-                    .and_then(|p| p.generation)
-                    .filter(|past| *past < generation)
-                else {
-                    continue;
-                };
-                let expected = target(&self.app_id(), &recipient.recipient, past);
-                if self.app.record_key(&expected)? != record.key {
-                    continue;
-                }
-                let known = recipient
-                    .answers
-                    .offers
-                    .iter()
-                    .filter(|offer| offer.version.generation() == past)
-                    .map(|offer| offer.version.counter())
-                    .max()
-                    .unwrap_or(0);
-                let counter = match self.publication_at(&record).await {
-                    Ok(issue) => issue.counter,
-                    Err(error) if crate::hold::local_failure(&error) => return Err(error),
-                    Err(_) => pubky_dispatch_core::json::MAX_INT,
-                };
-                if counter > known {
-                    through = through.max(Some(ListVersion::new(past, counter)?));
-                    possible = DAILY.min(possible + (counter - known).min(DAILY as u64) as usize);
+            for proof in &recipient.answers.proofs {
+                if issue.awaits_payment_to(proof.version) && self.list_payment_shows(proof).await? {
+                    issue.payment_shows(proof.version);
                 }
             }
         }
-        let Some(through) = through else {
-            return Ok(current);
+        recipient
+            .answers
+            .proofs
+            .retain(|proof| issue.awaits_payment_to(proof.version));
+        if recipient.answers.proofs.len() == kept {
+            return Ok(());
+        }
+        let mut tx = Tx::default();
+        tx.put(&key::list_recipient(&recipient.recipient), &*recipient)?
+            .put(&key::list_reservation(&recipient.recipient), &*issue)?;
+        self.local_commit(tx).await
+    }
+
+    /// Whether the payment method confirms the payment of `kept`, to the payload the list it
+    /// names offered its sender.
+    async fn list_payment_shows(&self, kept: &KeptProof) -> Result<bool> {
+        let stored = kept.message.stored(&self.identity())?;
+        let Body::PaymentProof(proof) = stored.body() else {
+            return Err(PaykitError::corrupt());
         };
-        let earlier = if now < restored.saturating_add(DAY) {
-            possible
-        } else {
-            0
+        let OfferNamed::Payload(offered) = self.list_offer_of(&stored, proof).await? else {
+            return Ok(false);
         };
-        let recent = current
-            .filter(|gap| now < gap.seen.saturating_add(DAY))
-            .map_or(0, |gap| gap.possible);
-        Ok(Some(MissingAnswers {
-            through: current.map_or(through, |gap| through.max(gap.through)),
-            seen: current.map_or(restored, |gap| restored.max(gap.seen)),
-            possible: DAILY.min(recent + earlier),
-        }))
+        let Some(amount) = self.amount_proven(&stored, proof).await? else {
+            return Ok(false);
+        };
+        let check = ProofCheck::of(&stored, proof, self.identity(), Some(offered), amount);
+        // A method that can't check now is asked again at the next receive.
+        Ok(self.confirms(&stored, check).await.unwrap_or(false))
+    }
+
+    /// Drop the requests held from `recipient`: another copy of the app replaced or withdrew
+    /// its list since, so they are that copy's to answer ([`Paykit::repeated_base`]).
+    pub(super) async fn leave_requests(&mut self, recipient: &mut ListRecipient) -> Result<()> {
+        recipient.answers.clear_requests();
+        self.local_put(&key::list_recipient(&recipient.recipient), recipient)
+            .await
     }
 
     /// A reservation enters the outbox on application. Only the recipient's verified
@@ -889,7 +704,7 @@ impl Paykit {
             .await?
             .into_iter()
             .find(|sent| sent.msg_id == issue.id && sent.plaintext.hash() == issue.hash)
-            .and_then(|sent| sent.accepted_at_ms);
+            .map(|sent| sent.accepted_at_ms);
         if let Some(first) = accepted {
             if recipient
                 .answers
@@ -918,9 +733,10 @@ impl Paykit {
             // The client dropped its copy of the accepted list, so nothing sends it again: no
             // repeat is owed any more, neither one begun nor one a request held asks for.
             None => {
-                let version = ListVersion::new(issue.generation, issue.counter)?;
+                let now = self.service_time().ok_or_else(counter_unavailable)?;
+                let newest = recipient.answers.newest(issue, now)?;
                 recipient.answers.repeat = None;
-                recipient.answers.take_repeat_hints(version);
+                recipient.answers.take_repeat_hints(newest);
                 return self
                     .local_put(&key::list_recipient(&recipient.recipient), recipient)
                     .await;
@@ -976,13 +792,15 @@ impl Paykit {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::withdrawal::{tests::issue, Payable};
+    use super::super::DAY;
     use super::*;
+    use crate::testkit::{object, Party, NOW};
+    use serde_json::json;
 
     /// Hold a list request that names no version.
     pub(in crate::publish) fn ask(answers: &mut Answers) {
-        let mut request = hint(1, 7);
-        request.version = None;
-        answers.note(request, None);
+        answers.note(hint(None, 7), None);
     }
 
     /// Begin a repeat of `issue`, with no request held any more.
@@ -998,98 +816,278 @@ pub(super) mod tests {
         ListVersion::new(1, counter).unwrap()
     }
 
-    fn hint(counter: u64, message: u8) -> Hint {
+    fn hint(counter: Option<u64>, message: u8) -> Hint {
         Hint {
-            version: Some(version(counter)),
-            id: format!("00000000-0000-4000-8000-{message:012x}"),
+            version: counter.map(version),
             hash: [message; 32],
-            at: DAY,
+            resent: false,
         }
     }
 
-    #[test]
-    fn test_list_answers_remember_tracked_versions_and_sixteen_others() {
+    /// The list of version 5, valid for 30 days from [`DAY`] on, and what is held of its
+    /// recipient once it arrived.
+    fn arrived() -> (ListReservation, Answers) {
+        let mut list = issue(Payable::Until(0));
+        list.counter = 5;
+        list.revision = Some([8; 16]);
+        list.withdrawal = None;
+        list.single_use = true;
+        list.delivery = FirstDelivery::Open;
+        list.expires = 31 * DAY;
         let mut answers = Answers::default();
-        let original = hint(1, 1);
-        answers.offers.push(Offer {
-            version: version(1),
-            id: original.id.clone(),
-            hash: original.hash,
-            first: 0,
-            expires: DAY,
-            answered: None,
-        });
-        for named in 1..=18 {
-            answers.remember(version(named), DAY + named);
-        }
-        assert_eq!(answers.other.len(), 16);
-        let newest = version(19);
-        for (named, repeats) in [(1, true), (2, false), (3, true), (18, true), (19, false)] {
-            answers.clear_hints();
-            answers.note(hint(named, 20), Some(newest));
-            assert_eq!(
-                matches!(answers.decision(2 * DAY, newest, None, true), Reply::Repeat),
-                repeats
-            );
-        }
-        // An untracked name ages out 30 days after its answer. The earlier
-        // tracked issue stays remembered for the rest of its retention.
-        answers.clear_hints();
-        answers.note(hint(18, 21), None);
-        assert!(matches!(
-            answers.decision(DAY + 18 + PRIVATE_LIST_MAX_AGE_MS, newest, None, true),
-            Reply::Newer
-        ));
+        assert!(answers.observe(&list, DAY, true).unwrap());
+        (list, answers)
+    }
+
+    fn versions(answers: &Answers) -> Vec<Option<ListVersion>> {
+        answers.hints.iter().map(|hint| hint.version).collect()
     }
 
     #[test]
-    fn test_list_answers_bound_the_day_by_the_latest_acceptances() {
+    fn test_list_answers_hold_one_request_of_each_sort() {
         let mut answers = Answers::default();
-        answers.note(hint(1, 1), None);
-        let mut issue = crate::publish::withdrawal::tests::issue(super::super::Payable::Until(0));
-        issue.answer = answers.answer(true);
-        // An acceptance dated before the ones held goes first, though it came last.
-        answers.daily = (1..=4).map(|n| (version(n), DAY + n)).collect();
-        assert!(answers.observe(&issue, DAY, true).unwrap());
+        for (named, message) in [
+            (None, 1),
+            (Some(5), 2),
+            (Some(3), 3),
+            (Some(4), 4),
+            (None, 5),
+        ] {
+            answers.note(hint(named, message), Some(version(5)));
+        }
         assert_eq!(
-            answers.daily,
-            (1..=4).map(|n| (version(n), DAY + n)).collect::<Vec<_>>()
+            versions(&answers),
+            [Some(version(5)), Some(version(4)), None]
+        );
+        // Once version 6 is the newest, version 5 is one of the others.
+        answers.note(hint(Some(6), 6), Some(version(6)));
+        assert_eq!(
+            versions(&answers),
+            [Some(version(4)), None, Some(version(6))]
         );
     }
 
     #[test]
-    fn test_list_answers_keep_equal_time_charges_and_the_unobserved_counter_gap() {
-        let mut answers = Answers::default();
-        let mut other = Answers::default();
-        answers.daily.push((version(1), DAY));
-        other.daily.push((version(2), DAY));
-        answers.retain_history(other);
-        assert_eq!(answers.daily.len(), 2);
-        let gap = MissingAnswers::after(None, 1, 2, DAY, false).unwrap();
-        let mut request = hint(3, 4);
-        request.version = None;
-        answers.note(request, None);
-        assert!(matches!(
-            answers.decision(DAY - 1, version(3), gap, true),
-            Reply::Wait
-        ));
-        assert!(matches!(
-            answers.decision(2 * DAY - 1, version(3), gap, true),
-            Reply::Wait
-        ));
-        assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap, true),
-            Reply::Newer
-        ));
-        answers.clear_hints();
-        answers.note(hint(2, 5), None);
-        assert!(matches!(
-            answers.decision(2 * DAY, version(3), gap, true),
-            Reply::Wait
-        ));
-        assert!(matches!(
-            answers.decision(DAY + 2 * PRIVATE_LIST_MAX_AGE_MS, version(3), gap, true),
-            Reply::Newer
-        ));
+    fn test_list_answers_give_one_version_on_the_counterpartys_word() {
+        let (mut list, mut answers) = arrived();
+        for named in [Some(5), None] {
+            answers.clear_requests();
+            answers.note(hint(named, 1), Some(version(5)));
+            list.word = None;
+            let owed = Some(named.is_some());
+            assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), owed);
+            assert_eq!(
+                answers.word_after(&list, 2 * DAY).unwrap(),
+                Some(version(5))
+            );
+            // One whose renewal is due doesn't go on its word.
+            assert_eq!(answers.word_after(&list, 17 * DAY).unwrap(), None);
+            // This one went on its word already.
+            list.word = Some(version(4));
+            assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), None);
+            // Unless it expired, which brings the next one as a renewal does.
+            assert_eq!(answers.owes_newer(&list, 31 * DAY - 1).unwrap(), None);
+            assert_eq!(answers.owes_newer(&list, 31 * DAY).unwrap(), owed);
+            assert_eq!(answers.word_after(&list, 31 * DAY).unwrap(), None);
+            // Or a payment to either version shows.
+            list.payment_shows(version(4));
+            assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), owed);
+            assert_eq!(
+                answers.word_after(&list, 2 * DAY).unwrap(),
+                Some(version(5))
+            );
+            list.word = Some(version(4));
+            list.payment_shows(version(5));
+            assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), owed);
+            assert_eq!(answers.word_after(&list, 2 * DAY).unwrap(), None);
+            list.paid = false;
+        }
+    }
+
+    #[test]
+    fn test_list_answers_send_the_newest_again_to_a_request_naming_an_older_one() {
+        let (mut list, mut answers) = arrived();
+        answers.note(hint(Some(4), 1), Some(version(5)));
+        assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), None);
+        assert!(answers.repeats(&list, 2 * DAY).unwrap());
+        assert!(answers.prepare_repeat(&list, 2 * DAY, None, None).unwrap());
+        assert!(answers.hints.is_empty());
+        // One that expired, or was given up before it arrived, never goes again.
+        answers.clear_requests();
+        answers.note(hint(Some(4), 2), Some(version(5)));
+        assert!(!answers.repeats(&list, 31 * DAY).unwrap());
+        assert_eq!(answers.owes_newer(&list, 31 * DAY).unwrap(), Some(false));
+        list.delivery = FirstDelivery::Undelivered;
+        assert!(answers.repeats(&list, 2 * DAY).unwrap());
+        answers.arrived = None;
+        assert!(!answers.repeats(&list, 2 * DAY).unwrap());
+        assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));
+        assert_eq!(
+            answers.word_after(&list, 2 * DAY).unwrap(),
+            Some(version(4))
+        );
+        // A version above the newest one is none this app signed: it counts as naming none.
+        answers.clear_requests();
+        answers.note(hint(Some(9), 3), Some(version(5)));
+        assert_eq!(
+            answers.word_after(&list, 2 * DAY).unwrap(),
+            Some(version(5))
+        );
+    }
+
+    #[test]
+    fn test_list_answers_send_the_newest_again_once_to_a_held_request_naming_none() {
+        let (mut list, mut answers) = arrived();
+        answers.note(hint(None, 1), Some(version(5)));
+        // The newer version it may get serves it.
+        assert!(!answers.repeats(&list, 2 * DAY).unwrap());
+        list.word = Some(version(4));
+        assert!(answers.prepare_repeat(&list, 2 * DAY, None, None).unwrap());
+        answers.repeat = None;
+        // It still waits for a newer version, and the same one doesn't go again for it.
+        assert_eq!(versions(&answers), [None]);
+        assert!(!answers.repeats(&list, 3 * DAY).unwrap());
+        list.payment_shows(version(4));
+        assert_eq!(answers.owes_newer(&list, 3 * DAY).unwrap(), Some(false));
+        // At most once an hour, whatever asks for it.
+        list.word = Some(version(4));
+        answers.note(hint(None, 2), Some(version(5)));
+        assert!(!answers
+            .prepare_repeat(&list, 2 * DAY + HOUR - 1, None, None)
+            .unwrap());
+        answers.note(hint(None, 3), Some(version(5)));
+        assert!(answers
+            .prepare_repeat(&list, 2 * DAY + HOUR, None, None)
+            .unwrap());
+    }
+
+    #[test]
+    fn test_list_answers_count_a_version_that_never_arrived() {
+        // Version 5 went on the counterparty's word about version 4 and was given up. What
+        // replaces it goes on that word still, whoever sets it.
+        let (mut list, mut answers) = arrived();
+        list.word = Some(version(4));
+        list.delivery = FirstDelivery::Undelivered;
+        // It arrived after all: the next one is the host's own.
+        assert_eq!(answers.word_after(&list, 2 * DAY).unwrap(), None);
+        answers.arrived = None;
+        assert_eq!(
+            answers.word_after(&list, 2 * DAY).unwrap(),
+            Some(version(4))
+        );
+        answers.note(hint(Some(4), 1), Some(version(5)));
+        assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), None);
+        list.payment_shows(version(4));
+        assert_eq!(answers.owes_newer(&list, 2 * DAY).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn test_list_answers_bind_each_kept_proof_as_a_kept_message() {
+        let shop = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let buyer = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let other = Party::new("carol", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let body = |app: &Party, counter: u64, endpoint: &str| {
+            object(json!({
+                "attempt_id": "mAFdg5_0tVNjmrgiTUZW4g",
+                "payment_app_id": pubky_dispatch_core::enc::app_id(&app.keys.signing_public()),
+                "payment_endpoint_identifier": endpoint,
+                "list_version": {"generation": 1, "counter": counter},
+                "amount": {"asset": "btc", "value": "0.1"},
+                "proof": {"rail": "fake", "tx": "t1"},
+            }))
+        };
+        let sent = |from: &Party, app: &Party, counter: u64, endpoint: &str| {
+            let body = body(app, counter, endpoint);
+            from.message(&shop, "paykit.payment_proof", vec![], body)
+        };
+        let lightning = "btc-lightning-bolt12";
+        let good = sent(&buyer, &shop, 5, lightning);
+        let Body::PaymentProof(proof) = good.body() else {
+            panic!("not a proof");
+        };
+        let row = |counter: u64, stored: &StoredMessage| {
+            let mut row = ListRecipient::restored(buyer.id()).unwrap();
+            row.answers.keep_proof(version(counter), proof, stored);
+            row
+        };
+        let keys = state::TestKeyDerivation {
+            identity: shop.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(shop.id(), &shop.cert, &keys);
+        let at = key::list_recipient(&buyer.id());
+        let reads =
+            |bytes: &[u8]| state::restored::<ListRecipient>(at.as_bytes(), bytes, &binder).is_ok();
+
+        // Another version at one endpoint, and another endpoint of one version, count apart.
+        let mut held = row(5, &good);
+        for (counter, endpoint) in [(4, lightning), (5, "btc-bitcoin-p2wpkh")] {
+            let stored = sent(&buyer, &shop, counter, endpoint);
+            let Body::PaymentProof(proof) = stored.body() else {
+                panic!("not a proof");
+            };
+            held.answers.keep_proof(version(counter), proof, &stored);
+        }
+        held.answers.hints = vec![hint(Some(5), 1), hint(Some(4), 2), hint(None, 3)];
+        let held = state::encode(&held).unwrap();
+        assert!(reads(&held));
+
+        let mut tampered: serde_json::Value = serde_json::from_slice(&held).unwrap();
+        let plaintext = &mut tampered["d"]["answers"]["proofs"][0]["message"]["plaintext"];
+        let mut bytes = pubky_dispatch_core::enc::unb64(plaintext.as_str().unwrap()).unwrap();
+        // The first byte of the signature, after the sender's App ID.
+        bytes[16] ^= 1;
+        *plaintext = json!(pubky_dispatch_core::enc::b64(&bytes));
+        assert!(!reads(&serde_json::to_vec(&tampered).unwrap()));
+
+        let ask = PrivatePaymentListRequest {
+            app_id: Some(shop.app_id()),
+            held_version: None,
+        };
+        let kind = Kind::PrivatePaymentListRequest.as_str();
+        let another_kind = buyer.message(&shop, kind, vec![], ask.to_body().unwrap());
+        let body = body(&shop, 5, lightning);
+        let unaccepted = buyer.message_accepted(&shop, "paykit.payment_proof", body, NOW, None);
+        let of_message = |message: KeptMessage| {
+            let mut changed = row(5, &good);
+            changed.answers.proofs[0].message = message;
+            changed
+        };
+        let mut endpoint = row(5, &good);
+        endpoint.answers.proofs[0].endpoint = "btc-bitcoin-p2wpkh".into();
+        let mut doubled = row(5, &good);
+        doubled
+            .answers
+            .proofs
+            .push(doubled.answers.proofs[0].clone());
+        let mut twice_named = row(5, &good);
+        twice_named.answers.hints = vec![hint(Some(5), 1), hint(Some(5), 2)];
+        let accepted: Vec<_> = [
+            ("another kind", of_message(KeptMessage::of(&another_kind))),
+            (
+                "another counterparty",
+                row(5, &sent(&other, &shop, 5, lightning)),
+            ),
+            ("another app", row(5, &sent(&buyer, &other, 5, lightning))),
+            ("another version", row(4, &good)),
+            ("another endpoint", endpoint),
+            ("no acceptance time", row(5, &unaccepted)),
+            ("a feed seq", of_message(KeptMessage::taken(&good, 1))),
+            (
+                "missing history",
+                of_message(KeptMessage::of_held_list(&good, true)),
+            ),
+            ("a doubled proof", doubled),
+            ("a doubled request", twice_named),
+        ]
+        .into_iter()
+        .filter(|(_, row)| reads(&state::encode(row).unwrap()))
+        .map(|(case, _)| case)
+        .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 }

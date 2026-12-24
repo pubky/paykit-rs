@@ -1653,7 +1653,7 @@ async fn consent(app: &mut Paykit, record: &[u8; 32]) {
     let value = AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap();
     let key = format!("ac/{}", pubky_dispatch_core::enc::b64(record));
     let entry = json!({
-        "v": 8,
+        "v": 9,
         "d": {
             "counterparty": pubky_dispatch_core::enc::b64(&value.counterparty),
             "allowance_id": value.allowance_id.as_str(),
@@ -2455,7 +2455,7 @@ async fn test_allowances_missed_item_keeps_removals_and_consents_nothing_before_
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":8,"d":true}"#.to_vec(),
+                value: br#"{"v":9,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -3651,7 +3651,7 @@ async fn test_allowances_missed_mark_other_than_true_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":8,"d":false}"#.to_vec(),
+                value: br#"{"v":9,"d":false}"#.to_vec(),
             }],
         )
         .await
@@ -3669,7 +3669,7 @@ async fn test_allowances_consent_under_a_key_not_its_spelling_is_corrupt() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"ac/not-a-record-key".to_vec(),
-                value: br#"{"v":8,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
+                value: br#"{"v":9,"d":{"held":{"confirm_again":false}}}"#.to_vec(),
             }],
         )
         .await
@@ -15274,6 +15274,8 @@ async fn test_pending_capacity_resumes_from_a_listing_after_a_withdrawal_leaves_
         .await
         .unwrap()
         .is_empty());
+    // The gap in the chain owes a listing too, which this read fails to make.
+    assert!(wallet.receive(None).await.is_err());
     for _ in 0..3 {
         wallet.receive(None).await.unwrap();
     }
@@ -16813,7 +16815,6 @@ async fn resume_prepared_answer(withdraw: bool, restore_older: bool) {
             panic!("one delivery of the exact original")
         };
         assert_eq!(item.plaintext.hash(), expected.1);
-        assert!(item.accepted_at_ms.is_some());
         assert!(item.resent_at_ms.is_empty());
     }
     Box::pin(delivered(&wallet, &w.bob_id(), &first)).await;

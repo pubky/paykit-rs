@@ -1,6 +1,6 @@
 //! A merchant updates the reusable endpoint it shares with a chosen contact.
 
-use crate::common::{btc, endpoint, receive_and_send, World};
+use crate::common::{btc, endpoint, receive_and_send, World, HOUR_MS};
 use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::ListPublicationRecord;
@@ -298,7 +298,6 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
         .unwrap();
     let sent = sent.iter().find(|m| m.msg_id == withdrawn.msg_id).unwrap();
     assert_eq!(sent.plaintext.hash(), withdrawn.message_hash);
-    assert!(sent.accepted_at_ms.is_some());
     let signed = pubky_dispatch_core::message::Message::parse(
         sent.plaintext.json(),
         paykit_lib::kinds::OPAQUE_MEMBERS,
@@ -1779,16 +1778,7 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     assert_eq!(first.len(), 1);
     request_list(&mut wallet, &mut shop, other, Some(first[0].version)).await;
     assert_eq!(published(&shop, &wallet).await, first);
-    let day = 86_400_000;
-    let now = shop.app().clock().now_ms();
-    let evening = (now / day + 1) * day - 2 * 3_600_000;
-    w.clock.advance_ms(if evening >= now {
-        evening - now
-    } else {
-        evening + day - now
-    });
     request_list(&mut wallet, &mut shop, publisher, Some(first[0].version)).await;
-    let first_answer_at = shop.app().clock().now_ms();
     let initial = published(&shop, &wallet).await;
     assert_eq!(initial.len(), 2);
     assert_eq!(initial[1].version, first[0].version.next().unwrap());
@@ -1842,39 +1832,26 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     paid.sort();
     assert_eq!(paid, [first[0].version, initial[1].version]);
 
-    for count in 3..=5 {
-        let held = published(&shop, &wallet).await.last().unwrap().version;
-        if count == 3 {
-            request_list(&mut wallet, &mut shop, None, None).await;
-        } else {
-            request_list(&mut wallet, &mut shop, publisher, Some(held)).await;
-        }
-        assert_eq!(published(&shop, &wallet).await.len(), count);
-    }
-    let held = published(&shop, &wallet).await;
-    request_list(
-        &mut wallet,
-        &mut shop,
-        publisher,
-        Some(held.last().unwrap().version),
-    )
-    .await;
+    // The second list went on the wallet's word, and no payment to a single-use endpoint
+    // shows: a request naming it waits, and one naming none gets it sent again (Paykit spec
+    // 8.4, "Answering a list request").
+    let mut held = initial;
+    held[1].repeats = 2;
+    request_list(&mut wallet, &mut shop, publisher, Some(held[1].version)).await;
     assert_eq!(published(&shop, &wallet).await, held);
-    let midnight = (first_answer_at / day + 1) * day;
-    w.clock.advance_ms(midnight - shop.app().clock().now_ms());
+    w.clock.advance_ms(3_600_000);
+    request_list(&mut wallet, &mut shop, None, None).await;
+    held[1].repeats += 1;
+    assert_eq!(published(&shop, &wallet).await, held);
+    w.clock.advance_ms(24 * 3_600_000);
     receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await, held);
-    w.clock
-        .advance_ms(first_answer_at + day - shop.app().clock().now_ms());
-    receive_and_send(&mut shop).await;
-    assert_eq!(published(&shop, &wallet).await.len(), 6);
-    request_list(&mut wallet, &mut shop, publisher, None).await;
-    assert_eq!(published(&shop, &wallet).await.len(), 6);
+    // The host's own change answers both.
     shop.publish_list_to(wallet.identity(), offered("lno1replacement"))
         .await
         .unwrap();
     let changed = published(&shop, &wallet).await;
-    assert_eq!(changed.len(), 7);
+    assert_eq!(changed.len(), 3);
     w.clock.advance_ms(2 * 3_600_000);
     receive_and_send(&mut shop).await;
     assert_eq!(published(&shop, &wallet).await, changed);
@@ -1997,10 +1974,10 @@ async fn contemporaneous_publishers(
     (wallet, shop, second, storage)
 }
 
-/// The other installation may have answered a request naming a version it published, so this
-/// one signs nothing newer for that request alone, and its next renewal answers it.
+/// A request naming a version another installation published before this one's newest gets
+/// the newest again, and nothing newer is signed for it.
 #[tokio::test]
-async fn test_publication_retains_a_named_request_after_another_installation_publishes() {
+async fn test_publication_answers_a_request_naming_another_installations_older_version() {
     use paykit_sdk::PaykitConfig;
     const DAY: u64 = 24 * 3_600_000;
     let w = World::new();
@@ -2035,7 +2012,7 @@ async fn test_publication_retains_a_named_request_after_another_installation_pub
     }
     let newest = published(&shop, &wallet).await.pop().unwrap();
     assert_eq!(newest.version, version(4));
-    // The renewal answered the version named: naming it again gets that same list again.
+    // Naming that version again gets the renewed list again.
     request_list(&mut wallet, &mut shop, publisher, Some(theirs)).await;
     assert_eq!(w.record_writes(&w.bob, &key), 4);
     let repeated = published(&shop, &wallet).await.pop().unwrap();
@@ -2046,58 +2023,35 @@ async fn test_publication_retains_a_named_request_after_another_installation_pub
 }
 
 #[tokio::test]
-async fn test_publication_missing_answers_age_once_across_reload_and_withdrawal() {
-    use paykit_sdk::PaykitConfig;
-    const DAY: u64 = 24 * 3_600_000;
+async fn test_publication_after_another_installations_versions_answers_a_request_once() {
     for withdraw in [false, true] {
         let w = World::new();
-        let (mut wallet, mut shop, mut second, storage) = contemporaneous_publishers(&w).await;
+        let (mut wallet, mut shop, mut second, _) = contemporaneous_publishers(&w).await;
         let publisher = shop.app_id();
         let recipient = wallet.identity();
         let key = shop
             .app()
             .record_key(&target(&shop, &recipient, 1))
             .unwrap();
-        for offer in ["lno1third", "lno1fourth", "lno1fifth"] {
-            second
-                .publish_list_to(recipient, offered(offer))
-                .await
-                .unwrap();
-        }
-        assert_eq!(w.record_writes(&w.bob, &key), 5);
-        // The host's change goes over the other installation's versions, each of which may
-        // have answered a request today.
+        second
+            .publish_list_to(recipient, offered("lno1third"))
+            .await
+            .unwrap();
+        // The host's change goes over the other installation's versions.
         if withdraw {
             shop.withdraw_list_from(recipient).await.unwrap();
         } else {
-            shop.publish_list_to(recipient, offered("lno1sixth"))
+            shop.publish_list_to(recipient, offered("lno1fourth"))
                 .await
                 .unwrap();
         }
         let newest = published(&shop, &wallet).await.pop().unwrap();
-        assert_eq!((newest.version, newest.withdrawn), (version(6), withdraw));
-        request_list(&mut wallet, &mut shop, publisher, None).await;
-        assert_eq!(w.record_writes(&w.bob, &key), 6);
-        drop(shop);
-        let mut shop = Paykit::load(
-            w.env(&w.bob, storage),
-            PaykitConfig::default(),
-            publisher,
-            w.rail.clone(),
-            w.timer(),
-        )
-        .await
-        .unwrap();
-        w.clock.advance_ms(DAY - 1);
-        shop.receive(None).await.unwrap();
-        assert_eq!(w.record_writes(&w.bob, &key), 6);
-        w.clock.advance_ms(1);
-        shop.receive(None).await.unwrap();
-        assert_eq!(
-            w.record_writes(&w.bob, &key),
-            if withdraw { 6 } else { 7 },
-            "the original daily window elapsed"
-        );
+        assert_eq!((newest.version, newest.withdrawn), (version(4), withdraw));
+        for _ in 0..2 {
+            request_list(&mut wallet, &mut shop, publisher, None).await;
+            let writes = if withdraw { 4 } else { 5 };
+            assert_eq!(w.record_writes(&w.bob, &key), writes);
+        }
     }
 }
 
@@ -2363,7 +2317,8 @@ async fn test_publication_restored_answers_use_the_retained_request_and_current_
             .await
             .unwrap();
         let before = shop.backup().await.unwrap();
-        request_list(&mut wallet, &mut shop, app, Some(old)).await;
+        let current = published(&shop, &wallet).await.last().unwrap().version;
+        request_list(&mut wallet, &mut shop, app, Some(current)).await;
         let answered = published(&shop, &wallet).await.last().unwrap().version;
         assert_eq!(answered.counter(), 3);
         if moved {
@@ -2416,9 +2371,7 @@ async fn test_publication_restored_answers_use_the_retained_request_and_current_
         w.clock.advance_ms(3_600_000);
         request_list(&mut wallet, &mut shop, app, Some(old)).await;
         let mut expected = fresh;
-        if in_place {
-            expected.last_mut().unwrap().repeats += 1;
-        }
+        expected.last_mut().unwrap().repeats += 1;
         assert_eq!(
             published(&shop, &wallet).await,
             expected,
@@ -3396,7 +3349,10 @@ pub(crate) fn ask_shop(w: &World, shop: &Paykit, held: Option<paykit_sdk::ListVe
 }
 
 #[tokio::test]
-async fn test_publication_answers_past_their_bounds_issue_nothing_over_a_given_up_version() {
+async fn test_publication_answers_a_request_once_over_given_up_versions() {
+    // The newest version was given up, so a request naming the one before it gets a newer one.
+    // That one is given up too: the same request gets no further one on the counterparty's
+    // word (Paykit spec 8.4, "Answering a list request").
     let w = World::new();
     let buyer = w.wallet("wallet").await;
     let payer = buyer.identity();
@@ -3406,36 +3362,33 @@ async fn test_publication_answers_past_their_bounds_issue_nothing_over_a_given_u
         .await
         .unwrap();
     let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
-    // Four requests naming the newest version each get a newer one: the daily bound.
-    for counter in 1..=4 {
-        ask_shop(
-            &w,
-            &shop,
-            Some(paykit_sdk::ListVersion::new(1, counter).unwrap()),
-        );
-        shop.receive(None).await.unwrap();
-        assert_eq!(w.record_writes(&w.bob, &key), counter as usize + 1);
-    }
-    let (_, _) = unknown_list(&w, &mut shop, payer, async |shop| {
+    unknown_list(&w, &mut shop, payer, async |shop| {
         shop.publish_list_to(payer, offered("lno1second"))
             .await
             .unwrap();
     })
     .await;
     shop.receive(None).await.unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 6);
-    // A request naming a version already answered gets the newest sent again, nothing newly
-    // issued; that one was given up, so nothing goes.
-    ask_shop(&w, &shop, Some(paykit_sdk::ListVersion::new(1, 5).unwrap()));
-    shop.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 6);
+    assert_eq!(w.record_writes(&w.bob, &key), 2);
+    unknown_list(&w, &mut shop, payer, async |shop| {
+        ask_shop(&w, shop, Some(version(1)));
+        receive_and_send(shop).await;
+    })
+    .await;
+    assert_eq!(w.record_writes(&w.bob, &key), 3);
+    for later in [HOUR_MS, 24 * HOUR_MS] {
+        w.clock.advance_ms(later);
+        shop.receive(None).await.unwrap();
+        ask_shop(&w, &shop, Some(version(1)));
+        shop.receive(None).await.unwrap();
+        assert_eq!(w.record_writes(&w.bob, &key), 3);
+    }
     let shown = unknown_shown(
         shop.publish_list_to(payer, offered("lno1second"))
             .await
             .unwrap_err(),
     );
-    assert_eq!(shown.version(), paykit_sdk::ListVersion::new(1, 6).unwrap());
+    assert_eq!(shown.version(), version(3));
 }
 
 #[tokio::test]
@@ -3906,7 +3859,33 @@ pub(crate) fn proof_on(
     version: Option<paykit_sdk::ListVersion>,
     tx: &str,
 ) -> String {
-    let paid = paykit_lib::bodies::PaymentProof {
+    let paid = proof_stating(shop, on, version, tx);
+    w.confirm_proof(&paid);
+    let body = paid.to_body(0).unwrap();
+    sent_by_wallet(w, service, shop, "paykit.payment_proof", Vec::new(), body)
+}
+
+/// [`proof_naming`] of a payment the method doesn't confirm. Returns the proof's body.
+pub(crate) fn unpaid_proof_naming(
+    w: &World,
+    shop: [u8; 16],
+    version: paykit_sdk::ListVersion,
+    tx: &str,
+) -> paykit_lib::bodies::PaymentProof {
+    let stated = proof_stating(shop, "btc-lightning-bolt12", Some(version), tx);
+    let body = stated.to_body(0).unwrap();
+    let service = w.bob.dispatch();
+    sent_by_wallet(w, service, shop, "paykit.payment_proof", Vec::new(), body);
+    stated
+}
+
+fn proof_stating(
+    shop: [u8; 16],
+    on: &str,
+    version: Option<paykit_sdk::ListVersion>,
+    tx: &str,
+) -> paykit_lib::bodies::PaymentProof {
+    paykit_lib::bodies::PaymentProof {
         attempt_id: paykit_lib::AttemptId::generate().unwrap(),
         billing_period: None,
         payment_endpoint_identifier: crate::common::endpoint(on),
@@ -3920,10 +3899,7 @@ pub(crate) fn proof_on(
             .as_object()
             .cloned()
             .unwrap(),
-    };
-    w.confirm_proof(&paid);
-    let body = paid.to_body(0).unwrap();
-    sent_by_wallet(w, service, shop, "paykit.payment_proof", Vec::new(), body)
+    }
 }
 
 /// A message of `kind` with `refs` and `body`, signed by alice's wallet for bob's `shop` and accepted by
@@ -4581,12 +4557,12 @@ pub(crate) async fn two_recipients(
     (shop, alice, carol)
 }
 
-/// Each Private Payment List `shop` signed to `to`, by version: its payloads, and whether
-/// the recipient's inbox accepted it.
+/// Each Private Payment List `shop` signed to `to` and the recipient's inbox accepted, by
+/// version, with its payloads.
 pub(crate) async fn lists_signed_to(
     shop: &Paykit,
     to: &[u8; 32],
-) -> Vec<(paykit_lib::ListVersion, Vec<String>, bool)> {
+) -> Vec<(paykit_lib::ListVersion, Vec<String>)> {
     assert_lists_tried(shop, to).await;
     let mut lists = Vec::new();
     for sent in shop.app().sent_to(to, 0, u64::MAX).await.unwrap() {
@@ -4604,7 +4580,7 @@ pub(crate) async fn lists_signed_to(
             .values()
             .map(|endpoint| endpoint.payload.as_str().to_owned())
             .collect();
-        lists.push((list.version, payloads, sent.accepted_at_ms.is_some()));
+        lists.push((list.version, payloads));
     }
     lists.sort_by_key(|(version, ..)| *version);
     lists
@@ -4650,8 +4626,8 @@ async fn test_publication_changes_only_the_recipient_whose_endpoints_change() {
     assert_eq!(
         lists_signed_to(&shop, &alice).await,
         [
-            (version(1), vec!["lno1alice".to_owned()], true),
-            (version(2), vec!["lno1alice2".to_owned()], true),
+            (version(1), vec!["lno1alice".to_owned()]),
+            (version(2), vec!["lno1alice2".to_owned()]),
         ]
     );
     // The same set again is cheap and sends nothing: no reservation, no list.
@@ -4689,7 +4665,7 @@ async fn test_publication_never_sends_one_recipients_endpoints_to_another() {
     // alice's, only the newest set reached her inbox (Paykit spec 8.4).
     let to_alice = lists_signed_to(&shop, &alice).await;
     let to_carol = lists_signed_to(&shop, &carol).await;
-    for (_, payloads, _) in &to_alice {
+    for (_, payloads) in &to_alice {
         assert!(
             payloads
                 .iter()
@@ -4697,13 +4673,12 @@ async fn test_publication_never_sends_one_recipients_endpoints_to_another() {
             "{to_alice:?}"
         );
     }
-    for (_, payloads, _) in &to_carol {
+    for (_, payloads) in &to_carol {
         assert_eq!(payloads, &["lno1carol"], "{to_carol:?}");
     }
     let accepted: Vec<_> = to_alice
         .iter()
-        .filter(|(.., accepted)| *accepted)
-        .map(|(_, payloads, _)| payloads.clone())
+        .map(|(_, payloads)| payloads.clone())
         .collect();
     assert_eq!(
         accepted,
@@ -4759,8 +4734,8 @@ async fn test_publication_keeps_each_recipients_endpoints_after_reload() {
     assert_eq!(
         lists_signed_to(&shop, &alice).await,
         [
-            (version(1), vec!["lno1alice".to_owned()], true),
-            (version(2), vec!["lno1alice".to_owned()], true),
+            (version(1), vec!["lno1alice".to_owned()]),
+            (version(2), vec!["lno1alice".to_owned()]),
         ]
     );
     assert_eq!(lists_signed_to(&shop, &carol).await.len(), 1);
@@ -4802,9 +4777,9 @@ async fn test_publication_withdrawal_erases_the_recipients_endpoints() {
     assert_eq!(
         lists,
         [
-            (version(1), vec!["lno1alice".to_owned()], true),
-            (version(2), Vec::new(), true),
-            (version(3), vec!["lno1fresh".to_owned()], true),
+            (version(1), vec!["lno1alice".to_owned()]),
+            (version(2), Vec::new()),
+            (version(3), vec!["lno1fresh".to_owned()]),
         ]
     );
     alice_wallet.receive(None).await.unwrap();
@@ -4849,7 +4824,7 @@ async fn test_publication_unknown_list_holds_back_no_change_or_withdrawal() {
         };
         assert_eq!(
             lists_signed_to(&shop, &payer).await.last(),
-            Some(&(version(2), sent, true)),
+            Some(&(version(2), sent)),
             "withdraw {withdraw}"
         );
         buyer.receive(None).await.unwrap();
@@ -4900,7 +4875,7 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
     assert_eq!(w.record_writes(&w.bob, &alice_key), 2);
     assert_eq!(
         lists_signed_to(&restored, &alice).await.last(),
-        Some(&(version(2), Vec::new(), true))
+        Some(&(version(2), Vec::new()))
     );
     restored
         .publish_list_to(alice, offered("lno1after"))
@@ -4908,7 +4883,7 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
         .unwrap();
     assert_eq!(
         lists_signed_to(&restored, &alice).await.last(),
-        Some(&(version(3), vec!["lno1after".to_owned()], true))
+        Some(&(version(3), vec!["lno1after".to_owned()]))
     );
     // Setting alice's list changes nothing for carol, whom the restored state holds
     // nothing of: her request naming a held version still causes a withdrawal (Paykit spec
@@ -4932,7 +4907,7 @@ async fn test_publication_restore_owes_each_recipient_its_withdrawal_until_its_o
     assert_eq!(w.record_writes(&w.bob, &carol_key), 1);
     assert_eq!(
         lists_signed_to(&restored, &carol).await,
-        [(version(1), Vec::new(), true)]
+        [(version(1), Vec::new())]
     );
     drop(carol_wallet);
     alice_wallet.receive(None).await.unwrap();
@@ -4959,7 +4934,7 @@ async fn test_publication_restore_withdraws_every_list_that_arrived() {
     for to in [w.alice_id(), w.carol_id()] {
         assert_eq!(
             lists_signed_to(&restored, &to).await.last(),
-            Some(&(version(2), Vec::new(), true))
+            Some(&(version(2), Vec::new()))
         );
     }
 }
@@ -4991,8 +4966,8 @@ async fn test_publication_renews_an_unchanged_list_past_half_its_lifetime() {
         assert_eq!(
             lists_signed_to(&shop, &payer).await,
             [
-                (version(1), vec!["lno1first".to_owned()], true),
-                (version(2), vec!["lno1first".to_owned()], true),
+                (version(1), vec!["lno1first".to_owned()]),
+                (version(2), vec!["lno1first".to_owned()]),
             ]
         );
     }
@@ -5078,8 +5053,7 @@ async fn test_publication_renewal_replaces_a_list_still_queued() {
     let accepted: Vec<_> = lists_signed_to(&shop, &payer)
         .await
         .into_iter()
-        .filter(|(.., accepted)| *accepted)
-        .map(|(version, ..)| version)
+        .map(|(version, _)| version)
         .collect();
     assert_eq!(accepted, [version(2)]);
 }
@@ -5143,7 +5117,7 @@ async fn test_publication_only_the_installation_of_the_newest_list_renews_it() {
     assert_eq!(w.record_writes(&w.bob, &key), 3);
     assert_eq!(
         lists_signed_to(&second, &payer).await.pop().unwrap(),
-        (version(3), vec!["lno1second".to_owned()], true)
+        (version(3), vec!["lno1second".to_owned()])
     );
 }
 

@@ -586,7 +586,7 @@ impl Paykit {
                                 && s.msg_id == original.id
                                 && s.kind == expected.message().kind
                                 && &s.plaintext == expected.plaintext()
-                                && s.accepted_at_ms == Some(accepted_at_ms)
+                                && s.accepted_at_ms == accepted_at_ms
                         }) {
                             return Err(PaykitError::corrupt());
                         }

@@ -5,7 +5,7 @@ use crate::common::{btc, draft, request_from, store, World, HOUR_MS};
 use crate::list_renewals::{follow, moved};
 use crate::publishing::{
     contacts_shop, give_up_withdrawal, offered, pays, proof_naming, proof_naming_at, proof_on,
-    published, request_list, reusable, sent_by_wallet, target, unknown_list, version,
+    published, request_list, reusable, sent_by_wallet, unknown_list, unpaid_proof_naming, version,
     HALF_LIFETIME_MS,
 };
 use crate::single_use_lists::{reserved, reserved_with_shared, single_use};
@@ -13,8 +13,8 @@ use paykit_lib::bodies::{
     PaymentProof, PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS,
 };
 use paykit_sdk::{
-    AppScopes, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal,
-    UnrequestedPayment,
+    AppScopes, AttemptId, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig,
+    PaykitError, Refusal, UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
@@ -35,8 +35,16 @@ async fn waiting(w: &World, shop: &Paykit) -> Vec<([u8; 32], ListWaitReason)> {
 
 /// Bob's shop, which shared the single-use payload `lno1first` with alice's wallet.
 async fn shared(w: &World) -> (Paykit, Paykit) {
+    shared_on(w, store()).await
+}
+
+/// As [`shared`], the shop on `kept`.
+async fn shared_on(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
     let mut buyer = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes, PaykitConfig::default(), kept)
+        .await;
     shop.app_mut().invite(&buyer.identity()).await.unwrap();
     shop.publish_list_to(buyer.identity(), reserved("lno1first"))
         .await
@@ -47,7 +55,7 @@ async fn shared(w: &World) -> (Paykit, Paykit) {
 
 #[tokio::test]
 async fn test_lists_waiting_names_a_paid_list_until_the_host_sets_the_next_one() {
-    // Also where the payment method can't state who paid, and nothing is kept of the proof.
+    // Also where the payment method can't state who paid, and no record is opened.
     for no_payer in [false, true] {
         let w = World::new();
         w.rail.declare_no_payer(no_payer);
@@ -512,78 +520,227 @@ async fn test_lists_waiting_leaves_out_a_set_stored_and_not_sent_yet() {
     assert_eq!(waiting(&w, &shop).await, []);
 }
 
-#[tokio::test]
-async fn test_lists_waiting_bounds_the_lists_a_counterparty_can_ask_for_in_a_day() {
-    let w = World::new();
-    let (mut shop, buyer) = shared(&w).await;
+/// What the payment method was asked to check since, by the attempt each proof reports.
+fn asked_since(w: &World, checks: &mut usize) -> Vec<AttemptId> {
+    let all = w.rail.proof_checks();
+    let since = all[*checks..].iter().map(|check| check.attempt_id);
+    let since = since.collect();
+    *checks = all.len();
+    since
+}
+
+/// Bob's shop, whose payment method can't state who paid. Its second list went on the word of
+/// alice's wallet, whose proof of the first one isn't confirmed. Returns that proof too.
+async fn second_on_its_word(w: &World) -> (Paykit, Paykit, PaymentProof) {
+    w.rail.declare_no_payer(true);
+    let (mut shop, mut buyer) = shared(w).await;
     let payer = buyer.identity();
-    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
-    let used = [(payer, ListWaitReason::Used)];
-    // Each proof names the newest list. Four new ones a day answer them.
-    for counter in 1..=4 {
-        w.clock.advance_ms(1);
-        proof_naming(
-            &w,
-            shop.app_id(),
-            Some(version(counter)),
-            &format!("t{counter}"),
-        );
-        shop.receive(None).await.unwrap();
-        assert_eq!(waiting(&w, &shop).await, used, "{counter}");
-        shop.publish_list_to(payer, reserved(&format!("lno1next{counter}")))
-            .await
-            .unwrap();
-    }
-    w.clock.advance_ms(1);
-    proof_naming(&w, shop.app_id(), Some(version(5)), "t5");
+    let first = unpaid_proof_naming(w, shop.app_id(), version(1), "t1");
     shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, []);
-    // The host may still set one, whose wallet saw the payment.
-    shop.publish_list_to(payer, reserved("lno1next5"))
+    assert_eq!(waiting(w, &shop).await, [(payer, ListWaitReason::Used)]);
+    shop.publish_list_to(payer, reserved("lno1second"))
         .await
         .unwrap();
-    assert_eq!(w.record_writes(&w.bob, &key), 6);
-    w.clock.advance_ms(1);
-    proof_naming(&w, shop.app_id(), Some(version(6)), "t6");
+    buyer.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, []);
-    w.clock.advance_ms(24 * HOUR_MS);
-    shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, used);
+    (shop, buyer, first)
 }
 
 #[tokio::test]
-async fn test_lists_waiting_names_an_ask_past_the_daily_bound_a_day_later() {
-    // The counterparty asks and holds no list, as after each new installation. Four new ones
-    // a day answer it, and its further ask isn't lost: it waits, and a day later it is named
-    // with nothing new sent (Paykit spec 8.4, "Answering a list request").
+async fn test_lists_waiting_names_one_list_on_the_counterpartys_word() {
+    // The first proof brings the second list, though no payment shows. The next one waits
+    // until a payment from either of the two shows, whichever it is, before or after its
+    // proof (Paykit spec 8.4, "Answering a list request").
+    let used = |payer| [(payer, ListWaitReason::Used)];
+    for paid_from_first in [true, false] {
+        let w = World::new();
+        let (mut shop, buyer, first) = second_on_its_word(&w).await;
+        let payer = buyer.identity();
+        let second = unpaid_proof_naming(&w, shop.app_id(), version(2), "t2");
+        for _ in 0..3 {
+            w.clock.advance_ms(24 * HOUR_MS);
+            shop.receive(None).await.unwrap();
+            assert_eq!(waiting(&w, &shop).await, []);
+        }
+        w.confirm_proof(if paid_from_first { &first } else { &second });
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, used(payer), "{paid_from_first}");
+        shop.publish_list_to(payer, reserved("lno1third"))
+            .await
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        // The third went for a payment from the second, or on the counterparty's word again.
+        unpaid_proof_naming(&w, shop.app_id(), version(3), "t3");
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await.is_empty(), paid_from_first);
+    }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_the_next_list_for_a_payment_to_what_was_offered_only() {
+    // A payment the method shows of another payload than the list offered brings nothing.
+    let w = World::new();
+    let (mut shop, buyer, _) = second_on_its_word(&w).await;
+    let proof = unpaid_proof_naming(&w, shop.app_id(), version(2), "t2");
+    let amount = proof.amount.clone().unwrap();
+    let confirm = |payload| {
+        w.rail.confirm_payment(
+            &proof.attempt_id,
+            Some(payload),
+            amount.clone(),
+            proof.proof.clone(),
+        );
+    };
+    confirm("lno1first");
+    shop.receive(None).await.unwrap();
+    assert_eq!(waiting(&w, &shop).await, []);
+    confirm("lno1second");
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::Used)]
+    );
+}
+
+#[tokio::test]
+async fn test_lists_waiting_asks_the_method_only_while_a_request_waits() {
+    // The method is asked about the latest proof for each endpoint of the two lists, at each
+    // receive while a request is held, and not at all while none is.
+    let w = World::new();
+    let (mut shop, _buyer, first) = second_on_its_word(&w).await;
+    let mut checks = w.rail.proof_checks().len();
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+        assert_eq!(asked_since(&w, &mut checks), []);
+    }
+    unpaid_proof_naming(&w, shop.app_id(), version(2), "t2");
+    let later = unpaid_proof_naming(&w, shop.app_id(), version(2), "t3");
+    let both = [first.attempt_id, later.attempt_id];
+    for _ in 0..2 {
+        let requests = w.router.log().len();
+        shop.receive(None).await.unwrap();
+        assert_eq!(asked_since(&w, &mut checks), both);
+        // The receive's own read of the feed, and nothing for the lists.
+        let log = w.router.log();
+        let since: Vec<_> = log[requests..]
+            .iter()
+            .filter(|l| !l.contains("/feed"))
+            .collect();
+        assert!(since.is_empty(), "{since:?}");
+    }
+    // Once a payment shows, nothing is left to ask.
+    w.confirm_proof(&later);
+    shop.receive(None).await.unwrap();
+    assert_eq!(asked_since(&w, &mut checks), both);
+    shop.receive(None).await.unwrap();
+    assert_eq!(asked_since(&w, &mut checks), []);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_asks_nothing_once_the_newest_list_expired() {
+    // The next list goes then whatever shows, as a renewal does.
+    let w = World::new();
+    let (mut shop, buyer, _) = second_on_its_word(&w).await;
+    unpaid_proof_naming(&w, shop.app_id(), version(2), "t2");
+    shop.receive(None).await.unwrap();
+    let mut checks = w.rail.proof_checks().len();
+    w.clock.advance_ms(2 * HALF_LIFETIME_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(asked_since(&w, &mut checks), []);
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::Used)]
+    );
+}
+
+#[tokio::test]
+async fn test_lists_waiting_keeps_a_proof_through_a_block_and_asks_nothing_meanwhile() {
+    let w = World::new();
+    w.rail.declare_no_payer(true);
+    let buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = contacts_shop(&w, store()).await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.receive(None).await.unwrap();
+    for (offer, tx) in [("lno1first", "t1"), ("lno1second", "t2")] {
+        shop.publish_list_to(payer, reserved(offer)).await.unwrap();
+        shop.receive(None).await.unwrap();
+        if tx == "t1" {
+            unpaid_proof_naming(&w, shop.app_id(), version(1), tx);
+            shop.receive(None).await.unwrap();
+        }
+    }
+    let proof = unpaid_proof_naming(&w, shop.app_id(), version(2), "t2");
+    shop.receive(None).await.unwrap();
+    shop.block(&payer).await.unwrap();
+    w.confirm_proof(&proof);
+    let mut checks = w.rail.proof_checks().len();
+    shop.receive(None).await.unwrap();
+    assert_eq!(asked_since(&w, &mut checks), []);
+    shop.unblock(&payer).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(asked_since(&w, &mut checks).contains(&proof.attempt_id));
+    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_a_list_that_paid_a_request_once_its_payment_shows() {
+    // The proof names a request, whose own amount the method checks.
+    let w = World::new();
+    let (mut shop, mut buyer, _) = second_on_its_word(&w).await;
+    let mut any = draft("1", w.clock.now_ms());
+    any.destination = RequestDestination::Any;
+    let request = request_from(&mut shop, buyer.identity(), any).await;
+    buyer.receive(None).await.unwrap();
+    let paid = buyer.pay_request(&request, PayOptions::default()).await;
+    assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::Used)]
+    );
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_one_list_to_a_counterparty_that_holds_none() {
+    // The counterparty asks and holds no list. One new list answers it. Asked again, the shop
+    // sends that same list again, at most once an hour, and the request waits for the renewal
+    // (Paykit spec 8.4, "Answering a list request").
     let w = World::new();
     let (mut shop, mut buyer) = shared(&w).await;
     let (payer, publisher) = (buyer.identity(), shop.app_id());
-    let asked = [(payer, ListWaitReason::Requested)];
-    for ask in 1..=4 {
-        w.clock.advance_ms(HOUR_MS);
-        request_list(&mut buyer, &mut shop, publisher, None).await;
-        assert_eq!(waiting(&w, &shop).await, asked, "{ask}");
-        shop.publish_list_to(payer, reserved(&format!("lno1next{ask}")))
-            .await
-            .unwrap();
-        assert_eq!(waiting(&w, &shop).await, [], "{ask}");
-    }
-    w.clock.advance_ms(HOUR_MS);
     request_list(&mut buyer, &mut shop, publisher, None).await;
-    assert_eq!(waiting(&w, &shop).await, []);
-    // Not before a day has passed since the first of the four.
-    w.clock.advance_ms(19 * HOUR_MS);
-    shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, []);
-    w.clock.advance_ms(5 * HOUR_MS);
-    shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, asked);
-    shop.publish_list_to(payer, reserved("lno1next5"))
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(payer, ListWaitReason::Requested)]
+    );
+    shop.publish_list_to(payer, reserved("lno1second"))
         .await
         .unwrap();
+    for (minutes, repeats) in [(1, 1), (30, 1), (30, 2)] {
+        w.clock.advance_ms(minutes * HOUR_MS / 60);
+        request_list(&mut buyer, &mut shop, publisher, None).await;
+        assert_eq!(waiting(&w, &shop).await, []);
+        let lists = published(&shop, &buyer).await;
+        assert_eq!((lists.len(), lists[1].repeats), (2, repeats), "{minutes}");
+    }
+    // One request brings one re-send, however long it waits.
+    w.clock.advance_ms(24 * HOUR_MS);
+    crate::common::receive_and_send(&mut shop).await;
+    assert_eq!(published(&shop, &buyer).await[1].repeats, 2);
     assert_eq!(waiting(&w, &shop).await, []);
+    w.clock.advance_ms(HALF_LIFETIME_MS);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(payer, ListWaitReason::Expiring)]
+    );
+    // That one goes as a renewal does, so the counterparty's word brings one more.
+    shop.publish_list_to(payer, reserved("lno1third"))
+        .await
+        .unwrap();
+    request_list(&mut buyer, &mut shop, publisher, Some(version(3))).await;
+    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
 }
 
 #[tokio::test]
@@ -617,19 +774,20 @@ async fn test_lists_waiting_names_a_paid_list_after_a_restore_that_missed_earlie
 }
 
 #[tokio::test]
-async fn test_lists_waiting_bound_leaves_a_contact_paying_all_day() {
-    // A contact pays every hour, more often than four new lists a day answer. Each time the
-    // host's own wallet sees the money, and the host sets the next list from that, whether it
-    // read the proof before or not.
-    for proof_first in [true, false] {
+async fn test_lists_waiting_names_the_next_list_for_each_of_twelve_payments_in_a_day() {
+    // A contact pays every two hours, each payment from the last list it got. Each confirmed
+    // one brings the next list at the next receive, whether or not the method states who
+    // paid. A host whose own wallet sees the money first sets the next list from that.
+    for (proof_first, no_payer) in [(true, false), (true, true), (false, false)] {
         let w = World::new();
+        w.rail.declare_no_payer(no_payer);
         let (mut shop, mut buyer) = shared(&w).await;
         let payer = buyer.identity();
         let mut offered = "lno1first".to_owned();
-        for payment in 1..=8 {
+        for payment in 1..=12 {
             let to_shop = UnrequestedPayment::new(w.bob_id(), btc("0.001"));
             let paid = buyer.pay_without_request(to_shop).await.outcome.unwrap();
-            let case = format!("{proof_first} {payment}: {paid:?}");
+            let case = format!("{proof_first} {no_payer} {payment}: {paid:?}");
             assert!(matches!(paid, PayOutcome::Paid { .. }), "{case}");
             assert_eq!(
                 w.rail.paid_payload(&paid.attempt_id()).as_ref(),
@@ -638,15 +796,15 @@ async fn test_lists_waiting_bound_leaves_a_contact_paying_all_day() {
             );
             if proof_first {
                 shop.receive(None).await.unwrap();
-                // The proof alone asks for no more than four.
-                assert_eq!(waiting(&w, &shop).await.is_empty(), payment > 4, "{case}");
+                let used = [(payer, ListWaitReason::Used)];
+                assert_eq!(waiting(&w, &shop).await, used, "{case}");
             }
             offered = format!("lno1after{payment}");
             shop.publish_list_to(payer, reserved(&offered))
                 .await
                 .unwrap();
             buyer.receive(None).await.unwrap();
-            w.clock.advance_ms(HOUR_MS);
+            w.clock.advance_ms(2 * HOUR_MS);
         }
     }
 }
@@ -718,26 +876,25 @@ async fn test_lists_waiting_names_a_list_used_or_asked_for_after_a_provider_loss
 }
 
 #[tokio::test]
-async fn test_lists_waiting_keeps_the_daily_bound_across_a_provider_loss() {
+async fn test_lists_waiting_counts_a_list_on_its_word_across_a_provider_loss() {
     let w = World::new();
-    let (mut shop, buyer) = shared(&w).await;
-    let (payer, publisher) = (buyer.identity(), shop.app_id());
-    for n in 1..=4 {
-        w.clock.advance_ms(1);
-        proof_naming(&w, publisher, Some(version(n)), &format!("t{n}"));
-        shop.receive(None).await.unwrap();
-        assert_eq!(waiting(&w, &shop).await.len(), 1, "{n}");
-        shop.publish_list_to(payer, reserved(&format!("lno1next{n}")))
-            .await
-            .unwrap();
-    }
+    let (mut shop, buyer, first) = second_on_its_word(&w).await;
     let next = after_a_loss(&w, &mut shop).await;
-    proof_naming_at(&w, &next, publisher, Some(version(5)), "after");
+    let request = PrivatePaymentListRequest {
+        app_id: Some(shop.app_id()),
+        held_version: Some(version(2)),
+    };
+    let kind = paykit_lib::Kind::PrivatePaymentListRequest.as_str();
+    let body = request.to_body().unwrap();
+    sent_by_wallet(&w, &next, shop.app_id(), kind, Vec::new(), body);
     shop.receive(None).await.unwrap();
     assert_eq!(waiting(&w, &shop).await, []);
-    w.clock.advance_ms(24 * HOUR_MS);
+    w.confirm_proof(&first);
     shop.receive(None).await.unwrap();
-    assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(buyer.identity(), ListWaitReason::Used)]
+    );
 }
 
 #[tokio::test]
@@ -951,8 +1108,8 @@ async fn test_lists_waiting_names_a_paid_list_by_a_stored_proof_ended_between_re
 
 #[tokio::test]
 async fn test_lists_waiting_bounds_the_asks_of_a_counterparty_that_refuses_every_list() {
-    // Each ask uses up an address, and nothing arrives: the bound on newer lists a day holds
-    // (Paykit spec 8.4, "Answering a list request").
+    // Each ask would use up an address, and nothing arrives: a list given up counts as one
+    // that went on its word (Paykit spec 8.4, "Answering a list request").
     let w = World::new();
     let (mut shop, mut buyer) = shared(&w).await;
     let publisher = shop.app_id();
@@ -974,6 +1131,82 @@ async fn test_lists_waiting_bounds_the_asks_of_a_counterparty_that_refuses_every
             .unwrap();
         shop.receive(None).await.unwrap();
     }
-    // The four a day, and the one before the first of them is known as refused.
-    assert_eq!(published, 5);
+    // The one on its word, and the one in place of it as the first that didn't arrive.
+    assert_eq!(published, 2);
+}
+
+/// What `shop` keeps of the list it signed last for `payer`, as stored.
+async fn signed_last(shop: &Paykit, payer: &[u8; 32]) -> serde_json::Value {
+    let at = format!("lres/{}", pubky_dispatch_core::enc::b64(payer));
+    let held = shop.app().protocol_get("paykit", at.as_bytes()).await;
+    let held = serde_json::from_slice::<serde_json::Value>(&held.unwrap().unwrap()).unwrap();
+    held["d"].clone()
+}
+
+/// `shop` loaded again from `kept`, reading what it keeps of its lists.
+async fn reads_after_a_reload(w: &World, shop: Paykit, kept: Arc<dyn StateStore>) {
+    let app_id = shop.app_id();
+    drop(shop);
+    let mut shop = w
+        .load_on_clock(&w.bob, kept, app_id, Arc::clone(&w.clock))
+        .await;
+    waiting(w, &shop).await;
+    shop.receive(None).await.unwrap();
+}
+
+/// The service refuses the next message to the wallet, so the list sent in it never arrives.
+fn refuse_the_next_list(w: &World) {
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+}
+
+#[tokio::test]
+async fn test_lists_waiting_takes_no_unsigned_version_as_the_counterpartys_word() {
+    // The second list never arrives, and the counterparty then asks naming a version that was
+    // never signed. The next list goes on its word about the newest one.
+    let w = World::new();
+    let kept = store();
+    let (mut shop, mut buyer) = shared_on(&w, Arc::clone(&kept)).await;
+    let (payer, publisher) = (buyer.identity(), shop.app_id());
+    shop.receive(None).await.unwrap();
+    refuse_the_next_list(&w);
+    shop.publish_list_to(payer, reserved("lno1second"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    request_list(&mut buyer, &mut shop, publisher, Some(version(9))).await;
+    shop.publish_list_to(payer, reserved("lno1third"))
+        .await
+        .unwrap();
+    let word = signed_last(&shop, &payer).await["word"].clone();
+    assert_eq!(word, serde_json::json!({"generation": 1, "counter": 2}));
+    reads_after_a_reload(&w, shop, kept).await;
+}
+
+#[tokio::test]
+async fn test_lists_waiting_keeps_no_word_on_a_withdrawal() {
+    // The second list went on the counterparty's word and never arrives. The withdrawal in its
+    // place waits on nothing.
+    let w = World::new();
+    w.rail.declare_no_payer(true);
+    let kept = store();
+    let (mut shop, buyer) = shared_on(&w, Arc::clone(&kept)).await;
+    let payer = buyer.identity();
+    unpaid_proof_naming(&w, shop.app_id(), version(1), "t1");
+    shop.receive(None).await.unwrap();
+    refuse_the_next_list(&w);
+    shop.publish_list_to(payer, reserved("lno1second"))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let word = signed_last(&shop, &payer).await["word"].clone();
+    assert_eq!(word, serde_json::json!({"generation": 1, "counter": 1}));
+    shop.withdraw_list_from(payer).await.unwrap();
+    let withdrawal = signed_last(&shop, &payer).await;
+    assert!(withdrawal["revision"].is_null());
+    assert!(withdrawal["word"].is_null());
+    reads_after_a_reload(&w, shop, kept).await;
 }
