@@ -4,8 +4,7 @@ use crate::{fixed, NativeWallet, PaymentRefusal, WalletError};
 use paykit_lib::bodies::ListEndpoint as Offered;
 use paykit_lib::records::ListPublicationRecord as Publication;
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::PublicationConflict;
-use paykit_sdk::Refusal;
+use paykit_sdk::{ListCall, PublicationConflict, Refusal};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
@@ -280,9 +279,14 @@ impl TryFrom<ListPublicationConflict> for PublicationConflict {
 
 #[uniffi::export]
 impl NativeWallet {
-    /// Set this recipient's Private Payment List to `endpoints` and share it; the same
+    /// Set this recipient's Private Payment List to `endpoints` and queue it; the same
     /// endpoints again send nothing new, and no other recipient's list changes. No endpoints
     /// is `InvalidInput`: withdraw instead (Paykit spec 8.4, 8.4.1).
+    ///
+    /// The next [`NativeWallet::flush`] sends the list; this call makes no try, which takes
+    /// seconds for a recipient that can't be reached. After the last list call, call `flush`
+    /// until it returns false: a list never tried goes first, also in a pass over the queue
+    /// that began before.
     ///
     /// While another installation with the same App ID published this recipient's newest list
     /// or withdrew it, this one neither renews the list nor answers the recipient's list
@@ -302,19 +306,18 @@ impl NativeWallet {
         if endpoints.is_empty() {
             return Err(WalletError::invalid("endpoints"));
         }
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.publish_list_to(recipient, endpoints).await?) })
+        self.queue_list(ListCall::Publish {
+            recipient,
+            endpoints,
         })
         .await
     }
 
-    /// Stop sharing the list with this recipient (Paykit spec 8.4.1).
+    /// Stop sharing the list with this recipient (Paykit spec 8.4.1). The next
+    /// [`NativeWallet::flush`] sends the withdrawal, as in [`NativeWallet::publish_list_to`].
     pub async fn withdraw_list_from(&self, recipient: Vec<u8>) -> Result<(), WalletError> {
         let recipient = fixed(recipient, "recipient")?;
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.withdraw_list_from(recipient).await?) })
-        })
-        .await
+        self.queue_list(ListCall::Withdraw { recipient }).await
     }
 
     /// The counterparties whose list has a single-use endpoint and waits for new endpoints, each
@@ -358,7 +361,8 @@ impl NativeWallet {
 
     /// Confirm a held Private Payment List over an absent or disappeared `payment_lists` key
     /// after showing the user that an earlier list from this publisher may have been used up
-    /// or withdrawn across missing history (Paykit spec 6, "Missing history").
+    /// or withdrawn across missing history (Paykit spec 6, "Missing history"). From a list from
+    /// before a provider loss only a reusable endpoint is paid, by hand.
     pub async fn confirm_held_list(&self, held: HeldList) -> Result<(), WalletError> {
         let payee = fixed(held.payee, "payee")?;
         let app_id = fixed(held.app_id, "app_id")?;
@@ -405,17 +409,25 @@ impl NativeWallet {
     /// new `ListDeliveryUnknown`, and nothing is sent. It returns once nothing of unknown
     /// outcome is left for the counterparty: the new list is queued, or the shown one was
     /// accepted, superseded or withdrawn meanwhile, or can no longer be paid, and then nothing
-    /// more is sent. `NotNow` keeps the confirmation, and a later call or receive sends the
-    /// list once it can.
+    /// more is sent. `NotNow` keeps the confirmation, and a later call or receive queues the
+    /// list once it can. The next [`NativeWallet::flush`] sends what is queued, as in
+    /// [`NativeWallet::publish_list_to`].
     pub async fn send_list_again(&self, refusal: Arc<PaymentRefusal>) -> Result<(), WalletError> {
         let Refusal::ListDeliveryUnknown(shown) = &refusal.0 else {
             return Err(WalletError::invalid("refusal"));
         };
-        let shown = (**shown).clone();
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.send_list_again(&shown, UserConfirmed::new()).await?) })
+        self.queue_list(ListCall::SendAgain {
+            shown: (**shown).clone(),
+            confirmed: UserConfirmed::new(),
         })
         .await
+    }
+}
+
+impl NativeWallet {
+    async fn queue_list(&self, call: ListCall) -> Result<(), WalletError> {
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.queue_list(call).await?) }))
+            .await
     }
 }
 
@@ -467,6 +479,7 @@ pub(crate) async fn restored_list_seller(
             }],
         )
         .await?;
+    while seller.flush().await? {}
     seller
         .with_wallet(move |app| {
             Box::pin(async move {

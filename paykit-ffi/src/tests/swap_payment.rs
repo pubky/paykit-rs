@@ -9,7 +9,7 @@ use super::{
     wallet::{enrolled_wallet, run},
     TestResult,
 };
-use crate::swap::{deadline_between, funding_deadline_ms, quote_of, shows_end};
+use crate::swap::{deadline_between, funding_deadline_ms, quote_of};
 use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
@@ -24,7 +24,7 @@ use paykit_lib::{
 };
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
 use pubky_dispatch_client::app::{LocalWrite, RecordContent, RecordTarget, SharedRecord};
-use pubky_dispatch_core::enc::{b64, pubky_id};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_harness::{Backend, World};
@@ -421,12 +421,6 @@ fn waits<T>(result: Result<T, WalletError>) -> bool {
 
 fn waits_ref<T>(result: &Result<T, WalletError>) -> bool {
     matches!(result, Err(WalletError::RetryLater { .. }))
-}
-
-/// Conflicting copies that no wait settles.
-fn conflicts<T>(result: Result<T, WalletError>) -> bool {
-    matches!(result, Err(WalletError::NeedsUser { failure })
-        if failure.code() == "swap_copies_conflict")
 }
 
 /// A refusal no repeat clears, with `code`.
@@ -901,6 +895,193 @@ fn test_swap_payment_rebuilt_record_is_recorded_unfunded() {
     });
 }
 
+/// What a disputed record says ends nothing: a copy that is gone may have shown more. It counts
+/// as an upload also where its writer left that out.
+#[test]
+fn test_swap_payment_of_a_disputed_record_is_never_funded_nor_ended_by_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        buyer.put(|record| record["disputed"] = json!(true)).await?;
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        buyer.put(|record| record["unfunded"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await), "it may still be funded");
+        // Nor does its funding deadline: only the user's word ends it.
+        world.advance_ms(FUND_MS);
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(waits(buyer.fail(&attempt).await), "the user ends it");
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        // Nor does `final_at`, which may stand for a refund or a payment.
+        buyer
+            .put(|record| record["final_at"] = json!("2027-01-18T12:00:00.000Z"))
+            .await?;
+        assert!(waits(buyer.fail(&attempt).await), "final isn't unfunded");
+        buyer
+            .put(|record| {
+                record.as_object_mut().map(|r| r.remove("final_at"));
+            })
+            .await?;
+        let resolved = buyer
+            .write(|record| record["user_resolved"] = json!(true))
+            .await?;
+        assert!(matches!(resolved, SwapWrite::Written { .. }));
+        assert_eq!(ended(buyer.fail(&attempt).await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// Nor does the user's word on a disputed record that shows the swap was funded, or that doesn't
+/// say whether its contract was recovered.
+#[test]
+fn test_swap_payment_of_a_disputed_funded_swap_stays_open() {
+    let shown = [
+        (Dir::Submarine, json!({"preimage": "11".repeat(32)})),
+        (
+            Dir::Reverse,
+            json!({"observed": {"claim_txid": "22".repeat(32)}}),
+        ),
+        (
+            Dir::Reverse,
+            json!({"observed": {"funding_txid": "33".repeat(32)}}),
+        ),
+        (Dir::Reverse, json!({"recovered": null})),
+    ];
+    for (dir, shown) in shown {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, dir).await?;
+            let attempt = buyer.contracted(world).await?;
+            buyer
+                .put(|record| {
+                    record["disputed"] = json!(true);
+                    record["user_resolved"] = json!(true);
+                    for (member, value) in shown.as_object().into_iter().flatten() {
+                        match value {
+                            Value::Null => {
+                                record.as_object_mut().map(|r| r.remove(member));
+                            }
+                            value => record[member] = value.clone(),
+                        }
+                    }
+                })
+                .await?;
+            world.advance_ms(FUND_MS);
+            assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
+            assert!(needs_user(
+                buyer.fund(world, &attempt).await,
+                "swap_not_fundable"
+            ));
+            assert!(!buyer.read().await?.unfunded);
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+            Ok(())
+        });
+    }
+}
+
+/// Nor does the user's word on a disputed record whose contract was recovered: the record doesn't
+/// tell whether the word was given on that contract.
+#[test]
+fn test_swap_payment_of_a_disputed_recovered_contract_stays_open() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer
+            .put(|record| {
+                record["disputed"] = json!(true);
+                record["uploaded"] = json!(true);
+            })
+            .await?;
+        let contract = buyer.contract(world, &commit).await?;
+        for change in [
+            json!({"contract": contract, "recovered": true}),
+            json!({"user_resolved": true}),
+        ] {
+            let written = buyer
+                .write(|record| {
+                    for (member, value) in change.as_object().into_iter().flatten() {
+                        record[member] = value.clone();
+                    }
+                })
+                .await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        }
+        world.advance_ms(VALID_MS + FUND_MS);
+        assert!(needs_user(buyer.fail(&attempt).await, "swap_resolved"));
+        assert!(needs_user(
+            buyer.fund(world, &attempt).await,
+            "swap_not_fundable"
+        ));
+        assert!(!buyer.read().await?.unfunded);
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
+/// So it does where another device's write marks the record while the call writes it.
+#[test]
+fn test_swap_payment_waits_where_its_record_is_disputed_meanwhile() {
+    for funding in [false, true] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, Dir::Reverse).await?;
+            let attempt = buyer.contracted(world).await?;
+            let scopes = WalletScopes {
+                pay: true,
+                swap: true,
+                ..Default::default()
+            };
+            let (other, _) = swap::wallet_with(world, "buyer", scopes, false).await?;
+            world.advance_ms(VALID_MS + FUND_MS);
+            world.hold_back_next("POST", "/ops");
+            let meanwhile = async {
+                while world.held_back_now() < 1 {
+                    tokio::task::yield_now().await;
+                }
+                let put = swap::put_past_rules(&other, buyer.provider, |record| {
+                    record["disputed"] = json!(true);
+                    record["uploaded"] = json!(true);
+                });
+                let put = put.await;
+                world.let_go();
+                put
+            };
+            if funding {
+                let (funded, put) = tokio::join!(buyer.fund(world, &attempt), meanwhile);
+                put?;
+                assert!(needs_user(funded, "swap_not_fundable"));
+            } else {
+                let (failed, put) = tokio::join!(buyer.fail(&attempt), meanwhile);
+                put?;
+                assert!(waits(failed), "the user ends it");
+            }
+            assert!(buyer.payment(&attempt).await?.commit_pending);
+            Ok(())
+        });
+    }
+}
+
+/// Nor does its refusal, or its quote's end with no contract.
+#[test]
+fn test_swap_payment_refused_on_a_disputed_record_waits() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        buyer.refuse(world, &commit, "quote_expired", false).await?;
+        buyer.put(|record| record["disputed"] = json!(true)).await?;
+        assert!(waits(buyer.fail(&attempt).await));
+        world.advance_ms(VALID_MS);
+        assert!(waits(buyer.fail(&attempt).await));
+        assert!(buyer.payment(&attempt).await?.commit_pending);
+        Ok(())
+    });
+}
+
 /// A commit whose answer was lost stands in the swap's record: the same commit made again is
 /// `swap_quote_used`, and the record names the attempt, which goes on with that swap.
 #[test]
@@ -1357,37 +1538,18 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
         assert!(may_lack(&other));
         held.divergent = true;
         assert!(waits(settled(&held)));
-        // Waiting settles no copy that shows an end.
+        // So does one that shows an end, or stands beside another write at its version.
         let RecordContent::Value(json) = held.content.clone() else {
             return Err("no value".into());
         };
         let mut ended: Value = serde_json::from_slice(&json)?;
         ended["refusal"] = json!({"message": ended["commit"], "request": null});
         held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(conflicts(settled(&held)));
-        // So does a copy beside another write at its version.
+        assert!(waits(settled(&held)));
         held.divergent = false;
         held.different_write_at_held_version = true;
-        assert!(conflicts(settled(&held)));
+        assert!(waits(settled(&held)));
         held.different_write_at_held_version = false;
-        held.divergent = true;
-        // A newer write may still come to be taken.
-        held.not_taken = true;
-        assert!(waits(settled(&held)));
-        held.not_taken = false;
-        // The write over a timeout pair undoes it, so waiting for one settles that copy.
-        ended["refusal"] = Value::Null;
-        for member in ["unfunded", "timed_out"] {
-            ended[member] = json!(true);
-        }
-        ended["final_at"] = json!("2026-12-18T12:00:00.000Z");
-        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(waits(settled(&held)));
-        // A pair the swap became final on after the mark is an end.
-        ended["uploaded"] = json!(true);
-        held.content = RecordContent::Value(serde_json::to_vec(&ended)?);
-        assert!(conflicts(settled(&held)));
-        held.divergent = false;
         // A deleted record is none only while nothing about it is in doubt.
         held.content = RecordContent::Deleted;
         assert!(settled(&held)?.is_none());
@@ -1404,56 +1566,6 @@ fn test_swap_payment_waits_while_its_record_has_conflicting_copies() {
             doubt(&mut held);
             assert!(waits(settled(&held)));
         }
-        Ok(())
-    });
-}
-
-/// Which records say by themselves, once marked `uploaded`, that nothing pays the payee.
-#[test]
-fn test_swap_record_shows_an_end_that_a_lost_copy_may_undo() {
-    run(Backend::Scripted, async |world: &World| {
-        let buyer = buyer(world, Dir::Reverse).await?;
-        buyer.contracted(world).await?;
-        let record = serde_json::to_value(buyer.read().await?)?;
-        let ends = |change: fn(&mut Value)| -> Res<bool> {
-            let mut record = record.clone();
-            change(&mut record);
-            Ok(shows_end(&serde_json::from_value(record)?))
-        };
-        let pair = |record: &mut Value| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-        };
-        assert!(!ends(|_| {})?);
-        assert!(ends(|record| record["unfunded"] = json!(true))?);
-        // A timeout pair is undone by the mark, unless the record became final after it.
-        assert!(!ends(pair)?);
-        assert!(ends(|record| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
-            record["uploaded"] = json!(true);
-        })?);
-        assert!(!ends(|record| {
-            record["unfunded"] = json!(true);
-            record["timed_out"] = json!(true);
-            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
-        })?);
-        // A refusal is an end only while no contract stands beside it.
-        assert!(!ends(
-            |record| record["refusal"] = json!({"message": record["commit"], "request": null})
-        )?);
-        assert!(ends(|record| {
-            record["refusal"] = json!({"message": record["commit"], "request": null});
-            record["contract"] = Value::Null;
-        })?);
-        assert!(ends(|record| {
-            record["compacted"] = json!({
-                "quote": b64(&[1; 32]), "commit": b64(&[2; 32]), "contract": null,
-                "refusal": null, "valid_until": 1, "amount_sat": "1",
-                "payment_hash": "11".repeat(32), "provider_pubkey": null, "lock": null,
-            });
-        })?);
         Ok(())
     });
 }
@@ -1726,6 +1838,495 @@ fn test_swap_write_record_rebuilds_a_lost_record_only_as_recovered() {
     });
 }
 
+/// Rebuilt from the store of a removed wallet (Section 9.2), nothing missing from a record is
+/// evidence: its payment isn't failed once its deadlines pass.
+fn rebuilt_from_another_store(dir: Dir) {
+    run(Backend::Scripted, async move |world: &World| {
+        let buyer = buyer(world, dir).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let bare = serde_json::to_value(buyer.read().await?)?;
+        let mut held = bare.clone();
+        held["contract"] = buyer.contract(world, &commit).await?;
+        held["recovered"] = json!(true);
+        held["observed"]["funding_txid"] = json!(TXID);
+        held["funding_started"] = json!(dir == Dir::Reverse);
+        let refusal = |code: &'static str| {
+            let body = json!({"code": code, "reason": "no"});
+            buyer.kept(world, "swap.refusal", &commit.hash, body)
+        };
+        let refused = json!({"refusal": {"message": refusal("busy").await?, "request": null}});
+        let refused = with(bare.clone(), refused);
+        let unsure = refusal("internal_error").await?;
+        let unsure = json!({"refusal": {"message": unsure, "request": null}});
+        let unsure = with(bare.clone(), unsure);
+        let marked = with(bare.clone(), json!({"disputed": true}));
+        let both = with(held.clone(), json!({"disputed": true, "unfunded": true}));
+        // Compacted, it is final as it is.
+        let mut done = held.clone();
+        for member in ["quote", "commit", "contract"] {
+            done[member] = Value::Null;
+        }
+        done["recovered"] = json!(false);
+        done["funding_started"] = json!(dir == Dir::Reverse);
+        let done = with(done, compacted_with(true, PAYMENT_HASH));
+        let unpaid = json!({"paykit": {"attempt_id": null}});
+        world.advance_ms(VALID_MS + FUND_MS);
+        for (n, (record, outcome)) in [
+            (held, SwapPaymentOutcome::Pending),
+            (both, SwapPaymentOutcome::Pending),
+            (marked.clone(), SwapPaymentOutcome::Unavailable),
+            // Left unmarked, it is marked: another device may have held a contract.
+            (bare.clone(), SwapPaymentOutcome::Unavailable),
+            (done, SwapPaymentOutcome::Pending),
+            // The user's mark that it pays no request may be older than another copy.
+            (
+                with(marked, unpaid.clone()),
+                SwapPaymentOutcome::Unavailable,
+            ),
+            (with(bare, unpaid), SwapPaymentOutcome::Unavailable),
+            // Only a refusal that shows its commit made no swap ends it.
+            (refused, SwapPaymentOutcome::Failed),
+            (unsure, SwapPaymentOutcome::Unavailable),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Under an ID the Dispatch holds no record for.
+            let id = format!("0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b1{n}");
+            let mut record = with(record, json!({"quote_id": id}));
+            record["final_at"] = json!("2026-12-18T12:00:00.000Z");
+            let is_marked = record["disputed"] == json!(true) || [3, 6, 8].contains(&n);
+            let written = buyer
+                .wallet
+                .swap_write_record(None, record.to_string())
+                .await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), id)
+                .await?
+                .ok_or("no record")?;
+            let kept: Value = serde_json::from_str(&read.json)?;
+            let rebuilt = is_marked || record["recovered"] == json!(true);
+            assert_eq!(kept["uploaded"], json!(rebuilt), "{n}");
+            assert_eq!(kept["disputed"] == json!(true), is_marked, "{n}");
+            assert_eq!(kept["funding_started"], record["funding_started"], "{n}");
+            if [5, 6].contains(&n) {
+                assert!(kept["paykit"].is_null());
+            } else {
+                assert_eq!(kept["paykit"], record["paykit"], "{n}");
+            }
+            assert_eq!(kept["final_at"].is_null(), rebuilt, "{n}");
+            let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
+            assert_eq!(answer, outcome, "{n}");
+        }
+        Ok(())
+    });
+}
+
+/// A record rebuilt as disputed marks the one another device wrote meanwhile, so neither's end is
+/// evidence.
+#[test]
+fn test_swap_write_record_rebuilt_as_disputed_marks_what_another_device_wrote() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let held = serde_json::to_value(buyer.read().await?)?;
+        let bare = with(
+            held.clone(),
+            json!({"contract": null, "recovered": null, "swap_id": null, "lockup": null}),
+        );
+        let refused = with(
+            bare.clone(),
+            json!({"refusal": {"message": held["commit"], "request": null}}),
+        );
+        let rebuilt = with(held.clone(), json!({"recovered": true, "uploaded": true}));
+        let ended = with(rebuilt.clone(), json!({"unfunded": true}));
+        let end = "2026-12-18T12:00:00.000Z";
+        let mark = json!({"disputed": true, "final_at": end});
+        world.advance_ms(VALID_MS + FUND_MS);
+        for (n, (stored, mine)) in [
+            (&rebuilt, &ended),
+            (&ended, &rebuilt),
+            // Uploaded by the other device, its contract isn't one it recovered.
+            (&with(held, json!({"uploaded": true})), &ended),
+            (&refused, &bare),
+            (&bare, &refused),
+            (&refused, &rebuilt),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stored = with(stored.clone(), json!({"final_at": end}));
+            buyer.put(|record| *record = stored).await?;
+            let mine = with(mine.clone(), mark.clone());
+            let written = buyer.wallet.swap_write_record(None, mine.to_string());
+            let written = written.await?;
+            assert!(
+                matches!(written, SwapWrite::Written { .. }),
+                "{n}: {written:?}"
+            );
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), QID.into());
+            let read = read.await?.ok_or("no record")?;
+            let kept: Value = serde_json::from_str(&read.json)?;
+            assert_eq!(kept["disputed"], json!(true), "{n}");
+            assert_eq!(kept["uploaded"], json!(true), "{n}");
+            assert!(kept["final_at"].is_null(), "{n}");
+            let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
+            let open = if kept["contract"].is_null() {
+                SwapPaymentOutcome::Unavailable
+            } else {
+                SwapPaymentOutcome::Pending
+            };
+            assert_eq!(answer, open, "{n}");
+        }
+        Ok(())
+    });
+}
+
+/// A contract rebuilt as recovered where another device uploaded it stands as uploaded.
+#[test]
+fn test_swap_write_record_rebuilt_contract_stands_as_another_device_uploaded_it() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        buyer.contracted(world).await?;
+        buyer.put(|record| record["uploaded"] = json!(true)).await?;
+        let stored = buyer.read().await?;
+        let mine = with(
+            serde_json::to_value(&stored)?,
+            json!({"recovered": true, "observed": {"funding_txid": TXID, "claim_txid": null}}),
+        );
+        let written = buyer.wallet.swap_write_record(None, mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        let kept = buyer.read().await?;
+        assert_eq!(kept.recovered, stored.recovered);
+        assert!(kept.uploaded);
+        assert_eq!(kept.observed.funding_txid.as_deref(), Some(TXID));
+
+        // The user's mark that it pays no request isn't taken from the other store.
+        let listed = json!({"recovered": true, "paykit": null});
+        buyer
+            .put(|record| *record = with(record.clone(), listed))
+            .await?;
+        let unpaid = json!({"recovered": true, "paykit": {"attempt_id": null}});
+        let mine = with(serde_json::to_value(buyer.read().await?)?, unpaid);
+        let written = buyer.wallet.swap_write_record(None, mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert!(buyer.read().await?.paykit.is_none());
+        Ok(())
+    });
+}
+
+/// Rebuilt from the provider's list, a record keeps its messages as listed. The old store's then
+/// adds what the list can't tell, and one of another contract or quote stays a conflict.
+#[test]
+fn test_swap_write_record_rebuilt_fills_a_listed_record() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.open().await?;
+        let commit = buyer.commit(&attempt).await?;
+        let contract = buyer.contract(world, &commit).await?;
+        let bare = serde_json::to_value(buyer.read().await?)?;
+        let old = with(
+            bare,
+            json!({"contract": contract, "recovered": true, "funding_started": true,
+                "observed": {"funding_txid": null, "claim_txid": TXID}}),
+        );
+        let mut listed = with(
+            old.clone(),
+            json!({"uploaded": true, "paykit": null, "funding_started": false,
+                "observed": {}, "quote_checked_at": "2026-12-18T10:00:00.000Z"}),
+        );
+        listed["contract"]["accepted_at"] = Value::Null;
+        listed["commit"]["accepted_at"] = json!("2026-12-18T10:01:00.000Z");
+        assert_ne!(listed["contract"], old["contract"]);
+        let stored = listed.clone();
+        buyer.put(|record| *record = stored).await?;
+
+        world.advance_ms(1000);
+        let mut contract = old.clone();
+        contract["contract"] = buyer.contract(world, &commit).await?;
+        assert_ne!(contract["contract"]["msg"], old["contract"]["msg"]);
+        let quote = with(old.clone(), json!({"quote": "e30"}));
+        for (mine, differs) in [(contract, "contract"), (quote, "quote")] {
+            let written = buyer.wallet.swap_write_record(None, mine.to_string());
+            let written = written.await?;
+            assert!(
+                matches!(&written, SwapWrite::Conflict { member } if member == differs),
+                "{written:?}"
+            );
+            assert_eq!(serde_json::to_value(buyer.read().await?)?, listed);
+        }
+
+        let written = buyer.wallet.swap_write_record(None, old.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        let kept = serde_json::to_value(buyer.read().await?)?;
+        for member in ["contract", "commit", "quote_checked_at"] {
+            assert_eq!(kept[member], listed[member], "{member}");
+        }
+        for member in ["paykit", "funding_started"] {
+            assert_eq!(kept[member], old[member], "{member}");
+        }
+        assert_eq!(kept["observed"]["claim_txid"], json!(TXID));
+        let read = buyer
+            .wallet
+            .swap_read_record(pubky_id(&buyer.provider), QID.into());
+        let read = read.await?.ok_or("no record")?;
+        let answer = swap_payment_outcome(attempt, read, SwapFacts::default())?;
+        assert_eq!(answer, SwapPaymentOutcome::Pending);
+        Ok(())
+    });
+}
+
+/// A contract rebuilt from another store comes with all that store holds, also where the record
+/// there has none and waits for its recovery.
+#[test]
+fn test_swap_write_record_rebuilt_contract_fills_a_record_with_none() {
+    for dir in [Dir::Reverse, Dir::Submarine] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, dir).await?;
+            buyer.contracted(world).await?;
+            let held = serde_json::to_value(buyer.read().await?)?;
+            let bare = with(
+                held.clone(),
+                json!({"contract": null, "recovered": null, "swap_id": null, "lockup": null,
+                    "paykit": null}),
+            );
+            let end = "2026-12-18T12:00:00.000Z";
+            let mut seen = json!({"recovered": true, "final_at": end,
+                "state": "in_transit", "detail": "lockup_pending", "state_at": end,
+                "observed": {"funding_txid": TXID}});
+            match dir {
+                Dir::Reverse => {
+                    seen["observed"]["claim_txid"] = json!(TXID);
+                    seen["failed_back"] = json!(true);
+                }
+                Dir::Submarine => seen["preimage"] = json!("22".repeat(32)),
+            }
+            let mine = with(held, seen);
+            world.advance_ms(VALID_MS + FUND_MS);
+            // A live record's missing contract is evidence: none rebuilt fills it.
+            let live = bare.clone();
+            buyer.put(|record| *record = live).await?;
+            let refused = buyer.wallet.swap_write_record(None, mine.to_string());
+            assert!(invalid(refused.await));
+            assert!(buyer.read().await?.contract.is_none());
+            for mark in [
+                json!({"uploaded": true}),
+                json!({"uploaded": true, "disputed": true}),
+                json!({"user_resolved": true, "final_at": end}),
+            ] {
+                let stored = with(bare.clone(), mark.clone());
+                buyer.put(|record| *record = stored).await?;
+                let written = buyer.wallet.swap_write_record(None, mine.to_string());
+                let written = written.await?;
+                assert!(
+                    matches!(written, SwapWrite::Written { .. }),
+                    "{mark}: {written:?}"
+                );
+                let kept = serde_json::to_value(buyer.read().await?)?;
+                for member in [
+                    "contract",
+                    "recovered",
+                    "state",
+                    "detail",
+                    "state_at",
+                    "observed",
+                    "preimage",
+                    "failed_back",
+                    "paykit",
+                ] {
+                    assert_eq!(kept[member], mine[member], "{mark}: {member}");
+                }
+                assert_eq!(kept["uploaded"], json!(true), "{mark}");
+                assert_eq!(kept["disputed"], mark["disputed"], "{mark}");
+                assert!(kept["final_at"].is_null(), "{mark}");
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Another device compacts the swap while its attempt is failed: the attempt still ends, and the
+/// compacted record stays as it is.
+#[test]
+fn test_swap_payment_fails_where_its_swap_is_compacted_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let scopes = WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        };
+        let (other, _) = swap::wallet_with(world, "buyer", scopes, false).await?;
+        let compact = compacted_from(&serde_json::to_value(buyer.read().await?)?)?;
+        world.advance_ms(VALID_MS + FUND_MS);
+        world.hold_back_next("POST", "/ops");
+        let meanwhile = async {
+            while world.held_back_now() < 1 {
+                tokio::task::yield_now().await;
+            }
+            let stored = compact.clone();
+            let put = swap::put_past_rules(&other, buyer.provider, |record| *record = stored);
+            let put = put.await;
+            world.let_go();
+            put
+        };
+        let (failed, put) = tokio::join!(buyer.fail(&attempt), meanwhile);
+        put?;
+        assert_eq!(ended(failed)?, ("unfunded", "failed"));
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// A compacted copy rebuilt with no `read` replaces what another device wrote meanwhile, as it
+/// is, and then takes a lockup seen late.
+#[test]
+fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        buyer.contracted(world).await?;
+        let held = serde_json::to_value(buyer.read().await?)?;
+        let mut compact = compacted_from(&held)?;
+        for uploaded in [false, true] {
+            compact["uploaded"] = json!(uploaded);
+            for change in [json!({"uploaded": true}), json!({"disputed": true})] {
+                let stored = with(held.clone(), change);
+                buyer.put(|record| *record = stored).await?;
+                let written = buyer.wallet.swap_write_record(None, compact.to_string());
+                let written = written.await?;
+                assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+                assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+            }
+        }
+        // A record the Dispatch holds no more isn't compacted: another device may have held more.
+        let lost = json!({"quote_id": "0d4a3c52-8f0e-4b57-9a55-6a4f0a3f2b11"});
+        for contract in [true, false] {
+            let mut ended = with(held.clone(), lost.clone());
+            let mut mine = with(compact.clone(), lost.clone());
+            if !contract {
+                ended["contract"] = Value::Null;
+                mine["compacted"]["contract"] = Value::Null;
+            }
+            let written = buyer
+                .wallet
+                .swap_write_record(Some(ended.to_string()), mine.to_string());
+            assert!(invalid(written.await), "{contract}");
+        }
+        // One read before only adds what was seen since, never another end.
+        compact["uploaded"] = json!(false);
+        let stored = with(held.clone(), json!({"disputed": true}));
+        buyer.put(|record| *record = stored).await?;
+        let seen = json!({"observed": {"claim_txid": TXID}});
+        let mine = with(
+            with(compact.clone(), seen.clone()),
+            json!({"unfunded": true, "failed_back": true, "uploaded": true}),
+        );
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(compact.to_string()), mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        let compact = with(compact, seen);
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        // Another preimage than the one it holds is a conflict.
+        let known = with(compact.clone(), json!({"preimage": "22".repeat(32)}));
+        let other = with(compact.clone(), json!({"preimage": "33".repeat(32)}));
+        let stored = with(held.clone(), json!({"disputed": true}));
+        buyer.put(|record| *record = stored).await?;
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(known.to_string()), other.to_string());
+        let written = written.await?;
+        assert!(
+            matches!(&written, SwapWrite::Conflict { member } if member == "preimage"),
+            "{written:?}"
+        );
+        let stored = compact.clone();
+        buyer.put(|record| *record = stored).await?;
+        // The other way round it stays as it is, whatever the rebuilt record says.
+        for mark in [json!({"disputed": true}), json!({"recovered": true})] {
+            let mine = with(with(held.clone(), mark), json!({"user_resolved": true}));
+            let written = buyer.wallet.swap_write_record(None, mine.to_string());
+            let written = written.await?;
+            assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+            assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        }
+        // Nor does a write built on what another device compacted meanwhile change it, and nothing
+        // funds it.
+        let before = with(held.clone(), json!({"disputed": true, "uploaded": true}));
+        let mine = with(before.clone(), json!({"user_resolved": true}));
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(before.to_string()), mine.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        for evidence in [
+            json!({"observed": {"funding_txid": TXID, "claim_txid": null}}),
+            json!({"funding_started": true}),
+        ] {
+            let read: SwapRecord = serde_json::from_value(held.clone())?;
+            let mine: SwapRecord = serde_json::from_value(with(held.clone(), evidence))?;
+            let written = buyer
+                .wallet
+                .with_wallet(move |app| {
+                    Box::pin(
+                        async move { crate::swap::write_record(app, Some(read), mine, true).await },
+                    )
+                })
+                .await;
+            assert!(needs_user(written, "swap_not_fundable"));
+            assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+        }
+        // A final record takes a late lockup with its compaction too.
+        let ended = json!({"unfunded": true, "final_at": compact["final_at"]});
+        let ended = with(held.clone(), ended);
+        let stored = ended.clone();
+        buyer.put(|record| *record = stored).await?;
+        let late = with(
+            compact.clone(),
+            json!({"unfunded": true, "uploaded": false,
+                "observed": {"funding_txid": TXID}}),
+        );
+        let written = buyer
+            .wallet
+            .swap_write_record(Some(ended.to_string()), late.to_string());
+        let written = written.await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(serde_json::to_value(buyer.read().await?)?, late);
+        let stored = compact.clone();
+        buyer.put(|record| *record = stored).await?;
+        let written = buyer
+            .write(|record| record["observed"]["funding_txid"] = json!(TXID))
+            .await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(
+            buyer.read().await?.observed.funding_txid.as_deref(),
+            Some(TXID)
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn test_swap_write_record_rebuilds_an_open_reverse_swap() {
+    rebuilt_from_another_store(Dir::Reverse);
+}
+
+#[test]
+fn test_swap_write_record_rebuilds_an_open_submarine_swap() {
+    rebuilt_from_another_store(Dir::Submarine);
+}
+
 #[test]
 fn test_swap_write_record_recovers_a_contract_but_starts_no_funding() {
     run(Backend::Scripted, async |world: &World| {
@@ -1896,6 +2497,20 @@ fn compacted_with(contract: bool, payment_hash: &str) -> Value {
             "payment_hash": payment_hash, "provider_pubkey": null, "lock": null}})
 }
 
+/// The compacted copy of `held`, a record with its contract.
+fn compacted_from(held: &Value) -> Res<Value> {
+    let hashed = |text: &Value| -> Res<Value> {
+        let bytes = unb64(text.as_str().ok_or("no text")?)?;
+        Ok(json!(b64(&hash(&bytes))))
+    };
+    let mut compact = with(held.clone(), compacted_with(true, PAYMENT_HASH));
+    compact["compacted"]["quote"] = hashed(&held["quote"])?;
+    compact["compacted"]["commit"] = hashed(&held["commit"]["msg"])?;
+    compact["compacted"]["contract"] = hashed(&held["contract"]["msg"])?;
+    compact["final_at"] = json!("2026-12-18T12:00:00.000Z");
+    Ok(compact)
+}
+
 fn with(mut base: Value, more: Value) -> Value {
     for (member, value) in more.as_object().into_iter().flatten() {
         base[member] = value.clone();
@@ -1960,7 +2575,13 @@ fn test_swap_outcome_without_a_contract() {
             earlier_funding_ruled_out: true,
             ..none.clone()
         };
+        let spent = |spend| SwapFacts {
+            spend: Some(spend),
+            ..none.clone()
+        };
+        let (refunded, paid_other) = (spent(SwapSpend::Refunded), spent(SwapSpend::PaidOther));
         let resolved = json!({"user_resolved": true, "uploaded": true});
+        let disputed = json!({"disputed": true, "uploaded": true});
         for (read, change, facts, answer) in [
             // The provider may still answer, and no time read proves no expiry.
             (&open, json!({}), &none, Unavailable),
@@ -1970,12 +2591,7 @@ fn test_swap_outcome_without_a_contract() {
             (&upload(&expired), json!({}), &none, Unavailable),
             // Nor do conflicting copies, whatever this one says; the user ends it.
             (&forked, json!({}), &none, Unavailable),
-            (
-                &forked,
-                compacted_with(false, PAYMENT_HASH),
-                &none,
-                Unavailable,
-            ),
+            (&forked, compacted_with(false, PAYMENT_HASH), &none, Failed),
             (
                 &forked,
                 json!({"paykit": {"attempt_id": null}}),
@@ -1985,6 +2601,30 @@ fn test_swap_outcome_without_a_contract() {
             (&forked, resolved.clone(), &none, Unavailable),
             (&forked, resolved.clone(), &ruled_out, Failed),
             (&expired, json!({"uploaded": true}), &none, Unavailable),
+            // The chain shows the end of a lockup whose contract the loss cut.
+            (&expired, json!({"uploaded": true}), &refunded, Failed),
+            (&expired, json!({"uploaded": true}), &paid_other, Failed),
+            (&upload(&expired), resolved.clone(), &paid_other, Failed),
+            // Nor does a disputed record, whose dropped copies may name another attempt too.
+            (&expired, disputed.clone(), &none, Unavailable),
+            (
+                &expired,
+                with(disputed.clone(), resolved.clone()),
+                &ruled_out,
+                Failed,
+            ),
+            (
+                &expired,
+                with(disputed.clone(), json!({"paykit": null})),
+                &none,
+                Unavailable,
+            ),
+            (
+                &expired,
+                with(disputed, json!({"paykit": {"attempt_id": null}})),
+                &none,
+                NotThisPayment,
+            ),
             // The user's word alone is no evidence, nor is the history without it.
             (&expired, resolved.clone(), &none, Unavailable),
             (&upload(&expired), resolved.clone(), &ruled_out, Failed),
@@ -2080,6 +2720,10 @@ fn test_swap_outcome_of_a_refused_commit() {
             // Conflicting copies may hold a contract instead.
             let forked = answers(&attempt, &conflicting(&read), &refused, &none)?;
             assert_eq!(forked, Unavailable, "{code}");
+            // So may one a write over them dropped.
+            let disputed = with(refused, json!({"disputed": true, "uploaded": true}));
+            let dropped = answers(&attempt, &read, &disputed, &none)?;
+            assert_eq!(dropped, Unavailable, "{code}");
         }
         Ok(())
     });
@@ -2113,6 +2757,11 @@ fn test_swap_outcome_of_a_reverse_contract() {
             answered_failed: true,
             ..paid.clone()
         };
+        let ruled_out = SwapFacts {
+            earlier_funding_ruled_out: true,
+            ..none.clone()
+        };
+        let disputed = json!({"disputed": true, "uploaded": true, "funding_started": true});
         let started = json!({"funding_started": true});
         let back = json!({"funding_started": true, "failed_back": true});
         let recovered = json!({"recovered": true, "uploaded": true});
@@ -2142,7 +2791,7 @@ fn test_swap_outcome_of_a_reverse_contract() {
             (&late, claimed.clone(), &none, Pending),
             (&late, started.clone(), &paid, Paid),
             (&late, started.clone(), &refunded, Failed),
-            (&late, started.clone(), &other, Pending),
+            (&late, started.clone(), &other, Failed),
             // A payment failed back ends it only with no claim broadcast.
             (&late, back.clone(), &none, Pending),
             (&late, back.clone(), &quiet, Failed),
@@ -2166,20 +2815,51 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 &conflicting(&late),
                 with(back.clone(), compacted_with(true, PAYMENT_HASH)),
                 &quiet,
-                Pending,
+                Failed,
             ),
             (&conflicting(&late), started.clone(), &refunded, Failed),
-            (&conflicting(&late), started.clone(), &other, Pending),
+            (&conflicting(&late), started.clone(), &other, Failed),
+            // Nor of a disputed record; the user's word does with the wallet's evidence.
             (
-                &conflicting(&late),
-                with(started.clone(), json!({"user_resolved": true})),
+                &late,
+                with(disputed.clone(), json!({"unfunded": true})),
+                &none,
+                Pending,
+            ),
+            (&late, with(disputed.clone(), back.clone()), &quiet, Pending),
+            (&late, disputed.clone(), &refunded, Failed),
+            (&late, disputed.clone(), &other, Failed),
+            // The chain ends it also where the copy that is left has no contract.
+            (
+                &late,
+                with(disputed.clone(), json!({"contract": null})),
                 &other,
+                Failed,
+            ),
+            (
+                &late,
+                with(disputed.clone(), json!({"contract": null})),
+                &none,
+                Unavailable,
+            ),
+            (&late, disputed.clone(), &paid, Paid),
+            (&late, disputed.clone(), &ruled_out, Pending),
+            (
+                &late,
+                with(disputed.clone(), json!({"user_resolved": true})),
+                &none,
+                Pending,
+            ),
+            (
+                &late,
+                with(disputed, json!({"user_resolved": true})),
+                &ruled_out,
                 Failed,
             ),
             (&conflicting(&late), json!({"unfunded": true}), &paid, Paid),
             // Recorded unfunded by its funder, or past the timeout on a live record only.
             (&open, json!({"unfunded": true}), &none, Failed),
-            (&open, json!({"unfunded": true}), &other, Pending),
+            (&open, json!({"unfunded": true}), &other, Failed),
             (&open, with(started.clone(), pair.clone()), &none, Failed),
             (
                 &upload(&open),
@@ -2232,8 +2912,8 @@ fn test_swap_outcome_of_a_reverse_contract() {
                 &invalidated,
                 Pending,
             ),
-            // A spend the host saw undoes the pair before the record shows it.
-            (&open, with(started.clone(), pair.clone()), &other, Pending),
+            // A claim that pays another output ends it, whatever the pair says.
+            (&open, with(started.clone(), pair.clone()), &other, Failed),
             // Reopened, the pair stays undone once the swap is final or compacted.
             (
                 &open,

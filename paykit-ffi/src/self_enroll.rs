@@ -85,14 +85,22 @@ impl SecretVault for EphemeralVault {
     }
 }
 
-/// The keyring of a 32-byte identity secret given for one call, whose bytes are zeroized.
-pub(crate) fn own_keyring(identity_secret: Vec<u8>) -> Result<IdentityKeyring, WalletError> {
-    let identity_secret = Zeroizing::new(identity_secret);
-    let secret = IdentitySecret::from_slice(&identity_secret)
-        .map_err(|_| WalletError::invalid("identity secret"))?;
-    IdentityKeyring::open(Arc::new(EphemeralVault(secret)))
+/// The 32-byte identity secret given for one call, whose bytes are zeroized.
+pub(crate) fn own_secret(identity_secret: Vec<u8>) -> Result<IdentitySecret, WalletError> {
+    IdentitySecret::from_slice(&Zeroizing::new(identity_secret))
+        .map_err(|_| WalletError::invalid("identity secret"))
+}
+
+/// The keyring of `secret`, held for one call.
+pub(crate) fn keyring_of(secret: &IdentitySecret) -> Result<IdentityKeyring, WalletError> {
+    IdentityKeyring::open(Arc::new(EphemeralVault(secret.clone())))
         .map_err(SignerError::from)
         .map_err(map_signer_error)
+}
+
+/// The keyring of a 32-byte identity secret given for one call, whose bytes are zeroized.
+pub(crate) fn own_keyring(identity_secret: Vec<u8>) -> Result<IdentityKeyring, WalletError> {
+    keyring_of(&own_secret(identity_secret)?)
 }
 
 /// Adapts [`WalletHost`]'s Homeserver reader and writer for [`SignerEnv`].
@@ -119,20 +127,26 @@ impl Homeserver for SignerHomeserver {
     }
 }
 
+/// Why a call about the account is to be made again.
+pub(crate) const NO_USABLE_ANSWER: &str =
+    "no usable answer about the account came from the service";
+
 /// A failure of the signer that a later call may pass.
-fn retry_later(reason: &str) -> WalletError {
+pub(crate) fn retry_later(reason: &str) -> WalletError {
     PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(reason.into())).into()
 }
 
 /// The failure of a restore. An answer that can't be checked to be the service's, such as a
-/// proxy's `503` or one whose signed headers don't read, is one to try again: the same call
-/// finishes whatever a request before it changed (Dispatch spec 12.8).
+/// proxy's `503` or one whose signed headers don't read, or whose copy of `identity.json` the
+/// identity key didn't sign, is one to try again: the same call finishes whatever a request
+/// before it changed (Dispatch spec 12.8).
 pub(crate) fn map_restore_error(error: SignerError) -> WalletError {
     match error {
         SignerError::Dispatch(
             ClientError::BadServiceSignature { .. }
             | ClientError::Transport(TransportError::UnreadableSignedHeader { .. }),
-        ) => retry_later("no usable answer about the account came from the service"),
+        )
+        | SignerError::InvalidData(_) => retry_later(NO_USABLE_ANSWER),
         error => map_signer_error(error),
     }
 }
@@ -190,7 +204,7 @@ pub(crate) fn map_signer_error(error: SignerError) -> WalletError {
             KeyRecoveryStop::NotServing
             | KeyRecoveryStop::DispatchCopy
             | KeyRecoveryStop::SurveyChanged,
-        )) => retry_later("no usable answer about the account came from the service"),
+        )) => retry_later(NO_USABLE_ANSWER),
         SignerError::Refused(SignerRefusal::FlowInProgress) => {
             retry_later("a step the signer took before isn't finished yet")
         }
@@ -523,7 +537,7 @@ impl WalletHost {
 /// The answer of a restore says that records were replaced, so a later one needn't. An alert
 /// that can't be cleared only makes the later one say it again. It never fails the call, whose
 /// answer alone names the apps that were disconnected.
-async fn clear_records_replaced(signer: &mut Signer) {
+pub(crate) async fn clear_records_replaced(signer: &mut Signer) {
     for told in signer.alert_occurrences() {
         if told.alert == Alert::RecordsReplaced {
             let _ = signer.clear_alert(&told).await;

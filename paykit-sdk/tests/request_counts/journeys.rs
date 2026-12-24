@@ -1,7 +1,7 @@
 //! The other journeys of a wallet, counted as the core actions are: publishing public
 //! Payment Endpoints and paying one, with and without the payee's Dispatch lookup and with
 //! the payer's own Dispatch unreachable; publishing a Private Payment List; an Allowance
-//! proposed, accepted and paid under; the payer's follow-ups until the receipt is visible;
+//! proposed, accepted and paid under; Billing Periods paid by hand; the payer's follow-ups until the receipt is visible;
 //! a restore; and an app's enrolment. Each runs the setup of its journey in
 //! `tests/journeys/` and counts its steps on both backends, unless its `what:` line says
 //! otherwise. Three more count the Homeserver calls those leave out: the join of an app that
@@ -18,7 +18,7 @@ use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{Asset, Decimal, PaymentAmount, PaymentReference};
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentMode, ReceiptsOf,
-    ReconcileFinish, RequestDraft, UnrequestedPayment,
+    ReconcileFinish, RequestDraft, RequestRef, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -90,6 +90,30 @@ const PAY_UNDER_ALLOWANCE: Action = Action {
 const PAY_PERIOD_UNDER_ALLOWANCE: Action = Action {
     name: "pay_period_under_allowance",
     what: "the wallet pays the first Billing Period of an hourly subscription it accepted under the Allowance (Paykit::pay_period_under_allowance); clock: at the period's start",
+    window: false,
+    store_bytes_vary: true,
+};
+const PAY_AGAIN_UNDER_ALLOWANCE: Action = Action {
+    name: "pay_again_under_allowance",
+    what: "an automatic payment of a warm wallet: it pays another one-time request of the shop, already received, under the Allowance it has paid under before (Paykit::pay_under_allowance), its proof in the background",
+    window: false,
+    store_bytes_vary: true,
+};
+const PAY_LATER_PERIOD_UNDER_ALLOWANCE: Action = Action {
+    name: "pay_later_period_under_allowance",
+    what: "the wallet pays the second Billing Period of the subscription of pay_period_under_allowance, the first one paid (Paykit::pay_period_under_allowance); clock: at the period's start, right after the wallet paid a one-time request of the shop, so its copies are fresh",
+    window: false,
+    store_bytes_vary: true,
+};
+const PAY_FIRST_PERIOD_BY_HAND: Action = Action {
+    name: "pay_first_period_by_hand",
+    what: "the user pays the first Billing Period of an hourly subscription the wallet accepted from a seller it paid before (Paykit::pay_period); clock: at the period's start, right after the acceptance",
+    window: false,
+    store_bytes_vary: true,
+};
+const PAY_LATER_PERIOD_BY_HAND: Action = Action {
+    name: "pay_later_period_by_hand",
+    what: "the user pays the second Billing Period of the subscription of pay_first_period_by_hand, the first one paid (Paykit::pay_period); clock: at the period's start, right after the wallet paid a one-time request of the seller, so its copies are fresh",
     window: false,
     store_bytes_vary: true,
 };
@@ -167,6 +191,11 @@ async fn test_request_counts_allowance_matches_observed() -> TestResult {
 }
 
 #[tokio::test]
+async fn test_request_counts_periods_by_hand_match_observed() -> TestResult {
+    on_both_backends(periods_by_hand).await
+}
+
+#[tokio::test]
 async fn test_request_counts_follow_ups_until_receipt_match_observed() -> TestResult {
     on_both_backends(until_receipt).await
 }
@@ -217,7 +246,10 @@ fn endpoints(
 }
 
 /// The reusable endpoints of a Private Payment List.
-fn list(id: &str, payload: &str) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
+pub fn list(
+    id: &str,
+    payload: &str,
+) -> TestResult<BTreeMap<PaymentEndpointIdentifier, ListEndpoint>> {
     let single_use = false;
     Ok(endpoints(id, payload)?
         .into_iter()
@@ -665,17 +697,19 @@ fn terms() -> TestResult<AllowanceTerms> {
     }))?)
 }
 
-/// An hourly request for 0.00025 btc from now, and its first Billing Period.
-fn hourly(lab: &Lab) -> TestResult<(RequestDraft, PeriodRef)> {
+/// An hourly request for 0.00025 btc from now, and its first two Billing Periods.
+fn hourly(lab: &Lab) -> TestResult<(RequestDraft, [PeriodRef; 2])> {
     const DAY_MS: u64 = 86_400_000;
     let start = lab.world.now_ms() / 1000 * 1000;
     let recurrence = Recurrence::new(AnchoredRule::new(start, 1, Unit::Hour)?, start, None)?;
-    let period = recurrence
-        .periods(1)?
+    let periods: Vec<PeriodRef> = recurrence
+        .periods(2)?
         .into_iter()
         .map(PeriodRef::from)
-        .next()
-        .ok_or("the recurrence has no period")?;
+        .collect();
+    let periods = periods
+        .try_into()
+        .map_err(|_| "the recurrence has no two periods")?;
     let draft = RequestDraft::new(
         PaymentAmount {
             asset: Asset::new("btc")?,
@@ -686,11 +720,12 @@ fn hourly(lab: &Lab) -> TestResult<(RequestDraft, PeriodRef)> {
     )
     .with_proposal_expires_at_ms(start + DAY_MS)
     .with_recurrence(recurrence);
-    Ok((draft, period))
+    Ok((draft, periods))
 }
 
 /// The wallet proposes an Allowance and the shop accepts it; the wallet then pays a
-/// one-time request under it, and a Billing Period of a subscription accepted under it.
+/// one-time request under it, and a Billing Period of a subscription accepted under it, and
+/// then another of each. The five payments come to the Allowance's whole lifetime limit.
 async fn allowance(lab: &Lab) -> TestResult {
     let parties = Parties {
         admit: true,
@@ -750,20 +785,113 @@ async fn allowance(lab: &Lab) -> TestResult {
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
-    let (draft, period) = hourly(lab)?;
+    let (draft, [first, second]) = hourly(lab)?;
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    let subscription = sent.request.ok_or("the request was not recorded")?;
+    Box::pin(wallet.receive(None)).await?;
+    Box::pin(wallet.accept_subscription_under_allowance(&subscription, &key)).await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(lab.measure(
+        &PAY_PERIOD_UNDER_ALLOWANCE,
+        period_paid_under(wallet, &subscription, &first),
+    ))
+    .await?;
+
+    let request = Box::pin(small_request_received(lab, wallet, shop, "automatic-2")).await?;
+    Box::pin(lab.measure(
+        &PAY_AGAIN_UNDER_ALLOWANCE,
+        paid_under(wallet, &request, &key),
+    ))
+    .await?;
+
+    lab.world
+        .advance_ms(second.starts_at.saturating_sub(first.starts_at));
+    let request = Box::pin(small_request_received(lab, wallet, shop, "automatic-3")).await?;
+    Box::pin(paid_under(wallet, &request, &key)).await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+    Box::pin(lab.measure(
+        &PAY_LATER_PERIOD_UNDER_ALLOWANCE,
+        period_paid_under(wallet, &subscription, &second),
+    ))
+    .await
+}
+
+/// The shop takes what the wallet sent it, then sends a request of the least amount the
+/// Allowance of [`terms`] pays, and the wallet receives it.
+async fn small_request_received(
+    lab: &Lab,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    reference: &str,
+) -> TestResult<RequestRef> {
+    Box::pin(shop.receive(None)).await?;
+    let draft = invoice("0.0001", reference, "lnbc-automatic")?
+        .with_proposal_expires_at_ms(lab.world.now_ms() + 7 * 86_400_000);
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    Box::pin(wallet.receive(None)).await?;
+    Ok(sent.request.ok_or("the request was not recorded")?)
+}
+
+/// The wallet pays the one-time `request` under the Allowance whose record is `allowance`.
+async fn paid_under(wallet: &mut Paykit, request: &RequestRef, allowance: &[u8; 32]) -> TestResult {
+    let outcome = Box::pin(wallet.pay_under_allowance(request, allowance))
+        .await
+        .outcome?;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Ok(())
+}
+
+/// The wallet pays `period` of `subscription` under the Allowance it was accepted under.
+async fn period_paid_under(
+    wallet: &mut Paykit,
+    subscription: &RequestRef,
+    period: &PeriodRef,
+) -> TestResult {
+    let outcome = Box::pin(wallet.pay_period_under_allowance(subscription, period))
+        .await
+        .outcome?;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Ok(())
+}
+
+/// The user pays the first two Billing Periods of a subscription by hand, each at its start.
+async fn periods_by_hand(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    Box::pin(warm_up(wallet, shop)).await?;
+    let (draft, [first, second]) = hourly(lab)?;
     let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
     let request = sent.request.ok_or("the request was not recorded")?;
     Box::pin(wallet.receive(None)).await?;
-    Box::pin(wallet.accept_subscription_under_allowance(&request, &key)).await?;
+    Box::pin(wallet.accept_subscription(&request)).await?;
     Box::pin(shop.receive(None)).await?;
-    let outcome = Box::pin(lab.measure(&PAY_PERIOD_UNDER_ALLOWANCE, async {
-        Ok(
-            Box::pin(wallet.pay_period_under_allowance(&request, &period))
-                .await
-                .outcome?,
-        )
-    }))
+    Box::pin(lab.measure(
+        &PAY_FIRST_PERIOD_BY_HAND,
+        period_paid(wallet, &request, &first),
+    ))
     .await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+
+    lab.world
+        .advance_ms(second.starts_at.saturating_sub(first.starts_at));
+    let other = Box::pin(request_received(wallet, shop, "order-2")).await?;
+    Box::pin(paid(wallet, &other)).await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+    Box::pin(lab.measure(
+        &PAY_LATER_PERIOD_BY_HAND,
+        period_paid(wallet, &request, &second),
+    ))
+    .await
+}
+
+/// The wallet pays `period` of the subscription `request`, as its user taps Pay.
+async fn period_paid(wallet: &mut Paykit, request: &RequestRef, period: &PeriodRef) -> TestResult {
+    let outcome = Box::pin(wallet.pay_period(request, period, PayOptions::default()))
+        .await
+        .outcome?;
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     Ok(())
 }

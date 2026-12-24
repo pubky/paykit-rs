@@ -174,6 +174,10 @@ async function stepCheckout(): Promise<string> {
     'the request was not paid'
   );
   const { attemptId } = decision.inner.outcome.inner;
+  // The payment answers before its proof is sent.
+  while (await wallet.flush()) {
+    // The pass has messages left.
+  }
   const receipt = await fixture.confirmPayment(sent);
   await finishReceive(wallet);
   const receipts = await wallet.requestReceipts(sent);
@@ -286,6 +290,21 @@ async function stepApproveApp(): Promise<string> {
       restored.cutOff.length === 0 &&
       !restored.recordsReplaced,
     'the restore changed a signer that signs already'
+  );
+  check(
+    (await wallet.accountLoss()) === undefined,
+    'a served account was answered as lost'
+  );
+  // The Dispatch serves the account and this device signs already, so nothing starts again.
+  const kept = await host.startAccountAgain(
+    identity,
+    undefined,
+    owned.dispatchOrigin(),
+    undefined
+  );
+  check(
+    sameBytes(kept.signerId, own.signerId) && kept.cutOff.length === 0,
+    'a served account was started again'
   );
   const left = await wallet.leaveDispatch(5_000n);
   check(left === LeaveOutcome.Left, 'the wallet did not leave');

@@ -245,6 +245,7 @@ async fn renewed_after_a_loss(world: &World) -> TestResult {
     world.advance_ms(PAST_HALF_LIFETIME_MS);
     for _ in 0..2 {
         Box::pin(shop.receive(None)).await?;
+        while Box::pin(shop.flush()).await? {}
     }
     let mut versions = Vec::new();
     for sent in Box::pin(shop.app().sent_to(&wallet.identity(), 0, u64::MAX)).await? {

@@ -178,7 +178,7 @@ async fn test_credit_once_receipt_in_a_record_with_no_proof_of_its_version_refus
     refused_as_credited_elsewhere(&mut till, &second).await;
     let ns = client_namespace(&till.app_id());
     let noted = device.scan(&ns, b"rcare/", None, u32::MAX).unwrap();
-    edit_held(&device, &till, &first, |row| {
+    edit_held(&device, &till.app_id(), &first, |row| {
         row["content"] = "DoesNotOpen".into();
     });
     assert_eq!(
@@ -278,7 +278,7 @@ async fn test_credit_once_period_receipt_counts_where_either_record_is_only_held
         } else {
             (period, &["rc/", "rcs/", "rcr/"][..])
         };
-        edit_held(&base, &shop, &record, |row| {
+        edit_held(&base, &shop.app_id(), &record, |row| {
             row["authenticated"] = false.into();
         });
         for prefix in kept {
@@ -304,7 +304,7 @@ async fn test_credit_once_period_receipt_counts_once_its_request_record_is_lost(
     let sale = shop.payee_activity().await.unwrap()[0].record;
     credited_without_a_mark(&w.bob, &mut shop, &period).await;
     let (_, second) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
-    edit_held(&base, &shop, &sale, |row| {
+    edit_held(&base, &shop.app_id(), &sale, |row| {
         row["content"] = "DoesNotOpen".into();
     });
     let credit = shop.confirm_payment_with(&second, all_confirmed()).await;
@@ -331,7 +331,7 @@ async fn test_credit_once_unopened_record_holds_other_credits_until_it_opens() {
     let (_, other) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
     credited_without_a_mark(&w.bob, &mut shop, &first).await;
     for record in [closed, first] {
-        edit_held(&base, &shop, &record, |row| {
+        edit_held(&base, &shop.app_id(), &record, |row| {
             row["content"] = "DoesNotOpen".into();
         });
         for refused in [
@@ -604,7 +604,7 @@ async fn test_credit_once_lookup_row_without_its_receipt_refuses_the_credit() {
     }
     let [(receipt, _)] = rows(&shop, "rc/").await.try_into().unwrap();
     lose(&mut shop, receipt).await;
-    edit_held(&base, &shop, &first, |row| {
+    edit_held(&base, &shop.app_id(), &first, |row| {
         let held = row["content"]["Value"].as_str().unwrap();
         let held = held.strip_prefix(':').unwrap();
         let mut value: serde_json::Value = serde_json::from_str(held).unwrap();

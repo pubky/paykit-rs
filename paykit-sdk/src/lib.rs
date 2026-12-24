@@ -101,6 +101,7 @@ mod requests;
 mod resend;
 mod restore_held;
 mod send_holds;
+mod senders;
 mod settlement_marks;
 mod settlements;
 mod short_list;
@@ -150,10 +151,11 @@ pub use pubky_dispatch_client::app::{
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
-pub use publish::UnknownListDelivery;
+pub use publish::{ListCall, UnknownListDelivery};
 pub use rail::{
-    CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
-    RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,
+    CandidateId, EndpointSelection, EndpointSource, PaidFor, PaymentEndpointCandidate, Rail,
+    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer,
+    UndecidedCandidate,
 };
 pub use receipts::{ReceiptDetails, ReceiptsOf, ReceivedReceipt};
 pub use receive::{
@@ -166,6 +168,7 @@ pub use requests::{
     RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
+pub use senders::{SendAsk, SendStep, Sending};
 pub use timer::Timer;
 pub use waiting::{ProofWait, WaitingProof};
 
@@ -182,7 +185,9 @@ mod tests {
     };
     use serde_json::{json, Map, Value};
 
-    use crate::rail::{CandidateId, EndpointSelection, PaymentEndpointCandidate, ProofCheck};
+    use crate::rail::{
+        CandidateId, EndpointSelection, EndpointSource, PaymentEndpointCandidate, ProofCheck,
+    };
     use crate::*;
 
     /// A string no `Debug` of payment data may show.
@@ -263,7 +268,13 @@ mod tests {
             ),
             format!(
                 "{:?}",
-                PaymentEndpointCandidate::new(CandidateId::new(0), id(), payload())
+                PaymentEndpointCandidate::new(
+                    CandidateId::new(0),
+                    id(),
+                    payload(),
+                    EndpointSource::Request,
+                    PaidFor::Request
+                )
             ),
             format!(
                 "{:?}",
