@@ -642,7 +642,13 @@ async fn assert_learned_paid(
         "{case}: {again:?}"
     );
     assert_eq!(world.rail.all_executions(), before, "{case}");
-    assert_eq!(world.rail.executions(id), 1, "{case}");
+    // One handoff in all, of that attempt.
+    let calls = world.rail.all_pay_calls();
+    assert_eq!(
+        calls,
+        std::collections::BTreeMap::from([(*id, 1)]),
+        "{case}"
+    );
 }
 
 #[tokio::test]
@@ -714,6 +720,49 @@ async fn test_allowance_receive_learns_a_failed_payment_past_the_lookups_retenti
     ))
     .await;
     assert_eq!(lifetime(&mut payer, &key).await, "7");
+}
+
+#[tokio::test]
+async fn test_allowance_receive_learns_a_rebuilt_failure_past_the_lookups_retention() {
+    // The installation a backup is of handed an attempt off after it, and the method called
+    // it failed. The wallet restored 23 hours later rebuilds the attempt from its claim and
+    // writes it failed. The payment then goes through after all, once the day the lookups
+    // answer for is over: only the wallet's complete history shows it. The rebuilt entry is 2
+    // hours old, which says nothing of the handoff's age, so the next receive learns the
+    // payment, as above.
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let (id, request) = Box::pin(open_attempt(&world, &mut payer, &mut shop, &key, "7")).await;
+    drop(payer);
+    lookups_answer_for_a_day(&world, true);
+    world.rail.settle(&id, false);
+    world.clock.advance_ms(23 * HOUR_MS);
+    let mut wallet = Box::pin(restored_from(&world, &backup)).await;
+    let views = wallet.payments().await.unwrap();
+    let rebuilt = views.iter().find(|view| view.attempt_id == id);
+    assert!(rebuilt.is_some_and(|view| view.restored), "{views:?}");
+    let obligation = rebuilt.unwrap().obligation;
+    assert_eq!(lifetime(&mut wallet, &key).await, "0");
+    Box::pin(wallet.receive(None)).await.unwrap();
+    assert_eq!(outcome_of(&wallet, &id).await, Some(EntryOutcome::Failed));
+    let claim = wallet.app().claim_evidence(&obligation).await;
+    let view = claim.unwrap().unwrap().view;
+    let shown = view.attempt(&id.to_bytes()).unwrap().outcome;
+    assert_eq!(shown, Outcome::Failed);
+    world.clock.advance_ms(2 * HOUR_MS);
+    // A lookup doesn't show the payment that completes now; the complete history does.
+    assert!(world.rail.hold_lookup_outcome(&id));
+    world.rail.complete_after_failure(&id);
+    Box::pin(assert_learned_paid(
+        &world,
+        &mut wallet,
+        &id,
+        &request,
+        "rebuilt",
+    ))
+    .await;
+    assert_eq!(lifetime(&mut wallet, &key).await, "7");
 }
 
 #[tokio::test]

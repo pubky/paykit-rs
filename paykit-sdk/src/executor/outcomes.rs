@@ -303,8 +303,11 @@ impl Paykit {
         let own_lookups = declared.history && declared.history_retention_ms.is_none();
         let read_asks = super::declares_complete_history(&declared)
             || own_lookups && !counted.contains(attempt);
-        let resume_asks = (entry.open() || entry.failed_by_method || entry.ask_method)
-            && crate::pay::history_covers(&declared, &entry, self.now());
+        // A rebuilt entry holds no handoff time, so nothing says that a history with a
+        // retention still covers it ([`crate::journal::JournalEntry::handoff_journaled_at`]).
+        let covered = crate::pay::history_covers(&declared, &entry, self.now())
+            && (declared.history_retention_ms.is_none() || entry.handoff_journaled_at().is_some());
+        let resume_asks = covered && (entry.open() || entry.failed_by_method || entry.ask_method);
         Ok(!read_asks || resume_asks || entry.no_payment_started())
     }
 

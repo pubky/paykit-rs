@@ -2424,8 +2424,9 @@ pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> 
 
 /// Whether the method's history still answers for `entry`'s handoff at the device clock `now`:
 /// it keeps one, for the entry's age ([`retained`]), and it vouches for the entry
-/// ([`history_vouches`]). Only then does a resume still ask about a finished handoff, and
-/// only then may a receive leave the question to the resume.
+/// ([`history_vouches`]). Only then does a resume still ask about a finished handoff. A
+/// receive that leaves the question to the resume also needs to know when the handoff was,
+/// where the method declares a retention ([`JournalEntry::handoff_journaled_at`]).
 pub(crate) fn history_covers(
     declaration: &RailDeclaration,
     entry: &JournalEntry,
