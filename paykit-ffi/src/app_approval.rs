@@ -438,9 +438,10 @@ fn unreached(error: &SignerError) -> bool {
         SignerError::Dispatch(
             ClientError::Dispatch { code, .. } | ClientError::BodyUnread { code, .. },
         ) => matches!(code.retry(), Retry::Yes),
-        // A code the pinned client doesn't know, by its status (Dispatch wire 7.6).
-        SignerError::Dispatch(answer @ ClientError::UnknownCode { .. }) => {
-            answer.retry() == Some(Retry::Yes)
+        // A code the pinned client doesn't know, by its status (Dispatch wire 7.6): as
+        // `unavailable` where that asks for a later try, but a `429`, which is a limit.
+        SignerError::Dispatch(answer @ ClientError::UnknownCode { status, .. }) => {
+            *status != 429 && answer.retry().is_some()
         }
         _ => false,
     }
@@ -805,18 +806,24 @@ mod signer_state_tests {
         }
 
         // A code the client doesn't know, by its status (Dispatch wire 7.6).
-        let unknown_code = |status| {
+        let unknown_code = |status, retry_after| {
             SignerError::Dispatch(ClientError::UnknownCode {
                 status,
                 code: "a_later_code".into(),
-                retry_after: Some(7),
+                retry_after,
             })
         };
         for (status, waits) in [(403, false), (409, false), (429, false), (503, true)] {
-            assert_eq!(unreached(&unknown_code(status)), waits, "{status}");
+            for retry_after in [None, Some(7)] {
+                assert_eq!(
+                    unreached(&unknown_code(status, retry_after)),
+                    waits,
+                    "{status}"
+                );
+            }
         }
         assert!(matches!(
-            call_error(unknown_code(429)),
+            call_error(unknown_code(429, Some(7))),
             WalletError::RetryLater { failure } if failure.retry_after_ms == Some(7_000)
         ));
 

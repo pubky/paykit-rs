@@ -4855,8 +4855,8 @@ impl Paykit {
     /// SETTLED, so no mark stands without a settled claim behind it.
     ///
     /// `read` is the claim as the Dispatch followed now has just shown it, if it was read. Only
-    /// it says that this service held the claim SETTLED where the evidence is still a lost
-    /// one's: the client keeps the view with more steps ([`Paykit::settled_before_a_loss`]).
+    /// it says that this service held the claim SETTLED where the proof kept is still a lost
+    /// one's: the view kept names no service ([`Paykit::settled_before_a_loss`]).
     pub(crate) async fn keep_settled_mark(
         &mut self,
         claim_key: &[u8; 32],
@@ -12058,8 +12058,8 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
             status,
         }) => *status >= 500,
         AppError::Dispatch(
-            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { .. },
-        ) => answer.retry() == Some(pubky_dispatch_core::http::Retry::Yes),
+            answer @ pubky_dispatch_client::error::ClientError::UnknownCode { status, .. },
+        ) => *status != 429 && answer.retry().is_some(),
         other => matches!(
             other.code(),
             Some(ErrorCode::Unavailable | ErrorCode::Staged)
@@ -13656,17 +13656,19 @@ mod tests {
             (500, true),
             (503, true),
         ] {
-            let bare = AppError::Dispatch(ClientError::UnknownCode {
-                status,
-                code: "a_later_code".into(),
-                retry_after: Some(1),
-            });
-            assert_eq!(dispatch_unavailable(&bare), unavailable, "{status}");
-            let kept = AppError::Kept {
-                batch_id: [1; 16],
-                error: Box::new(bare),
-            };
-            assert_eq!(dispatch_unavailable(&kept), unavailable, "{status} kept");
+            for retry_after in [None, Some(1)] {
+                let bare = AppError::Dispatch(ClientError::UnknownCode {
+                    status,
+                    code: "a_later_code".into(),
+                    retry_after,
+                });
+                assert_eq!(dispatch_unavailable(&bare), unavailable, "{status}");
+                let kept = AppError::Kept {
+                    batch_id: [1; 16],
+                    error: Box::new(bare),
+                };
+                assert_eq!(dispatch_unavailable(&kept), unavailable, "{status} kept");
+            }
         }
     }
 
