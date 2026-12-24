@@ -694,8 +694,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        `Err(RailError::Unavailable)` without one. An attempt that no record names answers
        `Unavailable` too while the copies of any record stand, and while any disputed record holds
        no `paykit`, since a copy dropped or not uploaded may name it. The user ends the second by
-       marking that record as paying no Paykit request, which counts only once the app has read
-       that no upload crossed the mark (swap spec Section 6, `paykit`). A `Failed`
+       marking that record as paying no Paykit request (swap spec Section 6, `paykit`). A `Failed`
        already answered on `user_resolved: true` stays, as above.
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
