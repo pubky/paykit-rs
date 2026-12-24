@@ -14,7 +14,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - The host guide says how a new wallet rebuilds the open swaps of a removed one after a
   provider loss, so it can claim or refund them.
 - `swap_payment_outcome` answers failed once a claim that doesn't pay the payee is confirmed,
-  also where the user didn't resolve the swap.
+  also where the user didn't resolve the swap, or the record lost its contract.
+- `swap_fail_payment` no longer ends the payment of a `disputed` swap at its funding deadline:
+  it waits until the user resolves the swap, as `swap_payment_outcome` already did.
 
 ## [0.2.0-rc7] - 2026-12-23
 
