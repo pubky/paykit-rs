@@ -17,7 +17,7 @@ totals
   virtual time: 1440 ms
   rounds: 18
   wire bytes: up 74349, down 75490
-  store calls: get 699, scan 324, commit 56, commit_if 0, acquire 0
+  store calls: get 733, scan 216, commit 56, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay, settlement_id, verify, settlement_id, verify
@@ -85,7 +85,6 @@ store bytes scanned by key family
   proct/: not compared: they vary from run to run
   rcread/: not compared: they vary from run to run
   recc/: not compared: they vary from run to run
-  sent/: not compared: they vary from run to run
 
 calls in order
   0 ms | mark start
