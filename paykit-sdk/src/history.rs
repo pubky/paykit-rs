@@ -27,12 +27,17 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_core::ident::Policy;
 
-use crate::activity::{self, ActivityTarget};
+use crate::activity::{self, ActivityTarget, Role};
 use crate::error::{PaykitError, Result};
 use crate::hold::RecordSide;
 use crate::journal::JournalEntry;
 use crate::paykit::Paykit;
-use crate::receive::Fail;
+use crate::receive::{
+    awaits_named_details, holds_activity, kept_request_target, period_or_request, Fail,
+};
+use crate::records::KeptMessage;
+use crate::state::key;
+use crate::waiting::KeptProof;
 
 /// What a record that isn't at the Dispatch says (Paykit spec 6.1, "Not here").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +49,17 @@ pub(crate) enum Absent {
     MayBeMoved,
     /// The app read its delete: there was a record, whatever its date.
     Deleted,
+}
+
+/// A proof kept for a payee's record that isn't here, which its user may credit by hand
+/// ([`Paykit::credits_by_hand`]).
+pub(crate) struct CreditByHand {
+    /// The key of the record the credit writes.
+    pub(crate) record: [u8; 32],
+    pub(crate) target: ActivityTarget,
+    /// What the app holds of the record, with the proof in it.
+    pub(crate) activity: ActivityRecord,
+    pub(crate) kept: KeptProof,
 }
 
 impl Absent {
@@ -358,7 +374,7 @@ impl Paykit {
         let held = self.app.shared_record(&self.activity_key(target)?).await?;
         let moved = match &held {
             Some(held) if held.deleted => true,
-            held if crate::receive::holds_activity(held.as_ref()) => false,
+            held if holds_activity(held.as_ref()) => false,
             _ => self.side_moved(target).await?,
         };
         Ok(moved && self.marked_as_credited(id, target).await?)
@@ -370,6 +386,87 @@ impl Paykit {
     pub(crate) async fn kept_over_a_delete(&self, target: &ActivityTarget) -> Result<bool> {
         let held = self.app.shared_record(&self.activity_key(target)?).await?;
         Ok(held.is_some_and(|held| held.deleted))
+    }
+
+    /// The kept proofs whose record may have been moved, credited already: the earliest of
+    /// each record this app keeps a copy of over a delete, or of a Billing Period that isn't
+    /// here. Its user may credit one by hand, once shown that ([`crate::Refusal::MaybeCredited`];
+    /// Paykit spec 6.1, "A late message or payment"). A proof whose signed request the app
+    /// doesn't hold, or that names period details it doesn't hold, isn't one.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept message that doesn't read.
+    pub(crate) async fn credits_by_hand(&self) -> Result<Vec<CreditByHand>> {
+        let own = self.identity();
+        let mut proofs = Vec::new();
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+            let stored = kept.stored(&own)?;
+            let request = stored.message().refs.first().copied();
+            if let (Body::PaymentProof(_), Some(request)) = (stored.body(), request) {
+                let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+                let order = kept.order()?;
+                let kept = KeptProof {
+                    kept_key,
+                    stored,
+                    order,
+                };
+                proofs.push((request, kept));
+            }
+        }
+        proofs.sort_by(|(_, a), (_, b)| (a.order, &a.kept_key).cmp(&(b.order, &b.kept_key)));
+        let mut out: Vec<CreditByHand> = Vec::new();
+        for (request, kept) in proofs {
+            let proof = &kept.stored;
+            let parent = kept_request_target(&own, proof, &request);
+            let Some(signed) = self
+                .held_activity(&parent)
+                .await?
+                .filter(|record| record.counterparty == proof.sender())
+            else {
+                continue;
+            };
+            let Some(target) = period_or_request(&own, &parent, &signed, proof, &request) else {
+                continue;
+            };
+            let record = self.activity_key(&target)?;
+            if out.iter().any(|earlier| earlier.record == record) {
+                continue;
+            }
+            let held = self.app.shared_record(&record).await?;
+            let mut activity = match self.read_activity(&target, held.as_ref()) {
+                Some(copy) => {
+                    let deleted = held.is_some_and(|held| held.deleted);
+                    if !deleted || copy.proof.is_some() || copy.receipt.is_some() {
+                        continue;
+                    }
+                    copy
+                }
+                None => {
+                    let at = target.record_target();
+                    if holds_activity(held.as_ref())
+                        || !self
+                            .may_be_moved(&at, proof, signed.request.as_ref())
+                            .await?
+                    {
+                        continue;
+                    }
+                    activity::opened(&target, proof.sender())
+                }
+            };
+            if awaits_named_details(Some(&activity), ActivitySide::Payee, proof)
+                || !activity::place(&mut activity, Role::Proof, proof.clone())
+            {
+                continue;
+            }
+            out.push(CreditByHand {
+                record,
+                target,
+                activity,
+                kept,
+            });
+        }
+        Ok(out)
     }
 
     /// [`step_may_be_moved`] outside the receive step, for a message the cursor has passed.
@@ -395,7 +492,7 @@ impl Paykit {
     ) -> Result<bool> {
         let parent = match (stored.body(), stored.message().refs.first()) {
             (Body::PaymentPeriodDetails(_), Some(request)) => {
-                let parent = crate::receive::kept_request_target(&self.identity(), stored, request);
+                let parent = kept_request_target(&self.identity(), stored, request);
                 self.held_activity(&parent).await?
             }
             _ => None,
@@ -502,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_history_absent_may_be_moved_while_the_records_are_not_listed() {
-        use crate::state::{key, Tx};
+        use crate::state::Tx;
         use pubky_dispatch_client::clock::Clock;
 
         // Until the records are listed, the app's copy may lack the history record.

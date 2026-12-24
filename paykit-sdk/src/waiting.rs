@@ -103,8 +103,8 @@ pub enum ProofWait {
     OpeningPending,
 }
 
-/// The receipt batch the client keeps that opens a record with one waiting proof
-/// (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`]): `at` is the key the client keeps
+/// The receipt batch the client keeps that writes a record with one kept proof, a waiting one
+/// that opens it or one credited by hand ([`KeptProof`]) (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`]): `at` is the key the client keeps
 /// the batch's ID at. Written before the batch is submitted and removed by it when it
 /// applies; one whose batch the client no longer keeps goes when read. With the marker of
 /// a proof's own later write (`hw/`), it names exactly which proof a kept batch opens its
@@ -113,6 +113,16 @@ pub enum ProofWait {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpeningBatch {
     pub(crate) at: String,
+}
+
+/// A kept proof whose record a credit writes, taken from the kept replies in the credit's own
+/// batch: one that opens the record of a payment without a request (Paykit spec 8.4, "Opened
+/// once verified"), or one its user credits by hand ([`crate::history::CreditByHand`]).
+#[derive(Clone, Debug)]
+pub(crate) struct KeptProof {
+    pub(crate) kept_key: String,
+    pub(crate) stored: StoredMessage,
+    pub(crate) order: KeptOrder,
 }
 
 /// Who a settlement stands for (Paykit spec 8.1 step 4; 8.4, "Who paid"): the records whose
@@ -844,11 +854,11 @@ impl Paykit {
         Some(self.begin_method_answers(false))
     }
 
-    /// Whether `one` is past its 30 days with the copy of the payee side listed: it is given
+    /// Whether a proof of `order` is past its 30 days with the copy of the payee side listed: it is given
     /// up, so no batch opens its record with it any more (Paykit spec 8.1, "Kept batch";
     /// 8.4).
-    pub(crate) async fn past_its_window(&self, one: &Waiting) -> Result<bool> {
-        Ok(crate::stored::past_window(one.order.0, self.service_time())
+    pub(crate) async fn past_its_window(&self, order: KeptOrder) -> Result<bool> {
+        Ok(crate::stored::past_window(order.0, self.service_time())
             && !self.side_unlisted(crate::hold::RecordSide::Payee).await?)
     }
 
@@ -1062,7 +1072,7 @@ impl Paykit {
             match wait {
                 Some(ProofWait::Opens) => {
                     // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-                    if self.past_its_window(one).await? {
+                    if self.past_its_window(one.order).await? {
                         continue;
                     }
                     // A stored entry's proof is opened by its own placement: nothing is
@@ -1151,7 +1161,7 @@ impl Paykit {
         match self.judge(own, &all).await? {
             None => return Ok(StoredOpening::KeepsNothing),
             // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-            Some(ProofWait::Opens) if !own.held && !self.past_its_window(own).await? => {}
+            Some(ProofWait::Opens) if !own.held && !self.past_its_window(own.order).await? => {}
             Some(
                 ProofWait::Opens
                 | ProofWait::OpeningPending
@@ -1162,7 +1172,7 @@ impl Paykit {
         }
         for one in all.iter().take(index).filter(|w| w.record == own.record) {
             match self.judge(one, &all).await? {
-                Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
+                Some(ProofWait::Opens) if self.past_its_window(one.order).await? => {}
                 Some(ProofWait::Opens | ProofWait::OpeningPending) => {
                     return Ok(StoredOpening::Waits)
                 }
@@ -1187,7 +1197,7 @@ impl Paykit {
         for one in all.iter().filter(|w| w.record == *record && !w.held) {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-                Some(ProofWait::Opens) if self.past_its_window(one).await? => {}
+                Some(ProofWait::Opens) if self.past_its_window(one.order).await? => {}
                 Some(ProofWait::Opens) => return Ok(Some(one.clone())),
                 Some(ProofWait::OpeningPending) => return Ok(None),
                 Some(
