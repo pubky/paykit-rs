@@ -1135,6 +1135,79 @@ async fn test_lists_waiting_bounds_the_asks_of_a_counterparty_that_refuses_every
     assert_eq!(published, 2);
 }
 
+#[tokio::test]
+async fn test_lists_waiting_counts_a_payment_once_however_often_it_is_proven() {
+    // The counterparty pays its first list and refuses every later one, and proves that one
+    // payment and names that list again and again. The payment brings one list and its word
+    // one more (Paykit spec 8.4, "Answering a list request").
+    for no_payer in [false, true] {
+        let w = World::new();
+        w.rail.declare_no_payer(no_payer);
+        let (mut shop, mut buyer) = shared(&w).await;
+        let (payer, publisher) = (buyer.identity(), shop.app_id());
+        let mut brought = Vec::new();
+        for ask in 0..8 {
+            w.clock.advance_ms(HOUR_MS);
+            proof_naming(&w, publisher, Some(version(1)), "t1");
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+            let [(_, reason)] = waiting(&w, &shop).await[..] else {
+                continue;
+            };
+            brought.push(reason);
+            refuse_the_next_list(&w);
+            shop.publish_list_to(payer, reserved(&format!("lno1next{ask}")))
+                .await
+                .unwrap();
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(
+            brought,
+            [ListWaitReason::Used, ListWaitReason::Requested],
+            "{no_payer}"
+        );
+        // The next one goes as a renewal does.
+        w.clock.advance_ms(HALF_LIFETIME_MS);
+        shop.receive(None).await.unwrap();
+        assert_eq!(
+            waiting(&w, &shop).await,
+            [(payer, ListWaitReason::Expiring)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lists_waiting_names_the_next_list_for_a_new_payment_after_lists_given_up() {
+    // The payment to the first list brought the second, whose delivery is unknown as the
+    // third's is. A payment to either of them brings the next one at once.
+    for (paid, reason) in [(2, ListWaitReason::Requested), (3, ListWaitReason::Used)] {
+        let w = World::new();
+        let (mut shop, mut buyer) = shared(&w).await;
+        let (payer, publisher) = (buyer.identity(), shop.app_id());
+        proof_naming(&w, publisher, Some(version(1)), "t1");
+        shop.receive(None).await.unwrap();
+        for next in ["lno1second", "lno1third"] {
+            assert_eq!(waiting(&w, &shop).await.len(), 1, "{next}");
+            unknown_list(&w, &mut shop, payer, async |shop| {
+                shop.publish_list_to(payer, reserved(next)).await.unwrap();
+            })
+            .await;
+            shop.receive(None).await.unwrap();
+            request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        }
+        assert_eq!(waiting(&w, &shop).await, []);
+        proof_naming(&w, publisher, Some(version(paid)), "t2");
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [(payer, reason)]);
+        shop.publish_list_to(payer, reserved("lno1fourth"))
+            .await
+            .unwrap();
+        buyer.receive(None).await.unwrap();
+        assert!(pays(&w, &mut buyer).await);
+        shop.receive(None).await.unwrap();
+        assert_eq!(waiting(&w, &shop).await, [(payer, ListWaitReason::Used)]);
+    }
+}
+
 /// What `shop` keeps of the list it signed last for `payer`, as stored.
 async fn signed_last(shop: &Paykit, payer: &[u8; 32]) -> serde_json::Value {
     let at = format!("lres/{}", pubky_dispatch_core::enc::b64(payer));
