@@ -59,17 +59,17 @@
 - **Related terms**: Scope, Dispatch permission, Labelled selling scope, Extension scope
 
 ### Permission table
-- **Definition**: Paykit's table of the Dispatch permissions each Paykit scope needs (Paykit spec 3.2). The signer writes the certificate's `permissions` from it; Paykit's verifiers derive the list again and refuse a certificate whose `permissions` differ.
+- **Definition**: Paykit's table of the Dispatch permissions each Paykit scope needs (Paykit spec 3.2). The signer writes the certificate's `permissions` from it; an app refuses its own certificate when one of them is missing, and readers of other apps' certificates don't compare.
 - **NOT**: Something the Dispatch enforces; it enforces only the signed list.
 - **Related terms**: Paykit scope, Dispatch permission, App certificate
 
 ### Labelled selling scope
-- **Definition**: A scope `paykit_request:<label>`, a sub-scope of `paykit_request`, that lets a hosted selling app act as payee for its own sales only. A certificate holds `paykit_request` or labels, never both, and at most 8 labels; its keys are label keys, derived from the `paykit_request` key (Paykit spec 3.1, 3.5).
+- **Definition**: A scope `paykit_request:<label>`, a sub-scope of `paykit_request`, that lets a hosted selling app act as payee for its own sales only. A certificate holds `paykit_request` or labels, never both, and the signer issues at most 8 labels; its keys are label keys, derived from the `paykit_request` key (Paykit spec 3.1, 3.5).
 - **NOT**: A display name; labels should be opaque, like `shop1`.
 - **Related terms**: Paykit scope, Sub-scope, Payment Request, Activity record
 
 ### Extension scope
-- **Definition**: A scope `paykit_ext:<prefix>`, such as `paykit_ext:paykit-cap`, covering every extension kind `<prefix>.<name>`. It has no scope keys; a certificate holds at most 8, and the prefix always starts with `paykit-` (Paykit spec 3.1).
+- **Definition**: A scope `paykit_ext:<prefix>`, such as `paykit_ext:paykit-cap`, covering every extension kind `<prefix>.<name>`. It has no scope keys; the signer issues at most 8, and the prefix always starts with `paykit-` (Paykit spec 3.1).
 - **Related terms**: Extension kind, Paykit scope
 
 ### Extension kind
