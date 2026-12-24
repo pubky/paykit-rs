@@ -274,7 +274,7 @@ impl Wallets {
             .ok_or_else(|| "missing payee activity".into())
     }
 
-    async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
+    pub(super) async fn request(&self, id: &RequestId) -> TestResult<RecurringRequest> {
         let mut requests = self.payer.recurring_requests().await?.entries;
         assert_eq!(requests.len(), 1);
         let view = requests.pop().ok_or("missing payer request")?;
