@@ -229,7 +229,9 @@ impl Provider {
         over(offer, change)
     }
 
+    /// A record body, later than every earlier one, as each new record is.
     fn body(&self, world: &World, change: &Value) -> Res<AppRecordBody> {
+        world.advance_ms(1);
         let mut body = AppRecordBody::new(&self.cert, vec!["swap.commit".into()], world.now_ms());
         let member = self.member(change);
         body.protocols
@@ -509,7 +511,7 @@ fn test_swap_quote_not_offered_asks_nobody() {
         // An unknown network, and an app that takes no commit, aren't listed either.
         let mut deaf = provider.body(world, &json!({}))?;
         deaf.accepts.clear();
-        for body in [provider.body(world, &json!({"network": "liquid"}))?, deaf] {
+        for body in [deaf, provider.body(world, &json!({"network": "liquid"}))?] {
             provider.put(world, body)?;
             let offers = wallet.clone().swap_offers(provider.id()).await?;
             assert!(offers.offers.is_empty());
@@ -993,7 +995,7 @@ fn test_swap_offers_wait_a_short_grace_for_the_dispatch() {
     });
 }
 
-/// A record older than one the wallet read before isn't used: it may name an endpoint the
+/// A record no later than another the wallet read before isn't used: it may name an endpoint the
 /// provider withdrew.
 #[test]
 fn test_swap_quote_skips_a_record_older_than_one_seen() {
@@ -1001,15 +1003,21 @@ fn test_swap_quote_skips_a_record_older_than_one_seen() {
         let (wallet, owner) = wallet(world, "asker", true).await?;
         let provider = Provider::start(world, owner).await?;
         let older = provider.body(world, &json!({}))?;
-        world.advance_ms(1_000);
-        provider.publish(world, &json!({"edges": []}))?;
+        // A later one counts also when it can't be used itself, here as it has expired.
+        let mut later = provider.body(world, &json!({"edges": []}))?;
+        later.expires_at = Some(world.now_ms());
+        let mut same_time = provider.body(world, &json!({}))?;
+        same_time.updated_at = later.updated_at;
+        provider.put(world, later)?;
         let offers = wallet.clone().swap_offers(provider.id()).await?;
-        assert_eq!(offers.offers.len(), 1);
-        provider.put(world, older)?;
-        let code = failure(&wallet, &provider, reverse()).await?;
-        assert_eq!(code, "swap_quote_unanswered");
+        assert!(offers.offers.is_empty() && !offers.incomplete);
+        // Nor is another record of the same time used.
+        for body in [older, same_time] {
+            provider.put(world, body)?;
+            let code = failure(&wallet, &provider, reverse()).await?;
+            assert_eq!(code, "swap_quote_unanswered");
+        }
         assert_eq!(provider.times_asked(), 0);
-        world.advance_ms(1_000);
         provider.publish(world, &json!({}))?;
         wallet.clone().swap_quote(provider.id(), reverse()).await?;
         Ok(())

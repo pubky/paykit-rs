@@ -33,6 +33,10 @@ enum Command {
     Lend(oneshot::Sender<Paykit>, oneshot::Receiver<Paykit>),
 }
 
+/// When the newest record read of each app was signed, and the hash of its body, by identity
+/// and App ID.
+type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
+
 /// One open, exclusively owned Paykit wallet.
 ///
 /// The wallet's worker, a task on the bindings' runtime, owns the SDK value and runs one
@@ -59,9 +63,9 @@ pub struct NativeWallet {
     pub(crate) transport: Arc<dyn Transport>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
-    /// When the newest record read of each swap provider's app was signed, by identity and App
-    /// ID, while the wallet is open: an older one served later isn't used (Dispatch spec 4.2).
-    pub(crate) swap_records_seen: std::sync::Mutex<HashMap<([u8; 32], [u8; 16]), u64>>,
+    /// The app records of swap providers read while the wallet is open: one older than those isn't
+    /// used (Dispatch spec 4.2).
+    pub(crate) swap_records_seen: std::sync::Mutex<SeenRecords>,
 }
 
 impl NativeWallet {

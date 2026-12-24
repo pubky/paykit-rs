@@ -237,25 +237,19 @@ fn current(doc: &IdentityDoc, app_id: &[u8; 16], cert: &[u8; 32]) -> Result<(), 
     }
 }
 
-/// The record at `app_id`'s path on `provider`'s Homeserver, if it may be used at `now`: it
-/// verifies for the provider, names the app of its path, comes from a current certificate that
-/// provides swaps and holds the permissions that takes (Section 2), and is within its lifetime
-/// (Dispatch spec 4.2, 4.3; Dispatch wire 3.2).
-fn usable(
-    provider: &[u8; 32],
-    app_id: &[u8; 16],
-    bytes: &[u8],
-    doc: &IdentityDoc,
-    now: u64,
-) -> Option<AppRecord> {
+/// The record at `app_id`'s path on `provider`'s Homeserver, if it verifies for the provider,
+/// names the app of its path and isn't ahead of `now` (Dispatch spec 4.2; Dispatch wire 3.2).
+fn verified(provider: &[u8; 32], app_id: &[u8; 16], bytes: &[u8], now: u64) -> Option<AppRecord> {
     let signed: SignedDoc = serde_json::from_slice(bytes).ok()?;
     let record = AppRecord::verify(&signed, provider).ok()?;
+    (record.body().app_id == *app_id && !record.is_ahead(now)).then_some(record)
+}
+
+/// Whether `record` offers swaps at `now`: it is live, and its certificate provides swaps and
+/// holds the permissions that takes (Section 2).
+fn usable(record: &AppRecord, doc: &IdentityDoc, now: u64) -> bool {
     let cert = record.cert();
-    let usable = record.body().app_id == *app_id
-        && cert.holds_scope("swap_provide")
-        && check_certificate(cert).is_ok()
-        && live(&record, doc, now);
-    usable.then_some(record)
+    cert.holds_scope("swap_provide") && check_certificate(cert).is_ok() && live(record, doc, now)
 }
 
 /// Whether `record` may still be acted on at `now`: its certificate is current and it is within
@@ -560,13 +554,13 @@ impl NativeWallet {
         for listed in &identity.doc.body().apps {
             match read.get(&listed.app_id) {
                 Some(Ok(Some(bytes))) => {
-                    match usable(&provider, &listed.app_id, bytes, &identity.doc, now) {
-                        Some(record) if self.is_newest(&provider, &record) => {
+                    match verified(&provider, &listed.app_id, bytes, now) {
+                        // The newest one can't be read now.
+                        Some(record) if !self.is_newest(&provider, &record) => unread = true,
+                        Some(record) if usable(&record, &identity.doc, now) => {
                             offers.extend(Offered::read(record, client));
                         }
-                        // The newest one can't be read now.
-                        Some(_) => unread = true,
-                        None => {}
+                        _ => {}
                     }
                 }
                 Some(Ok(None)) => {}
@@ -581,17 +575,21 @@ impl NativeWallet {
         })
     }
 
-    /// Whether no later record of its app was read while the wallet is open, and keep that this
-    /// one was (Dispatch spec 4.2, "The later `updated_at` wins").
+    /// Whether no later record of its app was read while the wallet is open, nor another one of
+    /// the same time, and keep that this one was (Dispatch spec 4.2, "The later `updated_at`
+    /// wins", "Two records at one time are a conflict").
     fn is_newest(&self, provider: &[u8; 32], record: &AppRecord) -> bool {
         let body = record.body();
         let mut seen = self
             .swap_records_seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let latest = seen.entry((*provider, body.app_id)).or_default();
-        *latest = body.updated_at.max(*latest);
-        *latest == body.updated_at
+        let this = (body.updated_at, hash(record.signed().body.as_bytes()));
+        let latest = seen.entry((*provider, body.app_id)).or_insert(this);
+        if latest.0 < this.0 {
+            *latest = this;
+        }
+        *latest == this
     }
 
     /// Sign `rfq` for `provider` into a frame (Section 4.1), if it may still be asked: the wallet
