@@ -1552,10 +1552,13 @@ mod gate_tests {
         // its first step that reaches the own Dispatch, and a listing of the records before
         // it lists (`Paykit::held_change_settled_before_read`). Each such read in a file
         // outside `UNGATED` has the telling earlier in its function. The identity refreshes
-        // and the steps of the sends in `UNGATED` are not gated. This pins the calls named
-        // below: each one is counted per file, so a new call of one of them fails this test
-        // until it is placed. Other requests that can take a certificate, such as the lists
-        // refresh before a send, are not checked here
+        // and the steps of the sends in `UNGATED` are not gated. `sends.rs` has three of
+        // those: the step of a contact's look-up, which asks the own Dispatch for nothing,
+        // the step of the messages to them, and the one that tries again a message held back
+        // for a service time. Its other two are the receive's read, in a production and in a
+        // test build. This pins the calls named below: each one is counted per file, so a
+        // new call of one of them fails this test until it is placed. Other requests that can
+        // take a certificate, such as the lists refresh before a send, are not checked here
         // (`Paykit::held_change_settled_before_read`).
         const GATE: &str = "self.held_change_settled_before_read()";
         const UNGATED: [&str; 3] = ["pay.rs", "reports.rs", "sends.rs"];
@@ -1604,7 +1607,7 @@ mod gate_tests {
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 2),
-            ("sends.rs".to_owned(), 4),
+            ("sends.rs".to_owned(), 5),
         ]);
         assert_eq!(counts, expected);
     }
