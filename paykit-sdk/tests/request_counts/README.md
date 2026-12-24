@@ -197,6 +197,13 @@ in 5 is one that got worse.
 
 A row changes only when Paykit spec 14 changes, or when a known gap closes or shrinks.
 
+`GROWTH_GAPS` in `growth.rs` lists the known gaps in the store work: actions on a single
+record that read more as the wallet's history grows. An entry changes when its gap closes or
+shrinks. It may also rise by a small fixed cost, such as one more read of a single key, when
+the store calls and entries rise by the same number at both history sizes, and the pull
+request's `Performance impact` entry gives the old and the new numbers and what adds them. A
+rise that differs between the two sizes is growth with history: fix the code.
+
 ## Outside the count
 
 - The signer's requests, except in `approve_app`.
