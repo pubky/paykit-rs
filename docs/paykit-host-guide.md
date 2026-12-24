@@ -115,7 +115,12 @@ and `publishesRecord` enabled (Paykit spec 3.3, 4, 7.2, 9, Dispatch spec 4.2).
 
 The one-time payment path uses these SDK calls. Keep the receive summary so
 the host can handle its duty events. List received requests and show the
-selected request's payee and amount. Call `pay_request` with
+selected request's payee and amount. To show or refresh one request already
+listed, call `request` with its reference instead of listing them all: it answers
+the same entry, and for a one-time request without reading the wallet's other
+request records. In the wallet bindings, `request` reads a one-time request and
+`recurring_request` a recurring one, and each fails with `not_found` for the
+other kind. Call `pay_request` with
 that request's opaque reference only after the user chooses to pay it.
 A cancellation that arrives during `pay_request` doesn't stop a payment already
 under way, so finish any slow work first and call `receive` just before paying

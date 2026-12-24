@@ -438,6 +438,37 @@ impl From<paykit_sdk::app_records::PublicAppFailure> for PublicEndpointFailure {
     }
 }
 
+impl OneTimeRequest {
+    fn from_view(request: paykit_sdk::RequestView) -> Result<Self, WalletError> {
+        let (payment_deadline_ms, _) = deadlines(request.payment_deadline);
+        Ok(Self {
+            id: request.request.into(),
+            record: request.record.into(),
+            amount: (&request.amount).into(),
+            payment_reference: request.payment_reference,
+            label: request.label,
+            proposal_expires_at_ms: request.proposal_expires_at_ms,
+            created_at_ms: request.created_at_ms,
+            payment_deadline_ms,
+            accepted_endpoint_identifiers: request.accepted_endpoint_identifiers.map(identifiers),
+            conversion: request.conversion.map(Into::into),
+            metadata_json: request.metadata.map(crate::opaque::text),
+            held: request.held.map(|held| {
+                Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
+                    held: Box::new(held),
+                }))
+            }),
+            manual_only: request.manual_only,
+            status: request.status.into(),
+            stop_reason: request.stop_reason,
+            stopped_by: request.stopped_by.map(Into::into),
+            divergent: request.divergent,
+            receipt: request.receipt.map(TryInto::try_into).transpose()?,
+            allowance: request.allowance.map(Vec::from),
+        })
+    }
+}
+
 #[uniffi::export]
 impl NativeWallet {
     /// Allow an explicitly chosen identity to start a conversation with this payer (Dispatch spec 7).
@@ -459,42 +490,35 @@ impl NativeWallet {
                 let entries = requests
                     .into_iter()
                     .filter(|r| !r.recurring)
-                    .map(|r| {
-                        let (payment_deadline_ms, _) = deadlines(r.payment_deadline);
-                        Ok(OneTimeRequest {
-                            id: r.request.into(),
-                            record: r.record.into(),
-                            amount: (&r.amount).into(),
-                            payment_reference: r.payment_reference,
-                            label: r.label,
-                            proposal_expires_at_ms: r.proposal_expires_at_ms,
-                            created_at_ms: r.created_at_ms,
-                            payment_deadline_ms,
-                            accepted_endpoint_identifiers: r
-                                .accepted_endpoint_identifiers
-                                .map(identifiers),
-                            conversion: r.conversion.map(Into::into),
-                            metadata_json: r.metadata.map(crate::opaque::text),
-                            held: r.held.map(|held| {
-                                Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
-                                    held: Box::new(held),
-                                }))
-                            }),
-                            manual_only: r.manual_only,
-                            status: r.status.into(),
-                            stop_reason: r.stop_reason,
-                            stopped_by: r.stopped_by.map(Into::into),
-                            divergent: r.divergent,
-                            receipt: r.receipt.map(TryInto::try_into).transpose()?,
-                            allowance: r.allowance.map(Vec::from),
-                        })
-                    })
+                    .map(OneTimeRequest::from_view)
                     .collect::<Result<_, WalletError>>()?;
                 Ok(OneTimeRequestList { entries, left_out })
             })
         })
         .await
     }
+
+    /// One one-time request, as `requests` shows it. It doesn't read the wallet's other
+    /// request records, so use it to show or refresh one request.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for a request the wallet doesn't hold or can't open or bind, and for a
+    /// recurring one, which `recurring_request` reads.
+    pub async fn request(&self, id: RequestId) -> Result<OneTimeRequest, WalletError> {
+        let id = id.try_into()?;
+        self.read_wallet(move |app| {
+            Box::pin(async move {
+                let request = app.request(&id).await?;
+                if request.recurring {
+                    return Err(paykit_sdk::PaykitError::from(Refusal::NotFound).into());
+                }
+                OneTimeRequest::from_view(request)
+            })
+        })
+        .await
+    }
+
     /// The user dismisses a request to pay: record the rejection on the original request and
     /// return the signed message ID (Paykit spec 8.1, Paykit wire 4.7). The request then shows
     /// `Rejected`, after a restore too, and the payee's request does once the rejection

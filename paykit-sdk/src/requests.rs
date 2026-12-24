@@ -2768,7 +2768,8 @@ impl Paykit {
         })
     }
 
-    /// One request, as [`Paykit::requests`] shows it.
+    /// One request, as [`Paykit::requests`] shows it. A one-time request is read without the
+    /// payer's other request records; a recurring one reads them all to find its periods.
     ///
     /// # Errors
     ///
@@ -2793,11 +2794,17 @@ impl Paykit {
                 .find(|view| view.request == *request)
                 .ok_or_else(|| Refusal::NotFound.into());
         };
-        let periods = self
-            .periods_of(Collection::PayerActivity)
-            .await?
-            .remove(&key)
-            .unwrap_or_default();
+        // Only a recurring request has Billing Periods (Paykit wire 4.4): a one-time request is
+        // shown without reading the payer's other records. A period record's key is a hash of
+        // its request and start, so a recurring request's are found only among all of them.
+        let periods = if request_of(&record).is_some_and(|(_, body)| body.is_recurring()) {
+            self.periods_of(Collection::PayerActivity)
+                .await?
+                .remove(&key)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         self.request_view(
             key,
             &record,
