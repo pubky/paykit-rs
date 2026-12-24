@@ -470,7 +470,6 @@ mod tests {
             content,
             doubtful: false,
             not_taken: false,
-            deleted: false,
             flagged: false,
             divergent: false,
             different_write_at_held_version: false,
