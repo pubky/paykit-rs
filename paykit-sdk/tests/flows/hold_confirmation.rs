@@ -275,7 +275,8 @@ async fn test_hold_confirmation_cannot_confirm_another_request() {
     assert_eq!(shown(&wallet, &first).await, confirmed);
 }
 
-async fn reload(
+/// `app` closed, and opened again over `storage`.
+pub(crate) async fn reload(
     w: &World,
     app: Paykit,
     storage: Arc<dyn pubky_dispatch_client::store::StateStore>,

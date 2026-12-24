@@ -384,6 +384,16 @@ async fn may_be_paid(app: &Paykit, request: &RequestRef) -> Vec<PeriodRef> {
         .collect()
 }
 
+/// The periods `app` shows its user as ones it is paying itself.
+async fn being_paid_here(app: &Paykit, request: &RequestRef) -> Vec<PeriodRef> {
+    let view = app.request(request).await.unwrap();
+    view.periods
+        .into_iter()
+        .filter(|period| period.being_paid_here)
+        .map(|period| period.billing_period)
+        .collect()
+}
+
 /// The claims the last write of the request record is conditioned on.
 fn claims_of_the_last_put(w: &World, app: &Paykit, request: &RequestRef) -> Vec<[u8; 32]> {
     request_puts(w, app, request)
@@ -501,8 +511,8 @@ async fn test_subscription_cancelled_before_a_kept_attempt_is_sent_again_pays_no
 async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late_proof() {
     // January's payment is in flight at the method, made by the cancelling wallet or by the
     // phone: the cancellation goes and keeps the period listed, the wallet shows that it may
-    // still be paid, and nobody writes the attempt `failed`. Its proof then credits January,
-    // and the subscription stays cancelled.
+    // still be paid, as being paid here only where it makes the payment, and nobody writes the
+    // attempt `failed`. Its proof then credits January, and the subscription stays cancelled.
     for own in [true, false] {
         let mut s = subscribed().await;
         s.w.rail.next(Behaviour::Hang);
@@ -513,7 +523,9 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
             .unwrap()
             .attempt_id();
         s.wallet.receive(None).await.unwrap();
+        let paid_here = if own { vec![january()] } else { Vec::new() };
         assert_eq!(may_be_paid(&s.wallet, &s.request).await, [january()]);
+        assert_eq!(being_paid_here(&s.wallet, &s.request).await, paid_here);
 
         s.wallet.cancel_request(&s.request, None).await.unwrap();
         assert_eq!(
@@ -521,6 +533,7 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
             RequestStatus::Cancelled
         );
         assert_eq!(may_be_paid(&s.wallet, &s.request).await, [january()]);
+        assert_eq!(being_paid_here(&s.wallet, &s.request).await, paid_here);
         let record = request_record(&s.w, &s.wallet, &s.request).await;
         assert_eq!(record.attempted_periods, [january().start_secs()]);
         assert!(claims_of_the_last_put(&s.w, &s.wallet, &s.request).is_empty());
@@ -556,6 +569,7 @@ async fn test_subscription_cancelled_while_a_payment_is_in_flight_takes_its_late
         assert_eq!(view.status, RequestStatus::Cancelled);
         assert!(view.periods[0].paid && view.periods[0].credited);
         assert!(may_be_paid(&s.wallet, &s.request).await.is_empty());
+        assert!(being_paid_here(&s.wallet, &s.request).await.is_empty());
         let refused = by_user(&mut s.wallet, &s.request, february(), early())
             .await
             .unwrap_err();
