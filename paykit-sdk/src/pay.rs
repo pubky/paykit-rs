@@ -6014,6 +6014,7 @@ impl Paykit {
         let confirmed = (pricing.by == Initiator::User)
             .then_some(options.may_be_paid_confirmed.as_ref())
             .flatten();
+        let before_loss = self.lists_before_loss().await?;
         for record in lists {
             let Body::PrivatePaymentList(list) = record.list.body() else {
                 continue;
@@ -6057,7 +6058,7 @@ impl Paykit {
             // paid from it, and its publisher is asked for a newer one (Paykit spec 6, A list
             // from before a provider loss). So is one in a removed app's doubtful record,
             // brought back after a loss (Dispatch spec 10.3 check 2, 12.2).
-            let old = doubtful || self.lists_before_loss().await?.contains(&record.list);
+            let old = doubtful || before_loss.contains(&record.list);
             outdated |= old;
             if old && pricing.by == Initiator::Automatic {
                 continue;
