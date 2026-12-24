@@ -49,6 +49,8 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
               to == payer, !withdrawal else { preconditionFailure("expected an unknown list delivery") }
         original = msgId
         try await seller.sendListAgain(refusal: refusal)
+        // The list is queued, and a flush sends it.
+        while try await seller.flush() {}
     }
     var received: [String] = []
     // A list can wait for a record listing even after the last feed page.

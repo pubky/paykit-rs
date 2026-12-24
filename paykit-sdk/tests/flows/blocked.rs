@@ -421,6 +421,33 @@ async fn test_blocked_own_unblock_kept_unanswered_lets_the_users_payment_go() {
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
 
+#[tokio::test]
+async fn test_blocked_own_block_kept_unanswered_stops_the_users_payment_with_no_read() {
+    // The wallet's own block is kept unanswered: the list at the Dispatch doesn't hold bob. The
+    // copy the user's payment is judged by does, with no read of the list, so the payment needs
+    // the confirmation.
+    let w = World::new();
+    let (mut wallet, _, request) = received(&w, PaykitConfig::default()).await;
+    keep_ops(&w, 1);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let before = w.router.log().len();
+    let error = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let confirmed = PayOptions::default().with_blocked_confirmed(shown(error));
+    let outcome = wallet.pay_request(&request, confirmed).await.outcome;
+    assert!(
+        matches!(outcome, Ok(PayOutcome::Paid { .. })),
+        "{outcome:?}"
+    );
+    let log = w.router.log();
+    assert!(!log[before..]
+        .iter()
+        .any(|line| line.starts_with("GET") && line.contains("/allow")));
+}
+
 /// A `resend_request` from bob's shop for `paykit_request`, kept by the wallet to answer, as a
 /// receive that stopped before answering it leaves it.
 async fn kept_resend_request(w: &World, wallet: &mut Paykit, shop: &Paykit, request: &RequestRef) {
@@ -2869,7 +2896,7 @@ async fn test_blocked_chosen_list_keeps_its_update_and_can_withdraw_while_held()
         if matches!(held, Held::Blocked) {
             shop.unblock(&recipient).await.unwrap();
         }
-        shop.receive(None).await.unwrap();
+        crate::common::receive_and_send(&mut shop).await;
         assert_eq!(w.record_writes(&w.bob, &key), 2);
         wallet.receive(None).await.unwrap();
         assert!(matches!(
@@ -5728,7 +5755,8 @@ async fn test_blocked_failed_time_read_not_made_again_in_the_call() {
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection]).await,
         vec![rejection]
     );
-    // So too for a resume, which flushes twice: one read of the time, which fails.
+    // So too for the flush after a resume, which sends no message: one read of the time,
+    // which fails.
     let w = World::new();
     let (mut wallet, _shop, request) = received(&w, PaykitConfig::default()).await;
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
@@ -5737,6 +5765,7 @@ async fn test_blocked_failed_time_read_not_made_again_in_the_call() {
     fail_list_read(&w);
     let before = w.router.log().len();
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(list_reads(&w.router.log(), before), 1);
     assert!(
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection])
@@ -5778,7 +5807,7 @@ async fn test_blocked_flush_reports_a_store_failure_listing_what_waits() {
 }
 
 #[tokio::test]
-async fn test_blocked_resume_reads_a_stale_copy_before_a_held_message() {
+async fn test_blocked_flush_after_a_resume_reads_a_stale_copy_before_a_held_message() {
     use paykit_lib::Kind;
 
     let w = World::new();
@@ -5786,10 +5815,11 @@ async fn test_blocked_resume_reads_a_stale_copy_before_a_held_message() {
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
     let rejection = wallet.reject_request(&request, None).await.unwrap();
     wallet.app_mut().release_queued(&w.bob_id()).await.unwrap();
-    // The copy of the lists is past its refresh interval: the resume reads it before the
-    // rejection can go, and it goes (Paykit spec 8.1, "Messages already queued").
+    // The copy of the lists is past its refresh interval: the flush after a resume reads it
+    // before the rejection can go, and it goes (Paykit spec 8.1, "Messages already queued").
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(
         sent_of(&wallet, &w.bob_id(), &[Kind::PaymentRequestRejection]).await,
         vec![rejection]
@@ -6653,25 +6683,10 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     let w = World::new();
     let wallet = w.wallet("wallet").await;
     let recipient = wallet.identity();
-    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
     let mut shop = w
-        .join_through(
-            &w.bob,
-            "seller-wallet",
-            AppScopes::new()
-                .request()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            PaykitConfig::default(),
-            store(),
-            Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
-        )
-        .await;
-    let mut phone = w
         .join_with(
             &w.bob,
-            "phone",
+            "seller-wallet",
             AppScopes::new()
                 .request()
                 .manage_contacts()
@@ -6692,24 +6707,23 @@ async fn test_blocked_held_send_past_its_window_crossed_during_the_call_never_go
     let [held] = held.as_slice() else {
         panic!("one list is queued: {held:?}")
     };
-    // A minute inside its window, the lists read again and the client's hold released. A
-    // flush, not a receive, which would renew the list first (Paykit wire 4.13, Renewal).
+    // Five seconds inside its window, the client's hold is released. The flush observes the
+    // time, then a slow read of the recipient's `identity.json` runs past the window: the
+    // window is judged on the time the call has run, not on the time it observed (Paykit spec
+    // 8.1, "Messages already queued").
     let cutoff = signed_at - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
         + pubky_dispatch_client::app::SENT_RETENTION_MS;
-    w.clock.advance_ms(cutoff - 60_000 - w.clock.now_ms());
-    shop.flush().await.unwrap();
+    w.clock.advance_ms(cutoff - 5_000 - w.clock.now_ms());
     shop.app_mut().release_queued(&recipient).await.unwrap();
-    // The receive observes the time, then a block the feed brings reads the lists again,
-    // and the call runs past the list's window meanwhile: the window is judged on the time
-    // the call has run, not on the time it observed (Paykit spec 8.1, "Messages already
-    // queued").
-    phone.block(&w.carol_id()).await.unwrap();
-    let clock = Arc::clone(&w.clock);
-    reads.after_read("/allow", move || clock.advance_ms(2 * 60_000));
-    shop.receive(None).await.unwrap();
-    assert!(reads.fired());
-    // Only the version that renews the list, signed after that, went.
-    let sent = sent_of(&shop, &recipient, &[paykit_lib::Kind::PrivatePaymentList]).await;
+    w.homeserver
+        .slow_reads(recipient, Arc::clone(&w.clock), 10_000);
+    shop.flush().await.unwrap();
+    assert!(w.clock.now_ms() > cutoff, "the read ran past the window");
+    let lists = [paykit_lib::Kind::PrivatePaymentList];
+    assert!(sent_of(&shop, &recipient, &lists).await.is_empty());
+    // Only the version that renews the list, signed after that, goes.
+    crate::common::receive_and_send(&mut shop).await;
+    let sent = sent_of(&shop, &recipient, &lists).await;
     assert_eq!(sent.len(), 1);
     assert!(!sent.contains(&held.msg_id));
     drop(wallet);

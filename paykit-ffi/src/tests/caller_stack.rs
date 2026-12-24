@@ -59,6 +59,7 @@ const EXPORTS: &[&str] = &[
     "leave_dispatch",
     "restore_own_signer",
     "take_over_signing",
+    "start_account_again",
     "approve_own_enrollment",
     "review_app",
     "approve_app",
@@ -338,8 +339,23 @@ async fn own_key(world: &World) -> TestResult {
         block_on(host.restore_own_signer(key, approved.signer_id))
     })
     .await?;
-    call("take_over_signing", move || {
-        block_on(restoring.take_over_signing(secret))
+    let (host, key) = (restoring.clone(), secret.clone());
+    let signing = call("take_over_signing", move || {
+        block_on(host.take_over_signing(key))
+    })
+    .await?;
+    let held = world
+        .files()
+        .identity_doc(&id.public())
+        .ok_or("no identity.json")?;
+    let loss = crate::AccountLoss {
+        dispatch_origin: held.inbox().url.clone(),
+        generation: held.generation(),
+        reason: crate::AccountLossReason::DataContradicts,
+    };
+    let (id, origin) = (Some(signing.signer_id), loss.dispatch_origin.clone());
+    call("start_account_again", move || {
+        block_on(restoring.start_account_again(secret, id, origin, Some(loss)))
     })
     .await?;
     Ok(())

@@ -83,8 +83,9 @@ pub struct EndpointSupport {
     pub fraction_digits: Option<u32>,
     /// Whether the method can state who paid a payment to this endpoint, which
     /// `PaymentMethod::paid_by` then answers (Paykit spec 7.2, 8.4, "Who paid"). Where it
-    /// can't, or for an endpoint not listed here, the wallet keeps nothing of a proof of a
-    /// payment without a request, and credits none.
+    /// can't, or for an endpoint not listed here, the wallet credits no payment without a
+    /// request, and keeps nothing of its proof but to ask `PaymentMethod::verify` when the
+    /// sender's next Private Payment List may go.
     pub states_payer: bool,
 }
 
@@ -96,8 +97,35 @@ pub(crate) struct SupportedEndpoint {
     pub(crate) states_payer: bool,
 }
 
+/// Where a Payment Endpoint a payment may take comes from (Paykit spec 7.2, 8.4). A method
+/// can judge the same payload differently by it, such as a public address, which anyone may
+/// have paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum EndpointSource {
+    /// The Payment Request itself.
+    Request,
+    /// The period details of the Billing Period paid.
+    PeriodDetails,
+    /// A Private Payment List of the payee's.
+    PrivatePaymentList,
+    /// The payee's public endpoints, from an app record.
+    Public,
+}
+
+impl From<paykit_sdk::EndpointSource> for EndpointSource {
+    fn from(source: paykit_sdk::EndpointSource) -> Self {
+        match source {
+            paykit_sdk::EndpointSource::Request => Self::Request,
+            paykit_sdk::EndpointSource::PeriodDetails => Self::PeriodDetails,
+            paykit_sdk::EndpointSource::PrivatePaymentList => Self::PrivatePaymentList,
+            paykit_sdk::EndpointSource::Public => Self::Public,
+        }
+    }
+}
+
 /// A Payment Endpoint a payment may take, handed to `Rail::select_endpoints`: its candidate
-/// ID, its Payment Endpoint Identifier and its payload.
+/// ID, its Payment Endpoint Identifier and its payload, where it comes from, and what the
+/// payment is for, the same for every candidate of a call.
 #[derive(uniffi::Record)]
 pub struct EndpointCandidate {
     /// The candidate's ID in this call.
@@ -106,6 +134,10 @@ pub struct EndpointCandidate {
     pub identifier: String,
     /// The payload, sensitive, which only the rail interprets.
     pub payload: String,
+    /// Where the endpoint comes from.
+    pub source: EndpointSource,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
 }
 
 /// A failure of the payment method's call (Paykit spec 7.2). `Unknown` is ambiguous: a payment
@@ -273,14 +305,15 @@ pub struct MethodHandoff {
     /// The method's outcome, including a payment whose result is still unknown.
     pub outcome: MethodOutcome,
 }
-/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
+/// What a payment is for: one to make (`EndpointCandidate`), or the one a proof reports, as
+/// the proof message says (Paykit wire 4.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PaidFor {
     /// A one-time Payment Request.
     Request,
     /// One Billing Period of a Recurring Payment Request.
     BillingPeriod,
-    /// No request: the payer chose the amount, which the proof message states.
+    /// No request: the payer chose the amount, which a proof message states.
     Unrequested,
 }
 
@@ -337,6 +370,9 @@ pub trait PaymentMethod: Send + Sync {
     /// it doesn't pay is left out of both (`SelectedEndpoints`). An error for the whole call
     /// pays none of the candidates.
     ///
+    /// Each candidate says where it comes from and what the payment is for, so the method can
+    /// leave out one it doesn't pay for that, such as a public address for a request.
+    ///
     /// `requested_amount` is what the payee asked for, or the user entered for a payment
     /// without a request, in its own asset: dollars for a dollar request. It isn't what an
     /// endpoint gets: a request's rate may price a Bitcoin endpoint in bitcoin. Don't leave a
@@ -385,7 +421,12 @@ pub trait PaymentMethod: Send + Sync {
     /// Verify the proof against the original payment and return its verified payment time,
     /// in Unix milliseconds, or null when it can't be verified. That time decides credit:
     /// the payee credits the request only when it lies within the request's times, so
-    /// return the time the payment's evidence dates it, never a placeholder.
+    /// return the time the payment's evidence dates it, never a placeholder. Answer for a
+    /// payment without a request too, on every endpoint, also one declared without
+    /// `EndpointSupport::states_payer`: once a payment to a single-use endpoint of a contact's
+    /// list is confirmed, that contact gets its next list, however often it pays. While the
+    /// contact waits for one, each receive asks again (Paykit spec 8.4, "Answering a list
+    /// request").
     async fn verify(&self, proof: MethodProof) -> Result<Option<u64>, MethodError>;
     /// Whether `sender`, the identity that sent the proof, is the one that paid (Paykit spec
     /// 8.4, "Who paid"). Asked for a payment without a request that `verify` confirmed, to an
@@ -412,8 +453,8 @@ pub trait PaymentMethod: Send + Sync {
     /// reached: a requested proof is then credited by nothing until the method answers, and a
     /// proof of a payment without a request waits. Failing never fails a receive, even for a
     /// proof the method fails on every time. It isn't asked about a payment without a request
-    /// to an endpoint declared without `EndpointSupport::states_payer`: nothing is kept of its
-    /// proof (Paykit spec 8.4, "Who paid").
+    /// to an endpoint declared without `EndpointSupport::states_payer`: its proof opens no
+    /// record (Paykit spec 8.4, "Who paid").
     fn settlement_id(
         &self,
         endpoint: String,
@@ -541,6 +582,8 @@ impl Rail for HostRail {
                 id: c.id.get(),
                 identifier: c.endpoint_id.as_str().into(),
                 payload: c.payload.as_str().into(),
+                source: c.source.into(),
+                paid_for: c.paid_for.into(),
             })
             .collect();
         let choices = in_callback(|| {

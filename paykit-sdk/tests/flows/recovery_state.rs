@@ -190,15 +190,10 @@ async fn refuse_current(family: Family, how: Damage) {
     )
     .await;
     let error = match family {
-        // Load checks the restore's durable verdict and bounds its block window.
-        Family::RestoreHold => result.expect_err("malformed restore hold was loaded"),
-        Family::MissedHold => {
-            let mut loaded = result.unwrap();
-            loaded.receive(None).await.unwrap();
-            loaded
-                .requests()
-                .await
-                .expect_err("malformed missed hold was read")
+        // Load checks the restore's durable verdict and bounds its block window, and starts
+        // the copy of the missed items' bound.
+        Family::RestoreHold | Family::MissedHold => {
+            result.expect_err("a malformed hold was loaded")
         }
         _ => result
             .unwrap()

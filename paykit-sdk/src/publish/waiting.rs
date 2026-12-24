@@ -52,12 +52,14 @@ impl Paykit {
     /// app doesn't hold plain `paykit_request`; and,
     /// after a restore, every counterparty the host hasn't set a list for since.
     ///
-    /// What a counterparty's proofs and list requests ask for is bounded, so that it can't
-    /// use up the host's addresses: once four sets answered them within 24 hours, `Used` and
-    /// `Requested` wait until fewer did (Paykit spec 8.4, "Answering a list request"). One
-    /// whose Dispatch refuses every list can't either: after two in a row that didn't arrive,
-    /// `NotDelivered` names it no more until one arrives. It comes back once it asks for a
-    /// list and names none or an expired one, or as its newest one nears its end.
+    /// A counterparty whose payment to a single-use endpoint of its list the payment method
+    /// confirmed is named at once, however often it pays. Without that, its proofs and list
+    /// requests bring one set only, so that it can't use up the host's addresses: `Used` and
+    /// `Requested` then wait until a payment from either of the last two lists shows. A payment
+    /// counts once, however often it is proven (Paykit spec 8.4, "Answering a list request").
+    /// One whose Dispatch refuses every list can't either: after two in a row that didn't
+    /// arrive, `NotDelivered` names it no more until one arrives. Each comes back as its newest
+    /// list nears its end.
     ///
     /// The SDK learns of a payment from the counterparty's proof or list request. An address
     /// paid without either shows only in the host's wallet, which then publishes a new set
@@ -75,7 +77,7 @@ impl Paykit {
             return Ok(waiting);
         }
         let newest = self.newest_list_generations().await?;
-        for (_, mut recipient) in self
+        for (_, recipient) in self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
             .await?
         {
@@ -93,7 +95,7 @@ impl Paykit {
             else {
                 continue;
             };
-            let Some(reason) = self.wait_reason(&mut recipient, &issue).await? else {
+            let Some(reason) = self.wait_reason(&recipient, &issue)? else {
                 continue;
             };
             if newest
@@ -113,20 +115,14 @@ impl Paykit {
     }
 
     /// Why `issue`, the signed version of the single-use set `recipient` holds, waits for the
-    /// host's next one. `recipient` is the caller's copy: what this drops isn't stored.
-    async fn wait_reason(
+    /// host's next one.
+    fn wait_reason(
         &self,
-        recipient: &mut ListRecipient,
+        recipient: &ListRecipient,
         issue: &ListReservation,
     ) -> Result<Option<ListWaitReason>> {
         let now = self.service_time().unwrap_or(0);
         let version = ListVersion::new(issue.generation, issue.counter)?;
-        let missing = if recipient.answers.has_requests() {
-            self.earlier_list_answers(recipient, issue.missing, now)
-                .await?
-        } else {
-            issue.missing
-        };
         // As at a publication, no request asks for more while the version signed last is still
         // on its way, and only one that arrived was used (Paykit spec 8.4).
         let arrived = recipient.answers.first(issue).is_some();
@@ -134,7 +130,7 @@ impl Paykit {
         let owed = if on_its_way {
             None
         } else {
-            recipient.answers.owes_newer(now, issue, version, missing)
+            recipient.answers.owes_newer(issue, now)?
         };
         Ok(if arrived && owed == Some(true) {
             Some(ListWaitReason::Used)

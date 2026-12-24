@@ -219,8 +219,24 @@ impl CandidateId {
     }
 }
 
+/// Where a Payment Endpoint a payment may take comes from (Paykit spec 7.2, 8.4). A method
+/// can judge the same payload differently by it, such as a public address, which anyone may
+/// have paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointSource {
+    /// The Payment Request itself.
+    Request,
+    /// The period details of the Billing Period paid.
+    PeriodDetails,
+    /// A Private Payment List of the payee's.
+    PrivatePaymentList,
+    /// The payee's public endpoints, from an app record.
+    Public,
+}
+
 /// A Payment Endpoint a payment may take, handed to [`Rail::select_endpoints`]: its
-/// candidate ID, its Payment Endpoint Identifier and its payload.
+/// candidate ID, its Payment Endpoint Identifier and its payload, where it comes from, and
+/// what the payment is for, the same for every candidate of a call.
 ///
 /// The payload is sensitive: it is the payee's destination, such as an invoice or an
 /// address, that only the rail interprets. It stays out of `Debug`, and a rail never logs it.
@@ -233,19 +249,28 @@ pub struct PaymentEndpointCandidate {
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The payload, sensitive, which only the rail interprets.
     pub payload: PaymentEndpointPayload,
+    /// Where the endpoint comes from.
+    pub source: EndpointSource,
+    /// What the payment is for.
+    pub paid_for: PaidFor,
 }
 
 impl PaymentEndpointCandidate {
-    /// The candidate `id`, of the endpoint `endpoint_id` with `payload`.
+    /// The candidate `id`, of the endpoint `endpoint_id` with `payload` from `source`, for a
+    /// payment for `paid_for`.
     pub fn new(
         id: CandidateId,
         endpoint_id: PaymentEndpointIdentifier,
         payload: PaymentEndpointPayload,
+        source: EndpointSource,
+        paid_for: PaidFor,
     ) -> Self {
         Self {
             id,
             endpoint_id,
             payload,
+            source,
+            paid_for,
         }
     }
 }
@@ -318,9 +343,11 @@ impl std::fmt::Debug for PaymentEndpointCandidate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "PaymentEndpointCandidate({}, {})",
+            "PaymentEndpointCandidate({}, {}, {:?}, {:?})",
             self.id.get(),
-            self.endpoint_id
+            self.endpoint_id,
+            self.source,
+            self.paid_for
         )
     }
 }
@@ -409,15 +436,16 @@ impl RailPaid {
     }
 }
 
-/// What the payment a proof reports is for, as the proof message says (Paykit wire 4.10).
-/// These are all the kinds there are, so a method can match each of them.
+/// What a payment is for: one to make ([`PaymentEndpointCandidate`]), or the one a proof
+/// reports, as the proof message says (Paykit wire 4.10). These are all the kinds there are,
+/// so a method can match each of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaidFor {
     /// A one-time Payment Request.
     Request,
     /// One Billing Period of a Recurring Payment Request.
     BillingPeriod,
-    /// No request: the payer chose the amount, which the proof message states.
+    /// No request: the payer chose the amount, which a proof message states.
     Unrequested,
 }
 
@@ -586,7 +614,9 @@ pub trait Rail: Send + Sync {
     ///   was published later.
     ///
     /// Only endpoints the payment may use are handed in: those of the request's accepted
-    /// identifiers, and the one the caller named, if any. A payload is sensitive: see
+    /// identifiers, and the one the caller named, if any. Each says where it comes from and
+    /// what the payment is for, so a method can leave out an endpoint it doesn't pay for that,
+    /// such as a public one for a request. A payload is sensitive: see
     /// [`PaymentEndpointCandidate`].
     ///
     /// What the SDK does with the answer, before anything is written:
@@ -822,6 +852,11 @@ pub trait Rail: Send + Sync {
     /// occurrence only when it lies within the occurrence's times (Paykit spec 7.1), so it is
     /// the time the payment's evidence dates it, never a placeholder.
     ///
+    /// It is asked about a payment without a request too, on every endpoint, also where the
+    /// method can't state who paid: a confirmed payment to a single-use endpoint of a list
+    /// this app sent brings its sender the next one, and while a request for that waits, each
+    /// receive asks again (Paykit spec 8.4, "Answering a list request").
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the method can't check now.
@@ -865,9 +900,10 @@ pub trait Rail: Send + Sync {
     /// Whether the method can state, for a payment to `endpoint_id` that it confirms, that the
     /// identity that sent the proof is the one that paid ([`Rail::paid_by`]; Paykit spec 7.2,
     /// "What a payment method declares"; 8.4, "Who paid"). Where it can't, the payer is
-    /// unknown: the app keeps nothing of a proof of a payment without a request to that
-    /// endpoint, and asks the method nothing about it. It answers from what the method is, at
-    /// once and always the same for one endpoint. The default is `false`.
+    /// unknown: the app opens no record for a proof of a payment without a request to that
+    /// endpoint, and keeps the proof only to ask [`Rail::verify`] when its sender's next list
+    /// may go. It answers from what the method is, at once and always the same for one
+    /// endpoint. The default is `false`.
     fn states_payer(&self, _endpoint_id: &PaymentEndpointIdentifier) -> bool {
         false
     }
@@ -971,6 +1007,8 @@ mod tests {
             CandidateId::new(3),
             PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
             PaymentEndpointPayload::new("lnbc-secret-invoice").unwrap(),
+            EndpointSource::PrivatePaymentList,
+            PaidFor::Request,
         );
         let text = format!("{candidate:?}");
         assert!(!text.contains("secret"), "{text}");

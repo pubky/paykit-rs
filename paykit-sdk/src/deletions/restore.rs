@@ -1,5 +1,5 @@
 //! Reconcile positive receipt evidence at a restore.
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use super::lookup::{index_restored, ReceiptsOf};
 use super::{KeptRequest, ReceiptEvidence, RequestEvidence, RetainedEntry};
@@ -45,15 +45,19 @@ impl RestoredReceipts {
 
     /// Keep `r`, or, where the same signed receipt is kept already, only the settlement the
     /// method named for it, if that copy has none: the previous installation's are taken
-    /// first, so its copy stays. `activity` is the copy of its record it comes from.
+    /// first, so its copy stays. `activity` is the copy of its record it comes from. What is
+    /// kept is what its rows name, as when a receipt is observed: its own record, and beside
+    /// its settlements the one `activity` names.
     fn receipt(&mut self, r: ReceiptEvidence, activity: &ActivityRecord) {
-        index_restored(&mut self.found_by, &r, activity);
-        match self.receipts.get_mut(&r.key()) {
-            Some(kept) => kept.named = kept.named.take().or(r.named),
-            None => {
-                self.receipts.insert(r.key(), r);
+        let kept = match self.receipts.entry(r.key()) {
+            Entry::Occupied(kept) => {
+                let kept = kept.into_mut();
+                kept.named = kept.named.take().or(r.named);
+                kept
             }
-        }
+            Entry::Vacant(free) => free.insert(r),
+        };
+        index_restored(&mut self.found_by, kept, activity);
     }
 
     /// Keep the signed request `r` of `record`, one for good.

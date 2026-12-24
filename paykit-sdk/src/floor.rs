@@ -68,7 +68,7 @@ use std::sync::atomic::Ordering;
 
 use crate::activity;
 use crate::error::{Refusal, Result};
-use crate::hold::RecordSide;
+use crate::hold::{Listing, RecordSide};
 use crate::loss::LossBoundary;
 use crate::paykit::Paykit;
 use crate::state::{key, Tx};
@@ -969,8 +969,9 @@ impl Paykit {
     /// Start the continuity copy of what this app has seen of the floor from what it keeps,
     /// every member from its one source: the generation from `fk`, and the version of a lower
     /// floor the client refused from the client's flagged write of the record it holds
-    /// ([`Paykit::floor_refused_lower`]). Used wherever the copy starts again: a load, a
-    /// restore, and a receive that failed after commits the copy may not have followed.
+    /// ([`Paykit::floor_refused_lower`]). The bound of the `missed` items' hold starts again
+    /// with them, from `mh`. Used wherever the copy starts again: a load, a restore, and a
+    /// receive that failed after commits the copy may not have followed.
     pub(crate) async fn start_floor_seen(&mut self) -> Result<()> {
         let seen_in = self.floor_kept().await?.seen_in;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
@@ -978,7 +979,9 @@ impl Paykit {
             Some(held) if held.flagged => self.floor_refused_lower(&key).await?,
             _ => None,
         };
+        let missed_bound = self.missed_bound().await?;
         self.protocol.keep_floor_seen(seen_in, refused_lower);
+        self.protocol.keep_missed_bound(missed_bound);
         Ok(())
     }
 
@@ -1126,6 +1129,12 @@ impl Paykit {
     /// reads the Dispatch again, before every write, at a load, at each receive's end and
     /// before a backup.
     pub(crate) async fn keep_held_floor(&mut self) -> Result<()> {
+        self.keep_held_floor_listed(None).await
+    }
+
+    /// [`Paykit::keep_held_floor`] with `listing` as a receive read it, or read here when it
+    /// is needed.
+    pub(crate) async fn keep_held_floor_listed(&mut self, listing: Option<&Listing>) -> Result<()> {
         self.keep_added_app_loss().await?;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
         if let Some(held) = self.app.shared_record(&key).await? {
@@ -1139,7 +1148,10 @@ impl Paykit {
             self.floor_rewrite_due = lost.is_some();
             if self.holds("paykit_pay")
                 && self.app.alarm().is_none()
-                && !self.side_unlisted(RecordSide::Payer).await?
+                && !match listing {
+                    Some(listing) => listing.side_unlisted(RecordSide::Payer, self.app.cert()),
+                    None => self.side_unlisted(RecordSide::Payer).await?,
+                }
             {
                 // Listed and absent, at an app whose certificate reads the floor, after a
                 // floor seen live with no provider loss to explain it: the rollback alarm

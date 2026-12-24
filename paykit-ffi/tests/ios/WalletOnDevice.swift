@@ -84,6 +84,7 @@ final class WalletOnDeviceTests: XCTestCase {
             unconfirmedIdentityConfirmed: false, confirmedRefusals: [])
         let result = try await wallet.payRequest(id: sent, options: options)
         guard case let .outcome(.paid(attempt, _)) = result.decision else { return XCTFail("the checkout was not paid") }
+        while try await wallet.flush() {}
         let receipt = try await fixture.confirmPayment(request: sent)
         try await wallet.finishReceive()
         let receipts = try await wallet.requestReceipts(id: sent)

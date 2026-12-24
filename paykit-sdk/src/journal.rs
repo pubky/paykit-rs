@@ -1885,6 +1885,16 @@ impl JournalEntry {
             || self.stage == Stage::Abandoned)
     }
 
+    /// Whether the entry is known to have ended with no payment started: it ended its wait
+    /// before the handoff, this app ended it before the payment method's call, or the method
+    /// refused its first call, and nothing the method said or proved since tells otherwise
+    /// (Paykit spec 7.2).
+    pub(crate) fn no_payment_started(&self) -> bool {
+        (self.ended_unfunded || self.failed_before_call || self.never_dispatched)
+            && self.rail_proof.is_none()
+            && !self.failed_by_method
+    }
+
     /// The request's acceptance is this entry's to send and place: owed, queued or not yet
     /// (Paykit spec 7.2 step 2). Placing a released one again is a no-op.
     pub(crate) fn may_place_acceptance(&self) -> Result<bool> {

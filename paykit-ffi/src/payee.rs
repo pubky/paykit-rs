@@ -339,6 +339,12 @@ impl From<sdk::SentRequest> for SentRequest {
     }
 }
 
+impl crate::senders::Sent for SentRequest {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 /// The status established by the messages in the payee's activity record (Paykit wire 5.3).
 #[derive(Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PayeeStatus {
@@ -433,6 +439,11 @@ pub struct PeriodView {
     /// where it stays set until the payment's outcome (Paykit spec 8.2, "Ending"). Never set
     /// on the payee's side.
     pub may_be_paid: bool,
+    /// The payer's: this wallet is paying the period now, as a one-time request's
+    /// `BeingPaidHere`: its own attempt is open, and no restore left it in doubt (Paykit spec
+    /// 7.2). Show it as a payment in progress. `may_be_paid` is set then too. Never set on the
+    /// payee's side.
+    pub being_paid_here: bool,
     /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
     pub credited: bool,
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
@@ -454,6 +465,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             details: period.details.into_iter().map(Into::into).collect(),
             paid: period.paid,
             may_be_paid: period.may_be_paid,
+            being_paid_here: period.being_paid_here,
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
             allowance: period.allowance.map(Vec::from),
@@ -804,7 +816,7 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
         })
         .await
