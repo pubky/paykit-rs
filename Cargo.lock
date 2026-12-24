@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=83bf913474875a3a0e6f6ba5bfae793d3b57ab78#83bf913474875a3a0e6f6ba5bfae793d3b57ab78"
+source = "git+https://www.github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2393,7 +2393,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=83bf913474875a3a0e6f6ba5bfae793d3b57ab78#83bf913474875a3a0e6f6ba5bfae793d3b57ab78"
+source = "git+https://www.github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
 dependencies = [
  "blake3",
  "bytes",
@@ -2421,7 +2421,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=83bf913474875a3a0e6f6ba5bfae793d3b57ab78#83bf913474875a3a0e6f6ba5bfae793d3b57ab78"
+source = "git+https://www.github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2440,7 +2440,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=83bf913474875a3a0e6f6ba5bfae793d3b57ab78#83bf913474875a3a0e6f6ba5bfae793d3b57ab78"
+source = "git+https://www.github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
 dependencies = [
  "axum",
  "futures-util",
@@ -2459,7 +2459,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://www.github.com/pubky/pubky-dispatch?rev=83bf913474875a3a0e6f6ba5bfae793d3b57ab78#83bf913474875a3a0e6f6ba5bfae793d3b57ab78"
+source = "git+https://www.github.com/pubky/pubky-dispatch?rev=b129688a5fd8515971aa1cfcff8a955f7dbf2a8a#b129688a5fd8515971aa1cfcff8a955f7dbf2a8a"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
