@@ -286,9 +286,9 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let entry = journal[0]
     let periodUsage = AllowancePeriodUsage(amount: entry.amount.value, count: 1)
     let selection = try method.selectEndpoints(candidates: [
-        EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address"),
-        EndpointCandidate(id: 2, identifier: "btc-lightning-bolt12", payload: "offer"),
-        EndpointCandidate(id: 9, identifier: entry.endpoint, payload: "invoice"),
+        EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address", source: .privatePaymentList, paidFor: .request),
+        EndpointCandidate(id: 2, identifier: "btc-lightning-bolt12", payload: "offer", source: .privatePaymentList, paidFor: .request),
+        EndpointCandidate(id: 9, identifier: entry.endpoint, payload: "invoice", source: .request, paidFor: .request),
     ], requestedAmount: entry.amount)
     precondition(selection.payable == [9, 6] && selection.undecided.count == 1)
     let failure = selection.undecided[0]

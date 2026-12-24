@@ -346,8 +346,9 @@ the app doesn't offer the endpoint for them, and no payment starts:
 - **A request or a Billing Period, to a public endpoint of this profile:** an on-chain
   address, a BOLT11 invoice or an LNURL from an app record. The app waits for the payee's
   list, or uses another endpoint. If the app has a request paid at public endpoints, the
-  SDK offers the method these too and doesn't say that they are public, so the app leaves
-  them out itself.
+  SDK offers the method these too. It says of each endpoint where it comes from, and what
+  the payment is for, so the method leaves the public ones out of a payment for a request
+  or a Billing Period.
 - **A request or a Billing Period in another asset, such as `usd`, without an agreed rate
   for the endpoint.** The request's fixed rates agree one, and so do the rates in the
   period's details (Paykit spec 7.2, 8.2). Without one, the payer can still work out an
