@@ -62,7 +62,7 @@ async fn leave_unlists_the_app(world: &World) -> TestResult {
     }
     assert!(record().is_none());
     // The leave closed the wallet and released its store: another handle opens it at once.
-    assert_closed(wallet.app_id()).await;
+    assert_closed(wallet.payments()).await;
     assert!(left_for_good(host.load(app).await));
 
     signer.run_due().await?;
@@ -238,7 +238,7 @@ async fn leave_stops_at_its_limit(world: &World, asked: u64, limit: Duration) ->
     assert_eq!(world.held_back_now(), 1);
     let expected = limit / 2..limit + Duration::from_secs(2);
     assert!(expected.contains(&waited), "{waited:?}");
-    assert_closed(wallet.app_id()).await;
+    assert_closed(wallet.payments()).await;
 
     // The request is still held back, and the store is free already.
     drop((wallet, host));
