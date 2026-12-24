@@ -94,8 +94,9 @@ const WAYS: [(&str, bool); 4] = [
     (REUSABLE, true),
 ];
 
-/// Every try to pay `request` from the list, whose record `service` holds nothing for, ends in
-/// a conflict: the method is never called, and the record isn't created again.
+/// Every try to pay `request` from the list, whose record `service` holds nothing for, is
+/// refused: in a conflict, or, once the app read that the record is gone, for want of a list
+/// it may use. The method is never called, and the record isn't created again.
 async fn never_paid_from(
     w: &World,
     app: &mut Paykit,
@@ -106,7 +107,10 @@ async fn never_paid_from(
     let key = app.app().record_key(&list_record(app, w).await.0).unwrap();
     for tried in 1..=3 {
         let refused = pays_request(app, request, id, automatic).await;
-        assert!(conflicts(&refused), "{id} {automatic} {tried}: {refused:?}");
+        assert!(
+            conflicts(&refused) || waits_for_a_list(&refused),
+            "{id} {automatic} {tried}: {refused:?}"
+        );
         assert!(service.record(&key).is_none(), "{id} {automatic} {tried}");
     }
     assert!(w.rail.all_pay_calls().is_empty());
@@ -115,6 +119,13 @@ async fn never_paid_from(
 
 fn conflicts(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
     matches!(paid, Err(PaykitError::Conflict(_)))
+}
+
+fn waits_for_a_list(paid: &paykit_sdk::Result<PayOutcome>) -> bool {
+    matches!(
+        paid.as_ref().err().and_then(PaykitError::refusal),
+        Some(Refusal::WaitingForList { .. })
+    )
 }
 
 fn held_from_automatic(paid: &paykit_sdk::Result<PayOutcome>) -> bool {

@@ -236,11 +236,19 @@ async fn test_not_here_old_request_written_later_is_paid_only_by_hand() {
     // cursor has passed it by then.
     for (moved, in_time) in [(true, false), (true, true), (false, false)] {
         let w = World::new();
-        let after_ms = if in_time { 0 } else { MOVED_AFTER_MS };
-        let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), after_ms, moved).await;
-        if in_time {
-            w.clock.advance_ms(MOVED_AFTER_MS);
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
         }
+        let (plaintext, request) = signed(&w, one_time(&w));
+        // What a wallet writes after a month is written before the refused writes.
+        w.clock.advance_ms(MOVED_AFTER_MS - 1);
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(u64::from(!in_time));
+        w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &plaintext);
+        w.clock.advance_ms(u64::from(in_time));
         refuse_writes(&w.alice, 2);
         wallet.receive(None).await.unwrap();
         let shown = as_listed(&wallet, &request).await;
@@ -512,26 +520,54 @@ async fn test_not_here_old_list_is_held_for_a_newer_one() {
 }
 
 #[tokio::test]
-async fn test_not_here_old_list_waits_while_the_history_record_may_be_missing() {
-    // Entries were deleted before the wallet read them, so its copy may lack the history
-    // record until it has listed the records again: an old list waits for that, and a younger
-    // one doesn't.
-    for (after_ms, waits) in [(MOVED_AFTER_MS, true), (MOVED_AFTER_MS - 1, false)] {
+async fn test_not_here_list_that_grew_old_while_it_was_held_stays_held() {
+    // Its first write was refused, so it waits for a later one.
+    for (moved, after_ms) in [
+        (true, MOVED_AFTER_MS),
+        (true, MOVED_AFTER_MS - 1),
+        (false, MOVED_AFTER_MS),
+    ] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
-        crate::allowances::missed_and_listing_fails(&w, &wallet);
+        if moved {
+            moved_some(&mut wallet, Collection::PayerHistory).await;
+        }
         w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
             .await;
-        w.clock.advance_ms(after_ms);
-        let got = wallet.receive(None).await.unwrap();
-        assert!(got.records_unlisted.is_some(), "{got:?}");
-        let shown = list_held_or_placed(&wallet, &shop).await;
-        assert_eq!(shown, (waits, !waits), "{after_ms}");
-        crate::common::finish_listing(&mut wallet).await;
+        refuse_writes(&w.alice, 2);
         wallet.receive(None).await.unwrap();
         let shown = list_held_or_placed(&wallet, &shop).await;
-        assert_eq!(shown, (false, true), "{after_ms}");
+        assert_eq!(shown, (true, false), "{moved} {after_ms}");
+        w.clock.advance_ms(after_ms);
+        // Its hold goes at the receive after the one that places it.
+        for _ in 0..2 {
+            wallet.receive(None).await.unwrap();
+        }
+        let held = moved && after_ms == MOVED_AFTER_MS;
+        let shown = list_held_or_placed(&wallet, &shop).await;
+        assert_eq!(shown, (held, !held), "{moved} {after_ms}");
+    }
+}
+
+#[tokio::test]
+async fn test_not_here_old_period_opens_by_hand_while_the_history_record_may_be_missing() {
+    // Entries were deleted before the wallet read them, so its copy may lack the history
+    // record until it has listed the records again.
+    for unlisted in [true, false] {
+        let w = World::new();
+        let (mut wallet, mut shop, request, sale) = on_day_75(&w, false, false).await;
+        if unlisted {
+            crate::allowances::missed_and_listing_fails(&w, &wallet);
+        }
+        let until = w.clock.now_ms() + DAY_MS;
+        let details = details(january(), "lnbc1january", until);
+        shop.send_period_details(&sale, details).await.unwrap();
+        for _ in 0..3 {
+            wallet.receive(None).await.unwrap();
+        }
+        let record = period_record(&w, &wallet, &request, january()).await;
+        assert_eq!(record.unwrap().manual_only, unlisted);
     }
 }
 

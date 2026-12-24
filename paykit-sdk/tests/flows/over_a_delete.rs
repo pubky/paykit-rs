@@ -8,6 +8,7 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
+use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitError, Refusal, RequestStatus,
 };
@@ -22,6 +23,7 @@ use crate::period_payments::{
 };
 use crate::protected_records::inject_proved_delete;
 use crate::provider_loss::executions;
+use crate::publishing::pays;
 use crate::stored::kept;
 
 fn target(collection: Collection, natural: &[u8]) -> RecordTarget {
@@ -54,6 +56,16 @@ async fn moved_away(
     target
 }
 
+/// The method pays what `started` handed off and it left in flight.
+async fn finish(w: &World, wallet: &mut Paykit, started: Paid) {
+    let Ok(PayOutcome::Pending { attempt_id, .. }) = started else {
+        panic!("{started:?}");
+    };
+    w.rail.settle(&attempt_id, true);
+    let paid = wallet.resume_payments().await.unwrap();
+    assert!(matches!(paid[..], [PayOutcome::Paid { .. }]), "{paid:?}");
+}
+
 fn is_manual_only(paid: &Paid) -> bool {
     let refused = paid.as_ref().err().and_then(PaykitError::refusal);
     matches!(refused, Some(Refusal::ManualOnly))
@@ -76,10 +88,12 @@ async fn test_over_a_delete_request_is_paid_by_hand_over_the_doubt() {
     assert!(shown.manual_only);
     let over = moved_doubt(&pay(&mut wallet, &request, PayOptions::default()).await);
     assert!(held(&wallet, &target).await.deleted);
-    let paid = pay(&mut wallet, &request, over).await;
-    assert!(is_paid(&paid), "{paid:?}");
-    // The attempt wrote the record again, with its mark.
+    w.rail.next(Behaviour::Hang);
+    let started = pay(&mut wallet, &request, over).await;
+    // The attempt itself writes the record again, with its mark.
     assert!(!held(&wallet, &target).await.deleted);
+    assert!(request_record(&w, &wallet, &request).await.manual_only);
+    finish(&w, &mut wallet, started).await;
     let record = request_record(&w, &wallet, &request).await;
     assert!(record.manual_only && record.proof.is_some());
     assert_eq!(
@@ -125,6 +139,7 @@ async fn test_over_a_delete_own_payment_found_paid_writes_the_record_again() {
     let natural = natural_key::request_record(&request.payee, &request.request_hash);
     let target = moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
     w.rail.complete_after_failure(&attempt);
+    let before = executions(&w);
     let refused = pay(&mut wallet, &request, PayOptions::default()).await;
     let refused = refused.as_ref().err().and_then(PaykitError::refusal);
     assert_eq!(refused, Some(&Refusal::AlreadyPaid));
@@ -133,22 +148,33 @@ async fn test_over_a_delete_own_payment_found_paid_writes_the_record_again() {
     assert!(!held(&wallet, &target).await.deleted);
     let record = request_record(&w, &wallet, &request).await;
     assert!(record.manual_only && record.proof.is_some());
-    assert_eq!(executions(&w), 1);
+    assert_eq!(executions(&w), before);
 }
 
 #[tokio::test]
 async fn test_over_a_delete_subscription_is_never_paid_automatically() {
+    // Its period is still paid by hand, as one whose record was never written.
     for moved in [true, false] {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
         let mut shop = w.shop().await;
         let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+        let natural = natural_key::request_record(&request.payee, &request.request_hash);
+        // Another own app attempted it: the record has nothing new to hold.
+        let mut record = request_record(&w, &wallet, &request).await;
+        record.attempted_periods = vec![january().start_secs()];
+        write_payer_record(&mut wallet, &natural, &record).await;
+        let activity = Collection::PayerActivity;
         if moved {
-            let natural = natural_key::request_record(&request.payee, &request.request_hash);
-            moved_away(&w.alice, &mut wallet, Collection::PayerActivity, &natural).await;
+            moved_away(&w.alice, &mut wallet, activity, &natural).await;
         }
         let paid = by_policy(&mut wallet, &request, january()).await;
         assert_eq!((is_manual_only(&paid), is_paid(&paid)), (moved, !moved));
+        if moved {
+            let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+            assert!(is_paid(&paid), "{paid:?}");
+            assert!(!held(&wallet, &target(activity, &natural)).await.deleted);
+        }
     }
 }
 
@@ -170,11 +196,14 @@ async fn test_over_a_delete_period_is_paid_by_hand_over_the_doubt() {
     assert!(shown.periods[0].may_be_paid && !shown.periods[0].paid);
     let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
     let over = moved_doubt(&paid);
-    let paid = by_user(&mut wallet, &request, january(), over).await;
-    assert!(is_paid(&paid), "{paid:?}");
+    w.rail.next(Behaviour::Hang);
+    let started = by_user(&mut wallet, &request, january(), over).await;
     assert!(!held(&wallet, &target).await.deleted);
     let record = period_record(&w, &wallet, &request, january()).await;
     assert!(record.unwrap().manual_only);
+    finish(&w, &mut wallet, started).await;
+    let record = period_record(&w, &wallet, &request, january()).await;
+    assert!(record.unwrap().proof.is_some());
 }
 
 #[tokio::test]
@@ -257,7 +286,9 @@ async fn test_over_a_delete_payees_late_proof_waits() {
         for _ in 0..2 {
             shop.receive(None).await.unwrap();
             assert!(held(&shop, &target).await.deleted, "{recurring}");
-            assert_eq!(kept(&shop, "pr/").await.len(), 1, "{recurring}");
+            // A one-time request's payment sends its acceptance too.
+            let waiting = if recurring { 1 } else { 2 };
+            assert_eq!(kept(&shop, "pr/").await.len(), waiting, "{recurring}");
             assert_eq!(shop.payee_activity().await.unwrap().left_out, 1);
         }
     }
@@ -321,6 +352,24 @@ async fn test_over_a_delete_payee_sends_no_details() {
         matches!(refused.refusal(), Some(Refusal::HeldForUser(_))),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+async fn test_over_a_delete_list_is_not_used() {
+    for moved in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let version = paykit_lib::ListVersion::new(1, 1).unwrap();
+        w.list_to_alice(&mut shop, &[wallet.app_id()], version)
+            .await;
+        wallet.receive(None).await.unwrap();
+        if moved {
+            let natural = natural_key::payment_list(&shop.identity(), &shop.app_id());
+            moved_away(&w.alice, &mut wallet, Collection::PaymentLists, &natural).await;
+        }
+        assert_eq!(pays(&w, &mut wallet).await, !moved);
+    }
 }
 
 #[tokio::test]
