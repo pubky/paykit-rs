@@ -614,6 +614,62 @@ async fn test_allowance_seen_divergent_at_the_handoff_stays_paused_once_its_view
 }
 
 #[tokio::test]
+async fn test_allowance_after_loss_divergence_first_shown_by_the_plan_stops_the_payment() {
+    // An upload conflicts with the ledger, or with the Allowance's record, and leaves its
+    // version as it is: the read that plans the payment is the first to show it. No attempt
+    // is written, whose reservation would write over the ledger, and the record is paused for
+    // the user: also once a newer write has cleared its view before the next receive, and
+    // over a restart (Paykit spec 6, Divergent records; 8.3).
+    for of_ledger in [true, false] {
+        let disk = store();
+        let grant = Box::pin(first_grant_in(disk.clone(), terms())).await;
+        let (w, mut payer, mut shop, key) = grant;
+        let service = Box::pin(lost(&w, &mut payer, &mut shop)).await;
+        Box::pin(resumed(&mut payer, &key)).await;
+        Box::pin(past_the_loss(&w, &payer)).await;
+        Box::pin(assert_pays_under(&w, &mut shop, &mut payer, &key, "1")).await;
+        let record = if of_ledger {
+            let target = ledger_target(&payer, &key).await;
+            payer.app().record_key(&target).unwrap()
+        } else {
+            key
+        };
+        let request = Box::pin(requested(&w, &mut payer, &mut shop, "1")).await;
+        let calls = w.rail.all_pay_calls().len();
+        let attempts = payer.payments().await.unwrap().len();
+        service.make_divergent([0x5a; 16], record, [1; 32]).unwrap();
+        let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+        let refusal = refusal_of(paid.outcome);
+        assert!(
+            matches!(
+                refusal,
+                Refusal::HeldForUser(HeldForUserReason::AllowanceExecutionHeld(_))
+            ),
+            "ledger {of_ledger}: {refusal:?}"
+        );
+
+        let app_id = payer.app_id();
+        drop(payer);
+        let loaded = w.load_on_clock(&w.alice, disk.clone(), app_id, Arc::clone(&w.clock));
+        let mut payer = Box::pin(loaded).await;
+        crate::divergent::set_divergent(&disk, &payer, &record, false);
+        assert!(
+            crate::divergent::shown_paused(&payer, &record).await,
+            "ledger {of_ledger}"
+        );
+        let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+        assert_eq!(
+            refusal_of(paid.outcome),
+            Refusal::HeldForUser(HeldForUserReason::HeldFromAutomatic),
+            "ledger {of_ledger}"
+        );
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "ledger {of_ledger}");
+        let made = payer.payments().await.unwrap().len();
+        assert_eq!(made, attempts, "ledger {of_ledger}");
+    }
+}
+
+#[tokio::test]
 async fn test_allowance_after_loss_divergent_ledger_waits_once_its_view_clears() {
     // The ledger is seen divergent, then a newer write of another own app, with more spent,
     // clears the view. Its user hasn't confirmed the record, so nothing is offered or written,

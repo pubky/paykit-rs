@@ -9,6 +9,7 @@ mod floor_rewrite;
 mod gone_claims;
 mod held_list;
 mod notice;
+mod unseen_divergence;
 
 use std::sync::Arc;
 
