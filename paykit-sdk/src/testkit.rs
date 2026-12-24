@@ -190,6 +190,7 @@ pub(crate) struct Dispatches {
     pub(crate) clock: std::sync::Arc<pubky_dispatch_client::clock::TestClock>,
     pub(crate) alice: pubky_dispatch_client::testing::TestSigner,
     pub(crate) bob: pubky_dispatch_client::testing::TestSigner,
+    pub(crate) homeserver: std::sync::Arc<pubky_dispatch_client::testing::TestHomeserver>,
     router: std::sync::Arc<pubky_dispatch_client::testing::Router>,
 }
 
@@ -245,6 +246,7 @@ impl Dispatches {
             clock,
             alice,
             bob,
+            homeserver,
             router,
         }
     }

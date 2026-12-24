@@ -572,7 +572,7 @@ async fn test_restore_held_permanent_allowance_end_reaches_counterparty() {
     contacts.app_mut().undeny(&w.alice_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     shop.receive(None).await.unwrap();
-    shop.flush_message_in_delivery(&stop).await.unwrap();
+    shop.retry_delivery(&stop).await.unwrap();
     receive_message(&mut wallet, &stop).await;
     assert_eq!(
         wallet.allowance(&mine).await.unwrap().status,
@@ -3219,6 +3219,16 @@ async fn shop_on(w: &World, storage: Arc<dyn StateStore>) -> Paykit {
 // outbound.rs:157 calls carried_lists_owed before the outbox can expire an unheld list.
 #[tokio::test]
 async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush() {
+    Box::pin(expired_carried_list(false)).await;
+}
+
+#[tokio::test]
+async fn test_retry_delivery_records_an_expiring_carried_lists_withdrawal() {
+    Box::pin(expired_carried_list(true)).await;
+}
+
+/// A list a restore carried unheld expires at a flush, or at one try of it.
+async fn expired_carried_list(by_retry: bool) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let storage = store();
@@ -3246,7 +3256,11 @@ async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush(
         .is_none());
 
     w.clock.advance_ms(SENT_RETENTION_MS + 1);
-    shop.flush().await.unwrap();
+    if by_retry {
+        assert!(shop.retry_delivery(&original).await.unwrap().is_none());
+    } else {
+        shop.flush().await.unwrap();
+    }
     assert!(shop.message_delivery(&original).await.unwrap().is_none());
     unknown(&mut shop, &original).await;
     assert!(shop

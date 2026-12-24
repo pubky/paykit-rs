@@ -33,6 +33,8 @@ pub(super) struct Account {
     pub checked_parties: std::sync::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     /// What the last checked payment is for.
     pub checked_for: std::sync::Mutex<Option<PaidFor>>,
+    /// Where each candidate of the last choice comes from, and what it is to be paid for.
+    pub offered_for: std::sync::Mutex<Vec<(EndpointSource, PaidFor)>>,
     pub lookups: AtomicUsize,
     /// A proof check never answers.
     pub stall_verify: AtomicBool,
@@ -109,6 +111,7 @@ impl Account {
             paid_parties: std::sync::Mutex::new(None),
             checked_parties: std::sync::Mutex::new(None),
             checked_for: std::sync::Mutex::new(None),
+            offered_for: std::sync::Mutex::new(Vec::new()),
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
             states_payer: false,
@@ -271,6 +274,8 @@ impl PaymentMethod for Account {
         candidates: Vec<EndpointCandidate>,
         _: Option<Amount>,
     ) -> Result<SelectedEndpoints, MethodError> {
+        *self.offered_for.lock().unwrap() =
+            candidates.iter().map(|c| (c.source, c.paid_for)).collect();
         let other = self.other_endpoint.lock().unwrap();
         let mut payable = Vec::new();
         for identifier in std::iter::once(self.pays).chain(other.as_deref()) {
@@ -575,6 +580,43 @@ fn test_method_thrown_transfer_and_settlement_id_answer_unknown_and_none() {
     let transfer = rail.transfer(&endpoint, &payload, &amount);
     assert_eq!(transfer.amount, None);
     assert_eq!(rail.settlement_id(&endpoint, &proof), None);
+}
+
+#[test]
+fn test_method_told_where_each_endpoint_comes_from_and_what_it_pays() {
+    use paykit_sdk::{EndpointSource as Source, PaidFor as For, Rail};
+    let directory = tempfile::tempdir().unwrap();
+    let account = Arc::new(Account::open(
+        directory.path(),
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(0)),
+    ));
+    let endpoint = Account::endpoints(false).remove(0).id;
+    let payload = paykit_lib::PaymentEndpointPayload::new("lnbc1").unwrap();
+    let candidates = [
+        (Source::Request, For::Request),
+        (Source::PeriodDetails, For::BillingPeriod),
+        (Source::PrivatePaymentList, For::Unrequested),
+        (Source::Public, For::Unrequested),
+    ]
+    .map(|(source, paid_for)| {
+        paykit_sdk::PaymentEndpointCandidate::new(
+            paykit_sdk::CandidateId::new(0),
+            endpoint.clone(),
+            payload.clone(),
+            source,
+            paid_for,
+        )
+    });
+    account.rail().select_endpoints(&candidates, None).unwrap();
+    assert_eq!(
+        *account.offered_for.lock().unwrap(),
+        [
+            (EndpointSource::Request, PaidFor::Request),
+            (EndpointSource::PeriodDetails, PaidFor::BillingPeriod),
+            (EndpointSource::PrivatePaymentList, PaidFor::Unrequested),
+            (EndpointSource::Public, PaidFor::Unrequested),
+        ]
+    );
 }
 
 #[test]
