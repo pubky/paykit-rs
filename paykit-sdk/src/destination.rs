@@ -27,9 +27,10 @@
 //! A removed app's destinations are ignored, even if its messages or its record are still
 //! held (Paykit spec 4).
 //!
-//! The payee's Dispatch is asked beside the Homeserver's reads, and waited on for at most
-//! [`IDENTITY_GRACE_MS`] after them, on the host's [`crate::Timer`]; a lookup still running
-//! is kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
+//! The payee's Dispatch is asked beside the reads of the app records. A user's call waits
+//! for it at most [`IDENTITY_GRACE_MS`], counted from the request, on the host's
+//! [`crate::Timer`], and an automatic payment until it answers; a lookup still running is
+//! kept, and its answer taken at the next check before money moves (Paykit spec 4, 14).
 //! How the payee's servers are asked, also while the wallet is free, is `crate::payees`'s.
 //!
 //! A request's or a Private Payment List's endpoint is a verified message's: it needs a copy
