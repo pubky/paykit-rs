@@ -34,7 +34,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::{watch, Notify, Semaphore},
     task::JoinHandle,
 };
 
@@ -507,9 +507,21 @@ fn test_lookups_hold_up_no_message_to_another() {
     run(Backend::Service, contact_lookups_hold_up_no_message);
 }
 
+/// How far `call` is, looked at once.
+async fn looked_at<F: Future + Unpin>(call: &mut F) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx))).await
+}
+
 /// Whether `call` ended, looked at once.
 async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
-    poll_fn(|cx| Poll::Ready(Pin::new(&mut *call).poll(cx).is_ready())).await
+    looked_at(call).await.is_ready()
+}
+
+/// Wait until each of `tasks` ([`crate::senders::Senders::under_way`]) ended.
+async fn all_ended(tasks: Vec<watch::Receiver<()>>) {
+    for mut task in tasks {
+        while soon(task.changed()).await.is_ok() {}
+    }
 }
 
 /// The provider of a swap request that waits for its reply grant is looked up in the same way,
@@ -1146,6 +1158,7 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
     let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 1)).await?;
     Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let first = wallet.senders.under_way();
     // The flush had its turn once the next call has answered.
     let mut flushing = Box::pin(wallet.flush());
     assert!(!ended(&mut flushing).await);
@@ -1154,7 +1167,9 @@ async fn flush_waits_for_no_later_send(world: &World) -> TestResult {
     let asking = ask(&wallet, silent, "later");
     homes.asked(2).await;
     homes.gate.add_permits(1);
-    soon(flushing).await?;
+    all_ended(first).await;
+    let flushed = looked_at(&mut flushing).await;
+    assert!(matches!(flushed, Poll::Ready(Ok(()))), "{flushed:?}");
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,
@@ -1180,12 +1195,14 @@ async fn wait_ends_with_its_time(world: &World) -> TestResult {
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let mut sellers = Box::pin(silent_sellers(world, &host, &homes, &wallet, 2)).await?;
     Box::pin(looked_up(&mut sellers[0], &wallet, &homes, 1)).await?;
+    let first = wallet.senders.under_way();
     let mut waiting = Box::pin(wallet.senders.finish_all(Duration::ZERO));
     assert!(!ended(&mut waiting).await);
     Box::pin(looked_up(&mut sellers[1], &wallet, &homes, 2)).await?;
     assert!(!ended(&mut waiting).await);
     homes.gate.add_permits(1);
-    soon(waiting).await;
+    all_ended(first).await;
+    assert!(ended(&mut waiting).await, "its time is over");
     assert_eq!(
         homes.waiting.load(Ordering::SeqCst),
         1,
@@ -1220,8 +1237,9 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     let report = soon(Box::pin(wallet.receive())).await?;
     assert_eq!(report.senders_awaited as usize, sent.len());
     homes.asked(PLACES).await;
+    // For each sender a task that goes on with the look-up, and one for its request.
     let first = wallet.senders.under_way();
-    assert_eq!(first.len(), PLACES);
+    assert_eq!(first.len(), 2 * PLACES);
     // The first look asks for its turn, before the one of the next call; at the second look it
     // had that turn, and waits for the first ones.
     let mut flushing = Box::pin(wallet.flush());
@@ -1230,9 +1248,7 @@ async fn flush_waits_for_the_senders_past_the_places(world: &World) -> TestResul
     assert!(!ended(&mut flushing).await);
     // They answer and end, and the last two begin.
     homes.gate.add_permits(PLACES);
-    for mut task in first {
-        while soon(task.changed()).await.is_ok() {}
-    }
+    all_ended(first).await;
     homes.asked(sent.len()).await;
     assert!(!ended(&mut flushing).await, "it waits for the last two");
     homes.gate.close();

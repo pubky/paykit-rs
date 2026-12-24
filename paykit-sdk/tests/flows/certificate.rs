@@ -282,16 +282,16 @@ async fn test_certificate_paykit_refuses_looks_senders_up_all_the_same() {
 }
 
 /// A message queued before the app took a certificate Paykit refuses stays queued, and nothing
-/// reaches its recipient's servers.
+/// reaches its recipient's servers, though the certificate has the scope the message needs.
 #[tokio::test]
 async fn test_certificate_paykit_refuses_sends_no_message_queued_before() {
     let w = World::new();
     let scopes = AppScopes::new().pay().request().build().unwrap();
-    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    let mut wallet = w.join(&w.alice, "wallet", scopes.clone()).await;
     let _shop = w.shop().await;
     let me = wallet.app_id();
     let old = wallet.app().cert().clone();
-    let refused = renew(&w, me, &refused_scopes(), 1_000);
+    let refused = renew(&w, me, &refused(scopes), 1_000);
     wallet.receive(None).await.unwrap();
     wallet.send_apart(true);
     let request = draft("1", w.clock.now_ms());
@@ -308,7 +308,8 @@ async fn test_certificate_paykit_refuses_sends_no_message_queued_before() {
     let ended = wallet.send_now().await;
     assert_eq!(w.router.log().len(), requests);
     assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
-    assert!(is_cert_refused(&ended.unwrap_err()));
+    let is_refused = ended.as_ref().is_err_and(is_cert_refused);
+    assert!(is_refused, "{ended:?}");
     let delivery = wallet.message_delivery(&sent.msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
