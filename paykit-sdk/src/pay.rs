@@ -4129,12 +4129,17 @@ impl Paykit {
     /// A store failure.
     pub async fn payments(&self) -> Result<Vec<PaymentView>> {
         let mut out = Vec::new();
-        for entry in self.journal().await? {
-            let mut view = entry.view()?;
-            if let Some(under) = &entry.allowance {
-                view.allowance = Some(self.allowance_key(&entry.payee, &under.id()?)?);
+        let mut facts = self.facts_by_attempt().await?;
+        for (attempt, entry) in self.local_scan::<state::ShownEntry>(key::JOURNAL).await? {
+            let state::ShownPayment {
+                mut view,
+                allowance,
+                natural_key,
+            } = entry.with_facts(facts.remove(&attempt).as_ref())?;
+            if let Some(under) = allowance {
+                view.allowance = Some(self.allowance_key(&view.payee, &under)?);
             }
-            let target = ActivityTarget::payer(entry.natural_key.clone());
+            let target = ActivityTarget::payer(natural_key);
             if let Some(record) = self.held_activity(&target).await? {
                 view.receipt = self
                     .received_receipt_of(self.activity_key(&target)?, &record)
@@ -4231,8 +4236,18 @@ impl Paykit {
             .collect())
     }
 
+    /// What the payment method said of every attempt, each named by its key past the prefix,
+    /// the attempt ID, as a scan of the journal names its entry.
+    async fn facts_by_attempt(&self) -> Result<HashMap<String, state::StoredFacts>> {
+        Ok(self
+            .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
     /// [`Paykit::journal`], each entry with the facts laid over it ([`AttemptFacts`]): the
-    /// one read of the whole journal.
+    /// one read of the whole journal in full.
     pub(crate) async fn journal_with_facts(&self) -> Result<Vec<(JournalEntry, AttemptFacts)>> {
         Ok(self.journal_and_loose_facts().await?.0)
     }
@@ -4242,11 +4257,7 @@ impl Paykit {
     pub(crate) async fn journal_and_loose_facts(
         &self,
     ) -> Result<(Vec<(JournalEntry, AttemptFacts)>, Vec<AttemptFacts>)> {
-        let mut facts: HashMap<String, state::StoredFacts> = self
-            .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
-            .await?
-            .into_iter()
-            .collect();
+        let mut facts = self.facts_by_attempt().await?;
         let journal = self
             .local_scan::<state::StoredEntry>(key::JOURNAL)
             .await?

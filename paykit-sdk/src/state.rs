@@ -114,12 +114,15 @@
 //! | `eb/<msg_id>` | native batch ID for a crossing end waiting for its record application before queueing; removed with the applied result or terminal retirement | |
 //! | `end/<msg_id>` | origin of the exact signed Allowance end and its target and references, written before submission and retained through its delivery lifetime | |
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
 use paykit_lib::bodies::ResendRequest;
 use paykit_lib::derive::natural_key;
 use paykit_lib::scopes::verify_certificate;
-use paykit_lib::{AttemptId, Body};
+use paykit_lib::{AllowanceId, AttemptId, Body};
 
-use crate::journal::JournalEntry;
+use crate::journal::{JournalEntry, PaymentView};
 use pubky_dispatch_client::app::{
     App, DeliveryView, LocalView, LocalWrite, ReceiveContext, RecordTarget, RestoreContext,
 };
@@ -280,7 +283,13 @@ impl Paykit {
     /// What binds a value read here to its key: this app's identity, and its naming key's
     /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
-        read(&Binder::for_app(&self.app))
+        let mut binder = Binder::for_app(&self.app);
+        binder.shown = Some(&self.shown_entries);
+        #[cfg(feature = "test-support")]
+        {
+            binder.journal_checks = Some(&self.journal_checks);
+        }
+        read(&binder)
     }
 
     /// Refuse a store holding Paykit state of another version ([`other_version_held`]), as
@@ -601,6 +610,11 @@ pub(crate) struct Binder<'a> {
     app_id: Option<[u8; 16]>,
     cert: Option<&'a AppCert>,
     keys: Option<&'a dyn KeyDerivation>,
+    /// The entries verified before to show them, for [`ShownEntry`] alone.
+    shown: Option<&'a Mutex<ShownEntries>>,
+    /// Counts the journal entries checked in full ([`Paykit::journal_checks`]).
+    #[cfg(feature = "test-support")]
+    journal_checks: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl<'a> Binder<'a> {
@@ -631,6 +645,9 @@ impl<'a> Binder<'a> {
             app_id: Some(cert.app_id()),
             cert: Some(cert),
             keys: Some(keys),
+            shown: None,
+            #[cfg(feature = "test-support")]
+            journal_checks: None,
         }
     }
 
@@ -641,6 +658,9 @@ impl<'a> Binder<'a> {
             app_id: None,
             cert: None,
             keys: None,
+            shown: None,
+            #[cfg(feature = "test-support")]
+            journal_checks: None,
         }
     }
 
@@ -1898,17 +1918,6 @@ impl StoredEntry {
         self.0.obligation
     }
 
-    /// An entry as read from the journal.
-    #[cfg(test)]
-    pub(crate) fn of(entry: JournalEntry) -> Self {
-        Self(entry)
-    }
-
-    /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
-    pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
-        self.0.payee == *payee && self.0.request_hash().ok().flatten() == Some(*hash)
-    }
-
     /// Whether the entry came back from a backup.
     pub(crate) fn restored(&self) -> bool {
         self.0.restored
@@ -2017,6 +2026,10 @@ impl sealed::Sealed for StoredEntry {}
 impl Stored for StoredEntry {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
         let entry = &self.0;
+        #[cfg(feature = "test-support")]
+        if let Some(checks) = binder.journal_checks {
+            checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         entry_names_key(entry, family, binder)?;
         let keys = binder.keys()?;
         let cert = binder.cert.ok_or_else(PaykitError::corrupt)?;
@@ -2047,16 +2060,15 @@ fn entry_names_key(entry: &JournalEntry, family: &StateKey, binder: &Binder<'_>)
     Ok(())
 }
 
-/// Which payment a journal entry is of, to pick the entries a step is about without
-/// verifying the messages every payment of the wallet keeps: the entry reads, it is of the
-/// attempt its key names, and its claim key is the one its payee, request and Billing Period,
-/// or its attempt, blind to ([`JournalEntry::check_bound`], Paykit spec 7.2). The request, the
-/// destination's carrier and the acceptance it keeps are not verified, so it gives out only
-/// what those checks cover, never the entry: a payment is decided from an entry read in full
-/// ([`Paykit::journal_entry`]).
+/// A journal entry read to tell which payment it is of and how it stands, without verifying
+/// the messages every payment of the wallet keeps: the entry reads, it is of the attempt its
+/// key names, and its claim key is the one its payee, request and Billing Period, or its
+/// attempt, blind to ([`JournalEntry::check_bound`], Paykit spec 7.2). The request, the
+/// destination's carrier and the acceptance it keeps are not verified, so it never gives out
+/// the entry: a payment is decided from an entry read in full ([`Paykit::journal_entry`]).
 pub(crate) struct ListedEntry {
     attempt: AttemptId,
-    obligation: [u8; 32],
+    entry: JournalEntry,
 }
 
 impl ListedEntry {
@@ -2067,7 +2079,21 @@ impl ListedEntry {
 
     /// The claim the entry pays.
     pub(crate) fn obligation(&self) -> &[u8; 32] {
-        &self.obligation
+        &self.entry.obligation
+    }
+
+    /// An entry as read from the journal.
+    #[cfg(test)]
+    pub(crate) fn of(entry: JournalEntry) -> Result<Self> {
+        Ok(Self {
+            attempt: entry.attempt()?,
+            entry,
+        })
+    }
+
+    /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
+    pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
+        self.entry.payee == *payee && self.entry.request_hash().ok().flatten() == Some(*hash)
     }
 }
 
@@ -2081,8 +2107,76 @@ impl BoundRead for ListedEntry {
         entry.check_bound(|input| keys.blind(input))?;
         Ok(Self {
             attempt: entry.attempt()?,
-            obligation: entry.obligation,
+            entry,
         })
+    }
+}
+
+/// The journal entries a handle verified to show them, each as the hash of the exact bytes
+/// that passed ([`ShownEntry`]), by attempt. No value is kept: every read takes the bytes
+/// from the store, and bytes that changed are verified again. They passed under the own
+/// certificate `own`, so none counts once the handle holds another.
+#[derive(Default)]
+pub(crate) struct ShownEntries {
+    own: Option<[u8; 32]>,
+    verified: HashMap<AttemptId, [u8; 32]>,
+}
+
+/// A journal entry read to show its payment: checked in full, as every other read of an
+/// entry, but the signatures of bytes this handle verified before to show them are not
+/// verified again ([`ShownEntries`]). It gives out only what is shown, and nothing else reads
+/// that memory, so no payment is ever decided from an entry it vouches for.
+pub(crate) struct ShownEntry(StoredEntry);
+
+/// What a list of the payments shows of a journal entry.
+pub(crate) struct ShownPayment {
+    /// The payment, with neither its receipt nor its Allowance.
+    pub(crate) view: PaymentView,
+    /// The Allowance it was made under.
+    pub(crate) allowance: Option<AllowanceId>,
+    /// The natural key of the payer's record of it.
+    pub(crate) natural_key: Vec<u8>,
+}
+
+impl ShownEntry {
+    /// What is shown, `facts`, the method's word of its attempt, laid over the entry.
+    pub(crate) fn with_facts(self, facts: Option<&StoredFacts>) -> Result<ShownPayment> {
+        let entry = self.0.with_facts(facts)?;
+        Ok(ShownPayment {
+            view: entry.view()?,
+            allowance: entry
+                .allowance
+                .as_ref()
+                .map(|under| under.id())
+                .transpose()?,
+            natural_key: entry.natural_key,
+        })
+    }
+}
+
+impl sealed::Sealed for ShownEntry {}
+
+impl BoundRead for ShownEntry {
+    fn read_at(key: &str, family: &StateKey, bytes: &[u8], binder: &Binder<'_>) -> Result<Self> {
+        let entry = StoredEntry::read_bytes(bytes, binder)?;
+        let (StateKey::Journal(attempt), Some(cert), Some(shown)) =
+            (family, binder.cert, binder.shown)
+        else {
+            entry.bind(key, family, binder)?;
+            return Ok(Self(entry));
+        };
+        let read = pubky_dispatch_core::enc::hash(bytes);
+        let own = cert.hash();
+        let mut shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
+        if shown.own != Some(own) {
+            shown.verified.clear();
+            shown.own = Some(own);
+        }
+        if shown.verified.get(attempt) != Some(&read) {
+            entry.bind(key, family, binder)?;
+            shown.verified.insert(*attempt, read);
+        }
+        Ok(Self(entry))
     }
 }
 

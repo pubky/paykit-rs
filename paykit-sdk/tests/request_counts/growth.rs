@@ -841,6 +841,44 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
     Ok(costs)
 }
 
+/// The payments the wallet made before each count of its full journal checks.
+const PAST_PAYMENTS: [usize; 2] = [5, 50];
+
+/// The journal entries an action checked in full, its messages' signatures included
+/// ([`paykit_sdk::Paykit::journal_checks`]): as many however many payments the wallet made
+/// before. Counted as calls of the check, which no request or store call shows.
+#[tokio::test]
+async fn test_request_counts_full_journal_checks_do_not_grow_with_payments() -> TestResult {
+    on_scripted_backend(full_journal_checks).await
+}
+
+async fn full_journal_checks(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let mut made = 0;
+    let mut counts = Vec::new();
+    for past in PAST_PAYMENTS {
+        while made < past {
+            let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+            Box::pin(paid(wallet, &request)).await?;
+            made += 1;
+        }
+        let request = Box::pin(request_received(wallet, shop, &format!("past-{made}"))).await?;
+        let start = wallet.journal_checks();
+        Box::pin(paid(wallet, &request)).await?;
+        made += 1;
+        let pay_request = wallet.journal_checks() - start;
+        // The first list of a handle verifies every entry it shows, later ones what changed.
+        Box::pin(wallet.payments()).await?;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.payments()).await?;
+        let payments = wallet.journal_checks() - start;
+        counts.push([("pay_request", pay_request), ("payments", payments)]);
+    }
+    assert_eq!(counts[0], counts[1], "after {PAST_PAYMENTS:?} payments");
+    Ok(())
+}
+
 /// `values` at N and at 8N.
 fn both(values: [u64; 2]) -> String {
     format!("{} at N, {} at 8N", values[0], values[1])

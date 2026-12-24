@@ -1,7 +1,9 @@
 //! What a payment checks of the journal (Paykit spec 7.2): the entries of its own obligation
 //! in full, their messages' signatures included, and of every other one that it reads and
 //! pays the claim it names. So a payment never verifies the earlier payments again, and no
-//! entry that could be of its obligation is passed over.
+//! entry that could be of its obligation is passed over. The lists verify an entry's
+//! signatures once for the bytes they show, and only where they show more than that a payment
+//! is over.
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
@@ -159,6 +161,73 @@ async fn test_journal_checks_unreadable_entry_anywhere_stops_a_payment() {
     }
     let paid = pay(&mut wallet, &requests[0]).await.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_journal_checks_payments_verifies_only_changed_entries_again() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    let paid = pay(&mut wallet, &request).await.unwrap();
+    let key = journal(&paid.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let shown = wallet.payments().await.unwrap();
+    let start = wallet.journal_checks();
+    assert_eq!(wallet.payments().await.unwrap(), shown);
+    assert_eq!(wallet.journal_checks(), start, "verified again unchanged");
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        let error = wallet.payments().await.unwrap_err();
+        assert!(corrupt(&error), "{at}: {error:?}");
+    }
+    let mut changed = entry.clone();
+    changed["d"]["journaled_at_ms"] = Value::from(w.clock.now_ms() - 1);
+    assert_ne!(changed, entry);
+    put(&mut wallet, &key, &changed).await;
+    let start = wallet.journal_checks();
+    assert_eq!(wallet.payments().await.unwrap(), shown);
+    assert_eq!(wallet.journal_checks(), start + 1, "other bytes");
+}
+
+#[tokio::test]
+async fn test_journal_checks_payments_refuses_an_entry_damaged_before_it_was_shown() {
+    for at in SIGNATURES {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+        let paid = pay(&mut wallet, &request).await.unwrap();
+        let key = journal(&paid.attempt_id());
+        let entry = held_json(&wallet, &key).await;
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        let error = wallet.payments().await.unwrap_err();
+        assert!(corrupt(&error), "{at}: {error:?}");
+    }
+}
+
+/// How many entries a payment checks in full whose request an earlier attempt failed to pay,
+/// the wallet's payments listed before it or not.
+async fn checked_by_a_second_attempt(listed: bool) -> u64 {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    refused(&w, &mut wallet, &request).await;
+    if listed {
+        assert_eq!(wallet.payments().await.unwrap().len(), 1);
+    }
+    let start = wallet.journal_checks();
+    let paid = pay(&mut wallet, &request).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    wallet.journal_checks() - start
+}
+
+#[tokio::test]
+async fn test_journal_checks_payment_takes_no_entry_as_checked_by_a_list() {
+    let checked = checked_by_a_second_attempt(false).await;
+    assert!(checked > 0);
+    assert_eq!(checked_by_a_second_attempt(true).await, checked);
 }
 
 /// Put `value` at `key` of Paykit's state, as it is.
