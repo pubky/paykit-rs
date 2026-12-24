@@ -599,6 +599,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         }));
         assert_eq!(error.code(), Some(ErrorCode::Conflict));
         assert_eq!(PaykitError::from(Refusal::Rejected).code(), None);
@@ -630,6 +631,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         });
         assert!(!PaykitError::from(moved).is_wait());
         assert!(!PaykitError::from(Refusal::Rejected).is_wait());

@@ -785,7 +785,7 @@ async fn test_stored_refused_request_shown_unrecorded_then_written() {
     refuse_writes(&w.alice, 2);
     wallet.receive(None).await.unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Unrecorded
     );
     assert_eq!(

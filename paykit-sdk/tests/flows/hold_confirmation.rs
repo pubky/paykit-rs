@@ -14,7 +14,7 @@ use crate::common::{draft, request_from, store, FinishRestore, World};
 
 async fn shown(app: &Paykit, request: &RequestRef) -> paykit_sdk::HeldRequest {
     assert_eq!(
-        app.request(request).await.unwrap().status,
+        crate::common::as_listed(app, request).await.status,
         RequestStatus::Held
     );
     crate::common::held(app, request).await
@@ -213,7 +213,7 @@ async fn test_hold_confirmation_current_explicit_confirmation_clears_hold() {
         .await
         .unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Open
     );
     assert!(w.rail.all_executions().is_empty());
@@ -241,7 +241,7 @@ async fn test_hold_confirmation_current_subscription_accepts() {
         .await
         .unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Subscribed
     );
     assert!(w.rail.all_executions().is_empty());

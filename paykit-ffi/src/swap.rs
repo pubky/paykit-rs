@@ -1047,6 +1047,7 @@ pub(crate) fn unread(reason: KeptReason) -> WalletError {
             current: Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         })
         .into(),
         _ => later("the Dispatch's current write isn't one the app holds"),
