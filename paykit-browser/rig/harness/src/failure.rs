@@ -149,12 +149,14 @@ fn app_kind(error: &AppError) -> String {
 }
 
 /// The variant of `error`, and of the transport error it wraps. An answer the service gave
-/// before it read the body also names its error code, which `AppError::code` leaves out.
+/// before it read the body, and one whose code the client doesn't know, also name the code, which
+/// `AppError::code` leaves out.
 fn client_kind(error: &ClientError) -> String {
     let kind = match error {
         ClientError::OwnRecoveryRequired { .. } => "OwnRecoveryRequired",
         ClientError::DisplayReadPending => "DisplayReadPending",
         ClientError::Dispatch { .. } => "Dispatch",
+        ClientError::UnknownCode { code, .. } => return format!("UnknownCode ({code})"),
         ClientError::Transport(error) => return format!("Transport::{}", transport_kind(error)),
         ClientError::BadServiceSignature { .. } => "BadServiceSignature",
         ClientError::StaleAnswer { .. } => "StaleAnswer",

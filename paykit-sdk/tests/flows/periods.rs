@@ -419,7 +419,7 @@ async fn test_periods_accept_past_the_expiry_refused_by_the_service() {
     let refused = wallet.accept_subscription(&request).await.unwrap_err();
     assert_eq!(refusal(&refused), Refusal::DeadlinePassed);
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Expired
     );
     let summary = shop.receive(None).await.unwrap();
@@ -476,7 +476,7 @@ async fn test_periods_subscription_ends_after_its_last_period() {
     w.clock.advance_ms(1);
     wallet.app_mut().read_claim(&[0; 32]).await.unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Ended
     );
 }
@@ -2114,7 +2114,7 @@ async fn test_periods_accept_a_subscription_whose_last_period_ended_shows_ended(
     wallet.app_mut().read_claim(&[0; 32]).await.unwrap();
     wallet.accept_subscription(&request).await.unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Ended
     );
 }
