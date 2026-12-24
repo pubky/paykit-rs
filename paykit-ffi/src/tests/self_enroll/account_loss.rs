@@ -153,29 +153,23 @@ impl Transport for Replays {
     }
 }
 
-/// The way to the Dispatch, on which the first question about the account after a delivery waits
-/// until `go`, and tells `reached` that it does.
-struct Waits {
+/// The way to the Dispatch, on which each request that is `held` waits until `go`, and tells
+/// `reached` that it does.
+struct Waits<F> {
     inner: Arc<dyn Transport>,
-    delivered: AtomicBool,
+    held: F,
     reached: Arc<Notify>,
     go: Arc<Notify>,
 }
 
-impl Transport for Waits {
+impl<F: Fn(&Request) -> bool + Send + Sync> Transport for Waits<F> {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
-            let path = &request.path_and_query;
-            if path.ends_with("/account") && self.delivered.swap(false, Ordering::SeqCst) {
+            if (self.held)(&request) {
                 self.reached.notify_one();
                 self.go.notified().await;
             }
-            let delivers = request.method == "PUT" && path.ends_with("/identity");
-            let answer = self.inner.send(request).await?;
-            if delivers && answer.status == 200 {
-                self.delivered.store(true, Ordering::SeqCst);
-            }
-            Ok(answer)
+            self.inner.send(request).await
         })
     }
 }
@@ -578,9 +572,16 @@ async fn while_another_takes_over(world: &World) -> TestResult {
     assert_eq!(world.faults_left(), 0);
 
     let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let delivered = AtomicBool::new(false);
     own.through(|inner| Waits {
         inner,
-        delivered: AtomicBool::new(false),
+        // The first question about the account after the delivery.
+        held: move |request: &Request| {
+            if request.method == "PUT" && request.path_and_query.ends_with("/identity") {
+                delivered.store(true, Ordering::SeqCst);
+            }
+            request.path_and_query.ends_with("/account") && delivered.swap(false, Ordering::SeqCst)
+        },
         reached: reached.clone(),
         go: go.clone(),
     });
@@ -2205,6 +2206,97 @@ async fn where_the_first_start_went(world: &World) -> TestResult {
 fn test_start_account_again_where_the_first_start_went() {
     run(Backend::Scripted, where_the_first_start_went);
     run(Backend::Service, where_the_first_start_went);
+}
+
+/// The Dispatch lost all it knew of the account, and then the one a start had enrolled, whose
+/// mark records no version yet. It answers that it doesn't host the identity, while its
+/// discovery still names that enrollment. The account starts again there, on the device whose
+/// start stopped and on another one, with a loss given and with none.
+async fn past_a_mark_left_without_its_account(world: &World) -> TestResult {
+    let names = ["here", "here, told", "elsewhere", "elsewhere, told"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (own, wallet, saved) = joined(world, &id).await?;
+        lose_all_but(world, &id, Left::Nothing).await?;
+        world.unreachable("PUT", "/identity");
+        let stopped = own.start(Some(&saved), ORIGIN, None).await;
+        assert!(
+            stopped.is_err() && world.faults_left() == 0,
+            "{case}: {stopped:?}"
+        );
+        lose(world, &id, false).await?;
+        let read = wallet.receive().await;
+        assert_eq!(code(&read).as_deref(), Some("dispatch_not_found"), "{case}");
+
+        let here = if case.starts_with("else") {
+            Installation::new(world, &id)?
+        } else {
+            own
+        };
+        let told = case.ends_with("told").then(|| loss(FIRST));
+        let first = here.start(Some(&saved), ORIGIN, told).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        let given = at_dispatch(world, &id).await?.generation();
+        assert!(given > FIRST, "{case}");
+        started(world, &id, given, &first.signer_id).await?;
+        goes_on(world, &wallet, given).await?;
+        wallet.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_past_a_mark_left_without_its_account() {
+    run(Backend::Scripted, past_a_mark_left_without_its_account);
+    run(Backend::Service, past_a_mark_left_without_its_account);
+}
+
+/// The user closes the account on the device that signs while another one asks about it. That
+/// call signs nothing, and says to try again. The next one finds that the Dispatch holds nothing
+/// of the account the signer's backup names, and starts it again.
+async fn while_the_account_is_closed(world: &World) -> TestResult {
+    let [id] = identities(world, ["closed"]).await?;
+    let (own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    let mut phone = Installation::new(world, &id)?;
+    let (reached, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let asked = AtomicU32::new(0);
+    phone.through(|inner| Waits {
+        inner,
+        // The survey reads the apps too, and before that question.
+        held: move |request: &Request| {
+            request.path_and_query.ends_with("/apps") && asked.fetch_add(1, Ordering::SeqCst) == 1
+        },
+        reached: reached.clone(),
+        go: go.clone(),
+    });
+    let enrollments = world.enrollments_sent();
+    let close = async {
+        reached.notified().await;
+        let closed = own
+            .with_signer(async |signer| {
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                Ok(signer.close_account(confirmed).await?)
+            })
+            .await;
+        // The next account is a later one than the one closed (Dispatch account binding 1).
+        world.advance_ms(1_000);
+        go.notify_one();
+        closed
+    };
+    let start = async || phone.start(Some(&saved), ORIGIN, None).await;
+    let (refused, closed) = tokio::join!(start(), close);
+    closed?;
+    let again = matches!(refused, Err(WalletError::RetryLater { .. }));
+    assert!(again, "{refused:?}");
+    assert_eq!(world.enrollments_sent(), enrollments);
+    let first = start().await?;
+    started(world, &id, 2, &first.signer_id).await
+}
+
+#[test]
+fn test_start_account_again_while_the_account_is_closed() {
+    run(Backend::Scripted, while_the_account_is_closed);
+    run(Backend::Service, while_the_account_is_closed);
 }
 
 /// No copy of `identity.json` is left, and the Dispatch doesn't host the identity, as for one

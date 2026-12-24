@@ -492,6 +492,10 @@ impl StartAgain {
                 code: ErrorCode::Staged,
                 ..
             }) => Ok(Told::Nothing { enrolled: true }),
+            // The mark an enrollment left without its account, which that answer counts as no
+            // account while the question before it names one (Dispatch account binding 1.1), or
+            // an account erased between the two.
+            Err(error) if error.is_not_hosted() => Ok(Told::Nothing { enrolled: false }),
             Err(error) => Err(failed(error)),
         }
     }
