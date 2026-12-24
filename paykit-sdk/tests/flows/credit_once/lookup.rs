@@ -1104,7 +1104,7 @@ fn more_marks(w: &World, shop: &Paykit, store: &dyn StateStore, count: u32) {
     let (_, mark) = of_mark.next().unwrap();
     let mark: serde_json::Value = serde_json::from_slice(mark).unwrap();
     let seen = pubky_dispatch_core::enc::unb64(mark["d"]["mark"].as_str().unwrap()).unwrap();
-    let seen = SettlementMark::from_bytes(&seen.try_into().unwrap()).unwrap();
+    let seen = SettlementMark::from_bytes(&seen.try_into().unwrap());
     let of_bucket: Vec<_> = kept
         .iter()
         .filter_map(|(key, value)| Some((key.strip_suffix(&first)?, value)))
@@ -1122,7 +1122,11 @@ fn more_marks(w: &World, shop: &Paykit, store: &dyn StateStore, count: u32) {
         let mut put = |key: String, value: Vec<u8>| {
             batch.put(&ns, key.into_bytes(), value).unwrap();
         };
-        let of_sale = SettlementMark::new(&tag, seen.kind, seen.occurrence).to_bytes();
+        let of_sale = SettlementMark {
+            settlement: mark_settlement_tag(&tag),
+            ..seen
+        }
+        .to_bytes();
         let mut row = mark.clone();
         row["d"]["bucket"] = settlement_bucket(&tag).into();
         row["d"]["mark"] = b64(&of_sale).into();
