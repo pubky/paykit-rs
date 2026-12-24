@@ -181,7 +181,8 @@ pub enum LeaveOutcome {
     /// copy's now, so the host deletes none.
     TakenOver,
     /// Not known to have left: the app may stay listed until the user removes it in the app
-    /// that manages the identity.
+    /// that manages the identity. Another copy of the app may have taken over without this
+    /// device knowing, so the host deletes no backup kept for the App ID here either.
     Pending,
 }
 
@@ -394,17 +395,17 @@ async fn serve(
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());
-                let mut taken_over = app.paused().is_some();
                 let mut left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 // This leave found that another copy took over, and stopped before it told the
                 // Dispatch anything. A paused app's own leave only deletes what this device
                 // holds, so the sign-out ends here and the other copy stays.
                 if matches!(left, Err(AppError::Refused(Refusal::Paused))) {
-                    taken_over = true;
                     left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 }
                 return Stopped::Left(match left {
-                    Ok(_) if taken_over => LeaveOutcome::TakenOver,
+                    // Asked only now: a leave after a commit with an unknown outcome reads the
+                    // store again, and may find a pause there that the wallet didn't hold.
+                    Ok(_) if app.paused().is_some() => LeaveOutcome::TakenOver,
                     Ok(_) => LeaveOutcome::Left,
                     Err(_) => LeaveOutcome::Pending,
                 });
@@ -468,8 +469,9 @@ impl NativeWallet {
     /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
     /// ID is the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
     /// other device goes on (Dispatch spec 3.6). `Left` is also the answer under an expired
-    /// certificate: the Dispatch serves the app nothing already and takes no leave from it, so
-    /// the app stays listed until the user removes it.
+    /// certificate, though the app wasn't taken off the list of the identity's apps then: it
+    /// stays there until the user removes it. A copy of it on another device can go on after a
+    /// renewal, so where there may be one the host keeps the backup.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
