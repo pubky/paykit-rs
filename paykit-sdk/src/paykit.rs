@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use paykit_lib::derive::request_obligation_blinded;
-use paykit_lib::scopes::{acts_as_payee, check_certificate};
+use paykit_lib::scopes::acts_as_payee;
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, HomeserverReader,
@@ -848,6 +848,8 @@ pub struct Paykit {
     /// The identity-wide notices this load has told the host of (`crate::notices`): each
     /// once per load while what it tells stands.
     pub(crate) identity_told: Vec<crate::NoticeKind>,
+    /// What the host sends apart from the calls ([`Paykit::send_apart`]).
+    pub(crate) senders: crate::senders::Senders,
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
@@ -909,10 +911,11 @@ impl std::fmt::Debug for Paykit {
     }
 }
 
-/// The app's own certificate by Paykit's checks (Paykit wire 3.1): its scope rules, and
-/// permissions exactly as its scopes derive them.
+/// The app's own certificate by Paykit's rule (Paykit spec 3.2, Paykit wire 3.1): no scope or
+/// permission its Paykit scopes require is missing.
 pub(crate) fn check_own_certificate(cert: &AppCert) -> Result<()> {
-    check_certificate(cert).map_err(|error| Refusal::CertificateRefused(error.to_string()).into())
+    paykit_lib::scopes::check_own_certificate(cert)
+        .map_err(|error| Refusal::CertificateRefused(error.to_string()).into())
 }
 
 impl Paykit {
@@ -978,6 +981,7 @@ impl Paykit {
             held_change_untold: true,
             capability_snapshot: None,
             identity_told: Vec::new(),
+            senders: Default::default(),
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             offers_pruned_at: None,
@@ -1674,8 +1678,8 @@ impl Paykit {
     }
 
     /// The certificate may have been renewed: the protocol follows it, once it passes
-    /// Paykit's verifiers' checks as at load (Paykit wire 3.1). A renewed certificate they
-    /// refuse, which the Dispatch took, is [`Refusal::CertificateRefused`], and the protocol
+    /// Paykit's check of an own certificate, as at load (Paykit wire 3.1). A renewed one that
+    /// fails it, which the Dispatch took, is [`Refusal::CertificateRefused`], and the protocol
     /// keeps the one before. Every call that writes or sends runs this first, so no Paykit
     /// action is taken under a certificate that fails; the refusal holds as long as the
     /// stored certificate fails, so it needs no mark of its own.
@@ -1813,6 +1817,10 @@ impl Paykit {
     /// cursor move, in the batch that carries it ([`crate::PaykitProtocol`]). Then the
     /// `resend_request`s received are answered and the re-sends the app needs are asked for
     /// (Paykit spec 9). `wait` is the long-poll wait in seconds.
+    ///
+    /// A new version of a Private Payment List that is due, a renewal included, is signed,
+    /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
+    /// counterparty that can't be reached to deliver one.
     ///
     /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge
     /// for Paykit the duty events up to the last one its summary's report shows, with
@@ -2449,12 +2457,24 @@ impl Paykit {
         }
     }
 
-    /// Try every queued message once (Dispatch spec 11).
+    /// Try queued messages, at most four a call and within the client's time budget (Dispatch
+    /// spec 11). This is what sends the Private Payment Lists a receive queued.
+    ///
+    /// Returns `true` while the client's pass over the outbox has messages left that it hasn't
+    /// tried ([`OutboxReport::more`](pubky_dispatch_client::app::OutboxReport::more)): call
+    /// again at once. Each pass tries every queued message once, so a host that calls while it
+    /// is `true` ends after one pass, also with messages still queued because their recipient
+    /// can't be reached. Those go with a later flush.
+    ///
+    /// For a host that sends apart ([`Paykit::send_apart`]) it asks no contact's Homeserver: a
+    /// message to a contact that has to be looked up first, or that has a [`crate::Sending`]
+    /// already, is left to [`Paykit::take_sendings`]. `false` then says that every other
+    /// message was tried; those left may still be on their way.
     ///
     /// # Errors
     ///
     /// The client's errors.
-    pub async fn flush(&mut self) -> Result<()> {
+    pub async fn flush(&mut self) -> Result<bool> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
         // A flush is a pass of its own, with or without a read.
@@ -2476,11 +2496,11 @@ impl Paykit {
             let summary = on_heap(|| self.receive(None)).await?;
             self.remember_read(summary);
         }
-        self.send_outbox().await?;
+        let more = self.send_outbox().await?.more;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
-        Ok(())
+        Ok(more)
     }
 }
 
@@ -2626,6 +2646,7 @@ mod tests {
         assert_send(&wallet.confirm_held_list(&held_list, confirmed));
         assert_send(&wallet.publish_list_to(key, std::collections::BTreeMap::new()));
         assert_send(&wallet.withdraw_list_from(key));
+        assert_send(&wallet.queue_list(crate::ListCall::Withdraw { recipient: key }));
         let unknown = crate::UnknownListDelivery {
             recipient: key,
             version: paykit_lib::ListVersion::new(1, 1).unwrap(),

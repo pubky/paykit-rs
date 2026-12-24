@@ -3,9 +3,9 @@
 //! A signer issues an app's certificate only for scopes a protocol it registered owns, with
 //! the Dispatch permissions that protocol's table gives them, and keys for the scopes the
 //! protocol says have them. [`PaykitProtocol`] is Paykit's answer to each of those, from the
-//! same rules Paykit's verifiers apply ([`crate::scopes`]), so a certificate the signer issues
-//! for Paykit's scopes is one Paykit's verifiers take. A host registers it once, in the
-//! signer's `Protocols` set:
+//! same table an app checks its own certificate by ([`crate::scopes`]), so the app takes what
+//! the signer issues for Paykit's scopes. A host registers it once, in the signer's
+//! `Protocols` set:
 //!
 //! ```
 //! use std::sync::Arc;
@@ -82,8 +82,8 @@ impl Protocol for PaykitProtocol {
         check_requested_scopes(&owned(scopes)).map_err(|error| error.to_string())
     }
 
-    /// The Dispatch permissions Paykit's table gives `scopes` (Paykit spec 3.2), the list
-    /// Paykit's verifiers derive again.
+    /// The Dispatch permissions Paykit's table gives `scopes` (Paykit spec 3.2), the ones
+    /// an app requires in its own certificate.
     fn permissions(&self, scopes: &[&str]) -> Vec<Permission> {
         permissions_for(&owned(scopes))
     }
@@ -108,7 +108,7 @@ mod tests {
     use pubky_dispatch_signer::{GrantPath, Protocols, Refusal, ScopeTerms, SignerError};
 
     use super::*;
-    use crate::scopes::{check_certificate, keyed_scopes};
+    use crate::scopes::{check_own_certificate, keyed_scopes};
 
     /// Another protocol, beside Paykit, as a wallet that also chats registers it.
     struct Chat;
@@ -153,8 +153,7 @@ mod tests {
         }
     }
 
-    /// A certificate carrying what the signer's terms give `scopes`, as Paykit's verifiers
-    /// read it.
+    /// A certificate carrying what the signer's terms give `scopes`, as its app reads it.
     fn certificate(scopes: &[&str], terms: &ScopeTerms) -> AppCert {
         let identity = IdentityKey::from_secret([6; 32]);
         let app = AppKeys::from_secrets([4; 32], [5; 32]);
@@ -238,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_protocol_certificates_pass_paykits_verifiers() {
+    fn test_signer_protocol_certificates_pass_the_own_app_check() {
         let protocols = paykit();
         for scopes in [
             &[
@@ -277,18 +276,18 @@ mod tests {
                 permissions_for(&names(scopes)),
                 "{scopes:?}"
             );
-            check_certificate(&certificate(scopes, &terms)).unwrap();
+            check_own_certificate(&certificate(scopes, &terms)).unwrap();
         }
     }
 
     #[test]
-    fn test_signer_protocol_beside_another_protocol_passes_paykits_verifiers() {
+    fn test_signer_protocol_beside_another_protocol_passes_the_own_app_check() {
         let protocols = Protocols::new(vec![Arc::new(PaykitProtocol), Arc::new(Chat)]).unwrap();
         let scopes = ["paykit_contacts", "chat"];
         let terms = terms(&protocols, &scopes);
         assert_eq!(terms.permission_names(), ["lists.read", "reply.add"]);
         assert_eq!(terms.keyed, names(&scopes));
-        check_certificate(&certificate(&scopes, &terms)).unwrap();
+        check_own_certificate(&certificate(&scopes, &terms)).unwrap();
     }
 
     #[test]
@@ -420,7 +419,7 @@ mod tests {
                 terms.permissions.contains(&Permission::ListsRead),
                 "{scopes:?}"
             );
-            check_certificate(&certificate(scopes, &terms)).unwrap();
+            check_own_certificate(&certificate(scopes, &terms)).unwrap();
         }
     }
 
@@ -444,7 +443,7 @@ mod tests {
         assert_eq!(now.permissions, held.permissions());
         assert_eq!(held.scopes(), names(&EXECUTOR).as_slice());
         let scopes: Vec<&str> = held.scopes().iter().map(String::as_str).collect();
-        check_certificate(&certificate(&scopes, &now)).unwrap();
+        check_own_certificate(&certificate(&scopes, &now)).unwrap();
     }
 
     #[test]
@@ -466,7 +465,7 @@ mod tests {
         let protocols = paykit();
         assert!(protocols.has_keys("paykit_allowance_execute"));
         let reduced = ["paykit_pay", "paykit_allowance", "paykit_contacts"];
-        check_certificate(&certificate(&reduced, &terms(&protocols, &reduced))).unwrap();
+        check_own_certificate(&certificate(&reduced, &terms(&protocols, &reduced))).unwrap();
     }
 
     #[test]

@@ -34,9 +34,11 @@ pub enum WalletError {
     /// wallet's own enrollment or a signer restore, another installation signs, which can be
     /// another app or device: `identity.json` names it only by a random number. Show it as a
     /// status, from which the user may start `WalletHost::take_over_signing`; a wallet never
-    /// calls that by itself. `WalletHost::review_app`, `apps`, `revoke_app` and
-    /// `resume_app_approvals`, and `ReviewedApp::approve`, also answer it where this
-    /// installation holds no signer records for the identity.
+    /// calls that by itself. From `WalletHost::start_account_again` with a saved signer ID it
+    /// means the same, and the user starts the account again there instead.
+    /// `WalletHost::review_app`, `apps`, `revoke_app` and `resume_app_approvals`, and
+    /// `ReviewedApp::approve`, also answer it where this installation holds no signer records for
+    /// the identity.
     #[error("this device is not the identity's signer")]
     NotSigner,
     /// A newer version of the signer, in this app or another one, wrote this device's signer
@@ -183,7 +185,8 @@ impl WalletFailure {
     pub fn context(&self) -> String {
         self.context.clone()
     }
-    /// The Dispatch service's error code, when it answered with one.
+    /// The Dispatch service's error code, when it answered with one, also one this version
+    /// doesn't know (Dispatch wire 7.6): for logs and support, never a case to branch on.
     pub fn service_code(&self) -> Option<String> {
         self.service_code.clone()
     }
@@ -311,14 +314,10 @@ pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_r
 /// A swap's record this build can't read, such as one a newer app wrote.
 pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
     (Category::NeedsUser, "swap_record_unreadable");
-/// Conflicting copies of a swap's record, where the one read, or the record a write would leave,
-/// shows the swap's end: no wait settles them.
-pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
-    (Category::NeedsUser, "swap_copies_conflict");
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
     LABEL_TAKEN,
@@ -328,7 +327,6 @@ pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     SWAP_NOT_FUNDABLE,
     SWAP_RESOLVED,
     SWAP_RECORD_UNREADABLE,
-    SWAP_COPIES_CONFLICT,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.
@@ -565,7 +563,6 @@ fn held_for_user_code(reason: &crate::HeldForUserKind) -> &'static str {
         R::CancellationOrderUnknown => "cancellation_order_unknown",
         R::PublicationConflict => "publication_conflict",
         R::RecordUnreadable => "record_unreadable",
-        R::AllowanceNotResumed => "allowance_not_resumed",
         R::AllowanceNotResumedAfterRestore => "allowance_not_resumed_after_restore",
         R::AllowanceExecutionHeld => "allowance_execution_held",
         R::AttemptCheck => "attempt_check",
@@ -688,6 +685,12 @@ fn dispatch_client_category(e: &pubky_dispatch_client::error::ClientError) -> (C
             ..
         } => return quota_category(current.get("limit").and_then(|limit| limit.as_str())),
         C::Dispatch { code, .. } => return service_category(*code),
+        // A verified refusal with a code the pinned client doesn't know, read by its status
+        // (Dispatch wire 7.6). One that asks for a later try is a wait in the SDK's table too
+        // (`PaykitError::is_wait`). Any other is final for nothing: the request went out, so it
+        // is never `NotSent`, which says that nothing was paid.
+        C::UnknownCode { .. } if e.retry().is_some() => (RetryLater, "dispatch_unknown_wait"),
+        C::UnknownCode { .. } => (OutcomeUnknown, "dispatch_unknown_refusal"),
         C::OwnRecoveryRequired { .. } => (Recovery, "own_recovery_required"),
         // Signed by the service and not verifying: evidence handled as a rollback.
         C::Chain(_) => CHAIN,
@@ -824,10 +827,16 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
         AppError::Dispatch(dispatch) => {
             let (category, code) = dispatch_client_category(dispatch);
             let (category, mut failure) = failure(category, &code);
-            if let ClientError::Dispatch { retry_after, .. }
-            | ClientError::BodyUnread { retry_after, .. } = dispatch
-            {
-                failure.retry_after_ms = retry_after.map(|s| s.saturating_mul(1000));
+            match dispatch {
+                // A refusal whose code the client doesn't know asks for no later try (Dispatch
+                // wire 7.6).
+                ClientError::UnknownCode { .. } if dispatch.retry().is_none() => {}
+                ClientError::Dispatch { retry_after, .. }
+                | ClientError::UnknownCode { retry_after, .. }
+                | ClientError::BodyUnread { retry_after, .. } => {
+                    failure.retry_after_ms = retry_after.map(|s| s.saturating_mul(1000));
+                }
+                _ => {}
             }
             if let ClientError::Dispatch {
                 code: pubky_dispatch_core::http::ErrorCode::QuotaExceeded,
@@ -875,7 +884,9 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
         }
         _ => failure(CLIENT_UNCLASSIFIED.0, CLIENT_UNCLASSIFIED.1),
     };
-    failure.service_code = e.code().map(|code| code.as_str().into());
+    // Of a code the pinned client doesn't know, the text as it came: the client takes only 1 to
+    // 64 characters `a` to `z`, `0` to `9` and `_` as one (Dispatch wire 7.6).
+    failure.service_code = e.code_text().map(Into::into);
     failure.kept_batch = e.kept_batch().map(Vec::from);
     failure.dispatch_refusal = crate::DispatchRefusal::from_error(e);
     // A batch kept for this call may have applied: reconcile before trying again.

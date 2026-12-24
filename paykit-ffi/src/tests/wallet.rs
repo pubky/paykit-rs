@@ -1,7 +1,9 @@
 use super::{
+    finish_sends,
     method::{Account, HELD_PAY_LIMIT},
     signer,
     storage::DeviceStore,
+    turns::{self, Noted},
 };
 use crate::{relay::Relays, *};
 use paykit_lib::{
@@ -71,7 +73,8 @@ pub(super) fn configured_host(
     host.rail = Arc::new(account.rail());
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
-    host.transport = env.transport;
+    host.transport = Noted::over(env.transport);
+    host.home = Noted::over(host.home);
     host.relays = Relays::Loopback;
     Arc::new(host)
 }
@@ -235,6 +238,7 @@ async fn connect_after_earlier_batch(
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             }
             .into(),
         ),
@@ -312,23 +316,41 @@ pub(super) async fn configured_shop_seller(
     host: &WalletHost,
     config: paykit_sdk::PaykitConfig,
 ) -> TestResult<(TestIdentity, Paykit)> {
-    let shop = world.identity("shop")?;
-    let mut signer = Box::pin(signer::serving(world, "shop")).await?;
-    let scopes = AppScopes::new().request().build()?;
+    Box::pin(joined(
+        world,
+        host,
+        "shop",
+        AppScopes::new().request(),
+        config,
+    ))
+    .await
+}
+
+/// The identity `name` with a wallet of the SDK that has `scopes`.
+pub(super) async fn joined(
+    world: &World,
+    host: &WalletHost,
+    name: &str,
+    scopes: AppScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> TestResult<(TestIdentity, Paykit)> {
+    let owner = world.identity(name)?;
+    let mut signer = Box::pin(signer::serving(world, name)).await?;
+    let scopes = scopes.build()?;
     let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
+    let asking = Asking::for_scopes(world.app_keys(&owner, "wallet")?, &names)?;
     let review = signer.review(asking.request.signed(), &asking.auth)?;
     let approved = Box::pin(signer.approve(review)).await?;
-    let seller = Box::pin(Paykit::join(
+    let wallet = Box::pin(Paykit::join(
         world.app_env(Arc::new(MemoryStore::new())),
         config,
-        asking.join_request(shop.public(), &approved)?,
+        asking.join_request(owner.public(), &approved)?,
         host.rail.clone(),
         Arc::new(RuntimeTimer),
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
-    Ok((shop, seller))
+    Ok((owner, wallet))
 }
 
 async fn payment(
@@ -515,6 +537,7 @@ async fn payment(
         .any(|p| &p.attempt_id == attempt && recorded_paid(p)));
     assert_eq!(account.count(), 1);
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    Box::pin(finish_sends(&restored)).await?;
     Box::pin(receive(&mut seller)).await?;
     let activity = seller
         .payee_activity()
@@ -959,6 +982,7 @@ pub(super) fn run(backend: Backend, journey: impl AsyncFn(&World) -> TestResult 
                     let result = Box::pin(journey(&world)).await;
                     world.close().await.unwrap();
                     result.unwrap();
+                    turns::check();
                 }
             });
         })
@@ -1169,7 +1193,7 @@ async fn certificate_scopes(world: &World) -> TestResult {
         let actual: std::collections::BTreeSet<_> =
             cert.scopes().iter().map(String::as_str).collect();
         assert_eq!(actual, expected.iter().copied().collect());
-        paykit_lib::scopes::check_certificate(&cert)?;
+        paykit_lib::scopes::check_own_certificate(&cert)?;
     }
     Ok(())
 }

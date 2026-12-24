@@ -22,7 +22,7 @@ mod trial;
 
 /// A wallet restored from `backup` into a new store, its reconciliation after the restore
 /// finished.
-async fn restored_from(world: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
+pub(super) async fn restored_from(world: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut wallet = Box::pin(restore_funded_wallet(world, store(), backup)).await;
     Box::pin(finish_restored_reconciliation(&mut wallet)).await;
     wallet
@@ -57,7 +57,7 @@ async fn assert_paid_only_by_hand(
 }
 
 /// The offer a resume stands at now.
-async fn offered(wallet: &mut Paykit, key: &[u8; 32]) -> AllowanceResumeOffer {
+pub(super) async fn offered(wallet: &mut Paykit, key: &[u8; 32]) -> AllowanceResumeOffer {
     match Box::pin(wallet.allowance_resume(key)).await.unwrap() {
         AllowanceResume::Offered(offer) => *offer,
         other => panic!("no resume offered: {other:?}"),
@@ -65,7 +65,7 @@ async fn offered(wallet: &mut Paykit, key: &[u8; 32]) -> AllowanceResumeOffer {
 }
 
 /// Why no resume is offered now.
-async fn not_offered(wallet: &mut Paykit, key: &[u8; 32]) -> ResumeUnavailable {
+pub(super) async fn not_offered(wallet: &mut Paykit, key: &[u8; 32]) -> ResumeUnavailable {
     match Box::pin(wallet.allowance_resume(key)).await.unwrap() {
         AllowanceResume::NotOffered(why) => why,
         other => panic!("a resume offered: {other:?}"),
@@ -73,7 +73,7 @@ async fn not_offered(wallet: &mut Paykit, key: &[u8; 32]) -> ResumeUnavailable {
 }
 
 /// The lifetime usage the executor's own read counts now.
-async fn lifetime(wallet: &mut Paykit, key: &[u8; 32]) -> String {
+pub(super) async fn lifetime(wallet: &mut Paykit, key: &[u8; 32]) -> String {
     Box::pin(wallet.reconcile_allowance(key))
         .await
         .unwrap()
@@ -97,7 +97,7 @@ async fn assert_held_for_resume(wallet: &mut Paykit, key: &[u8; 32]) {
 
 /// An attempt of `amount` under the Allowance at `key`, handed off and left unanswered,
 /// with the request it pays.
-async fn open_attempt(
+pub(super) async fn open_attempt(
     world: &World,
     payer: &mut Paykit,
     shop: &mut Paykit,
@@ -124,7 +124,7 @@ async fn open_attempt(
 
 /// An executor that paid 7 and left an attempt of 5 handed off and unanswered. Returns the
 /// open attempt and the request it pays.
-async fn paid_and_open(
+pub(super) async fn paid_and_open(
     world: &World,
     payer: &mut Paykit,
     shop: &mut Paykit,
@@ -686,9 +686,10 @@ async fn test_allowance_resume_not_offered_after_a_provider_loss() {
 }
 
 #[tokio::test]
-async fn test_allowance_resume_after_confirmation_stops_on_a_provider_loss() {
+async fn test_allowance_resume_confirmed_before_a_provider_loss_is_asked_again() {
     // After the confirmation a provider loss stops automatic payment as for any executor,
-    // and offers no resume (Paykit spec 8.3, After provider loss).
+    // and a resume is offered again, since this copy was resumed before it (Paykit spec 8.3,
+    // After provider loss).
     let (world, _payer, mut shop, mut restored, key) = Box::pin(restored_with_offer(None)).await;
     let offer = offered(&mut restored, &key).await;
     Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
@@ -700,10 +701,8 @@ async fn test_allowance_resume_after_confirmation_stops_on_a_provider_loss() {
         .clock
         .set_ms(until.max(world.clock.now_ms()) + pubky_dispatch_client::app::DOC_CACHE_MS);
     Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
-    assert_eq!(
-        not_offered(&mut restored, &key).await,
-        ResumeUnavailable::ProviderLoss
-    );
+    let again = offered(&mut restored, &key).await;
+    assert_eq!(again.usage.lifetime(), offer.usage.lifetime());
 }
 
 #[tokio::test]

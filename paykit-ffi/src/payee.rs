@@ -339,6 +339,12 @@ impl From<sdk::SentRequest> for SentRequest {
     }
 }
 
+impl crate::senders::Sent for SentRequest {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 /// The status established by the messages in the payee's activity record (Paykit wire 5.3).
 #[derive(Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PayeeStatus {
@@ -411,7 +417,8 @@ impl From<sdk::StoppedBy> for StoppedBy {
 }
 
 /// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3), or,
-/// on the payer's side, a period attempted with no record yet that may be paid.
+/// on the payer's side, a period attempted with no record the app can read that is or may be
+/// paid.
 #[derive(uniffi::Record)]
 pub struct PeriodView {
     /// The period record key (Paykit wire 5.3). `verify_payment` and `confirm_payment` take
@@ -422,12 +429,21 @@ pub struct PeriodView {
     /// The payee's signed period details valid against the request, latest first. Each stays
     /// valid until its own expiry (Paykit wire 4.9, 5.3).
     pub details: Vec<PeriodDetailsView>,
-    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire 4.10).
+    /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire
+    /// 4.10). The payer's also where the wallet keeps that the period was paid, as a one-time
+    /// request's `Paid` (Paykit spec 7.1).
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made
-    /// (Paykit spec 7.2, 7.3). Show it as a one-time request's `MayBePaid`. Never set on the
-    /// payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or may
+    /// still be: one is being made, by this wallet or another own one, or its outcome isn't
+    /// known (Paykit spec 7.2, 7.3). Show it as a status, also on a cancelled subscription,
+    /// where it stays set until the payment's outcome (Paykit spec 8.2, "Ending"). Never set
+    /// on the payee's side.
     pub may_be_paid: bool,
+    /// The payer's: this wallet is paying the period now, as a one-time request's
+    /// `BeingPaidHere`: its own attempt is open, and no restore left it in doubt (Paykit spec
+    /// 7.2). Show it as a payment in progress. `may_be_paid` is set then too. Never set on the
+    /// payee's side.
+    pub being_paid_here: bool,
     /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
     pub credited: bool,
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
@@ -449,6 +465,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             details: period.details.into_iter().map(Into::into).collect(),
             paid: period.paid,
             may_be_paid: period.may_be_paid,
+            being_paid_here: period.being_paid_here,
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
             allowance: period.allowance.map(Vec::from),
@@ -799,7 +816,7 @@ impl NativeWallet {
     ) -> Result<SentRequest, WalletError> {
         let to = fixed(to, "to")?;
         let draft = draft.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.send_request(to, draft).await?.into()) })
         })
         .await

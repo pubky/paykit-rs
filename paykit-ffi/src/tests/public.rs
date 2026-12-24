@@ -1,6 +1,7 @@
 //! Public Payment Endpoints (Paykit spec 4) and outbox delivery (Dispatch spec 11).
 
 use super::{
+    finish_sends,
     method::Account,
     payee::refused,
     refusal::categorized,
@@ -563,6 +564,7 @@ async fn cancel_received_request(
     while Box::pin(payer.receive()).await?.more {}
     seller.app_mut().remove_reply(&buyer).await?;
     let msg_id = payer.cancel_request(request.into(), None).await?;
+    finish_sends(payer).await?;
     assert!(matches!(
         payer.message_delivery(msg_id.clone()).await?,
         Some(MessageDelivery::WaitingForAdmission { since_ms, tries })
@@ -787,6 +789,7 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
         current: serde_json::Value::Null,
         known_version: None,
         retry_after: None,
+        head_present: false,
     };
     let unread = |status, code| ClientError::BodyUnread {
         status,
@@ -802,6 +805,16 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
             "rate_limited",
         ),
         (unread(413, ErrorCode::TooLarge).to_string(), "too_large"),
+        // A code the client doesn't know (Dispatch wire 7.6).
+        (
+            ClientError::UnknownCode {
+                status: 403,
+                code: "a_later_code".into(),
+                retry_after: None,
+            }
+            .to_string(),
+            "unknown",
+        ),
         (
             format!("the batch carrying it was refused: {}", ErrorCode::TooLarge),
             "too_large",

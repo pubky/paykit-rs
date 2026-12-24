@@ -101,6 +101,7 @@ mod requests;
 mod resend;
 mod restore_held;
 mod send_holds;
+mod senders;
 mod settlement_marks;
 mod settlements;
 mod state;
@@ -149,7 +150,7 @@ pub use pubky_dispatch_client::app::{
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
-pub use publish::UnknownListDelivery;
+pub use publish::{ListCall, UnknownListDelivery};
 pub use rail::{
     CandidateId, EndpointSelection, PaidFor, PaymentEndpointCandidate, Rail, RailDeclaration,
     RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, Transfer, UndecidedCandidate,
@@ -165,6 +166,7 @@ pub use requests::{
     RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
+pub use senders::{SendAsk, SendStep, Sending};
 pub use timer::Timer;
 pub use waiting::{ProofWait, WaitingProof};
 

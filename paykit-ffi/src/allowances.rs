@@ -260,6 +260,12 @@ impl From<sdk::SentAllowance> for SentAllowance {
     }
 }
 
+impl crate::senders::Sent for SentAllowance {
+    fn message(&mut self) -> (&str, &mut MessageDelivery) {
+        (&self.msg_id, &mut self.delivery)
+    }
+}
+
 /// Where the Allowance stands according to its signed messages and local stops (Paykit spec 8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AllowanceStatus {
@@ -350,9 +356,10 @@ pub struct AllowanceView {
     pub confirmation_needed: bool,
     /// The original hold for this view and its confirmation (Paykit spec 8.3).
     pub hold: Arc<AllowanceHold>,
-    /// Whether this app executes the Allowance and was restored without a resume confirmed
-    /// since: read `allowance_resume` for the offer or why there is none (Paykit spec 8.3,
-    /// Resuming on confirmation).
+    /// Whether this app executes the Allowance and its user can confirm a resume, after a
+    /// restore without one confirmed since or after a provider loss: read `allowance_resume`
+    /// for the offer or why there is none (Paykit spec 8.3, Resuming on confirmation, After
+    /// provider loss).
     pub resume_needed: bool,
     /// What the Allowance has paid, from its ledger as this app's copy shows it. Absent where
     /// no amount is known: on the Allowee's side, before an acceptance, and for a ledger that
@@ -427,7 +434,7 @@ impl NativeWallet {
         let to = fixed(to, "to")?;
         let role = role.try_into()?;
         let terms = terms.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move { Ok(app.propose_allowance(to, role, terms).await?.into()) })
         })
         .await
@@ -445,7 +452,7 @@ impl NativeWallet {
         let consent = confirmed(user_confirmed)?;
         let to = fixed(to, "to")?;
         let terms = terms.try_into()?;
-        self.with_wallet(move |app| {
+        self.send_with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
                     .propose_executable_allowance(to, terms, consent)

@@ -1,11 +1,12 @@
 //! The approving app's first grant from its retained original acceptance.
 
+mod after_loss;
+mod cancelled;
 mod ending;
 mod enrolled;
 mod own_lookups;
 mod pending;
 mod refusals;
-mod regrant;
 mod resume;
 mod shown;
 mod sightings;
@@ -7623,14 +7624,12 @@ async fn test_executor_grant_before_a_provider_loss_pays_nothing() {
     world.clock.set_ms(
         uncertain_until.max(world.clock.now_ms()) + pubky_dispatch_client::app::DOC_CACHE_MS,
     );
-    // The grant from before the loss pays nothing: the user confirms the Allowance again
-    // under the loss's hold, and its usage waits for repair (Paykit spec 8.3, "After
-    // provider loss").
     let refused = Box::pin(subscription_refused(&world, &mut shop, &mut payer, &key)).await;
-    let hold = payer.allowance(&key).await.unwrap().hold;
     assert_eq!(
         refused,
-        paykit_sdk::Refusal::AllowanceConfirmationNeeded { hold }
+        paykit_sdk::Refusal::HeldForUser(
+            paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore
+        )
     );
     assert!(world.rail.all_executions().is_empty());
 }
@@ -7739,19 +7738,16 @@ async fn test_executor_lost_generation_key_still_listed_pays_nothing() {
     world.clock.set_ms(
         uncertain_until.max(world.clock.now_ms()) + pubky_dispatch_client::app::DOC_CACHE_MS,
     );
-    // The grant from before the loss pays nothing: the user confirms the Allowance again
-    // under the loss's hold, and its usage waits for repair (Paykit spec 8.3, "After
-    // provider loss").
     // The earlier grant's evidence verifies under the still-listed key, but is from before
     // the loss: reconciliation establishes nothing from it.
     assert!(granted(&payer, &key).await);
-    assert!(payer.reconcile_allowance(&key).await.unwrap().is_none());
-    let refused = Box::pin(subscription_refused(&world, &mut shop, &mut payer, &key)).await;
-    let hold = payer.allowance(&key).await.unwrap().hold;
-    assert_eq!(
-        refused,
-        paykit_sdk::Refusal::AllowanceConfirmationNeeded { hold }
+    let held = paykit_sdk::Refusal::HeldForUser(
+        paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore,
     );
+    let read = Box::pin(payer.reconcile_allowance(&key)).await;
+    assert_eq!(read.unwrap_err().refusal(), Some(&held));
+    let refused = Box::pin(subscription_refused(&world, &mut shop, &mut payer, &key)).await;
+    assert_eq!(refused, held);
     assert!(world.rail.all_executions().is_empty());
 }
 
@@ -8251,28 +8247,28 @@ async fn test_executor_restore_after_a_provider_loss_pays_nothing_under_the_earl
     // The earlier grant's evidence verifies under the still-listed key, but is from before
     // the loss: reconciliation establishes nothing from it.
     assert!(granted(&restored, &key).await);
-    assert!(restored.reconcile_allowance(&key).await.unwrap().is_none());
-    // Nothing written: the record isn't read as the grant's write needs yet.
+    let held = paykit_sdk::Refusal::HeldForUser(
+        paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore,
+    );
+    let read = Box::pin(restored.reconcile_allowance(&key)).await;
+    assert_eq!(read.unwrap_err().refusal(), Some(&held));
+    // Nothing written: the confirmation of the executor doesn't stand for a resume.
     let hold = restored.allowance(&key).await.unwrap().hold;
-    let before = Box::pin(regrant::confirmed(&restored, &key)).await;
+    let before = Box::pin(after_loss::confirmed(&restored, &key)).await;
     let refused = Box::pin(restored.confirm_allowance_executor(&hold, UserConfirmed::new()))
         .await
         .unwrap_err();
+    assert_eq!(refused.refusal(), Some(&held));
     assert_eq!(
-        refused.refusal(),
-        Some(&paykit_sdk::Refusal::HeldForUser(
-            paykit_sdk::HeldForUserReason::AllowanceExecutionHeld(
-                "the Allowance record isn't read as writing on it needs yet"
-            )
-        ))
+        Box::pin(after_loss::confirmed(&restored, &key)).await,
+        before
     );
-    assert_eq!(Box::pin(regrant::confirmed(&restored, &key)).await, before);
-    // Paid nothing: the user confirms the Allowance again under the loss's hold first.
+    // Paid nothing, and no resume is offered to a copy restored after its last use.
     let refused = Box::pin(subscription_refused(&world, &mut shop, &mut restored, &key)).await;
-    let hold = restored.allowance(&key).await.unwrap().hold;
+    assert_eq!(refused, held);
     assert_eq!(
-        refused,
-        paykit_sdk::Refusal::AllowanceConfirmationNeeded { hold }
+        resume::not_offered(&mut restored, &key).await,
+        paykit_sdk::ResumeUnavailable::ProviderLoss
     );
     assert!(world.rail.all_executions().is_empty());
 }
@@ -8506,54 +8502,6 @@ async fn test_executor_older_in_place_restore_keeps_a_kept_end_and_its_removal()
             .unwrap()
             .consented
     );
-}
-
-#[tokio::test]
-async fn test_executor_pays_no_one_time_request_after_a_loss() {
-    // Paykit spec 8.3: after a declared provider loss the executor pays no one-time request
-    // under the Allowance, one created long after the loss included. A confirmation of the
-    // executor after the loss writes the grant again at the current generation, and the
-    // Allowance still doesn't resume.
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
-    world.clock.advance_ms(60_000);
-    crate::provider_loss::declare_loss(&world);
-    let until = Box::pin(crate::provider_loss::follow_loss(&mut payer)).await;
-    // The user's confirmation after the loss writes the grant once more, at the current
-    // generation; it establishes no usage authority.
-    let hold = payer.allowance(&key).await.unwrap().hold;
-    let (_, grants) = Box::pin(regrant::confirmed(&payer, &key)).await;
-    Box::pin(payer.confirm_allowance_executor(&hold, UserConfirmed::new()))
-        .await
-        .unwrap();
-    Box::pin(payer.receive(None)).await.unwrap();
-    let generation = payer.app().own_identity().generation();
-    assert_eq!(
-        Box::pin(regrant::confirmed(&payer, &key)).await,
-        (generation, grants + 1)
-    );
-    let now = world.clock.now_ms();
-    world
-        .clock
-        .advance_ms(until.saturating_sub(now) + 3_600_000);
-    let request = Box::pin(request_from(
-        &mut shop,
-        payer.identity(),
-        draft("1", world.clock.now_ms()),
-    ))
-    .await;
-    Box::pin(payer.receive(None)).await.unwrap();
-    let refused = Box::pin(payer.pay_under_allowance(&request, &key))
-        .await
-        .outcome
-        .unwrap_err();
-    assert_eq!(
-        refused.refusal(),
-        Some(&paykit_sdk::Refusal::HeldForUser(
-            paykit_sdk::HeldForUserReason::AllowanceNotResumed
-        )),
-        "{refused}"
-    );
-    assert!(world.rail.all_pay_calls().is_empty());
 }
 
 /// An orderly change of `payer`'s generation whose new `identity.json` lists the earlier

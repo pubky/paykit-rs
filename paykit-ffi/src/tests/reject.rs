@@ -15,11 +15,12 @@ use pubky_dispatch_harness::{Backend, World};
 
 /// The payee's view, through the bindings, of its request `id`.
 async fn sale(
-    seller: &NativeWallet,
+    wallets: &Wallets,
     id: &RequestId,
 ) -> Result<PayeeRequest, Box<dyn std::error::Error>> {
-    periods::receive(seller).await?;
-    seller
+    wallets.read(&wallets.seller).await?;
+    wallets
+        .seller
         .payee_activity()
         .await?
         .entries
@@ -85,11 +86,11 @@ async fn rejects_requests(world: &World) -> TestResult {
         [only] if matches!(only.status, RecurringRequestStatus::Rejected)
     ));
 
-    let row = sale(&wallets.seller, &dismissed).await?;
+    let row = sale(&wallets, &dismissed).await?;
     assert_eq!(row.status, PayeeStatus::Rejected);
     assert_eq!(row.stop_reason.as_deref(), Some("not ordered"));
     assert_eq!(
-        sale(&wallets.seller, &subscription).await?.status,
+        sale(&wallets, &subscription).await?.status,
         PayeeStatus::Rejected
     );
 

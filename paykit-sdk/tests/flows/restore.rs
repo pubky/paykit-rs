@@ -2349,21 +2349,11 @@ async fn test_restore_certificate_paykit_refuses_writes_nothing() {
     use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
     let w = World::new();
     let (good, app_id) = backup_with_a_payment(&w).await;
-    // `paykit_pay` with a Dispatch permission its scopes don't derive: the Dispatch takes the
-    // certificate, and Paykit refuses it (Paykit wire 3.1).
-    let mut scopes = AppScopes::new().pay().build().unwrap();
-    let extra = pubky_dispatch_core::scopes::Permission::ALL
-        .into_iter()
-        .find(|p| !scopes.permissions.contains(p))
-        .unwrap();
-    scopes.permissions.push(extra);
-    // Each once, in the Dispatch's fixed order (Dispatch wire 3.1).
-    let all = pubky_dispatch_core::scopes::Permission::ALL;
-    scopes
-        .permissions
-        .sort_by_key(|p| all.iter().position(|q| q == p));
+    // `paykit_pay` without a Dispatch permission its scopes need: the Dispatch takes the
+    // certificate, and its app refuses it (Paykit wire 3.1).
+    let scopes = crate::certificate::refused(AppScopes::new().pay().build().unwrap());
     let (refused, cert) = with_certificate(&w, &good, &scopes);
-    assert!(paykit_lib::scopes::check_certificate(&cert).is_err());
+    assert!(paykit_lib::scopes::check_own_certificate(&cert).is_err());
     let target = store();
     let fault = Arc::new(FaultStore::new(Arc::clone(&target), Fault::None));
     let error = refused_restore(&w, refused, Arc::clone(&fault) as Arc<dyn StateStore>).await;
@@ -6066,8 +6056,8 @@ async fn test_restore_user_failed_beside_another_apps_open_attempt_is_stopped_by
 #[tokio::test]
 async fn test_restore_user_paid_kept_across_another_backup_and_restore() {
     // The user's `done` on a restored payment no claim shows is kept in the journal, and a
-    // backup taken after it carries it: restored again, the request is still refused as
-    // already paid (Paykit spec 7.2, 8.4).
+    // backup taken after it carries it: restored again, the request is still listed as paid,
+    // and refused as already paid (Paykit spec 7.2, 8.4).
     let w = World::new();
     let (mut app, request, payment) =
         restored_unrecorded(&w, draft("1", w.clock.now_ms()), async |_, _| {}).await;
@@ -6084,6 +6074,8 @@ async fn test_restore_user_paid_kept_across_another_backup_and_restore() {
     let mut again = restored(&w, &backup).await;
     again.reconcile().await.unwrap();
     again.finish_restore().await.unwrap();
+    let listed = again.request(&request).await.unwrap().status;
+    assert_eq!(listed, RequestStatus::Paid);
     let options = crate::common::over_hold(&again, &request).await;
     let refused = again.pay_request(&request, options).await.outcome;
     assert_eq!(
@@ -6919,6 +6911,7 @@ async fn test_restore_in_place_takes_no_claim_failure_the_receipt_cleared() {
     let (mut wallet, mut shop, attempt_id, _open, with_proof) =
         claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         resumed.iter().any(
             |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)

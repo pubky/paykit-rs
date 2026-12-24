@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![recursion_limit = "512"]
+mod account_loss;
 mod allowances;
 mod app_approval;
 mod approval;
@@ -46,6 +47,7 @@ mod restore;
 mod review;
 mod runtime;
 mod self_enroll;
+mod senders;
 mod statement;
 mod store;
 mod swap;
@@ -53,6 +55,7 @@ mod swap_outcome;
 mod swap_payment;
 mod swap_requests;
 mod wallet;
+pub use account_loss::*;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
 pub use allowances::*;

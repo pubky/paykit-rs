@@ -2112,8 +2112,8 @@ async fn test_acceptance_queued_once_the_call_is_made() {
 }
 
 /// Alice's wallet holding bob's one-time request, its payment's fence unable to read the
-/// request record: once `Paying` is journaled, the next record read, the fence's, can't
-/// reach the dispatch. With `failed_write_fails`, the next write, the one that would record
+/// deny list: the copy turns too old as `Paying` is journaled, and its next read, the
+/// fence's, can't reach the dispatch. With `failed_write_fails`, the next write, the one that would record
 /// the attempt failed, can't either. Returns the wallet, the request, the refusal and
 /// whether `Paying` was journaled before it.
 async fn fence_unread(
@@ -2125,10 +2125,12 @@ async fn fence_unread(
     let paying = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = Arc::clone(&paying);
     let dispatch = w.alice.dispatch().clone();
+    let clock = Arc::clone(&w.clock);
     store.on_paying(Box::new(move || {
         seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        clock.advance_ms(1);
         dispatch.fail_next(Fault::Unreachable {
-            path: "/records/".into(),
+            path: "/allow".into(),
             after: 0,
         });
         if failed_write_fails {
@@ -2146,6 +2148,8 @@ async fn fence_unread(
             Arc::clone(&w.clock),
         )
         .await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS - 1);
     let refused = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -6593,11 +6597,8 @@ enum Unauthorized {
     /// Listed for a minute and then expired, while the shop's earlier certificate is renewed
     /// and open.
     Expired,
-    /// Listed, missing a Dispatch permission its scopes need, while the shop's earlier
-    /// certificate is renewed and open.
-    WrongPermissions,
-    /// Listed without `paykit_request`, with the permissions its scopes need, while the
-    /// shop's earlier certificate is renewed and open.
+    /// Listed without `paykit_request`, with every Dispatch permission, while the shop's
+    /// earlier certificate is renewed and open.
     NoRequestScope,
 }
 
@@ -6680,18 +6681,9 @@ fn shop_certificates(
             list_instead(w, id, &expiring, &listed, None);
             (listed, expiring)
         }
-        Unauthorized::WrongPermissions => {
-            let mut permissions = listed.permissions().to_vec();
-            assert!(permissions.pop().is_some());
-            let spec = AppSpec::new(&scopes).with_permissions(&permissions);
-            let missing = issue_cert(key, &keys, &spec, now + 1).unwrap();
-            list_instead(w, id, &missing, &listed, None);
-            (listed, missing)
-        }
         Unauthorized::NoRequestScope => {
-            let scopes = vec!["paykit_contacts".to_owned()];
-            let permissions = paykit_lib::scopes::permissions_for(&scopes);
-            let spec = AppSpec::new(&["paykit_contacts"]).with_permissions(&permissions);
+            let spec = AppSpec::new(&["paykit_contacts"])
+                .with_permissions(&pubky_dispatch_core::scopes::Permission::ALL);
             let contacts = issue_cert(key, &keys, &spec, now + 1).unwrap();
             list_instead(w, id, &contacts, &listed, None);
             (listed, contacts)
@@ -6752,11 +6744,6 @@ async fn test_final_check_repeat_not_bound_by_a_record_under_an_expired_certific
 }
 
 #[tokio::test]
-async fn test_final_check_repeat_not_bound_by_a_record_under_wrong_permissions() {
-    repeat_after_an_unauthorized_record(Unauthorized::WrongPermissions).await;
-}
-
-#[tokio::test]
 async fn test_final_check_repeat_not_bound_by_a_record_without_the_request_scope() {
     repeat_after_an_unauthorized_record(Unauthorized::NoRequestScope).await;
 }
@@ -6810,7 +6797,6 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
                 "the sending app isn't current in the payee's identity.json"
             }
             Unauthorized::Expired => "the sending app's listed certificate has expired",
-            Unauthorized::WrongPermissions => "permissions aren't exactly what",
             Unauthorized::NoRequestScope => "the certificate doesn't allow this destination",
         };
         assert!(

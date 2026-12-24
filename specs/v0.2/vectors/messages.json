@@ -819,7 +819,7 @@
         "signature": "ls7uEhLIF6Qp1Jup_0jDoNHEuFKxuFgNhIh1L7m_NiZihXCav7KWouXHmgDVJzqgvp92inSyinPlBn3ILTDpBw"
       }
     ],
-    "description": "Wire 4.1 check 8, spec 3.2, 3.3, Dispatch wire 3.1 \"Several protocols\": messages.json's payment_request and resend_request_ids, as the shop signs them, each presented with a certificate of the shop's keys that holds another protocol's scope, chat (sender_cert, documents.json multi_protocol_certificates), at alice's wallet (recipient_app), whose certificate is its certificate of documents.json certificates. Another protocol's scopes, and the Dispatch permissions they bring, authorize no Paykit message: each kind still needs its Paykit scope, and a resend_request needs a Paykit App, one holding at least one Paykit scope. accepted are messages the wallet takes at check 8, from the shop holding paykit_request, with the paykit_settlements and paykit_contacts it requires, beside chat; refused are those it drops there, from the shop holding chat alone, a certificate Paykit's verifiers take. reason is paykit-lib's wording, of the first check that refuses it.",
+    "description": "Wire 4.1 check 8, spec 3.2, 3.3, Dispatch wire 3.1 \"Several protocols\": messages.json's payment_request and resend_request_ids, as the shop signs them, each presented with a certificate of the shop's keys that holds another protocol's scope, chat (sender_cert, documents.json multi_protocol_certificates), at alice's wallet (recipient_app), whose certificate is its certificate of documents.json certificates. Another protocol's scopes, and the Dispatch permissions they bring, authorize no Paykit message: each kind still needs its Paykit scope, and a resend_request needs a Paykit App, one holding at least one Paykit scope. accepted are messages the wallet takes at check 8, from the shop holding paykit_request, with the paykit_settlements and paykit_contacts it requires, beside chat; refused are those it drops there: two from the shop holding chat alone, and a payment_request from the shop holding paykit_contacts alone with every Dispatch permission, since permissions never stand in for the scope a kind names. A reader takes each certificate. reason is paykit-lib's wording, of the first check that refuses it.",
     "refused": [
       {
         "json": "{\"v\":1,\"kind\":\"paykit.payment_request\",\"msg_id\":\"04660a75-8d0e-46a9-a230-3d9e3d5e7d75\",\"created_at\":\"2026-01-01T00:00:00.000Z\",\"from\":{\"identity\":\"7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo\",\"app_id\":\"brrz3m6g5rci6iqnzke44q4djc\"},\"to\":\"6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy\",\"refs\":[],\"body\":{\"amount\":{\"asset\":\"btc\",\"value\":\"0.00025\"},\"payment_deadline\":{\"timestamp\":\"2026-01-03T00:00:00.000Z\",\"type\":\"at\"},\"payment_endpoints\":{\"btc-lightning-bolt11\":\"lnbc250u1pjexample0request0invoice\"},\"payment_reference\":\"order-1042\",\"proposal_expires_at\":\"2026-01-02T00:00:00.000Z\"}}",
@@ -844,6 +844,18 @@
           "sig": "dWjDyPeDNsw8YeSfshF68U8HY6TrV4tZ3maYD1tmFvp1GHA2clkp1aVgVryoKahy_6EqYkUz5MIyGFJWYoGRBg"
         },
         "signature": "ls7uEhLIF6Qp1Jup_0jDoNHEuFKxuFgNhIh1L7m_NiZihXCav7KWouXHmgDVJzqgvp92inSyinPlBn3ILTDpBw"
+      },
+      {
+        "json": "{\"v\":1,\"kind\":\"paykit.payment_request\",\"msg_id\":\"04660a75-8d0e-46a9-a230-3d9e3d5e7d75\",\"created_at\":\"2026-01-01T00:00:00.000Z\",\"from\":{\"identity\":\"7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo\",\"app_id\":\"brrz3m6g5rci6iqnzke44q4djc\"},\"to\":\"6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy\",\"refs\":[],\"body\":{\"amount\":{\"asset\":\"btc\",\"value\":\"0.00025\"},\"payment_deadline\":{\"timestamp\":\"2026-01-03T00:00:00.000Z\",\"type\":\"at\"},\"payment_endpoints\":{\"btc-lightning-bolt11\":\"lnbc250u1pjexample0request0invoice\"},\"payment_reference\":\"order-1042\",\"proposal_expires_at\":\"2026-01-02T00:00:00.000Z\"}}",
+        "name": "a payment_request from an app holding only paykit_contacts, with every permission",
+        "reason": "invalid: the sender's certificate holds no scope that sends the kind",
+        "recipient_app": "wejf37ngr7qizej3eoijn3hq4c",
+        "sender_app": "brrz3m6g5rci6iqnzke44q4djc",
+        "sender_cert": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjdwNGZuNDRxb3NoY3dnZm5kejVncnQ3Znl5ejFleWNxeWR1eGRxZThvNThvZjFieXpvZG8iLCJhcHBfaWQiOiJicnJ6M202ZzVyY2k2aXFuemtlNDRxNGRqYyIsInNpZ25pbmdfa2V5IjoiRDl2WGh5T2k3NkJzU3VQc2NxajN0VTh0X2k1cmNSa2RPa3FQeU15MVdXTSIsImJ1bmRsZV9rZXkiOiJiNlFRZ3U3VEQ2Z2IweHNjcHdLRDhIQmd2ZlpLVmxvN2xFSzdNQTBCNEgwIiwic2NvcGVzIjpbInBheWtpdF9jb250YWN0cyJdLCJwZXJtaXNzaW9ucyI6WyJjbGFpbXMucmVhZCIsImNsYWltcy53cml0ZSIsImxpc3RzLnJlYWQiLCJsaXN0cy5tYW5hZ2UiLCJyZXBseS5hZGQiXSwiaXNzdWVkX2F0IjoiMjAyNS0xMi0wMVQwMDowMDowMC4wMDBaIiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMDFUMDA6MDA6MDAuMDAwWiJ9",
+          "sig": "OhMAT4cbhbu-w9HH_a9MEvP0yvi1LJ6UQmPvj0ZwrmkE1FC5iyF-3RoHf5gK4yWTDg4Vxz9Of_4ldBD2hpjFBg"
+        },
+        "signature": "kGq59lBdRYFqoHr5yWqrwv3jiqxRgh7vZxKr4KeAQyVoVn_LY3zS9f1WDhSRfC14p6DIhQvh9KlmxK_TP8B3CA"
       }
     ]
   },

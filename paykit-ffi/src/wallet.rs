@@ -1,4 +1,5 @@
 use crate::flights::{AppId, Flights, Wake};
+use crate::senders::{Senders, Sent};
 use crate::{
     fixed, runtime, MethodOutcome, PaymentDecision, PaymentResult, WalletError, WalletHost,
 };
@@ -17,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 /// One wallet command: it runs on the wallet's worker with the SDK value to itself and sends
 /// its own answer.
-type Job = Box<dyn for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, ()> + Send>;
+pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, ()> + Send>;
 
 enum Command {
     Run(Job),
@@ -37,11 +38,18 @@ enum Command {
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
 /// the call runs to its end, and its effect is in the store for the next read.
+///
+/// A call queues its messages, and each contact's go on their own, so a contact that can't be
+/// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]).
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
+    /// Set once the wallet was asked to leave or to shut down: its sends end then, and what
+    /// they would have sent stays queued.
+    pub(crate) closing: watch::Sender<bool>,
+    pub(crate) senders: Senders,
     /// How the leave ended, set once the worker has stopped and released the store.
     pub(crate) left: watch::Receiver<Option<LeaveOutcome>>,
     rail: Arc<crate::HostRail>,
@@ -52,7 +60,7 @@ pub struct NativeWallet {
 
 impl NativeWallet {
     pub(crate) fn opened(
-        app: Paykit,
+        mut app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
         ownership: Option<Arc<crate::LeaseOwner>>,
@@ -62,14 +70,22 @@ impl NativeWallet {
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
         let own = commands.downgrade();
+        let closing = watch::Sender::new(false);
+        let (senders, turns) = Senders::new(closing.subscribe());
+        let work_senders = senders.clone();
+        app.send_apart();
         runtime::spawn(async move {
-            if let Some(ended) = work(app, flights, own, queue, cut, ownership).await {
+            let queues = (queue, turns);
+            if let Some(ended) = work(app, flights, own, queues, work_senders, cut, ownership).await
+            {
                 outcome.send_replace(Some(ended));
             }
         })?;
         Ok(Arc::new(Self {
             commands,
             leave_by,
+            closing,
+            senders,
             left,
             rail,
             pace: Arc::default(),
@@ -123,29 +139,41 @@ impl NativeWallet {
         self.run(call, false).await
     }
 
+    /// [`Self::with_wallet`] for a call that sends one message and answers how that went: it
+    /// waits for the message's try, for which the other calls don't. The message stays queued
+    /// if the caller stops waiting or the wallet closes.
+    pub(crate) async fn send_with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Sent + Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let sent = self.with_wallet(|app| {
+            Box::pin(async move {
+                let mut sent = call(app).await?;
+                let to = app.sending_to(sent.message().0);
+                Ok((sent, to))
+            })
+        });
+        let (mut sent, to) = sent.await?;
+        if let Some(to) = to {
+            self.senders.finish(to).await;
+            let (msg_id, delivery) = sent.message();
+            // It is queued, whatever this read says: an error here would have the host send it
+            // twice.
+            if let Ok(Some(now)) = self.message_delivery(msg_id.into()).await {
+                *delivery = now;
+            }
+        }
+        Ok(sent)
+    }
+
     async fn run<T, F>(&self, call: F, needs_approval: bool) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         runtime::refuse_reentry()?;
-        let (answer, answered) = oneshot::channel();
-        let job: Job = Box::new(move |app| {
-            Box::pin(async move {
-                let mut told = match app.refuse_removed() {
-                    Err(removed) if needs_approval => Err(removed.into()),
-                    _ => call(app).await,
-                };
-                if told.as_ref().is_err_and(WalletError::refuses_app) {
-                    // A mark that couldn't be kept stays owed: each refused call tries again.
-                    let _ = app.confirm_removed().await;
-                    if let Err(removed) = app.refuse_removed() {
-                        told = Err(removed.into());
-                    }
-                }
-                let _ = answer.send(told);
-            })
-        });
+        let (job, answered) = job(self.senders.clone(), call, needs_approval);
         self.commands
             .send(Command::Run(job))
             .map_err(|_| WalletError::Closed)?;
@@ -174,10 +202,15 @@ impl NativeWallet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LeaveOutcome {
     /// The app left: its keys and state on this device are deleted, and the Dispatch serves
-    /// this copy no more. A copy that took over on another device goes on.
+    /// it no more.
     Left,
+    /// Another copy of the app took over on another device and goes on under the App ID: only
+    /// the keys and state on this device are deleted. A backup kept for the App ID is that
+    /// copy's now, so the host deletes none.
+    TakenOver,
     /// Not known to have left: the app may stay listed until the user removes it in the app
-    /// that manages the identity.
+    /// that manages the identity. Another copy of the app may have taken over without this
+    /// device knowing, so the host deletes no backup kept for the App ID here either.
     Pending,
 }
 
@@ -269,6 +302,38 @@ pub(crate) fn journaled(answer: &MethodOutcome, entry: &PaymentView) -> bool {
     }
 }
 
+/// `call` as a command of the worker, and its answer. The sends it leaves start before the
+/// answer goes, so a caller that waits for one finds it ([`Senders::finish`]).
+pub(crate) fn job<T, F>(
+    senders: Senders,
+    call: F,
+    needs_approval: bool,
+) -> (Job, oneshot::Receiver<Result<T, WalletError>>)
+where
+    T: Send + 'static,
+    F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+{
+    let (answer, answered) = oneshot::channel();
+    let job: Job = Box::new(move |app| {
+        Box::pin(async move {
+            let mut told = match app.refuse_removed() {
+                Err(removed) if needs_approval => Err(removed.into()),
+                _ => call(app).await,
+            };
+            if told.as_ref().is_err_and(WalletError::refuses_app) {
+                // A mark that couldn't be kept stays owed: each refused call tries again.
+                let _ = app.confirm_removed().await;
+                if let Err(removed) = app.refuse_removed() {
+                    told = Err(removed.into());
+                }
+            }
+            senders.start(app);
+            let _ = answer.send(told);
+        })
+    });
+    (job, answered)
+}
+
 /// Why the wallet's worker stopped.
 enum Stopped {
     /// Every handle is gone.
@@ -286,7 +351,11 @@ async fn work(
     app: Paykit,
     flights: Flights,
     own: mpsc::WeakUnboundedSender<Command>,
-    queue: mpsc::UnboundedReceiver<Command>,
+    queues: (
+        mpsc::UnboundedReceiver<Command>,
+        mpsc::UnboundedReceiver<Job>,
+    ),
+    senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
 ) -> Option<LeaveOutcome> {
@@ -304,7 +373,7 @@ async fn work(
         })
     };
     flights.open(id, wake.clone());
-    let mut serving = Box::pin(serve(app, id, &flights, &queued, queue));
+    let mut serving = Box::pin(serve(app, id, &flights, &queued, queues, &senders));
     let stopped = tokio::select! {
         biased;
         () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
@@ -344,15 +413,20 @@ async fn passed(mut cut: watch::Receiver<Option<Instant>>) {
     }
 }
 
-/// Run the wallet's commands in their order until one ends the wallet. In between, a late
-/// answer from the host's `pay` for its App ID wakes it to settle, at most one settle queued
-/// at a time, and an unrecorded answer is retried with a growing wait.
+/// Run the wallet's commands in their order until one ends the wallet, and a turn of its sends
+/// ([`Senders`]) whenever none waits. In between, a late answer from the host's `pay` for its
+/// App ID wakes it to settle, at most one settle queued at a time, and an unrecorded answer is
+/// retried with a growing wait.
 async fn serve(
     mut app: Paykit,
     id: AppId,
     flights: &Flights,
     queued: &AtomicBool,
-    mut queue: mpsc::UnboundedReceiver<Command>,
+    (mut queue, mut turns): (
+        mpsc::UnboundedReceiver<Command>,
+        mpsc::UnboundedReceiver<Job>,
+    ),
+    senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
     // host call runs.
@@ -362,12 +436,19 @@ async fn serve(
         retry = Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2));
     }
     loop {
-        let command = match retry {
-            Some((at, _)) => tokio::select! {
-                command = queue.recv() => command,
-                () = tokio::time::sleep_until(at.into()) => Some(Command::Settle),
-            },
-            None => queue.recv().await,
+        // What a settle left to send: a call's own sends have started.
+        senders.start(&mut app);
+        let settle_at = async move {
+            match retry {
+                Some((at, _)) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let command = tokio::select! {
+            biased;
+            command = queue.recv() => command,
+            () = settle_at => Some(Command::Settle),
+            Some(turn) = turns.recv() => Some(Command::Run(turn)),
         };
         let Some(command) = command else {
             return Stopped::Dropped;
@@ -398,6 +479,9 @@ async fn serve(
                     left = CURRENT.scope(id, app.app_mut().leave(confirmed)).await;
                 }
                 return Stopped::Left(match left {
+                    // Asked only now: a leave after a commit with an unknown outcome reads the
+                    // store again, and may find a pause there that the wallet didn't hold.
+                    Ok(_) if app.paused().is_some() => LeaveOutcome::TakenOver,
                     Ok(_) => LeaveOutcome::Left,
                     Err(_) => LeaveOutcome::Pending,
                 });
@@ -420,12 +504,14 @@ async fn serve(
 #[uniffi::export]
 impl NativeWallet {
     /// Finish the call in progress, refuse later calls and release writer ownership so
-    /// another handle can load. Dropping the last handle does the same without waiting.
-    /// Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns once that one
-    /// has released the store. It succeeds then: only the first shutdown reports a release that
-    /// failed.
+    /// another handle can load. The messages still to be sent stay queued, those of the calls
+    /// just made included ([`NativeWallet::flush`]). Dropping the last handle does the same
+    /// without waiting. Beside a [`NativeWallet::leave_dispatch`] or another shutdown it returns
+    /// once that one has released the store. It succeeds then: only the first shutdown reports a
+    /// release that failed.
     pub async fn shutdown(&self) -> Result<(), WalletError> {
         runtime::refuse_reentry()?;
+        self.closing.send_replace(true);
         let (done, stopped) = oneshot::channel();
         if self.commands.send(Command::Shutdown(done)).is_ok() {
             if let Ok(released) = stopped.await {
@@ -458,11 +544,12 @@ impl NativeWallet {
     /// App ID is never approved again: signing in again is a new enrollment.
     ///
     /// A wallet that another copy of the app took over from ([`Self::paused`]), also when this
-    /// call is what finds it out, leaves on this device alone and answers `Left`: the App ID is
-    /// the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
+    /// call is what finds it out, leaves on this device alone and answers `TakenOver`: the App
+    /// ID is the other copy's too, so nothing is told to the Dispatch or the Homeserver, and the
     /// other device goes on (Dispatch spec 3.6). `Left` is also the answer under an expired
-    /// certificate: the Dispatch serves the app nothing already and takes no leave from it, so
-    /// the app stays listed until the user removes it.
+    /// certificate, though the app wasn't taken off the list of the identity's apps then: it
+    /// stays there until the user removes it. A copy of it on another device can go on after a
+    /// renewal, so where there may be one the host keeps the backup.
     pub async fn leave_dispatch(
         self: Arc<Self>,
         limit_ms: u64,
@@ -478,6 +565,7 @@ impl NativeWallet {
                 by.get_or_insert(cut);
                 first
             });
+            self.closing.send_replace(true);
             let _ = self.commands.send(Command::Leave);
             let mut left = self.left.clone();
             let ended = left.wait_for(Option::is_some);

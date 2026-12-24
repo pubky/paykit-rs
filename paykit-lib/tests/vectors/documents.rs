@@ -1,6 +1,6 @@
 //! `documents.json`: the executor grant and its grant history entry (Paykit wire 3.3, 5.4),
 //! Paykit's checks of certificates (Paykit wire 3.1): `executor_certificates`,
-//! `payer_certificates`, `payee_certificates`, `certificate_rejections`,
+//! `payer_certificates`, `payee_certificates`, `certificate_checks`,
 //! `labelled_scope_rejections` and `multi_protocol_certificates`, and of app records' Paykit
 //! member (Paykit wire 3.2): `app_records`.
 
@@ -9,8 +9,8 @@ use paykit_lib::grant::ExecutorGrant;
 use paykit_lib::identifiers::AllowanceId;
 use paykit_lib::records::GrantEntry;
 use paykit_lib::scopes::{
-    check_certificate, holds_other_protocol, paykit_scopes, permissions_for, verify_certificate,
-    PaykitScope, CONTACTS, SETTLEMENTS,
+    check_own_certificate, holds_other_protocol, paykit_scopes, permissions_for,
+    verify_certificate, PaykitScope, CONTACTS, SETTLEMENTS,
 };
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::ops::RecordVersion;
@@ -44,7 +44,7 @@ pub(crate) fn check() {
     // `permissions` are the list its scopes need.
     for app in &keys.apps {
         let c = cert(app);
-        check_certificate(&c).unwrap_or_else(|e| panic!("{}: {e}", app.name));
+        check_own_certificate(&c).unwrap_or_else(|e| panic!("{}: {e}", app.name));
         assert_eq!(c.permissions(), permissions_for(c.scopes()).as_slice());
         assert_eq!(c.scopes(), crate::common::scopes_of(app).as_slice());
     }
@@ -52,7 +52,7 @@ pub(crate) fn check() {
     check_executor_certificates(&keys, &d);
     check_payer_certificates(&keys, &d);
     check_payee_certificates(&keys, &d);
-    check_certificate_rejections(&keys, &d);
+    check_certificate_checks(&keys, &d);
     check_labelled_scope_rejections(&keys, &d);
     check_multi_protocol_certificates(&d);
     check_app_records(&keys, &d);
@@ -137,32 +137,51 @@ fn strings(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `certificate_rejections` (Paykit wire 3.1): the wallet's certificate with `scopes` and
-/// `permissions` changed and signed again; the Dispatch takes each, Paykit refuses each for its
-/// permissions.
-fn check_certificate_rejections(keys: &Keys, d: &Value) {
-    let alice = pubky(ALICE);
-    let identity = keys.identity(&alice);
-    let cases = arr(&d["certificate_rejections"], "cases");
-    assert_eq!(cases.len(), 3);
-    for case in cases {
+/// What `reader` and `own` of a certificate case say (Paykit wire 3.1): a reader of another
+/// app's certificate takes it when the Dispatch does, and the app whose certificate it is when
+/// it also holds every required scope and permission. `reason` is the refusal's wording.
+fn check_verdicts(case: &Value, doc: &SignedDoc, identity: &[u8; 32]) {
+    let name = st(case, "name");
+    let reader = verify_certificate(doc, identity);
+    assert_eq!(verdict(reader.is_ok()), st(case, "reader"), "{name}");
+    assert_eq!(reader.is_ok(), case["dispatch_accepts"] == true, "{name}");
+    let own = reader.and_then(|c| check_own_certificate(&c));
+    assert_eq!(verdict(own.is_ok()), st(case, "own"), "{name}");
+    match own {
+        Ok(()) => assert!(case.get("reason").is_none(), "{name}"),
+        Err(error) => assert_eq!(quoted(&error.to_string()), st(case, "reason"), "{name}"),
+    }
+}
+
+/// A verdict as the certificate cases write it.
+fn verdict(taken: bool) -> &'static str {
+    if taken {
+        "taken"
+    } else {
+        "refused"
+    }
+}
+
+/// `certificate_checks` (Paykit wire 3.1): alice's and bob's certificates with scopes and
+/// permissions changed and signed again; a reader takes each, and the app whose certificate it
+/// is refuses only the one that misses a permission.
+fn check_certificate_checks(keys: &Keys, d: &Value) {
+    let cases = arr(&d["certificate_checks"], "cases");
+    assert_eq!(cases.len(), CERTIFICATE_CHECKS.len());
+    for (case, (listed, app, _, _)) in cases.iter().zip(CERTIFICATE_CHECKS) {
         let name = st(case, "name");
+        assert_eq!(name, listed);
+        let app = keys.app(app);
         let doc = signed(&case["signed"]);
-        assert_eq!(
+        assert_eq!(body_text(&doc), st(case, "body"), "{name}");
+        // Signed again by the identity key, byte for byte.
+        let again = keys.identity(&app.identity).sign_doc(
+            labels::sig::APP_CERT,
+            &[],
             doc.body_bytes().unwrap(),
-            st(case, "body").as_bytes(),
-            "{name}"
         );
-        // Signed again by alice's identity key, byte for byte.
-        let again = identity.sign_doc(labels::sig::APP_CERT, &[], doc.body_bytes().unwrap());
         assert_eq!(again, doc, "{name}");
-        let at_dispatch = AppCert::verify(&doc, &alice);
-        assert_eq!(
-            at_dispatch.is_ok(),
-            case["dispatch_accepts"] == true,
-            "{name}"
-        );
-        let c = at_dispatch.unwrap();
+        let c = AppCert::verify(&doc, &app.identity).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(c.scopes(), strings(&case["scopes"]).as_slice());
         assert_eq!(
             permission_names(c.permissions()),
@@ -173,28 +192,20 @@ fn check_certificate_rejections(keys: &Keys, d: &Value) {
             strings(&case["paykit_permissions"]),
             "{name}"
         );
-        let error = verify_certificate(&doc, &alice).unwrap_err().to_string();
-        if name.starts_with("paykit_prune:") {
-            assert!(
-                error.contains("Paykit spec 3.1") && error.contains("paykit_prune"),
-                "{name}: {error}"
-            );
-        } else {
-            assert!(
-                error.contains("Paykit spec 3.2") && error.contains("permissions"),
-                "{name}: {error}"
-            );
-        }
+        check_verdicts(case, &doc, &app.identity);
+        let missing = name.starts_with("missing:");
+        assert_eq!(st(case, "reader"), "taken", "{name}");
+        assert_eq!(st(case, "own"), verdict(!missing), "{name}");
     }
 }
 
-/// `labelled_scope_rejections` (Paykit wire 3.1, Dispatch wire 3.1): the hosted certificate
-/// with its scopes changed; every verifier refuses them, the Dispatch all but the nine labels.
+/// `labelled_scope_rejections` (Dispatch wire 3.1): the hosted certificate with its scopes
+/// changed; the Dispatch's checks refuse each, for every reader.
 fn check_labelled_scope_rejections(keys: &Keys, d: &Value) {
     let bob = pubky(BOB);
     let identity = keys.identity(&bob);
     let cases = arr(&d["labelled_scope_rejections"], "cases");
-    assert_eq!(cases.len(), 5);
+    assert_eq!(cases.len(), LABELLED_SCOPE_REJECTIONS.len());
     for case in cases {
         let name = st(case, "name");
         let doc = signed(&case["signed"]);
@@ -205,26 +216,16 @@ fn check_labelled_scope_rejections(keys: &Keys, d: &Value) {
         );
         let again = identity.sign_doc(labels::sig::APP_CERT, &[], doc.body_bytes().unwrap());
         assert_eq!(again, doc, "{name}");
-        let at_dispatch = AppCert::verify(&doc, &bob);
-        assert_eq!(
-            at_dispatch.is_ok(),
-            case["dispatch_accepts"] == true,
-            "{name}"
-        );
+        assert_eq!(case["dispatch_accepts"], false, "{name}");
         let error = verify_certificate(&doc, &bob).unwrap_err().to_string();
         let rule = match name {
             "a label of 33 characters"
             | "a label that isn't valid (upper case)"
             | "an empty label" => "a scope that isn't a name or name:<sub>",
-            "nine labelled scopes" => "Paykit wire 3.1: more than 8 labelled selling scopes",
             "plain paykit_request beside a labelled scope" => "a name beside one of its sub-scopes",
             other => panic!("unknown labelled scope rejection {other}"),
         };
         assert!(error.contains(rule), "{name}: {error}");
-        if let Ok(c) = at_dispatch {
-            // The derived permissions are right: only the label bound refuses it.
-            assert_eq!(c.permissions(), permissions_for(c.scopes()).as_slice());
-        }
     }
 }
 
@@ -232,38 +233,55 @@ fn check_labelled_scope_rejections(keys: &Keys, d: &Value) {
 const DESCRIPTION: &str = "Paykit's signed documents and Paykit's checks of the Dispatch's \
 certificates and app records (wire 3): the executor grant, alone and as the Allowance \
 record's grant history holds it, with Paykit's own executor certificate, and the executor's \
-certificate without paykit_contacts, which Paykit's verifiers refuse; Paykit's own phone certificate, and certificates \
-holding paykit_pay without paykit_contacts, which they refuse; the payee apps' certificates, \
-and the same without paykit_settlements or paykit_contacts, which they refuse; certificates that Paykit's verifiers refuse for their \
-scopes or their permissions, certificates that hold another protocol's scopes beside \
-Paykit's or instead of them, and app records as a Paykit reader reads their Paykit member. \
-The certificates are this file's certificates with scopes or permissions changed, and the \
-app records the shop's app record with its Paykit member changed.";
+certificate without paykit_contacts; Paykit's own phone certificate, and certificates \
+holding paykit_pay without paykit_contacts; the payee apps' certificates, and the same \
+without paykit_settlements or paykit_contacts; certificates with scopes or permissions \
+beyond or short of what Paykit's table gives, certificates with labelled scopes every reader \
+refuses, certificates that hold another protocol's scopes beside Paykit's or instead of \
+them, and app records as a Paykit reader reads their Paykit member. The certificates are \
+this file's certificates with scopes or permissions changed, and the app records the shop's \
+app record with its Paykit member changed. Each changed certificate says what two readers \
+make of it (wire 3.1), taken or refused: reader, any app that reads it as another app's, \
+before the scope a use needs is asked for, and own, the app whose certificate it is.";
+
+const CERTIFICATE_CHECKS_DESCRIPTION: &str = "Wire 3.1, spec 3.1, 3.2: certificates whose \
+scopes or permissions aren't what a v0.2 signer issues, each this file's certificate of the \
+wallet or, for the nine labels, the hosted app, with scopes and permissions changed, signed \
+again by its identity's key; the signatures verify and the Dispatch takes each \
+(dispatch_accepts). paykit_permissions is the list Paykit's table gives the scopes. reader \
+takes every one: a permission missing or beyond that list, paykit_prune, a scope it doesn't \
+know and more than 8 labels say nothing of a use the certificate has the scope for. own \
+takes all but the one missing a permission its scopes need. reason is paykit-lib's wording \
+of the own app's refusal. The lists that aren't well formed, which every verifier refuses, \
+are the Dispatch set's permission_rejections.";
+
+const LABELLED_SCOPE_REJECTIONS_DESCRIPTION: &str = "Dispatch wire 3.1: certificates every \
+reader, the own app included, refuses for their labelled selling scopes \
+paykit_request:<label>, since the Dispatch's scope rule does (dispatch_accepts): a label of \
+33 characters, one that isn't valid, an empty one, and plain paykit_request beside \
+paykit_request:shop1, which it covers. Each is the hosted certificate with scopes changed and \
+the permissions Paykit's table gives them, signed by bob's identity key; reason is \
+paykit-lib's wording.";
 
 const MULTI_PROTOCOL_DESCRIPTION: &str = "Wire 3.1, spec 3.2, Dispatch wire 3.1 \"Several \
 protocols\" and \"Scope roots\": certificates that hold another protocol's scopes beside \
-Paykit's or instead of them, and one whose extension prefix doesn't start with paykit-, as \
-Paykit's \
-verifiers check them. Each is the shop's certificate of this file's certificates (the \
-last, the cap's) with scopes and permissions changed, signed again by bob's \
-identity key; the Dispatch takes every one (dispatch_accepts). A scope whose root, the part \
-before any :, isn't Paykit's (paykit, or paykit followed by _ or - and more characters) is \
-another protocol's, such as chat. \
-paykit_scopes are the scopes Paykit reads, and paykit_permissions the list they need. A \
-Paykit verifier requires every permission of paykit_permissions, and, when the certificate \
-holds no other protocol's scope, permissions exactly that list. accepted are certificates \
-Paykit's verifiers take: paykit_request, with the paykit_settlements and paykit_contacts it \
-requires, beside chat, with lists.read, which paykit_contacts needs, lists.manage, which \
-chat brings and none of those Paykit scopes needs, and reply.add, which paykit_request \
-needs; and chat alone with lists.read, a valid certificate \
-that holds no Paykit scope, whose Paykit messages recipients drop at check 8 (messages.json \
-multi_protocol_senders). refused are certificates they refuse: paykit_request beside chat \
-with lists.read and lists.manage, without reply.add; paykit_request alone, with paykit_settlements and without the \
-paykit_contacts it requires, with lists.read beside reply.add; and paykit_request \
-beside paykit_ext:cap, an extension scope whose prefix doesn't start with paykit-; the first \
-and the last hold the scopes paykit_request requires, so that only the rule named refuses \
-them. reason is paykit-lib's wording at a \
-Paykit verifier, of the first check that refuses it.";
+Paykit's or instead of them, one whose extension prefix doesn't start with paykit-, and one \
+without a scope paykit_request requires. Each is the shop's certificate of this file's \
+certificates (the one with the prefix, the cap's) with scopes and permissions changed, \
+signed again by bob's identity key; the Dispatch takes every one (dispatch_accepts), and so \
+does a reader. A scope whose root, the part before any :, isn't Paykit's (paykit, or paykit \
+followed by _ or - and more characters) is another protocol's, such as chat. paykit_scopes \
+are the scopes Paykit reads, and paykit_permissions the list they need. accepted are \
+certificates the app itself takes too: paykit_request, with the paykit_settlements and \
+paykit_contacts it requires, beside chat, with lists.read, which paykit_contacts needs, \
+lists.manage, which chat brings and none of those Paykit scopes needs, and reply.add, which \
+paykit_request needs; chat alone with lists.read, a valid certificate that holds no Paykit \
+scope, whose Paykit messages recipients drop at check 8 (messages.json \
+multi_protocol_senders); and paykit_request beside paykit_ext:cap, an extension scope whose \
+prefix doesn't start with paykit-, which names nothing and is ignored. refused are \
+certificates the app itself refuses: paykit_request beside chat with lists.read and \
+lists.manage, without reply.add; and paykit_request with paykit_settlements and without the \
+paykit_contacts it requires. reason is paykit-lib's wording of the own app's refusal.";
 
 const APP_RECORDS_DESCRIPTION: &str = "Wire 3.2: Paykit's member of an app record, \
 protocols.paykit, as a Paykit reader reads it. Each record is the shop's app record, which \
@@ -286,7 +304,7 @@ paykit-lib reader.";
 
 /// One certificate case of `multi_protocol_certificates`: its name, the app whose
 /// certificate it changes, its scopes and permissions.
-type CertCase = (
+pub(crate) type CertCase = (
     &'static str,
     &'static str,
     &'static [&'static str],
@@ -297,10 +315,10 @@ const LISTS_READ: Permission = Permission::ListsRead;
 const LISTS_MANAGE: Permission = Permission::ListsManage;
 const ADD: Permission = Permission::ReplyAdd;
 
-/// The accepted cases of `multi_protocol_certificates`, whose certificates also present
-/// the messages of `multi_protocol_senders` (`messages.json`): request beside chat, then chat
-/// alone. Each holds a permission that only chat brings, one its Paykit scopes don't need.
-pub(crate) const MULTI_PROTOCOL_ACCEPTED: [CertCase; 2] = [
+/// The accepted cases of `multi_protocol_certificates`: request beside chat, then chat alone,
+/// whose certificates also present the messages of `multi_protocol_senders` (`messages.json`)
+/// and hold a permission that only chat brings; and an extension scope that isn't Paykit's form.
+pub(crate) const MULTI_PROTOCOL_ACCEPTED: [CertCase; 3] = [
     (
         "paykit_request and chat, with lists.read, lists.manage and reply.add",
         "shop",
@@ -318,9 +336,20 @@ pub(crate) const MULTI_PROTOCOL_ACCEPTED: [CertCase; 2] = [
         &["chat"],
         &[LISTS_READ],
     ),
+    (
+        "an extension prefix without paykit-: paykit_ext:cap",
+        "cap",
+        &[
+            "paykit_request",
+            "paykit_ext:cap",
+            "paykit_settlements",
+            "paykit_contacts",
+        ],
+        &[LISTS_READ, ADD],
+    ),
 ];
 
-const MULTI_PROTOCOL_REFUSED: [CertCase; 3] = [
+const MULTI_PROTOCOL_REFUSED: [CertCase; 2] = [
     (
         "paykit_request and chat without reply.add",
         "shop",
@@ -336,17 +365,6 @@ const MULTI_PROTOCOL_REFUSED: [CertCase; 3] = [
         "paykit_request only, with lists.read beside reply.add",
         "shop",
         &["paykit_request", "paykit_settlements"],
-        &[LISTS_READ, ADD],
-    ),
-    (
-        "an extension prefix without paykit-: paykit_ext:cap",
-        "cap",
-        &[
-            "paykit_request",
-            "paykit_ext:cap",
-            "paykit_settlements",
-            "paykit_contacts",
-        ],
         &[LISTS_READ, ADD],
     ),
 ];
@@ -388,17 +406,17 @@ fn app_record_wire_1_4_cases() -> Vec<(&'static str, Value)> {
 }
 
 /// One `multi_protocol_certificates` case, built from an app's certificate and
-/// checked as it is built: the Dispatch takes it, and Paykit's verifier gives `accepted`.
+/// checked as it is built: a reader takes it, and its own app gives `accepted`.
 fn cert_case(keys: &Keys, (name, app, scopes, permissions): CertCase, accepted: bool) -> Value {
     certificate_case(&reissued(keys, app, scopes, permissions), name, accepted)
 }
 
-/// One certificate case, checked as it is built: the Dispatch takes it, and Paykit's verifier
-/// gives `accepted`.
+/// One certificate case, checked as it is built: a reader takes it, and its own app gives
+/// `accepted`.
 fn certificate_case(c: &AppCert, name: &str, accepted: bool) -> Value {
     assert!(
-        AppCert::verify(c.signed(), &c.identity()).is_ok(),
-        "{name}: the Dispatch takes it"
+        verify_certificate(c.signed(), &c.identity()).is_ok(),
+        "{name}: a reader takes it"
     );
     let mut case = json!({
         "body": body_text(c.signed()),
@@ -409,9 +427,11 @@ fn certificate_case(c: &AppCert, name: &str, accepted: bool) -> Value {
         "scopes": c.scopes(),
         "signed": signed_json(c.signed()),
         "dispatch_accepts": true,
+        "own": verdict(accepted),
+        "reader": verdict(true),
     });
-    match check_certificate(c) {
-        Ok(()) => assert!(accepted, "{name}: Paykit takes it"),
+    match check_own_certificate(c) {
+        Ok(()) => assert!(accepted, "{name}: its own app takes it"),
         Err(error) => {
             assert!(!accepted, "{name}: {error}");
             case["reason"] = json!(quoted(&error.to_string()));
@@ -452,8 +472,8 @@ paykit_contacts, so that every executor reads the deny list. accepted is Paykit'
 of this file carries: the executor's certificate of this file's certificates, which holds \
 paykit_contacts. refused is that certificate with paykit_contacts removed from its scopes, \
 so that it holds paykit_allowance_execute without paykit_contacts, and the permissions its \
-scopes need, signed again by alice's identity key: the Dispatch takes it (dispatch_accepts), and Paykit's \
-verifiers refuse it. reason is paykit-lib's wording at a Paykit verifier.";
+scopes need, signed again by alice's identity key: the Dispatch takes it (dispatch_accepts), a reader too, \
+and the executor refuses it as its own. reason is paykit-lib's wording of that refusal.";
 
 /// `executor_certificates` (Paykit spec 3.1): Paykit's own executor certificate, which the grant
 /// carries, and the base one, which holds `paykit_allowance_execute` without `paykit_contacts`.
@@ -466,9 +486,9 @@ fn executor_certificates(keys: &Keys) -> Value {
     })
 }
 
-/// `executor_certificates`: each verifies at the Dispatch, signed by alice's identity key;
-/// Paykit's verifiers take Paykit's, the grant's certificate, and refuse the base one for
-/// the scope rule of Paykit spec 3.1.
+/// `executor_certificates`: each verifies at the Dispatch, signed by alice's identity key, and
+/// a reader takes it; the executor takes Paykit's, the grant's certificate, as its own, and
+/// refuses the base one for the scope rule of Paykit spec 3.1.
 fn check_executor_certificates(keys: &Keys, d: &Value) {
     let alice = pubky(ALICE);
     let identity = keys.identity(&alice);
@@ -484,20 +504,17 @@ fn check_executor_certificates(keys: &Keys, d: &Value) {
             assert_eq!(again, doc, "{name}");
             let c = AppCert::verify(&doc, &alice).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(c.scopes(), strings(&case["scopes"]).as_slice(), "{name}");
-            match verify_certificate(&doc, &alice) {
-                Ok(_) => {
-                    assert!(accepted, "{name}: Paykit takes it");
-                    assert_eq!(case["signed"], d["executor_grant"]["cert"], "{name}");
-                }
-                Err(error) => {
-                    assert!(!accepted, "{name}: {error}");
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("paykit_allowance_execute requires paykit_allowance, paykit_pay and paykit_contacts"),
-                        "{name}: {error}"
-                    );
-                }
+            check_verdicts(case, &doc, &alice);
+            assert_eq!(st(case, "own"), verdict(accepted), "{name}");
+            if accepted {
+                assert_eq!(case["signed"], d["executor_grant"]["cert"], "{name}");
+            } else {
+                assert!(
+                    st(case, "reason").contains(
+                        "paykit_allowance_execute requires paykit_allowance, paykit_pay and paykit_contacts"
+                    ),
+                    "{name}"
+                );
             }
         }
     }
@@ -516,8 +533,8 @@ certificates, which holds paykit_contacts. refused are that certificate with pay
 removed from its scopes, so that it holds paykit_pay and paykit_allowance without \
 paykit_contacts, and the permissions its scopes need, signed again by alice's identity key, \
 and the wallet's certificate of this file's certificates with paykit_pay alone and the permissions paykit_pay needs, signed again by alice's identity key: the \
-Dispatch takes each (dispatch_accepts), and Paykit's verifiers refuse each. reason is \
-paykit-lib's wording at a Paykit verifier.";
+Dispatch takes each (dispatch_accepts), a reader too, and its own app refuses each. reason is \
+paykit-lib's wording of that refusal.";
 
 /// `payer_certificates` (Paykit spec 3.1): Paykit's own phone certificate, which the phone's stored
 /// messages carry, and certificates holding `paykit_pay` without `paykit_contacts`: the phone's
@@ -536,9 +553,9 @@ fn payer_certificates(keys: &Keys) -> Value {
     })
 }
 
-/// `payer_certificates`: each verifies at the Dispatch, signed by alice's identity key;
-/// Paykit's verifiers take Paykit's phone certificate and refuse each holding `paykit_pay` without
-/// `paykit_contacts` for the scope rule of Paykit spec 3.1.
+/// `payer_certificates`: each verifies at the Dispatch, signed by alice's identity key, and a
+/// reader takes it; its own app takes Paykit's phone certificate and refuses each holding
+/// `paykit_pay` without `paykit_contacts` for the scope rule of Paykit spec 3.1.
 fn check_payer_certificates(keys: &Keys, d: &Value) {
     let alice = pubky(ALICE);
     let identity = keys.identity(&alice);
@@ -562,21 +579,15 @@ fn check_payer_certificates(keys: &Keys, d: &Value) {
                 permissions_for(c.scopes()).as_slice(),
                 "{name}"
             );
-            match verify_certificate(&doc, &alice) {
-                Ok(_) => {
-                    assert!(accepted, "{name}: Paykit takes it");
-                    assert_eq!(doc, cert_doc("phone"), "{name}");
-                }
-                Err(error) => {
-                    assert!(!accepted, "{name}: {error}");
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("paykit_pay requires paykit_contacts"),
-                        "{name}: {error}"
-                    );
-                    assert_eq!(quoted(&error.to_string()), st(case, "reason"), "{name}");
-                }
+            check_verdicts(case, &doc, &alice);
+            assert_eq!(st(case, "own"), verdict(accepted), "{name}");
+            if accepted {
+                assert_eq!(doc, cert_doc("phone"), "{name}");
+            } else {
+                assert!(
+                    st(case, "reason").contains("paykit_pay requires paykit_contacts"),
+                    "{name}"
+                );
             }
         }
     }
@@ -596,8 +607,8 @@ certificates of this file's certificates, which hold both beside paykit_request 
 paykit_request:shop1. refused are those certificates with paykit_settlements removed from \
 their scopes, and, last, the shop's with paykit_contacts removed, each with the permissions \
 its scopes need, signed again by bob's identity key: the Dispatch takes each \
-(dispatch_accepts), and Paykit's verifiers refuse each. reason is paykit-lib's wording at a \
-Paykit verifier.";
+(dispatch_accepts), a reader too, and its own app refuses each. reason is paykit-lib's \
+wording of that refusal.";
 
 /// The accepted cases of `payee_certificates`: the payee apps and their case names.
 const PAYEE_ACCEPTED: [(&str, &str); 2] = [
@@ -665,9 +676,9 @@ fn payee_certificates(keys: &Keys) -> Value {
 }
 
 /// `payee_certificates`: each verifies at the Dispatch, signed by bob's identity key with the
-/// permissions its scopes need; Paykit's verifiers take the shop's and the hosted app's
-/// certificates and refuse each without `paykit_settlements` or `paykit_contacts` for the
-/// scope rule of Paykit spec 3.1.
+/// permissions its scopes need, and a reader takes it; its own app takes the shop's and the
+/// hosted app's certificates and refuses each without `paykit_settlements` or
+/// `paykit_contacts` for the scope rule of Paykit spec 3.1.
 fn check_payee_certificates(keys: &Keys, d: &Value) {
     let bob = pubky(BOB);
     let identity = keys.identity(&bob);
@@ -701,14 +712,16 @@ fn check_payee_certificates(keys: &Keys, d: &Value) {
             permissions_for(c.scopes()).as_slice(),
             "{name}"
         );
-        match (verify_certificate(&doc, &bob), refusal) {
-            (Ok(_), None) => {
+        check_verdicts(case, &doc, &bob);
+        assert_eq!(st(case, "own"), verdict(refusal.is_none()), "{name}");
+        match refusal {
+            None => {
                 for scope in [SETTLEMENTS, CONTACTS] {
                     assert!(c.scopes().iter().any(|s| s == scope), "{name}");
                 }
                 assert_eq!(doc, cert_doc(app), "{name}");
             }
-            (Err(error), Some((removed, rule))) => {
+            Some((removed, rule)) => {
                 let mut expected = cert(keys.app(app)).body().clone();
                 let position = expected
                     .scopes
@@ -718,16 +731,14 @@ fn check_payee_certificates(keys: &Keys, d: &Value) {
                 expected.scopes.remove(position);
                 expected.permissions = permission_names(&permissions_for(&expected.scopes));
                 assert_eq!(c.body(), &expected, "{name}");
-                assert!(error.to_string().contains(rule), "{name}: {error}");
-                assert_eq!(quoted(&error.to_string()), st(case, "reason"), "{name}");
+                assert!(st(case, "reason").contains(rule), "{name}");
             }
-            (other, _) => panic!("{name}: {other:?}"),
         }
     }
 }
 
 const CERTIFICATES_DESCRIPTION: &str = "Wire 3.1, Dispatch wire 3.1: the certificate of \
-each app of keys.json, as Paykit's verifiers take it, in its carrying form (signed: body and \
+each app of keys.json, as the app itself and every reader take it, in its carrying form (signed: body and \
 sig). Each holds its app's keys, scopes and permissions as keys.json gives them, issued_at \
 2025-12-01T00:00:00.000Z and the app's expires_at, signed by its identity's key under \
 pubky-dispatch/v1/app-cert. The executor's and the phone's are Paykit's own, the accepted \
@@ -738,15 +749,17 @@ shop's being the accepted certificates of payee_certificates; the others \
 are the certificates every other case of this set signs again with scopes or permissions \
 changed. app is the app's name in keys.json.";
 
-/// `certificates` (Paykit wire 3.1): each app's certificate of this set, which Paykit's
-/// verifiers take.
+/// `certificates` (Paykit wire 3.1): each app's certificate of this set, which the app itself
+/// and every reader take.
 fn certificates(keys: &Keys) -> Value {
     let cases: Vec<Value> = keys
         .apps
         .iter()
         .map(|app| {
             let doc = cert_doc(&app.name);
-            verify_certificate(&doc, &app.identity).unwrap_or_else(|e| panic!("{}: {e}", app.name));
+            verify_certificate(&doc, &app.identity)
+                .and_then(|c| check_own_certificate(&c))
+                .unwrap_or_else(|e| panic!("{}: {e}", app.name));
             json!({
                 "app": app.name,
                 "name": format!("{} certificate", app.name),
@@ -861,20 +874,26 @@ pub(crate) fn generate(keys: &Keys) {
         ));
     }
     cases.push((
-        Place::Member("/certificate_rejections/cases"),
-        Value::Array(certificate_rejections(keys)),
+        Place::Member("/certificate_checks"),
+        json!({
+            "cases": certificate_checks(keys),
+            "description": CERTIFICATE_CHECKS_DESCRIPTION,
+        }),
     ));
     cases.push((
-        Place::Member("/labelled_scope_rejections/cases"),
-        Value::Array(labelled_scope_rejections(keys)),
+        Place::Member("/labelled_scope_rejections"),
+        json!({
+            "cases": labelled_scope_rejections(keys),
+            "description": LABELLED_SCOPE_REJECTIONS_DESCRIPTION,
+        }),
     ));
     let records = crate::common::with_generated("documents.json", &cases);
     cases.extend(app_record_cases(keys, &records));
     generated("documents.json", &cases);
 }
 
-/// The cases of `certificate_rejections`: their names, scopes and permissions.
-const CERTIFICATE_REJECTIONS: [CertCase; 3] = [
+/// The cases of `certificate_checks`: their names, apps, scopes and permissions.
+const CERTIFICATE_CHECKS: [CertCase; 5] = [
     (
         "extra: lists.manage kept after paykit_manage_contacts is gone",
         "wallet",
@@ -899,7 +918,7 @@ const CERTIFICATE_REJECTIONS: [CertCase; 3] = [
         ],
     ),
     (
-        "paykit_prune: held by no v0.2 certificate",
+        "paykit_prune: issued by no v0.2 signer",
         "wallet",
         &["paykit_pay", "paykit_contacts", "paykit_prune"],
         &[
@@ -909,11 +928,41 @@ const CERTIFICATE_REJECTIONS: [CertCase; 3] = [
             ADD,
         ],
     ),
+    (
+        "nine labelled scopes: one more than a v0.2 signer issues",
+        "hosted",
+        &[
+            "paykit_request:shop1",
+            "paykit_request:shop2",
+            "paykit_request:shop3",
+            "paykit_request:shop4",
+            "paykit_request:shop5",
+            "paykit_request:shop6",
+            "paykit_request:shop7",
+            "paykit_request:shop8",
+            "paykit_request:shop9",
+            "paykit_settlements",
+            "paykit_contacts",
+        ],
+        &[LISTS_READ, ADD],
+    ),
+    (
+        "a later version's: a scope v0.2 doesn't know, with a permission it brings",
+        "wallet",
+        &["paykit_pay", "paykit_contacts", "paykit_future"],
+        &[
+            Permission::ClaimsRead,
+            Permission::ClaimsWrite,
+            LISTS_READ,
+            LISTS_MANAGE,
+            ADD,
+        ],
+    ),
 ];
 
 /// The cases of `labelled_scope_rejections`: their names, scopes and the reason every
 /// verifier gives, in paykit-lib's wording.
-const LABELLED_SCOPE_REJECTIONS: [(&str, &[&str], &str); 5] = [
+const LABELLED_SCOPE_REJECTIONS: [(&str, &[&str], &str); 4] = [
     (
         "a label of 33 characters",
         &[
@@ -933,22 +982,6 @@ const LABELLED_SCOPE_REJECTIONS: [(&str, &[&str], &str); 5] = [
         "invalid: \"paykit_request:\" isn't a scope name or name:<sub>",
     ),
     (
-        "nine labelled scopes",
-        &[
-            "paykit_request:shop1",
-            "paykit_request:shop2",
-            "paykit_request:shop3",
-            "paykit_request:shop4",
-            "paykit_request:shop5",
-            "paykit_request:shop6",
-            "paykit_request:shop7",
-            "paykit_request:shop8",
-            "paykit_request:shop9",
-            "paykit_settlements", "paykit_contacts",
-        ],
-        "invalid: more than 8 labelled scopes",
-    ),
-    (
         "plain paykit_request beside a labelled scope",
         &["paykit_request", "paykit_request:shop1", "paykit_settlements", "paykit_contacts"],
         "invalid: paykit_request and paykit_request:shop1 together: paykit_request covers every paykit_request:<sub>",
@@ -966,26 +999,14 @@ fn signed_with(keys: &Keys, app: &str, scopes: &[&str], permissions: &[Permissio
         .sign_doc(labels::sig::APP_CERT, &[], body.to_json().unwrap())
 }
 
-/// `certificate_rejections` (Paykit wire 3.1): the wallet's certificate with scopes and
-/// permissions that aren't the list Paykit derives from its scopes.
-fn certificate_rejections(keys: &Keys) -> Vec<Value> {
-    CERTIFICATE_REJECTIONS
+/// `certificate_checks` (Paykit wire 3.1): certificates with scopes and permissions beyond or
+/// short of what a v0.2 signer issues.
+fn certificate_checks(keys: &Keys) -> Vec<Value> {
+    CERTIFICATE_CHECKS
         .iter()
         .map(|&(name, app, scopes, permissions)| {
-            let doc = signed_with(keys, app, scopes, permissions);
-            let owned: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
-            let identity = keys.app(app).identity;
-            let error = verify_certificate(&doc, &identity).unwrap_err().to_string();
-            json!({
-                "body": body_text(&doc),
-                "name": name,
-                "paykit_permissions": permission_names(&permissions_for(&owned)),
-                "permissions": permission_names(permissions),
-                "reason": quoted(&error),
-                "scopes": scopes,
-                "signed": signed_json(&doc),
-                "dispatch_accepts": AppCert::verify(&doc, &identity).is_ok(),
-            })
+            let c = reissued(keys, app, scopes, permissions);
+            certificate_case(&c, name, !name.starts_with("missing:"))
         })
         .collect()
 }
@@ -1001,6 +1022,8 @@ fn labelled_scope_rejections(keys: &Keys) -> Vec<Value> {
             json!({
                 "body": body_text(&doc),
                 "name": name,
+                "own": verdict(false),
+                "reader": verdict(false),
                 "reason": reason,
                 "scopes": scopes,
                 "signed": signed_json(&doc),
@@ -1070,8 +1093,8 @@ fn app_record_cases(keys: &Keys, file: &Value) -> [(Place<'static>, Value); 2] {
 }
 
 /// `multi_protocol_certificates` (Paykit wire 3.1, Dispatch wire 3.1 "Several protocols"):
-/// each certificate verifies at the Dispatch, and Paykit's verifiers take the accepted ones and
-/// refuse the others, for their permissions or their scopes.
+/// each certificate verifies at the Dispatch, and a reader takes it; its own app takes the
+/// accepted ones and refuses the others, for their permissions or their scopes.
 fn check_multi_protocol_certificates(d: &Value) {
     let bob = pubky(BOB);
     let m = &d["multi_protocol_certificates"];
@@ -1101,11 +1124,8 @@ fn check_multi_protocol_certificates(d: &Value) {
                     c.permissions()
                 );
             }
-            let verdict = verify_certificate(&doc, &bob);
-            assert_eq!(verdict.is_ok(), accepted, "{name}: {verdict:?}");
-            if let Err(error) = verdict {
-                assert_eq!(quoted(&error.to_string()), st(case, "reason"), "{name}");
-            }
+            check_verdicts(case, &doc, &bob);
+            assert_eq!(st(case, "own"), verdict(accepted), "{name}");
         }
     }
     // An accepted certificate holds Paykit's scopes beside another protocol's.
@@ -1113,18 +1133,15 @@ fn check_multi_protocol_certificates(d: &Value) {
         let scopes = strings(&case["scopes"]);
         !paykit_scopes(&scopes).is_empty() && holds_other_protocol(&scopes)
     }));
-    assert_eq!(arr(m, "accepted").len(), 2);
-    assert_eq!(arr(m, "refused").len(), 3);
-    // The extension prefix without paykit- is refused for its prefix alone: its scopes hold
-    // what paykit_request requires and its permissions are what they need.
-    let prefix = &arr(m, "refused")[2];
-    assert_eq!(
-        st(prefix, "reason"),
-        "invalid: a malformed extension or labelled selling scope"
-    );
-    assert_eq!(prefix["permissions"], prefix["paykit_permissions"]);
-    let mut valid = strings(&prefix["scopes"]);
-    valid.retain(|s| s != "paykit_ext:cap");
+    assert_eq!(arr(m, "accepted").len(), 3);
+    assert_eq!(arr(m, "refused").len(), 2);
+    // The extension prefix without paykit- names no Paykit scope, and no signer issues it.
+    let prefix = strings(&arr(m, "accepted")[2]["scopes"]);
+    assert!(paykit_lib::scopes::check_scopes(&prefix).is_err());
+    let valid: Vec<String> = prefix
+        .into_iter()
+        .filter(|s| s != "paykit_ext:cap")
+        .collect();
     paykit_lib::scopes::check_scopes(&valid).unwrap();
 }
 

@@ -9,10 +9,13 @@
 //! needs far less, and passes them with room to spare.
 
 use super::{
-    app_approval::by_link::Grants, method::Account, signer, storage::DeviceStore, wallet::host,
-    TestResult,
+    app_approval::by_link::Grants, method::Account, periods::Wallets, signer, storage::DeviceStore,
+    wallet::host, TestResult,
 };
-use crate::{fixture_relay::Relay, PaymentOptions, WalletEnrollment, WalletError, WalletScopes};
+use crate::{
+    fixture_relay::Relay, PaymentOptions, RecurringRequestStatus, StoppedBy, WalletEnrollment,
+    WalletError, WalletScopes,
+};
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::future::Future;
@@ -32,7 +35,7 @@ const GUARDED_STACK: usize = 160 * 1024;
 /// The stack of the steps a probe doesn't measure.
 const UNMEASURED_STACK: usize = 8 * 1024 * 1024;
 
-/// Names what a child process measures, as `name=bytes`: one export, or `lifecycle` for all.
+/// Names what a child process measures, as `name=bytes`: one call, or `lifecycle` for all.
 const PROBE: &str = "PAYKIT_FFI_CALLER_STACK_PROBE";
 
 /// Every export the lifecycle calls, in its order.
@@ -56,6 +59,7 @@ const EXPORTS: &[&str] = &[
     "leave_dispatch",
     "restore_own_signer",
     "take_over_signing",
+    "start_account_again",
     "approve_own_enrollment",
     "review_app",
     "approve_app",
@@ -63,6 +67,10 @@ const EXPORTS: &[&str] = &[
     "apps",
     "revoke_app",
 ];
+
+/// The calls that end a subscription, in their order: its cancellation, and the resume that
+/// finishes it.
+const CANCELLATION: &[&str] = &["cancel_request", "resume_cancelled"];
 
 /// Drive `future` to its end on this thread, as a foreign caller does: it is moved to the
 /// heap, polled here, and this thread sleeps between its wakes. No runtime of its own.
@@ -336,11 +344,52 @@ async fn own_key(world: &World) -> TestResult {
         block_on(host.restore_own_signer(key, approved.signer_id))
     })
     .await?;
-    call("take_over_signing", move || {
-        block_on(restoring.take_over_signing(secret))
+    let (host, key) = (restoring.clone(), secret.clone());
+    let signing = call("take_over_signing", move || {
+        block_on(host.take_over_signing(key))
+    })
+    .await?;
+    let held = world
+        .files()
+        .identity_doc(&id.public())
+        .ok_or("no identity.json")?;
+    let loss = crate::AccountLoss {
+        dispatch_origin: held.inbox().url.clone(),
+        generation: held.generation(),
+        reason: crate::AccountLossReason::DataContradicts,
+    };
+    let (id, origin) = (Some(signing.signer_id), loss.dispatch_origin.clone());
+    call("start_account_again", move || {
+        block_on(restoring.start_account_again(secret, id, origin, Some(loss)))
     })
     .await?;
     Ok(())
+}
+
+/// A subscription's end through the exports: its user cancels while the Dispatch doesn't
+/// answer, and the next resume finishes what the call left (Paykit spec 8.2, "Ending").
+async fn cancelled_subscription(world: &World) -> TestResult {
+    let wallets = Box::pin(Wallets::open(world, false)).await?;
+    let id = wallets.send_request("btc", true).await?;
+    world.unreachable("POST", "/ops");
+    let (cancelling, request) = (wallets.payer.clone(), id.clone());
+    let unanswered = call("cancel_request", move || {
+        block_on(cancelling.cancel_request(request, None))
+    })
+    .await;
+    assert!(
+        matches!(&unanswered, Err(WalletError::OutcomeUnknown { failure }) if failure.kept_batch().is_some()),
+        "{unanswered:?}"
+    );
+    let resuming = wallets.payer.clone();
+    call("resume_cancelled", move || {
+        block_on(resuming.resume_payments())
+    })
+    .await?;
+    let ended = wallets.request(&id).await?;
+    assert!(matches!(ended.status, RecurringRequestStatus::Cancelled));
+    assert_eq!(ended.stopped_by, Some(StoppedBy::Payer));
+    wallets.close().await
 }
 
 /// Whether the probe `name` ends well with `stack` bytes, run in a child process of this
@@ -435,11 +484,18 @@ fn test_caller_stack_probe() {
             .unwrap();
         return;
     }
+    let all = name == "lifecycle";
+    let cancellation = CANCELLATION.contains(&name);
     assert!(
-        name == "lifecycle" || EXPORTS.contains(&name),
+        all || cancellation || EXPORTS.contains(&name),
         "no probe {name}"
     );
-    super::wallet::run(Backend::Scripted, lifecycle);
+    if !cancellation {
+        super::wallet::run(Backend::Scripted, lifecycle);
+    }
+    if all || cancellation {
+        super::wallet::run(Backend::Scripted, cancelled_subscription);
+    }
 }
 
 #[test]
@@ -457,6 +513,7 @@ fn test_caller_stack_lifecycle_fits_a_swift_worker() {
 fn test_caller_stack_each_export_fits_the_guard() {
     let overflowed: Vec<String> = EXPORTS
         .iter()
+        .chain(CANCELLATION)
         .filter_map(|name| {
             passes(name, GUARDED_STACK)
                 .err()

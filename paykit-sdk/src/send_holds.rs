@@ -153,7 +153,7 @@ pub(crate) fn deny_decision(delivery: &DeliveryView<'_>) -> Result<DenyDecision>
 ///   each payment reported by its proof.
 pub(crate) fn may_deliver(delivery: &DeliveryView<'_>, kind: Kind) -> Result<bool> {
     let cert = delivery.cert();
-    if paykit_lib::scopes::check_certificate(cert).is_err()
+    if paykit_lib::scopes::check_own_certificate(cert).is_err()
         || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
     {
         return Ok(false);
@@ -270,6 +270,14 @@ struct ClockState {
     lists_read: Option<(u64, u64)>,
 }
 
+/// The time an operation observed with the device clock then, by which it ages, and whether
+/// its read failed, so none of those that go on with it reads again.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CarriedTime {
+    pub(crate) observed: Option<(u64, u64)>,
+    pub(crate) failed: bool,
+}
+
 impl DeliveryClock {
     /// Begin an operation unless one is under way. Whether this call began it.
     fn begin(&self) -> bool {
@@ -343,6 +351,29 @@ impl DeliveryClock {
                 let at_ms = earlier.map_or(at_ms, |earlier| earlier.max(at_ms));
                 state.observed = Some((op, at_ms, now_ms));
             }
+        }
+    }
+
+    /// What the current operation knows of the service time, for the sends it leaves to later
+    /// ones ([`Paykit::send_step`]).
+    pub(crate) fn carried(&self) -> CarriedTime {
+        let observed = self.state.lock().ok().and_then(|state| {
+            let (op, at_ms, then) = state.observed?;
+            (state.current == Some(op)).then_some((at_ms, then))
+        });
+        CarriedTime {
+            observed,
+            failed: self.has_failed(),
+        }
+    }
+
+    /// Let the current operation, which just began, go on with what an earlier one knew.
+    pub(crate) fn carry(&self, time: CarriedTime) {
+        if let Some((at_ms, then)) = time.observed {
+            self.observe(at_ms, then);
+        }
+        if time.failed {
+            self.read_failed();
         }
     }
 
