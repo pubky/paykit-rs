@@ -2421,6 +2421,26 @@ pub(super) async fn attempt_after_withdrawal(
 }
 
 #[tokio::test]
+async fn test_executor_prices_a_billing_period_when_accepting_a_subscription() {
+    use crate::period_payments::{monthly, requested};
+    use paykit_sdk::{EndpointSource, PaidFor};
+
+    let mut terms = terms();
+    terms.allowed_payment_endpoint_identifiers =
+        Some(vec![crate::common::endpoint("btc-lightning-bolt11")]);
+    let (w, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(crate::common::store(), terms)).await;
+    let request = Box::pin(requested(&w, &mut shop, &mut payer, monthly())).await;
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::destinations::handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
+}
+
+#[tokio::test]
 async fn test_executor_pays_the_period_of_its_accepted_subscription() {
     use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
     use paykit_sdk::{PeriodPrice, ReceiptsOf, Refusal};
