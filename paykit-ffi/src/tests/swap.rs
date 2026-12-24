@@ -1065,7 +1065,7 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
         .await?;
     put_past_rules(&wallet, provider, |record| {
         match end {
-            End::None => contract(record),
+            End::None | End::Crossed => contract(record),
             End::Unfunded => {
                 contract(record);
                 record["unfunded"] = json!(true);
@@ -1139,7 +1139,27 @@ async fn conflicting_copies(world: &World, end: End) -> TestResult {
     let write = |read: &str, mine: &Value| {
         laptop.swap_write_record(Some(read.to_owned()), mine.to_string())
     };
-    let written = write(&conflicted.json, &mine).await;
+    let written = if matches!(end, End::Crossed) {
+        world.hold_back_next("POST", "/ops");
+        let meanwhile = async {
+            while world.held_back_now() < 1 {
+                tokio::task::yield_now().await;
+            }
+            let put = put_past_rules(&wallet, provider, |record| {
+                record["detail"] = json!("lockup_pending");
+                record["uploaded"] = json!(false);
+                record["funding_started"] = json!(false);
+            })
+            .await;
+            world.let_go();
+            put
+        };
+        let (written, put) = tokio::join!(write(&conflicted.json, &mine), meanwhile);
+        put?;
+        written
+    } else {
+        write(&conflicted.json, &mine).await
+    };
     assert!(
         matches!(written, Ok(SwapWrite::Written { .. })),
         "{written:?}"
@@ -1390,6 +1410,8 @@ enum End {
     TimedOut,
     Refused,
     Compacted,
+    /// None, and another device's unmarked write drops the copies while the laptop's is on its way.
+    Crossed,
 }
 
 #[test]
@@ -1403,6 +1425,13 @@ fn test_swap_record_write_over_conflicting_copies_undoes_a_timeout() {
 fn test_swap_record_write_over_conflicting_copies_marks_it() {
     run(Backend::Scripted, async |world: &World| {
         conflicting_copies(world, End::None).await
+    });
+}
+
+#[test]
+fn test_swap_record_write_marks_the_copies_that_another_one_dropped_meanwhile() {
+    run(Backend::Scripted, async |world: &World| {
+        conflicting_copies(world, End::Crossed).await
     });
 }
 

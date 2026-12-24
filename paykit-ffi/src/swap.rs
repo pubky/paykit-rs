@@ -618,15 +618,17 @@ impl NativeWallet {
     /// A write over conflicting copies removes the others, so it marks the record `disputed`
     /// and `uploaded`, and takes back its `final_at` and the user's mark that the swap pays no
     /// Paykit request (Section 6, `disputed`): a removed copy may have shown a funding, a claim
-    /// or a payment. Any write does that, an unchanged one included. The bindings keep the mark:
+    /// or a payment. Any write that goes through does that, an unchanged one included; one that
+    /// answers [`SwapWrite::AwaitsRecovery`] leaves the copies. The bindings keep the mark:
     /// the host can't clear it, and sets it only on a record it rebuilds, with no `read`
     /// (Section 9.2), which then loses `final_at` and that user's mark too, also where another
-    /// device wrote the record meanwhile. A disputed record is never compacted (invalid
-    /// input), and the host sets its `final_at` only on evidence of payment, a claim or refund
-    /// with 6 confirmations, or `user_resolved`. A compacted copy is final whatever the others
-    /// show: the current one stays as it is, and one the host read before, as `read`, or
-    /// rebuilds with none replaces a disputed, uploaded or rebuilt record whole. Both only gain the txids and the preimage
-    /// of the other.
+    /// device wrote the record meanwhile. The bindings set it themselves on a record written
+    /// where the Dispatch holds none, with no contract and no refusal that shows its end. A
+    /// disputed record is never compacted (invalid input), and the host sets its `final_at` only
+    /// on evidence of payment, a claim or refund with 6 confirmations, or `user_resolved`. A
+    /// compacted copy is final whatever the others show: the current one stays as it is, and one
+    /// the host read before, as `read`, or rebuilds with none replaces a disputed, uploaded or
+    /// rebuilt record whole. Both only gain the txids and the preimage of the other.
     ///
     /// The bindings fence the two writes a deadline guards (`server_time_in`, Dispatch wire
     /// 6.3), so the host can't forget to: the first contract, unless recovered, ends at the
@@ -634,11 +636,13 @@ impl NativeWallet {
     /// swap, `observed.funding_txid` on a submarine one) at the contract's funding deadline.
     /// Funding evidence without a contract is invalid input, and so is the first one of a swap
     /// that pays a Paykit attempt, which only [`Self::swap_fund_payment`] writes. Nobody funds
-    /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record.
+    /// a recovered contract, so `funding_started` is refused on a recovered or uploaded record,
+    /// except on one the host rebuilds, with no `read`: it keeps what the other store holds.
     ///
     /// `recovered` is written with the contract and never after it: `true` exactly for a contract
-    /// rebuilt where the Dispatch holds no record, which sets `uploaded` too, or recovered over a record a provider loss
-    /// may have overtaken or the user resolved. Anything else is invalid input.
+    /// rebuilt where the Dispatch holds no record, which sets `uploaded` too, or recovered over a
+    /// record a provider loss may have overtaken or the user resolved. Anything else is invalid
+    /// input.
     pub async fn swap_write_record(
         &self,
         read: Option<String>,
@@ -680,13 +684,33 @@ pub(crate) async fn write_record(
             .as_ref()
             .is_none_or(|read| read.compacted == mine.compacted);
     let was_uploaded = mine.uploaded || read.as_ref().is_some_and(|read| read.uploaded);
+    // One read before is final as it was: the host adds only what was seen since.
+    if let Some(read) = read.as_ref().filter(|_| holds_compacted) {
+        mine = SwapRecord {
+            observed: Observed {
+                funding_txid: mine
+                    .observed
+                    .funding_txid
+                    .or(read.observed.funding_txid.clone()),
+                claim_txid: mine
+                    .observed
+                    .claim_txid
+                    .or(read.observed.claim_txid.clone()),
+            },
+            preimage: mine.preimage.or(read.preimage.clone()),
+            ..read.clone()
+        };
+    }
     // Rebuilt from another store, whose copies may have shown more (Section 9.2). A record
     // another device wrote meanwhile takes the mark too.
     let rebuilds = read.is_none();
-    let rebuilds_disputed = rebuilds && disputed(&mine);
+    let mut rebuilds_disputed = rebuilds && disputed(&mine);
     // Its contract is the recovery that a record with none waits for, and comes with all the
     // other store holds.
     let rebuilds_contract = rebuilds && mine.contract.is_some() && mine.recovered == Some(true);
+    // Conflicting copies an earlier round saw: another device's write may have dropped them
+    // meanwhile without the mark.
+    let mut saw_copies = false;
     let mut last = None;
     for _ in 0..WRITE_ROUNDS {
         let held = fresh(app, &target).await?;
@@ -708,9 +732,12 @@ pub(crate) async fn write_record(
         if funds && compacted {
             return Err(own_failure(SWAP_NOT_FUNDABLE));
         }
+        let conflicts = held.as_ref().is_some_and(may_lack);
         let settles = !compacted
-            && stored.is_some()
-            && (rebuilds_disputed || held.as_ref().is_some_and(may_lack));
+            && stored.as_ref().is_some_and(|stored| {
+                rebuilds_disputed || conflicts || saw_copies && !disputed(stored)
+            });
+        saw_copies |= conflicts;
         let over_upload = match &held {
             Some(held) => settles || !compacted && upload_current(app, held).await?,
             None => false,
@@ -762,6 +789,9 @@ pub(crate) async fn write_record(
             if rebuilds && stored.holds_contract() && mine.recovered == Some(true) {
                 mine.recovered = stored.recovered;
             }
+            if rebuilds {
+                keep_as_stored(stored, &mut mine);
+            }
             // The user marks a disputed record as it is now, never through a merge.
             let mut base = stored.clone();
             if settles {
@@ -805,8 +835,13 @@ pub(crate) async fn write_record(
             }
         } else {
             // Rebuilt from another store after a provider loss: nothing missing from it is
-            // evidence (Section 9.2).
-            let marked = disputed(&mine);
+            // evidence (Section 9.2). With no contract it is disputed, unless its refusal shows
+            // its end: `swap_commit` alone writes the record of a new swap.
+            rebuilds_disputed |= disputed(&mine)
+                || !rebuilds_compacted
+                    && !mine.holds_contract()
+                    && !crate::swap_payment::refused(&mine);
+            let marked = rebuilds_disputed;
             mine.uploaded = if rebuilds_compacted {
                 was_uploaded
             } else {
@@ -827,7 +862,7 @@ pub(crate) async fn write_record(
         let fence = if whole {
             None
         } else {
-            fence_of(stored.as_ref(), &mine, funds)?
+            fence_of(stored.as_ref(), &mine, funds, rebuilds)?
         };
         let conditions = fence
             .map(|end| vec![server_time_in(None, Some(end))])
@@ -878,6 +913,25 @@ fn mark_disputed(mine: &mut SwapRecord, marked: bool, stored: Option<&SwapRecord
 
 fn names_attempt(link: &PaykitLink) -> bool {
     link.attempt_id.is_some()
+}
+
+/// Take from `stored` how `mine`, rebuilt from another store, keeps what both hold: the time the
+/// quote was checked, and each kept message of the same bytes. The stores differ there by design:
+/// a listed quote is judged at its own `created_at`, and a contract met in a `swap.status` or
+/// `swap.list` has no acceptance time (Section 6, "Kept messages").
+fn keep_as_stored(stored: &SwapRecord, mine: &mut SwapRecord) {
+    fn keep(stored: Option<&KeptMessage>, mine: Option<&mut KeptMessage>) {
+        if let (Some(stored), Some(mine)) = (stored, mine) {
+            if stored.msg == mine.msg {
+                *mine = stored.clone();
+            }
+        }
+    }
+    if stored.quote_checked_at.is_some() && mine.quote == stored.quote {
+        mine.quote_checked_at = stored.quote_checked_at.clone();
+    }
+    keep(stored.commit.as_ref(), mine.commit.as_mut());
+    keep(stored.contract.as_ref(), mine.contract.as_mut());
 }
 
 /// Let the compacted copy `mine` replace the disputed, uploaded or rebuilt `stored` whole, with
@@ -934,11 +988,12 @@ fn recovery_fits(stored: Option<&SwapRecord>, mine: &SwapRecord, over_upload: bo
 /// The fence of a write of `mine` over `stored` (Section 6): the first contract's ends at the
 /// quote's `valid_until`, the first funding evidence's at the funding deadline. A recovered
 /// contract and an uploaded record, whose missing members prove nothing, carry none: nobody
-/// funds them.
+/// funds them. One that `rebuilds` keeps the evidence of another store (Section 9.2).
 fn fence_of(
     stored: Option<&SwapRecord>,
     mine: &SwapRecord,
     funds: bool,
+    rebuilds: bool,
 ) -> Result<Option<u64>, WalletError> {
     let funding = funding_evidence(mine) && !stored.is_some_and(funding_evidence);
     // Judged on what this write replaces: the record may have changed since the caller read it,
@@ -957,7 +1012,7 @@ fn fence_of(
     let recovery = mine.uploaded || mine.recovered == Some(true);
     let pays = mine.paykit.as_ref().is_some_and(|p| p.attempt_id.is_some());
     let refused = if recovery {
-        mine.dir == Dir::Reverse
+        mine.dir == Dir::Reverse && !rebuilds
     } else {
         pays && !funds
     };

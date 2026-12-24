@@ -909,7 +909,10 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
             Some(_) => read.conflicting,
             None => true,
         };
-        let ended = claim_done || record.user_resolved || submarine && !unpaid;
+        // A contract recovered after the user's word ends only on evidence of its own, which the
+        // record then shows as final.
+        let resolved = record.user_resolved && record.recovered != Some(true);
+        let ended = claim_done || read.is_final() || resolved || submarine && !unpaid;
         return !record.holds_contract() || !ended || unpaid && open;
     }
     if !record.holds_contract() {
@@ -1075,6 +1078,27 @@ mod tests {
             ),
             (
                 json!({"disputed": true, "uploaded": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // A contract recovered after the user's word ends on evidence of its own.
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true,
+                    "final_at": final_at}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // Final once the provider's refund confirmed.
+            (
+                json!({"disputed": true, "final_at": final_at}),
                 false,
                 Claim::Quiet,
                 false,

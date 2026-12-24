@@ -142,8 +142,7 @@ pub fn swap_payment_outcome(
         );
     // Nothing a doubted record says ends the payment: only the chain or the user does.
     if doubted {
-        let ended = record.holds_contract() && spent_elsewhere
-            || record.user_resolved && facts.earlier_funding_ruled_out;
+        let ended = spent_elsewhere || record.user_resolved && facts.earlier_funding_ruled_out;
         return Ok(match (ended, record.holds_contract()) {
             (true, _) => Failed,
             (false, true) => Pending,
