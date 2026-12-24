@@ -34,6 +34,7 @@ mod statement;
 mod storage;
 mod swap;
 mod swap_payment;
+mod swap_quotes;
 mod turns;
 mod wallet;
 

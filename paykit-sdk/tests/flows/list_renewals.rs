@@ -136,7 +136,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
             .unwrap();
         left = Some("lno1new".to_owned());
     }
-    assert!(lists_signed_to(&other, &payer).await.last().unwrap().2);
+    assert!(!lists_signed_to(&other, &payer).await.is_empty());
     if read {
         receive_and_send(&mut shop).await;
     }
@@ -165,7 +165,7 @@ async fn ended_by_another_copy(ended: Ended, asked: Asked, read: bool, deleted: 
         receive_and_send(&mut shop).await;
         assert_eq!(
             lists_signed_to(&shop, &payer).await,
-            [(version(1), vec!["lno1old".to_owned()], true)],
+            [(version(1), vec!["lno1old".to_owned()])],
             "{case}"
         );
     }
@@ -263,11 +263,11 @@ async fn test_list_request_is_answered_only_by_the_copy_that_published_last() {
     receive_and_send(&mut shop).await;
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
-        [(version(1), vec!["lno1old".to_owned()], true)]
+        [(version(1), vec!["lno1old".to_owned()])]
     );
     assert_eq!(
         lists_signed_to(&other, &payer).await.pop().unwrap(),
-        (version(4), vec!["lno1new".to_owned()], true)
+        (version(4), vec!["lno1new".to_owned()])
     );
     buyer.receive(None).await.unwrap();
     assert_eq!(paid(&w, &mut buyer).await.as_deref(), Some("lno1new"));
@@ -366,7 +366,7 @@ async fn test_list_answer_whose_result_was_lost_still_counts_as_the_shops_own() 
     for _ in 0..3 {
         receive_and_send(&mut shop).await;
     }
-    let offer = |counter| (version(counter), vec!["lno1offer".to_owned()], true);
+    let offer = |counter| (version(counter), vec!["lno1offer".to_owned()]);
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
         [offer(1), offer(2), offer(3)]
@@ -465,8 +465,8 @@ async fn continued_after(moves: u64, asked: Asked) {
     assert_eq!(
         lists_signed_to(&shop, &payer).await,
         [
-            (version(1), vec!["lno1offer".to_owned()], true),
-            (newest, vec!["lno1offer".to_owned()], true),
+            (version(1), vec!["lno1offer".to_owned()]),
+            (newest, vec!["lno1offer".to_owned()]),
         ],
         "{case}"
     );
@@ -754,8 +754,8 @@ async fn test_list_renewals_pass_over_counters_with_no_version_left() {
         inject_raw_value(&w.bob, "shop", &mut shop, &at, &taken.to_json().unwrap()).await;
         shop.receive(None).await.unwrap();
         shop.publish_list_to(to, offered("lno1new")).await.unwrap();
-        let (version, _, accepted) = lists_signed_to(&shop, &to).await.pop().unwrap();
-        assert_eq!((version.counter(), accepted), (MAX_INT, true));
+        let (version, _) = lists_signed_to(&shop, &to).await.pop().unwrap();
+        assert_eq!(version.counter(), MAX_INT);
         last.push(key);
     }
     let healthy = shared_with_new_contact(&w, &mut shop, "healthy", 1).await;
@@ -883,7 +883,7 @@ async fn test_list_withdrawal_goes_past_its_own_expiry() {
     shop.flush().await.unwrap();
     assert_eq!(
         lists_signed_to(&shop, &payer).await.pop().unwrap(),
-        (version(2), Vec::new(), true)
+        (version(2), Vec::new())
     );
 }
 

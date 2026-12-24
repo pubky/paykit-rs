@@ -69,7 +69,7 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, StoredMessage};
-use paykit_lib::Body;
+use paykit_lib::{Body, Kind};
 use pubky_dispatch_client::app::{
     AppError, AppEvent, OpBatch, ParkReason, RecordContent, Refusal as ClientRefusal,
 };
@@ -460,6 +460,85 @@ pub(crate) fn parked_message(
 }
 
 impl Paykit {
+    /// Whether an entry the client stores from `payee` is a cancellation or an
+    /// `allowance_end` whose stop this app doesn't keep yet, whatever it is stored for: until
+    /// then nothing else refuses the payment it stops (Paykit spec 8.1, "Messages not judged
+    /// yet"). With its stop kept, the request or the Allowance it names refuses payment itself,
+    /// and the payee's other payments go on. A stored entry of another kind says nothing.
+    ///
+    /// Whether an entry reads, and one whose sender couldn't be checked, is
+    /// [`pubky_dispatch_client::app::App::has_undecided_from`]'s answer. Nothing is read from
+    /// the store unless `payee`'s cancellation or `allowance_end` is stored.
+    pub(crate) async fn stores_unkept_stop(&mut self, payee: &[u8; 32]) -> Result<bool> {
+        let own = self.identity();
+        for summary in self.app.parked_entries().await? {
+            if !summary.readable {
+                continue;
+            }
+            let Some(entry) = self.app.parked_entry(summary.stored_id).await? else {
+                continue;
+            };
+            let other_kind = |message: &pubky_dispatch_core::message::Message| {
+                message.kind != Kind::PaymentRequestCancellation.as_str()
+                    && message.kind != Kind::AllowanceEnd.as_str()
+            };
+            if entry.sender != *payee || entry.message.as_ref().is_some_and(other_kind) {
+                continue;
+            }
+            // One that fails the message's own checks is dropped by them, never applied.
+            let Some(stop) = parked_message(&entry, &own) else {
+                continue;
+            };
+            if !self.keeps_stop_of(&stop).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
+    /// stopped already as every payment reads it: by the record this app holds, or by a stop it
+    /// keeps for the record (Paykit spec 8.1, 8.3). True as well for a cancellation that stops
+    /// no payment of this identity, whatever becomes of it: a payer's, of a request this
+    /// identity sent, or one from an app that can't cancel the request held (Paykit spec 3.4).
+    async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
+        if let Some(id) = crate::allowances::named_allowance(stop.body()) {
+            let target = crate::allowances::allowance_target(&stop.sender(), id);
+            let record = self.app.record_key(&target)?;
+            return Ok(Box::pin(self.stopped_as(&record)).await?.is_some()
+                || Box::pin(self.allowance_stopped(&record)).await?);
+        }
+        if !crate::requests::payee_cancels(stop) {
+            return Ok(true);
+        }
+        let Some(request) = named_request(stop) else {
+            return Ok(false);
+        };
+        let target = ActivityTarget::payer(natural_key::request_record(&stop.sender(), &request));
+        let record = self.held_activity(&target).await?;
+        if record.as_ref().is_some_and(crate::requests::cancelled)
+            || !crate::requests::stop_applies(stop, record.as_ref())
+        {
+            return Ok(true);
+        }
+        let sale = ActivityTarget::payee(
+            natural_key::request_record(&self.identity(), &request),
+            stop.body().label(),
+        );
+        let sale = self.held_activity(&sale).await?;
+        if sale
+            .as_ref()
+            .and_then(crate::requests::request_of)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let kept = self.kept_stop_copies(&target).await?;
+        Ok(kept
+            .values()
+            .any(|(_, kept)| crate::requests::stop_applies(kept, record.as_ref())))
+    }
+
     /// The note kept at `key`, read whole and bound to it ([`StoredNote::bound`]).
     async fn stored_note(&self, key: &str) -> Result<Option<StoredNote>> {
         self.local_get::<StoredNote>(key).await
@@ -2030,22 +2109,9 @@ impl Paykit {
             return Ok(Placed::Not);
         }
         match content {
-            None | Some(RecordContent::Deleted) => {
+            None => {
                 if !creates {
                     return Ok(Placed::Not);
-                }
-                // Held deleted at an app that saw its messages, or a payee record whose delete
-                // holds its credit (`ch/`): the message is one for the record it saw, written
-                // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
-                // listed yet"; `receive::place`). The local writes the caller staged with it,
-                // a kept copy's drop among them, go all the same.
-                if content.is_some()
-                    && (self.app.record_seen(&key).await?.is_some()
-                        || (target.side.side() == paykit_lib::records::ActivitySide::Payee
-                            && self.payee_deletion_held(&key).await?))
-                {
-                    self.local_commit(locals).await?;
-                    return Ok(Placed::Done);
                 }
                 // A request that would open its payer's record is judged by the limit on
                 // requests not yet accepted, at its own times, once any kept batch of it is
@@ -2084,7 +2150,9 @@ impl Paykit {
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
             // within its window.
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
-            Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
+            // A delete is never taken, so it never reads as a record never written (Paykit spec
+            // 6, "A delete is never taken").
+            Some(RecordContent::Deleted | RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
                 let Some(record) = self.held_activity(target).await? else {
                     return Ok(Placed::Not);

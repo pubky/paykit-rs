@@ -6,12 +6,12 @@
 //! shows, and wouldn't look at the deny list.
 
 use crate::swap::{
-    closed_while_read, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
+    closed_while_read, disputed, quote_of, sent_key, target, unhex, upload_current, SENT_PREFIX,
 };
 use crate::WalletError;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{
-    AppError, Delivery, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, QueuedMessage,
+    AppError, KeptBatchStatus, KeptReason, LocalWrite, OpBatch, OutboxDelivery, QueuedMessage,
     RecordContent, RecordRead, RecordTarget, Refusal, ReplyGrantOnRelease, SharedRecord,
     DEFAULT_CALL_BUDGET_MS,
 };
@@ -113,8 +113,11 @@ pub(crate) async fn after_final(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    let read = ReadNow { record, upload };
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
     Ok(end_seen(&read).map(|end| LocalWrite::Put {
         key: after_final_key(hash),
         value: end.to_vec(),
@@ -373,15 +376,17 @@ pub(crate) async fn send_requests(
     let mut waiting = Vec::new();
     for queued in waiting_requests(app).await? {
         if goes(&queued.to) {
-            waiting.push((tries(app, &queued.msg_id).await?, queued));
+            if let Some(owed) = app.app().outbox_delivery(&queued.msg_id).await? {
+                waiting.push((owed, queued));
+            }
         }
     }
-    waiting.sort_by_key(|(tries, _)| *tries);
+    waiting.sort_by_key(|(owed, _)| owed.tries);
     let mut failed = None;
     let mut lists_read = false;
     let mut ungranted = Vec::new();
     let mut undelivered = Vec::new();
-    for (tried, queued) in waiting {
+    for (before, queued) in waiting {
         let route = (queued.to, queued.kind.clone());
         if undelivered.contains(&route) {
             continue;
@@ -405,8 +410,10 @@ pub(crate) async fn send_requests(
         }
         match send(app, &queued).await {
             // One that made no try, as when the service's time can't be read for it, says
-            // nothing of the provider.
-            Ok(Some(tries)) if tries > tried => undelivered.push(route),
+            // nothing of the provider. A try that still doesn't reach it may not be counted.
+            Ok(Some(owed)) if owed.unreached || owed.tries > before.tries => {
+                undelivered.push(route);
+            }
             Ok(_) => {}
             Err(error) => {
                 // What failed may have left it let go, or the store to be read again.
@@ -474,26 +481,19 @@ fn held_back(blocked: Option<bool>, mark: Option<u8>) -> bool {
     }
 }
 
-/// How many times the queued message `msg_id` was tried.
-async fn tries(app: &Paykit, msg_id: &str) -> Result<u64, AppError> {
-    Ok(match app.app().delivery(msg_id).await? {
-        Some(Delivery::Queued { tries, .. }) => tries,
-        _ => 0,
-    })
-}
-
 /// Let the request `queued` go, try it once, and hold it again unless it left the queue: only
-/// after a next flush's checks is it tried again. Returns how many times it was tried by now,
-/// `None` once it left.
-async fn send(app: &mut Paykit, queued: &QueuedMessage) -> Result<Option<u64>, AppError> {
+/// after a next flush's checks is it tried again. Returns where its delivery is now, `None`
+/// once it left.
+async fn send(
+    app: &mut Paykit,
+    queued: &QueuedMessage,
+) -> Result<Option<OutboxDelivery>, AppError> {
     let swap = app.app_mut();
     swap.release_message(PROTOCOL, &queued.msg_id, ReplyGrantOnRelease::Withheld)
         .await?;
     swap.flush_message(&queued.msg_id).await?;
-    if !swap.hold_message(PROTOCOL, &queued.msg_id).await? {
-        return Ok(None);
-    }
-    tries(app, &queued.msg_id).await.map(Some)
+    swap.hold_message(PROTOCOL, &queued.msg_id).await?;
+    swap.outbox_delivery(&queued.msg_id).await
 }
 
 /// Whether the waiting request `queued` may go now: its grant is written, or it goes with none.
@@ -776,6 +776,8 @@ struct ReadNow {
     /// Its missing members prove nothing: its current write is an upload after a provider
     /// loss, or uploads conflict with it.
     upload: bool,
+    /// Uploads conflict with it, and stand until a newer write.
+    conflicting: bool,
 }
 
 /// The record of the swap of `quote_id`, read now: `None` when there is none, or when the
@@ -799,8 +801,12 @@ async fn read_now(
     let Some(record) = trusted_record(&held) else {
         return Ok(None);
     };
-    let upload = held.divergent || upload_current(app, &held).await?;
-    Ok(Some((ReadNow { record, upload }, at_ms.unwrap_or(0))))
+    let read = ReadNow {
+        upload: held.divergent || upload_current(app, &held).await?,
+        conflicting: held.divergent,
+        record,
+    };
+    Ok(Some((read, at_ms.unwrap_or(0))))
 }
 
 /// One read of the record at `target`, for [`read_now`].
@@ -871,14 +877,26 @@ pub(crate) fn trusted_record(held: &SharedRecord) -> Option<SwapRecord> {
 
 impl ReadNow {
     /// A timeout pair an upload carries is final no longer: the swap may have been funded
-    /// after all (Section 6, "Several devices").
+    /// after all (Section 6, "Several devices"). A compacted copy stays final.
     fn pair_undone(&self) -> bool {
-        self.upload && self.record.unfunded && self.record.timed_out && !self.record.uploaded
+        self.record.compacted.is_none()
+            && self.upload
+            && self.record.unfunded
+            && self.record.timed_out
+            && !self.record.uploaded
     }
 
-    /// Whether the swap is final.
+    /// Whether the record counts as disputed (Section 6, `disputed`): it is marked, or its
+    /// copies conflict now. A compacted copy never does.
+    fn disputed(&self) -> bool {
+        self.record.compacted.is_none() && (self.conflicting || disputed(&self.record))
+    }
+
+    /// Whether the swap is final. A write over conflicting copies takes `final_at` back, so it
+    /// dates no end while they stand.
     fn is_final(&self) -> bool {
-        self.record.final_at.is_some() && !self.pair_undone()
+        let taken_back = self.conflicting && self.record.compacted.is_none();
+        self.record.final_at.is_some() && !self.pair_undone() && !taken_back
     }
 
     /// Whether the time to fund the recorded contract has passed (Section 5): from its
@@ -929,6 +947,23 @@ fn needs_provider(read: &ReadNow, claim: Claim, now_ms: u64) -> bool {
     let claim_done = matches!(claim, Claim::Done);
     if record.compacted.is_some() {
         return false;
+    }
+    if read.disputed() {
+        // Only evidence of payment, the lockup's spend or the user's word ends it, and only the
+        // provider shows whether a submarine swap paid.
+        let submarine = record.dir == Dir::Submarine;
+        let unpaid = submarine && record.preimage.is_none();
+        let open = match &record.paykit {
+            Some(link) if link.attempt_id.is_some() => !read.is_final(),
+            // The write over conflicting copies takes the user's mark back.
+            Some(_) => read.conflicting,
+            None => true,
+        };
+        // A contract recovered after the user's word ends only on evidence of its own, which the
+        // record then shows as final.
+        let resolved = record.user_resolved && record.recovered != Some(true);
+        let ended = claim_done || read.is_final() || resolved || submarine && !unpaid;
+        return !record.holds_contract() || !ended || unpaid && open;
     }
     if !record.holds_contract() {
         return !record.holds_refusal() && (read.upload || record.user_resolved);
@@ -981,6 +1016,7 @@ mod tests {
         ReadNow {
             record: serde_json::from_value(record).unwrap(),
             upload: false,
+            conflicting: false,
         }
     }
 
@@ -1082,11 +1118,77 @@ mod tests {
                 Claim::Done,
                 false,
             ),
+            // Nothing a disputed record says ends it but the user's word, and with no contract one
+            // may still come back.
+            (
+                json!({"disputed": true, "uploaded": true, "unfunded": true, "failed_back": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // A contract recovered after the user's word ends on evidence of its own.
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "recovered": true, "user_resolved": true,
+                    "final_at": final_at}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            // Final once the provider's refund confirmed.
+            (
+                json!({"disputed": true, "final_at": final_at}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
+            (
+                json!({"disputed": true, "uploaded": true}),
+                false,
+                Claim::Done,
+                false,
+            ),
+            (
+                json!({"disputed": true, "contract": null, "user_resolved": true}),
+                false,
+                Claim::Quiet,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine"}),
+                false,
+                Claim::Done,
+                true,
+            ),
+            (
+                json!({"disputed": true, "dir": "submarine", "preimage": "x"}),
+                false,
+                Claim::Quiet,
+                false,
+            ),
         ] {
             let mut read = read(change.clone());
             read.upload = upload;
             assert_eq!(needs_provider(&read, claim, NOW_MS), needs, "{change}");
         }
+        // The user's mark that the swap pays no request lasts only until conflicting copies are
+        // settled.
+        let mut read =
+            read(json!({"dir": "submarine", "paykit": {"attempt_id": null}, "disputed": true}));
+        assert!(!needs_provider(&read, Claim::Done, NOW_MS));
+        read.conflicting = true;
+        assert!(needs_provider(&read, Claim::Done, NOW_MS));
     }
 
     #[test]
@@ -1105,6 +1207,17 @@ mod tests {
             read.upload = upload;
             assert_eq!(end_seen(&read), seen.map(str::as_bytes), "{change}");
         }
+        // The write over conflicting copies takes the end back, but a compacted one's.
+        let mut read_of = read(json!({"final_at": end}));
+        read_of.conflicting = true;
+        assert_eq!(end_seen(&read_of), None);
+        read_of.record.compacted = serde_json::from_value(compacted()).unwrap();
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
+        // Nor is a compacted one's timeout pair undone by an upload.
+        read_of.upload = true;
+        read_of.record.unfunded = true;
+        read_of.record.timed_out = true;
+        assert_eq!(end_seen(&read_of), Some(end.as_bytes()));
     }
 
     #[test]

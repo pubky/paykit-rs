@@ -421,6 +421,33 @@ async fn test_blocked_own_unblock_kept_unanswered_lets_the_users_payment_go() {
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
 
+#[tokio::test]
+async fn test_blocked_own_block_kept_unanswered_stops_the_users_payment_with_no_read() {
+    // The wallet's own block is kept unanswered: the list at the Dispatch doesn't hold bob. The
+    // copy the user's payment is judged by does, with no read of the list, so the payment needs
+    // the confirmation.
+    let w = World::new();
+    let (mut wallet, _, request) = received(&w, PaykitConfig::default()).await;
+    keep_ops(&w, 1);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let before = w.router.log().len();
+    let error = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let confirmed = PayOptions::default().with_blocked_confirmed(shown(error));
+    let outcome = wallet.pay_request(&request, confirmed).await.outcome;
+    assert!(
+        matches!(outcome, Ok(PayOutcome::Paid { .. })),
+        "{outcome:?}"
+    );
+    let log = w.router.log();
+    assert!(!log[before..]
+        .iter()
+        .any(|line| line.starts_with("GET") && line.contains("/allow")));
+}
+
 /// A `resend_request` from bob's shop for `paykit_request`, kept by the wallet to answer, as a
 /// receive that stopped before answering it leaves it.
 async fn kept_resend_request(w: &World, wallet: &mut Paykit, shop: &Paykit, request: &RequestRef) {
@@ -5916,7 +5943,7 @@ async fn test_blocked_list_waits_under_a_renewal_paykit_refuses() {
         .unwrap()
         .1;
     assert_eq!(verdict(&shop, &list).await, Some(true));
-    // Renewed with a permission its scopes don't derive, which Paykit refuses: the list
+    // Renewed without a permission its scopes need, which its app refuses: the list
     // doesn't go (Paykit spec 3.1 to 3.3, 7.2).
     let scopes = AppScopes::new().request().build().unwrap();
     let app_id = shop.app_id();

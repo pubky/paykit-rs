@@ -75,17 +75,15 @@ async fn test_wallets_one_rejects_the_other_cannot_pay() {
     phone.receive(None).await.unwrap();
 
     // The phone still holds the request record as it was: the wallet's rejection changed
-    // it, so the phone's attempt, conditioned on the version it read, fails.
+    // it, so the phone's attempt, conditioned on the version it read, fails, and the record
+    // read again says why.
     wallet.reject_request(&request, None).await.unwrap();
     let raced = phone
         .pay_request(&request, PayOptions::default())
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(raced, paykit_sdk::PaykitError::Conflict(_)),
-        "{raced:?}"
-    );
+    assert_eq!(raced.refusal(), Some(&Refusal::Rejected));
     phone.receive(None).await.unwrap();
     let refused = phone
         .pay_request(&request, PayOptions::default())
@@ -1137,8 +1135,19 @@ async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_pai
         .outcome
         .unwrap()
         .attempt_id();
+    wallet.receive(None).await.unwrap();
+    // The period may be paid while the phone pays it and once its attempt is orphaned, and
+    // the wallet isn't the one paying it.
+    let may_be_paid_elsewhere = async |wallet: &paykit_sdk::Paykit| {
+        let shown = wallet.request(&request).await.unwrap().periods;
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].may_be_paid && !shown[0].paid, "{shown:?}");
+        assert!(!shown[0].being_paid_here, "{shown:?}");
+    };
+    may_be_paid_elsewhere(&wallet).await;
     w.clock.advance_ms(PAST_ORPHAN_MS);
     wallet.receive(None).await.unwrap();
+    may_be_paid_elsewhere(&wallet).await;
     let by_hand = wallet
         .pay_period(&request, &january, PayOptions::default())
         .await

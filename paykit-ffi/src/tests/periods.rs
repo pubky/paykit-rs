@@ -150,7 +150,13 @@ impl Wallets {
         ))
         .await?;
         issuer.claim_delivered(&approval.request).await?;
-        let seller = NativeWallet::opened(shop_app, payer.rail(), world.transport(), None)?;
+        let seller = NativeWallet::opened(
+            shop_app,
+            payer.rail(),
+            world.transport(),
+            crate::relay::Relays::Loopback,
+            None,
+        )?;
         receive(&seller).await?;
         let buyer = world.identity("buyer")?.public();
         seller.allow_connect(buyer.into()).await?;
@@ -477,11 +483,33 @@ async fn manual_period(world: &World) -> TestResult {
         "needs_user",
         "destination_changed",
     )?;
-    let attempt = paid(
-        payer
-            .pay_period(id.clone(), period.clone(), named("7"))
-            .await?,
-    )?;
+    // The method takes its time: the period shows that this wallet is paying it.
+    let slow = |slow: bool| {
+        w.account.throw_after_charge.store(slow, Ordering::SeqCst);
+        w.account.lookup_pending.store(slow, Ordering::SeqCst);
+    };
+    slow(true);
+    let result = payer
+        .pay_period(id.clone(), period.clone(), named("7"))
+        .await?;
+    let PaymentOutcome::Pending { attempt_id, .. } = decision(result)? else {
+        return Err("expected a payment in progress".into());
+    };
+    let paying = w.request(&id).await?;
+    let [view] = paying.periods.as_slice() else {
+        return Err("expected one period being paid".into());
+    };
+    assert!(view.being_paid_here && view.may_be_paid && !view.paid);
+    slow(false);
+    let resumed = payer.resume_payments().await?;
+    let [PaymentOutcome::Paid {
+        attempt_id: attempt,
+        proof_message_id: Some(_),
+    }] = resumed.as_slice()
+    else {
+        return Err("expected the period paid".into());
+    };
+    assert_eq!(*attempt, attempt_id);
     let sale = w.sale(&id).await?;
     let [occurrence] = sale.periods.as_slice() else {
         return Err("expected one payee period".into());
@@ -503,9 +531,10 @@ async fn manual_period(world: &World) -> TestResult {
         return Err("missing paid period".into());
     };
     assert!(view.paid && view.credited);
+    assert!(!view.may_be_paid && !view.being_paid_here);
     let held = view.receipt.as_ref().ok_or("missing payer receipt")?;
     assert_eq!(held.message_id, receipt);
-    assert_eq!(held.attempt_id, attempt);
+    assert_eq!(held.attempt_id, attempt_id);
     assert_eq!(held.request_hash.as_ref(), Some(&id.request_hash));
     assert_eq!(
         held.period.as_ref().map(|p| (p.starts_at, p.ends_at)),

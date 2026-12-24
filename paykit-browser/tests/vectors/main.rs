@@ -237,7 +237,7 @@ checked_files! {
         cases [
             "/app_records/accepted",
             "/app_records/refused",
-            "/certificate_rejections/cases",
+            "/certificate_checks/cases",
             "/certificates/cases",
             "/executor_certificates/accepted",
             "/executor_certificates/refused",

@@ -35,7 +35,7 @@ use paykit_lib::records::{
     ActivitySide, AllowanceRecord, BlockFloorRecord, PaymentListRecord, PendingAllowanceRecord,
     StoredMessage,
 };
-use paykit_lib::scopes::{acts_as_payee, check_certificate, PaykitScope, ScopeName};
+use paykit_lib::scopes::{acts_as_payee, check_own_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
     decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
@@ -481,7 +481,7 @@ pub(crate) fn may_deliver_to_contact(
     delivery: &pubky_dispatch_client::app::DeliveryView<'_>,
 ) -> crate::error::Result<bool> {
     let cert = delivery.cert();
-    if check_certificate(cert).is_err()
+    if check_own_certificate(cert).is_err()
         || !receive::reads_lists(cert.scopes())
         || check_sender_scopes(delivery.message(), cert.scopes()).is_err()
     {
@@ -2765,7 +2765,7 @@ impl Protocol for PaykitProtocol {
         // certificate the Dispatch takes and Paykit refuses writes nothing.
         // Each call leaves its own answer: a store failure only when one refused this call.
         self.take_restore_store_failure();
-        check_certificate(restoring.cert())
+        check_own_certificate(restoring.cert())
             .map_err(|error| format!("the backup's certificate: {error}"))?;
         let restoring = Restoring::new(restoring);
         let restored = restore_paykit_layer(
@@ -2802,7 +2802,7 @@ impl Protocol for PaykitProtocol {
         // Nothing goes under a certificate Paykit refuses, or one that no longer sends the
         // kind, before any rule of the kind's own (Paykit spec 3.1 to 3.3, 7.2, 9).
         let cert = delivery.cert();
-        if check_certificate(cert).is_err()
+        if check_own_certificate(cert).is_err()
             || paykit_lib::kinds::check_sender_scopes(delivery.message(), cert.scopes()).is_err()
         {
             return Ok(false);
@@ -2910,7 +2910,7 @@ impl Protocol for PaykitProtocol {
         // Under an own certificate Paykit refuses, such as a renewal's the Dispatch took, the
         // message isn't judged by it: the receive step holds the entry until a certificate
         // that passes replaces it, and this check runs again then (Paykit wire 3.1).
-        if check_certificate(own).is_err() {
+        if check_own_certificate(own).is_err() {
             return Ok(());
         }
         // The Err is the bare rule: the Dispatch puts the error kind in front of it itself
@@ -2953,10 +2953,10 @@ impl Protocol for PaykitProtocol {
     }
 
     /// The kinds this SDK handles that the certificate's scopes receive (Dispatch spec 3.4):
-    /// none for a certificate Paykit's verifiers refuse (Paykit wire 3.1), such as a
+    /// none for an own certificate Paykit refuses (Paykit wire 3.1), such as a
     /// renewal's that the Dispatch took.
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        if check_certificate(cert).is_err() {
+        if check_own_certificate(cert).is_err() {
             return Vec::new();
         }
         let mut kinds: Vec<String> = HANDLED_KINDS
@@ -2977,13 +2977,9 @@ impl Protocol for PaykitProtocol {
 
     /// Whether another app's scopes receive `kind` by Paykit's table (Paykit spec 3.3), which
     /// a sender checks before it wraps the kind to that app, and before
-    /// [`Protocol::sends_to`] narrows by its scopes. An app whose certificate Paykit's
-    /// verifiers refuse (Paykit wire 3.1) receives none: the Dispatch takes such a
-    /// certificate, Paykit doesn't.
+    /// [`Protocol::sends_to`] narrows by its scopes. Nothing else of its certificate counts
+    /// (Paykit wire 3.1).
     fn receives(&self, kind: &str, cert: &AppCert) -> bool {
-        if check_certificate(cert).is_err() {
-            return false;
-        }
         // An extension kind goes to an app whose certificate holds its `ext:<prefix>`; the
         // client also asks that its record accept the kind (Paykit wire 4.3).
         if let Ok(ext) = ExtensionKind::parse(kind) {
@@ -3480,9 +3476,9 @@ impl Protocol for PaykitProtocol {
 
     /// Whether a newer write goes back on what the app saw (Paykit wire 5.3, 5.4): drops or
     /// replaces a message in a role seen, or changes the Allowance seen; for a
-    /// `payment_lists` record, holds an older list or drops a single-use endpoint marked
-    /// used; for the `block_floor` record, lowers the floor. A value that doesn't read is
-    /// refused too. A delete isn't such a write. A write built on the
+    /// `payment_lists` record, holds an older list or drops a mark of a used single-use
+    /// endpoint of the same list; for the `block_floor` record, lowers the floor. A value that
+    /// doesn't read is refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
     /// The version is judged by the mark of what the app saw. The client refuses every
@@ -3618,8 +3614,8 @@ impl PaykitProtocol {
                         "Paykit wire 5.4: a payment_lists record that doesn't read".into(),
                     );
                 };
-                // Wire 5.4 "Seen lists": a later list of a greater version, or the same list,
-                // and never a single-use mark dropped, at any version.
+                // Wire 5.4 "Seen lists": a later list of a greater version, or the same list
+                // with every single-use mark of it seen.
                 held.check_later_write(&later).err().map(|e| e.to_string())
             }
             Collection::BlockFloor => {
@@ -4266,16 +4262,16 @@ mod receive_tests {
     }
 
     #[test]
-    fn test_protocol_cert_paykit_refuses_receives_and_accepts_nothing() {
+    fn test_protocol_certificate_permissions_count_only_for_the_own_app() {
         use pubky_dispatch_core::scopes::Permission;
         let p = protocol_of(&Party::new(
             "alice",
             "wallet",
             &["paykit_pay", "paykit_contacts"],
         ));
-        // A payee app's scopes need exactly `lists.read` and `reply.add` (Paykit wire
-        // 3.1): one without them, or with `claims.read` beside them, is a certificate the Dispatch
-        // takes and Paykit refuses.
+        // A payee app's scopes need `lists.read` and `reply.add` (Paykit wire 3.1). Another
+        // app's messages go to it by its scopes alone; as its own certificate, one without
+        // them accepts nothing, and one with `claims.read` beside them is taken.
         let missing = Party::with_permissions(
             "bob",
             "shop",
@@ -4293,9 +4289,11 @@ mod receive_tests {
             ],
         );
         for app in [&missing, &extra] {
-            assert!(!p.receives("paykit.payment_proof", &app.cert));
-            assert!(p.accepts(&app.cert).is_empty());
+            assert!(p.receives("paykit.payment_proof", &app.cert));
+            assert!(!p.receives("paykit.payment_request", &app.cert));
         }
+        assert!(p.accepts(&missing.cert).is_empty());
+        assert!(!p.accepts(&extra.cert).is_empty());
         let valid = Party::new(
             "bob",
             "shop",
@@ -4306,11 +4304,10 @@ mod receive_tests {
     }
 
     #[test]
-    fn test_protocol_pay_certificate_without_contacts_refused() {
-        // A paying app reads the deny list (Paykit spec 3.1): a certificate holding `paykit_pay`
-        // without `paykit_contacts`, its permissions exactly what its scopes need, is one the
-        // Dispatch takes and Paykit's verifiers refuse, as a sender, a recipient and an own
-        // certificate.
+    fn test_protocol_pay_certificate_without_contacts_refused_only_as_own() {
+        // A paying app reads the deny list (Paykit spec 3.1), so it refuses its own
+        // certificate without `paykit_contacts`. No payment kind names that scope, so another
+        // app takes and sends those kinds all the same (Paykit spec 3.3).
         let wallet = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
         let bob = Party::new(
             "bob",
@@ -4320,7 +4317,7 @@ mod receive_tests {
         let request = bob.message(&wallet, "paykit.payment_request", vec![], request_body());
         let pay_only = Party::new("alice", "phone", &["paykit_pay"]);
         let p = protocol_of(&wallet);
-        assert!(!p.receives("paykit.payment_request", &pay_only.cert));
+        assert!(p.receives("paykit.payment_request", &pay_only.cert));
         assert!(p.accepts(&pay_only.cert).is_empty());
         let proof = Message::new(
             "paykit.payment_proof",
@@ -4331,20 +4328,22 @@ mod receive_tests {
             object(json!({})),
         )
         .unwrap();
-        let error = protocol_of(&bob)
-            .check_scopes(&proof, &pay_only.cert, &bob.cert)
-            .unwrap_err();
-        assert!(
-            error.contains("paykit_pay requires paykit_contacts"),
-            "{error}"
+        assert_eq!(
+            protocol_of(&bob).check_scopes(&proof, &pay_only.cert, &bob.cert),
+            Ok(())
         );
-        assert!(pay_only
-            .try_message(
-                &bob,
-                "paykit.payment_proof",
-                vec![[1; 32]],
-                object(json!({}))
-            )
+        // A `resend_request` names it.
+        let resend = Message::new(
+            "paykit.resend_request",
+            pubky_dispatch_core::message::Sender::of_app(pay_only.id(), &pay_only.keys),
+            bob.id(),
+            NOW,
+            vec![],
+            object(json!({ "msg_ids": [] })),
+        )
+        .unwrap();
+        assert!(protocol_of(&bob)
+            .check_scopes(&resend, &pay_only.cert, &bob.cert)
             .is_err());
         // Under a pay-only own certificate no message is judged, and nothing is accepted.
         assert_eq!(
@@ -4363,10 +4362,10 @@ mod receive_tests {
             "shop",
             &["paykit_request", "paykit_settlements", "paykit_contacts"],
         );
-        let pay_only = Party::new("alice", "phone", &["paykit_pay"]);
+        let contacts_only = Party::new("alice", "phone", &["paykit_contacts"]);
         let proof = Message::new(
             "paykit.payment_proof",
-            pubky_dispatch_core::message::Sender::of_app(pay_only.id(), &pay_only.keys),
+            pubky_dispatch_core::message::Sender::of_app(contacts_only.id(), &contacts_only.keys),
             bob.id(),
             NOW,
             vec![[1; 32]],
@@ -4374,7 +4373,7 @@ mod receive_tests {
         )
         .unwrap();
         let error = protocol_of(&bob)
-            .check_scopes(&proof, &pay_only.cert, &bob.cert)
+            .check_scopes(&proof, &contacts_only.cert, &bob.cert)
             .unwrap_err();
         assert!(error.starts_with("Paykit "), "{error}");
         assert!(!error.starts_with("invalid:"), "{error}");

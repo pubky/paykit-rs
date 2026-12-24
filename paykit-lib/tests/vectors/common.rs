@@ -469,7 +469,7 @@ pub fn cert_doc(app: &str) -> SignedDoc {
 
 /// Paykit's own certificate of `app`, the executor or the phone: its base certificate with
 /// [`paykit_signed_scopes`] and the permissions they need, signed by alice's identity key.
-/// The base certificates hold no `paykit_contacts`, so Paykit's verifiers refuse them (Paykit spec
+/// The base certificates hold no `paykit_contacts`, so their apps refuse them as their own (Paykit spec
 /// 3.1).
 pub fn paykit_cert(keys: &Keys, app: &str) -> AppCert {
     let scopes = paykit_signed_scopes(app).unwrap_or_else(|| panic!("{app} isn't Paykit's"));

@@ -10,14 +10,15 @@ use paykit_lib::periods::PeriodRef;
 use paykit_lib::{PaymentAmount, PaymentEndpointPayload};
 use paykit_sdk::rail::{Behaviour, EndpointSelection, PaymentEndpointCandidate};
 use paykit_sdk::{
-    AcceptOptions, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, RateSource, Refusal,
-    RequestDraft, RequestRef, RequestStatus, ShownDestination,
+    AcceptOptions, EndpointSource, PaidFor, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
+    RateSource, Refusal, RequestDraft, RequestRef, RequestStatus, ShownDestination,
 };
 use pubky_dispatch_client::app::{AppError, LeaveMode, Refusal as ClientRefusal, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::START_MS;
 
 use crate::common::{btc, endpoint, list_version, store, FinishRestore, World, HOUR_MS};
+use crate::destinations::handed_for;
 use crate::divergent::{confirm, shown_paused};
 use crate::final_check::{change_shop_on_the_dispatch_only, held_dispatch, shop_removed};
 use crate::period_payments::{
@@ -199,6 +200,34 @@ async fn test_period_destination_preview_of_private_lists_paid() {
 }
 
 #[tokio::test]
+async fn test_period_destination_method_told_where_the_endpoint_comes_from() {
+    // January is paid at the request's own endpoint, February at the one its details bring.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let draft = monthly().with_per_period_endpoints();
+    let (request, sale) = subscribed_to(&w, &mut shop, &mut wallet, draft).await;
+    by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        handed_for(&w),
+        [(EndpointSource::Request, PaidFor::BillingPeriod)]
+    );
+    w.clock.set_ms(february().starts_at);
+    wallet.receive(None).await.unwrap();
+    let offered = february_details(&[(INVOICE, "lnbc1feb")]);
+    send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
+    by_user(&mut wallet, &request, february(), PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        handed_for(&w),
+        [(EndpointSource::PeriodDetails, PaidFor::BillingPeriod)]
+    );
+}
+
+#[tokio::test]
 async fn test_period_destination_shown_replaced_by_later_details_refused() {
     // The shop sends February's details again with another payload under the same identifier:
     // the payment naming the one shown is refused before any write.
@@ -297,6 +326,81 @@ async fn test_period_destination_of_earlier_details_shown_and_paid() {
     assert!(held_changed(&refused), "{refused:?}");
     w.rail.set_selection(pays_the_first);
     pays(&w, &mut wallet, &request, february(), options, "lnbc1first").await;
+}
+
+/// `shop` prices February again `times` times, each destination valid for an hour and
+/// expired by the time the next goes; the last still stands. Returns the last payload.
+async fn priced_again(
+    w: &World,
+    shop: &mut Paykit,
+    sale: &[u8; 32],
+    times: usize,
+    wallet: Option<&mut Paykit>,
+) -> String {
+    let mut last = String::new();
+    for i in 0..times {
+        w.clock.advance_ms(HOUR_MS + 1_000);
+        shop.receive(None).await.unwrap();
+        last = format!("lnbc1again{i}");
+        let mut offered = february_details(&[(INVOICE, &last)]);
+        offered.expires_at = w.clock.now_ms() + HOUR_MS;
+        shop.send_period_details(sale, offered).await.unwrap();
+    }
+    if let Some(wallet) = wallet {
+        wallet.receive(None).await.unwrap();
+    }
+    last
+}
+
+/// `shop` credits February, and `wallet` receives its receipt.
+async fn february_credited(shop: &mut Paykit, wallet: &mut Paykit, request: &RequestRef) {
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    let receipt = shop.confirm_payment(&period).await.unwrap();
+    assert!(receipt.is_some());
+    wallet.receive(None).await.unwrap();
+    let view = wallet.request(request).await.unwrap();
+    assert!(view.periods[0].receipt.is_some(), "{view:?}");
+}
+
+#[tokio::test]
+async fn test_period_destination_after_many_expired_ones_paid_and_credited() {
+    // Nothing limits how often the payee gives a period a new destination after the earlier
+    // ones expired unpaid (Paykit spec 8.2).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let (mut wallet, request, sale) = february_due(&w, &mut shop).await;
+    let last = priced_again(&w, &mut shop, &sale, 12, Some(&mut wallet)).await;
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.periods[0].details.len(), 12);
+    let options = PayOptions::default();
+    pays(&w, &mut wallet, &request, february(), options, &last).await;
+    february_credited(&mut shop, &mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_period_destination_paid_in_time_credited_after_many_later_ones() {
+    // The payment is made while the first details stand. Its proof reaches the shop only
+    // after they expired and twelve others followed: the shop still holds the ones it names,
+    // and credits it (Paykit spec 8.2).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let (mut wallet, request, sale) = february_due(&w, &mut shop).await;
+    let offered = february_details(&[(INVOICE, "lnbc1first")]);
+    send_details(&w, &mut shop, &sale, offered, &mut wallet).await;
+    w.rail.next(Behaviour::LoseAnswer);
+    let doubtful = by_user(&mut wallet, &request, february(), PayOptions::default()).await;
+    assert!(
+        !matches!(
+            doubtful,
+            Ok(PayOutcome::Paid { .. } | PayOutcome::Failed { .. })
+        ),
+        "{doubtful:?}"
+    );
+    priced_again(&w, &mut shop, &sale, 12, None).await;
+    wallet.receive(None).await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    february_credited(&mut shop, &mut wallet, &request).await;
 }
 
 #[tokio::test]

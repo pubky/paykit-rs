@@ -2349,21 +2349,11 @@ async fn test_restore_certificate_paykit_refuses_writes_nothing() {
     use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
     let w = World::new();
     let (good, app_id) = backup_with_a_payment(&w).await;
-    // `paykit_pay` with a Dispatch permission its scopes don't derive: the Dispatch takes the
-    // certificate, and Paykit refuses it (Paykit wire 3.1).
-    let mut scopes = AppScopes::new().pay().build().unwrap();
-    let extra = pubky_dispatch_core::scopes::Permission::ALL
-        .into_iter()
-        .find(|p| !scopes.permissions.contains(p))
-        .unwrap();
-    scopes.permissions.push(extra);
-    // Each once, in the Dispatch's fixed order (Dispatch wire 3.1).
-    let all = pubky_dispatch_core::scopes::Permission::ALL;
-    scopes
-        .permissions
-        .sort_by_key(|p| all.iter().position(|q| q == p));
+    // `paykit_pay` without a Dispatch permission its scopes need: the Dispatch takes the
+    // certificate, and its app refuses it (Paykit wire 3.1).
+    let scopes = crate::certificate::refused(AppScopes::new().pay().build().unwrap());
     let (refused, cert) = with_certificate(&w, &good, &scopes);
-    assert!(paykit_lib::scopes::check_certificate(&cert).is_err());
+    assert!(paykit_lib::scopes::check_own_certificate(&cert).is_err());
     let target = store();
     let fault = Arc::new(FaultStore::new(Arc::clone(&target), Fault::None));
     let error = refused_restore(&w, refused, Arc::clone(&fault) as Arc<dyn StateStore>).await;
@@ -3420,7 +3410,7 @@ async fn restored_with_a_released_acceptance(
 // pay.rs keeps reconciliation and later resumes from replacing a withdrawn acceptance.
 #[tokio::test]
 async fn test_restore_released_acceptance_never_delivered_is_withdrawn_not_replaced() {
-    use pubky_dispatch_client::app::{AppEvent, Delivery};
+    use pubky_dispatch_client::app::AppEvent;
     use pubky_dispatch_client::testing::Fault;
     use pubky_dispatch_core::http::ErrorCode;
 
@@ -3433,8 +3423,8 @@ async fn test_restore_released_acceptance_never_delivered_is_withdrawn_not_repla
         current: serde_json::Value::Null,
     });
     assert!(matches!(
-        wallet.flush_message_in_delivery(&original).await.unwrap(),
-        Some(Delivery::Queued { tries, .. }) if tries > 0
+        wallet.retry_delivery(&original).await.unwrap(),
+        Some(paykit_sdk::MessageDelivery::Queued { tries, .. }) if tries > 0
     ));
     assert_eq!(acceptances_taken(&mut shop).await, 0);
     let backup = wallet.backup().await.unwrap();

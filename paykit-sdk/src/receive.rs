@@ -166,7 +166,7 @@ pub(crate) fn check_before_effect(
     // No Paykit effect under an own certificate Paykit refuses, such as a renewal's the
     // Dispatch took (Paykit wire 3.1): the entry is held, never consumed, and tried again at
     // later reads, once a certificate that passes replaces it.
-    if paykit_lib::scopes::check_certificate(cx.cert()).is_err() {
+    if paykit_lib::scopes::check_own_certificate(cx.cert()).is_err() {
         return Err(Fail::wait_for("Paykit certificate refused"));
     }
     let pay = cx
@@ -338,7 +338,7 @@ pub(crate) fn effect(
                 ActivityTarget::payer(natural_key::request_record(&sender, &request));
             let label = stored.body().label();
             let sender_scopes = stored.cert().scopes();
-            let stop = pay && label.is_none() && paykit_lib::scopes::acts_as_payee(sender_scopes);
+            let stop = pay && crate::requests::payee_cancels(stored);
             let reply = writes_payee_label(&scopes, label)
                 && paykit_lib::kinds::may_send(
                     paykit_lib::Kind::PaymentRequestCancellation,
@@ -1233,25 +1233,8 @@ fn place_with(
 ) -> Result<(), Fail> {
     let seq = position.seq;
     wait_for_key(cx, target)?;
-    // A record the copy holds deleted, at an app that saw its messages: what it saw stays
-    // seen (Dispatch spec 8.2), so a message that may open it is one for the record it saw,
-    // taken with nothing written: a request sent again changes nothing, and a proof of a
-    // settlement it saw credited isn't credited again (Paykit spec 8.1, "Records not listed
-    // yet"). Only an app holding no seen state of it opens it again.
     let record_target = target.record_target();
     let held = cx.record(&record_target)?;
-    if held
-        .as_ref()
-        .is_some_and(|held| held.content == RecordContent::Deleted)
-        && {
-            let key = cx.record_key(&record_target)?;
-            cx.record_seen(&key)?.is_some()
-                || (target.side.side() == ActivitySide::Payee
-                    && crate::deletions::held_on_receive(cx, &key)?)
-        }
-    {
-        return Ok(());
-    }
     // A held live activity record that disappeared from the service with no delete and no
     // covering provider loss must not be rebuilt at `{0, 0}` from the stale local copy
     // (Paykit spec 6, "A record that disappears").
@@ -1265,7 +1248,10 @@ fn place_with(
         }
     }
     let read = held_bound_record(cx, target, held.as_ref())?;
-    if read.is_none() && holds_record(held.as_ref().map(|held| &held.content)) {
+    // Whatever is held that doesn't read may have held this message or its answer: nothing is
+    // opened over it, a delete included, which never reads as never written (Paykit spec 6,
+    // "A delete is never taken").
+    if read.is_none() && held.is_some() {
         return hold_until_it_reads(cx, stored);
     }
     // A record that reads names its counterparty: a message about it from anyone else is
@@ -3016,8 +3002,8 @@ fn list_effect(
                 }
                 if record_gone(&condition) {
                     // Gone at a generation covered by a declared provider loss: treat as absent
-                    // on the new service under Missing history, while keeping known `used`
-                    // marks if history is continuous for `stored`.
+                    // on the new service under Missing history. A list no newer than the
+                    // one held changes nothing.
                     if let Some(old) = &bound {
                         if next_list_record(Some(old.clone()), stored).is_none() {
                             return Ok(());
@@ -3047,7 +3033,8 @@ fn list_effect(
 
 /// The `payment_lists` record after `stored`, a list, on `held`; `None` when nothing
 /// changes: the list is reflected already, or of a version no newer than the one held
-/// (Paykit wire 4.13). The marks of single-use endpoints used are kept.
+/// (Paykit wire 4.13). The marks of single-use endpoints used go with the list they
+/// belong to: the record is written without those of the older one (Paykit wire 5.4).
 pub(crate) fn next_list_record(
     held: Option<PaymentListRecord>,
     stored: &StoredMessage,
@@ -3777,7 +3764,9 @@ impl Paykit {
     /// Confirm a held Private Payment List over an absent `payment_lists` key (Paykit spec 6,
     /// "Missing history"): after showing the user that an earlier list from this publisher may
     /// have been used up or withdrawn across a provider loss or unverified chain stretch,
-    /// places the exact held list `shown` at version `{0, 0}` and clears its hold.
+    /// places the exact held list `shown` at version `{0, 0}` and clears its hold. A list from
+    /// before a provider loss stays one: only its reusable endpoints are paid, by hand
+    /// (Paykit spec 6, A list from before a provider loss).
     ///
     /// Never overwrites an existing `payment_lists` record (readable, unreadable, deleted, or
     /// divergent); the write is conditional on `{0, 0}` so a concurrent write by another own
@@ -4780,31 +4769,46 @@ impl Paykit {
     /// Whether the identity's deny list holds `pubky`, for a payment the user starts (Paykit
     /// spec 8.1): as read at most [`LISTS_REFRESH_MS`] ago, on the device clock, so the
     /// payment makes no call of its own for it; read first ([`Paykit::denied`]) when the copy
-    /// is older or missing, and a read that fails then never counts as not blocked.
+    /// doesn't tell ([`Paykit::deny_copy_for_user`]), and a read that fails then never counts
+    /// as not blocked.
     ///
     /// # Errors
     ///
     /// As [`Paykit::denied`].
     pub(crate) async fn denied_for_user(&mut self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
-        // An own unblock that counts no more took `pubky` out of the copy: read the list.
+        match self.deny_copy_for_user(pubky).await? {
+            Some(denied) => Ok(denied),
+            None => self.denied(pubky).await,
+        }
+    }
+
+    /// Whether the copy of the deny list this app holds names `pubky`, for a payment the user
+    /// starts, with no request (Paykit spec 8.1, "How fresh the deny list is"). The app's own
+    /// block or unblock is in the copy at once. `None` when the list has to be read: the copy
+    /// is [`LISTS_REFRESH_MS`] old or missing, a provider loss's lists aren't settled, or an
+    /// own unblock that counts no more took `pubky` out of it.
+    pub(crate) async fn deny_copy_for_user(
+        &self,
+        pubky: &[u8; 32],
+    ) -> crate::error::Result<Option<bool>> {
         if let Some(mark) = self
             .local_get::<OwnBlockMark>(&key::own_block(pubky))
             .await?
         {
             if self.own_change(&mark).await?.is_none() {
-                return self.denied(pubky).await;
+                return Ok(None);
             }
+        }
+        if self.loss_lists().await? == LossLists::Before {
+            return Ok(None);
         }
         let read = self.lists_read_at().await?;
         let copy = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await?;
+        // The age is judged on the clock after the last wait.
         let now = self.now();
-        let settled = self.loss_lists().await? != LossLists::Before;
-        match (read, copy) {
-            (Some(read), Some(denied)) if lists_read_is_fresh(read, now) && settled => {
-                Ok(denied.contains(pubky))
-            }
-            _ => self.denied(pubky).await,
-        }
+        Ok(copy
+            .filter(|_| read.is_some_and(|read| lists_read_is_fresh(read, now)))
+            .map(|denied| denied.contains(pubky)))
     }
 
     /// Block `pubky`: the identity's deny list takes it (`deny.put`, the client's
