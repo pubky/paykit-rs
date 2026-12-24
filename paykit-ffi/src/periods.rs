@@ -432,6 +432,27 @@ impl NativeWallet {
         .await
     }
 
+    /// One recurring request with its period records, as `recurring_requests` shows it. It
+    /// reads the payer's records to find the periods, so it costs about what the list does.
+    ///
+    /// # Errors
+    ///
+    /// `not_found` for a request the wallet doesn't hold or can't open or bind, and for a
+    /// one-time one, which `request` reads.
+    pub async fn recurring_request(&self, id: RequestId) -> Result<RecurringRequest, WalletError> {
+        let id = id.try_into()?;
+        self.read_wallet(move |app| {
+            Box::pin(async move {
+                let request = app.request(&id).await?;
+                let Some(rule) = request.recurrence else {
+                    return Err(paykit_sdk::PaykitError::from(Refusal::NotFound).into());
+                };
+                RecurringRequest::from_view(request, rule)
+            })
+        })
+        .await
+    }
+
     /// Record and queue the payee's details for an eligible unpaid period of an accepted
     /// subscription. Each message stays valid until its own expiry. Return the message and
     /// its delivery, which is kept when the batch waits for the next write or read (Paykit

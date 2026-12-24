@@ -632,7 +632,7 @@ async fn test_one_time_rejection_refused_while_a_payment_is_in_progress() {
         panic!("{outcome:?}");
     };
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::BeingPaidHere
     );
     let refused = wallet.reject_request(&request, None).await.unwrap_err();
@@ -667,7 +667,7 @@ async fn test_one_time_expired_request_refused() {
     w.clock.advance_ms(2 * HOUR_MS);
     wallet.receive(None).await.unwrap();
     assert_eq!(
-        wallet.request(&request).await.unwrap().status,
+        crate::common::as_listed(&wallet, &request).await.status,
         RequestStatus::Expired
     );
     let refused = wallet
