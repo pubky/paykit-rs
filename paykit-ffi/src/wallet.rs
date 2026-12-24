@@ -48,6 +48,8 @@ pub struct NativeWallet {
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
     /// The transport of the host this wallet was opened with.
     pub(crate) transport: Arc<dyn Transport>,
+    /// Which addresses that host contacts for another party's URL.
+    pub(crate) relays: crate::relay::Relays,
 }
 
 impl NativeWallet {
@@ -55,6 +57,7 @@ impl NativeWallet {
         app: Paykit,
         rail: Arc<crate::HostRail>,
         transport: Arc<dyn Transport>,
+        relays: crate::relay::Relays,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
@@ -74,6 +77,7 @@ impl NativeWallet {
             rail,
             pace: Arc::default(),
             transport,
+            relays,
         }))
     }
 
@@ -528,9 +532,13 @@ impl WalletHost {
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let (env, owner) = self.session_env(id).await?;
         match open(env).await {
-            Ok(app) => {
-                NativeWallet::opened(app, self.rail.clone(), self.transport.clone(), Some(owner))
-            }
+            Ok(app) => NativeWallet::opened(
+                app,
+                self.rail.clone(),
+                self.transport.clone(),
+                self.relays,
+                Some(owner),
+            ),
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.

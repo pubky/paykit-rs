@@ -51,6 +51,7 @@ mod store;
 mod swap;
 mod swap_outcome;
 mod swap_payment;
+mod swap_quotes;
 mod swap_requests;
 mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
@@ -104,6 +105,7 @@ pub use store::*;
 pub use swap::*;
 pub use swap_outcome::*;
 pub use swap_payment::*;
+pub use swap_quotes::*;
 pub use wallet::*;
 uniffi::setup_scaffolding!();
 #[cfg(test)]

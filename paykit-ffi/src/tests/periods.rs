@@ -149,7 +149,13 @@ impl Wallets {
         ))
         .await?;
         issuer.claim_delivered(&approval.request).await?;
-        let seller = NativeWallet::opened(shop_app, payer.rail(), world.transport(), None)?;
+        let seller = NativeWallet::opened(
+            shop_app,
+            payer.rail(),
+            world.transport(),
+            crate::relay::Relays::Loopback,
+            None,
+        )?;
         receive(&seller).await?;
         let buyer = world.identity("buyer")?.public();
         seller.allow_connect(buyer.into()).await?;

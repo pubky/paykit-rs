@@ -48,7 +48,11 @@ pub(super) const PAYMENT_HASH: &str =
 pub(super) const KEY: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
 /// A wallet of `name` enrolled with Paykit, and with `swap` when `swap` is set.
-async fn wallet(world: &World, name: &str, swap: bool) -> Res<(Arc<NativeWallet>, [u8; 32])> {
+pub(super) async fn wallet(
+    world: &World,
+    name: &str,
+    swap: bool,
+) -> Res<(Arc<NativeWallet>, [u8; 32])> {
     let scopes = WalletScopes {
         pay: true,
         swap,
@@ -2762,7 +2766,11 @@ impl Protocol for NoListing {
 
 /// The app of a provider that runs `protocol` on its own Dispatch and takes messages from
 /// `owner`.
-async fn provider_desk(world: &World, owner: [u8; 32], protocol: Arc<dyn Protocol>) -> Res<App> {
+pub(super) async fn provider_desk(
+    world: &World,
+    owner: [u8; 32],
+    protocol: Arc<dyn Protocol>,
+) -> Res<App> {
     let mut signer = signer::serving(world, "provider").await?;
     let provider = world.identity("provider")?;
     let asking = Asking::for_scope(world.app_keys(&provider, "desk")?, "swap_provide")?;

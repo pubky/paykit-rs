@@ -1239,6 +1239,18 @@ The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the
 
 A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
 
+### Asking for a swap quote
+
+A wallet enrolled with `swap` asks a provider for a quote over HTTPS, outside the Dispatch (`specs/swap/spec.md` Sections 3 and 4). It needs only the provider's public key: the wallet reads the provider's quote endpoint from its public app record and never takes a URL from the host.
+
+1. `swapOffers` reads what a provider offers: its edges with their limits and indicative prices. Use it to choose whom to ask. It tells the provider nothing.
+2. `swapQuote` with the identifiers to pay from and receive on, and the amount: the lockup's on a reverse swap, before your claim fee, and the invoice's on a submarine one. Ask several providers at once if you like: a slow one holds up no other call, and each has 30 seconds. Each provider asked learns the wallet's identity and the amount, so ask when the user wants a swap, not in the background.
+3. `Quoted` is a quote that passed the checks: signature, certificate and standing, that it answers this request, and the bounds on its timeout and confirmations. Judge its price yourself. `Refused` is the provider's own no: act on `code`, never on `reason`.
+4. With `confirmed` false, only the provider's Homeserver vouched for its app: ask the user to confirm before you commit, or leave the quote.
+5. `swapCommit` before the quote's `valid_until`, with `frame` and `checkedAt` as the record's `quote` and `quote_checked_at`, and `inviteCode` as its invite code. The code is a bearer secret: don't log it.
+
+A quote reserves nothing and is kept nowhere, so one you don't use needs no call.
+
 ### Paying with a swap
 
 A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
@@ -2038,6 +2050,9 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `swap_not_fundable` | funding evidence for a swap whose record nobody funds on | `NeedsUser` | The swap was resolved, recovered, disputed, or uploaded after a provider loss. This call funded nothing, but the swap may have been funded earlier, so don't pay another way on this answer: show it, and end a waiting attempt with `swapFailPayment` past the funding deadline. |
 | `swap_resolved` | `swapFailPayment` for a swap with no contract that the user resolved | `NeedsUser` | Nothing proves that the commit made no swap, so the attempt stays open: show it. |
 | `swap_record_unreadable` | a swap call whose record this build can't read | `NeedsUser` | The record is damaged, or a newer version of the app wrote it. It is neither written over nor funded on: ask the user to update the app. |
+| `swap_not_offered` | `swapQuote` for a swap no current app of the provider offers over HTTPS | `Permanent` | Nothing was sent to the provider: ask another one, or for an amount within its limits. |
+| `swap_quote_unanswered` | `swapQuote`, or `swapOffers`, when the provider's endpoint or its app records couldn't be reached, or it answered no quote | `RetryLater` | Nothing was agreed: ask another provider, or this one again later. |
+| `swap_quote_invalid` | `swapQuote` for an answer that fails a check | `Permanent` | Ask another provider. Nothing was agreed. |
 | `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch, named by `keptBatch`, was kept unsent behind earlier kept batches, which the wallet sends in order over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. A `KeptBatchesAhead` refusal with no `keptBatch` comes under the failed resend's code instead, as the rules above say. |
 | `client_usage` | `AppRefusal::Usage`, `ClientError::Usage` | `NotSent` | A value given breaks a Dispatch rule: fix the call. |
 | `carried_too_large` | `AppRefusal::CarriedTooLarge` | `NotSent` | Acknowledge the duty events acted on, then restore again. |

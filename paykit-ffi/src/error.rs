@@ -313,9 +313,17 @@ pub(crate) const SWAP_RESOLVED: (Category, &str) = (Category::NeedsUser, "swap_r
 pub(crate) const SWAP_RECORD_UNREADABLE: (Category, &str) =
     (Category::NeedsUser, "swap_record_unreadable");
 
+/// No app of the provider offers the swap asked for over HTTPS: ask another provider.
+pub(crate) const SWAP_NOT_OFFERED: (Category, &str) = (Category::Permanent, "swap_not_offered");
+/// The provider couldn't be reached, or gave no answer to a quote request. Nothing was agreed.
+pub(crate) const SWAP_QUOTE_UNANSWERED: (Category, &str) =
+    (Category::RetryLater, "swap_quote_unanswered");
+/// The provider's answer to a quote request fails a check: ask another provider.
+pub(crate) const SWAP_QUOTE_INVALID: (Category, &str) = (Category::Permanent, "swap_quote_invalid");
+
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 12] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
     LABEL_TAKEN,
@@ -325,6 +333,9 @@ pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
     SWAP_NOT_FUNDABLE,
     SWAP_RESOLVED,
     SWAP_RECORD_UNREADABLE,
+    SWAP_NOT_OFFERED,
+    SWAP_QUOTE_UNANSWERED,
+    SWAP_QUOTE_INVALID,
 ];
 
 /// The action a failure calls for: the `WalletError` case it comes as.

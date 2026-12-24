@@ -1,0 +1,566 @@
+//! Asking a provider for a swap quote (`specs/swap/spec.md` Sections 3 and 4): read what its
+//! public app records offer, send a signed `swap.rfq` to its HTTPS quote endpoint, and check
+//! the quote that comes back. Nothing here goes over the Dispatch or is kept in the store: a
+//! quote binds the wallet to nothing until [`NativeWallet::swap_commit`].
+
+use crate::error::{own_failure, SWAP_NOT_OFFERED, SWAP_QUOTE_INVALID, SWAP_QUOTE_UNANSWERED};
+use crate::relay::RelayClient;
+use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
+use crate::{NativeWallet, WalletError};
+use paykit_sdk::Paykit;
+use pubky_dispatch_client::app::{DispatchCopy, PeerIdentity};
+use pubky_dispatch_client::approval::InboxHttp;
+use pubky_dispatch_core::enc::{b64, hash};
+use pubky_dispatch_core::ident::invite_code_hash;
+use pubky_dispatch_core::json::parse_json;
+use pubky_dispatch_core::message::{Message, Sender};
+use pubky_dispatch_core::net::{check_url, UrlUse};
+use pubky_dispatch_core::records::{app_record_path, AppRecord, IdentityDoc};
+use pubky_dispatch_core::sig::SignedDoc;
+use pubky_dispatch_core::time::rfc3339;
+use reqwest::{header::CONTENT_TYPE, Method, StatusCode, Url};
+use serde_json::{Map, Value};
+use std::{sync::Arc, time::Duration};
+use swap_protocol::frame::{authenticate_frame, FrameDoc, Reader, FRAME_KIND, FRAME_LABEL};
+use swap_protocol::kinds::{self, Dir, Kind, Quote, Refusal, Rfq, Sats};
+use swap_protocol::PROTOCOL;
+
+/// How long a provider has to answer an RFQ. It is told so in `respond_by`, and the request
+/// ends then.
+const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
+/// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
+const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
+
+/// Blocks a reverse swap leaves between the lockup's expected confirmation and the last height
+/// a first claim is broadcast at, and those that height is before the timeout
+/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds; Section 7.1, Abort).
+const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
+
+/// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
+/// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
+const SUBMARINE_BLOCKS: u64 = 102;
+
+/// What one app of a provider offers in its public app record.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapOffer {
+    /// The provider app that published it.
+    pub app_id: Vec<u8>,
+    /// Its `protocols.swap` member as JSON (`specs/swap/spec.md` Section 3): `edges`, with
+    /// their limits and indicative prices, `network` and `features`. Prices here bind nothing.
+    pub offer: String,
+}
+
+/// The swaps a provider offers, from its public app records.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapOffers {
+    /// One per current app of the provider that takes quote requests over HTTPS, in the order
+    /// of its `identity.json`. Empty when none does.
+    pub offers: Vec<SwapOffer>,
+    /// Whether the provider's Dispatch confirmed its apps; see [`SwapQuote::confirmed`].
+    pub confirmed: bool,
+}
+
+/// What to ask a provider for.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapQuoteRequest {
+    /// The Payment Endpoint Identifier the wallet pays from.
+    pub from: String,
+    /// The Payment Endpoint Identifier the wallet receives on. One of the two is
+    /// `btc-lightning-bolt11`, and which one gives the swap's direction.
+    pub to: String,
+    /// The amount in satoshis: on a reverse swap the lockup, before the wallet's claim fee;
+    /// on a submarine swap the invoice's amount.
+    pub amount_sat: u64,
+}
+
+/// A provider's quote, checked.
+#[derive(uniffi::Record, Clone, PartialEq, Eq)]
+pub struct SwapQuote {
+    /// The quote frame without its invite code, base64url: the swap record's `quote`.
+    pub frame: String,
+    /// The `swap.quote` body as JSON.
+    pub body: String,
+    /// When it was checked: the swap record's `quote_checked_at`.
+    pub checked_at: String,
+    /// The provider's code for a first contact, to give [`NativeWallet::swap_commit`]. It is
+    /// a bearer secret until the quote expires: never log it.
+    pub invite_code: Option<String>,
+    /// Whether the provider's Dispatch confirmed that its app is current (Dispatch spec 4.3,
+    /// "The Dispatch's copy"). When false only its Homeserver says so: ask the user to
+    /// confirm before committing to the quote, or leave it.
+    pub confirmed: bool,
+}
+
+impl std::fmt::Debug for SwapQuote {
+    /// Without the invite code, which is a bearer secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwapQuote")
+            .field("body", &self.body)
+            .field("checked_at", &self.checked_at)
+            .field("invite_code", &self.invite_code.is_some())
+            .field("confirmed", &self.confirmed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A provider's answer to a quote request.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum SwapQuoteAnswer {
+    /// It quotes the swap.
+    Quoted {
+        /// The quote.
+        quote: SwapQuote,
+    },
+    /// It refuses, with a signed `swap.refusal`.
+    Refused {
+        /// The refusal code (`specs/swap/spec.md` Section 5), which the wallet acts on.
+        code: String,
+        /// The provider's text for people. Act on `code`, never on this.
+        reason: String,
+    },
+}
+
+/// The members of `protocols.swap` a quote request needs.
+#[derive(serde::Deserialize)]
+struct OfferDoc {
+    v: u64,
+    network: String,
+    quote: QuoteAt,
+    #[serde(default)]
+    edges: Vec<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct QuoteAt {
+    https: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Edge {
+    from: String,
+    to: String,
+    min: Sats,
+    max: Sats,
+}
+
+/// An app's offer, read and usable.
+struct Offered {
+    app_id: [u8; 16],
+    json: String,
+    url: Url,
+    doc: OfferDoc,
+}
+
+impl Offered {
+    /// The offer in `record`, if its app takes quotes over HTTPS. `client` says which
+    /// addresses it contacts.
+    fn read(record: &AppRecord, client: &RelayClient) -> Option<Self> {
+        let member = record.body().protocol(PROTOCOL)?;
+        let doc: OfferDoc = serde_json::from_value(Value::Object(member.clone())).ok()?;
+        let https = doc.quote.https.as_deref()?;
+        // The URL is another party's: it is checked as it is spelled (Section 3, `https`).
+        if doc.v != 1 || (client.public_only() && check_url(https, &UrlUse::Relay).is_err()) {
+            return None;
+        }
+        Some(Self {
+            app_id: record.body().app_id,
+            json: serde_json::to_string(member).ok()?,
+            url: https.parse().ok()?,
+            doc,
+        })
+    }
+
+    /// Whether one of its edges, on its network, takes `rfq`. An edge that doesn't read is
+    /// ignored, as one with an identifier this protocol doesn't know is.
+    fn takes(&self, rfq: &Rfq) -> bool {
+        let onchain = match rfq.dir {
+            Dir::Reverse => &rfq.to,
+            Dir::Submarine => &rfq.from,
+        };
+        onchain.starts_with(&format!("btc-{}-", self.doc.network))
+            && self
+                .doc
+                .edges
+                .iter()
+                .filter_map(|edge| serde_json::from_value::<Edge>(edge.clone()).ok())
+                .any(|edge| {
+                    edge.from == rfq.from
+                        && edge.to == rfq.to
+                        && (edge.min.0..=edge.max.0).contains(&rfq.amount_sat.0)
+                })
+    }
+}
+
+/// Whether the certificate with hash `cert` makes `app_id` current in `doc` now (Section 4.2
+/// step 6).
+fn current(doc: &IdentityDoc, app_id: &[u8; 16], cert: &[u8; 32]) -> Result<(), String> {
+    if doc.current_now(app_id, cert) {
+        Ok(())
+    } else {
+        Err("the provider's app isn't current in its identity.json".into())
+    }
+}
+
+/// The record at `app_id`'s path on `provider`'s Homeserver, if it may be used at `now`: it
+/// verifies for the provider, names the app of its path, comes from a current certificate that
+/// provides swaps, and is within its lifetime (Dispatch spec 4.2, 4.3; Dispatch wire 3.2).
+fn usable(
+    provider: &[u8; 32],
+    app_id: &[u8; 16],
+    bytes: &[u8],
+    doc: &IdentityDoc,
+    now: u64,
+) -> Option<AppRecord> {
+    let signed: SignedDoc = serde_json::from_slice(bytes).ok()?;
+    let record = AppRecord::verify(&signed, provider).ok()?;
+    let cert = record.cert();
+    let live = record.body().app_id == *app_id
+        && current(doc, app_id, &cert.hash()).is_ok()
+        && !cert.expired_at(now)
+        && cert.holds_scope("swap_provide")
+        && !record.is_ahead(now)
+        && now < record.trusted_until(doc.record_max_age_ms() / 1000);
+    live.then_some(record)
+}
+
+/// The quote's bounds that need the lockup's expected confirmation, counted from the contract's
+/// height (Section 5, Timeout and confirmation bounds).
+fn leaves_time(quote: &Quote) -> bool {
+    let after_lockup = match quote.dir {
+        Dir::Reverse => REVERSE_CLAIM_BLOCKS,
+        Dir::Submarine => SUBMARINE_BLOCKS,
+    };
+    quote
+        .required_confirmations
+        .checked_add(after_lockup)
+        .is_some_and(|needed| needed <= quote.htlc_timeout_blocks)
+}
+
+fn now_ms(app: &Paykit) -> u64 {
+    app.app().clock().now_ms()
+}
+
+fn confirmed(identity: &PeerIdentity) -> bool {
+    matches!(identity.dispatch_copy, DispatchCopy::Read)
+}
+
+fn unanswered() -> WalletError {
+    own_failure(SWAP_QUOTE_UNANSWERED)
+}
+
+fn unusable() -> WalletError {
+    own_failure(SWAP_QUOTE_INVALID)
+}
+
+/// Send `frame` to `url` and return the frame it answers. The answer is another party's: it
+/// is read only up to a frame's size.
+async fn ask(client: &RelayClient, url: Url, frame: Vec<u8>) -> Result<Vec<u8>, WalletError> {
+    let mut response = client
+        .request(Method::POST, url)
+        .await
+        .map_err(|_| unusable())?
+        .timeout(ANSWER_LIMIT)
+        .header(CONTENT_TYPE, "application/json")
+        .body(frame)
+        .send()
+        .await
+        .map_err(|_| unanswered())?;
+    if response.status() != StatusCode::OK {
+        return Err(unanswered());
+    }
+    let mut answer = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unanswered())? {
+        if answer.len() + chunk.len() > MAX_FRAME {
+            return Err(unusable());
+        }
+        answer.extend_from_slice(&chunk);
+    }
+    Ok(answer)
+}
+
+/// The signed RFQ, and what checking its answer needs.
+struct Asked {
+    frame: Vec<u8>,
+    hash: [u8; 32],
+    own: [u8; 32],
+}
+
+impl NativeWallet {
+    /// The offers `provider` publishes, read on the runtime beside the wallet's worker, so a
+    /// slow Homeserver holds up no other call.
+    async fn offers_of(
+        &self,
+        provider: [u8; 32],
+        client: &RelayClient,
+    ) -> Result<(Vec<Offered>, bool), WalletError> {
+        let (identity, homeserver, now) = self
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    let identity = app.app_mut().identity_of(&provider, false).await?;
+                    Ok((identity, app.app().homeserver_reader(), now_ms(app)))
+                })
+            })
+            .await?;
+        let mut offers = Vec::new();
+        let mut unread = false;
+        for listed in &identity.doc.body().apps {
+            match homeserver
+                .get(provider, app_record_path(&listed.app_id))
+                .await
+            {
+                Ok(Some(bytes)) => offers.extend(
+                    usable(&provider, &listed.app_id, &bytes, &identity.doc, now)
+                        .and_then(|record| Offered::read(&record, client)),
+                ),
+                Ok(None) => {}
+                Err(_) => unread = true,
+            }
+        }
+        // With no offer read, one that couldn't be read may be there.
+        if offers.is_empty() && unread {
+            return Err(unanswered());
+        }
+        Ok((offers, confirmed(&identity)))
+    }
+
+    /// Sign `rfq` for `provider` into a frame (Section 4.1).
+    async fn sign_rfq(&self, provider: [u8; 32], mut rfq: Rfq) -> Result<Asked, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                let now = now_ms(app);
+                rfq.respond_by = now / 1000 + ANSWER_LIMIT.as_secs();
+                let body = match serde_json::to_value(&rfq) {
+                    Ok(Value::Object(body)) => body,
+                    _ => Map::new(),
+                };
+                let app = app.app();
+                let own = app.identity();
+                let from = Sender {
+                    identity: own,
+                    app_id: app.cert().app_id(),
+                };
+                let json = Message::new(Kind::Rfq.as_str(), from, provider, now, vec![], body)
+                    .and_then(|message| message.to_json())
+                    .map_err(|_| WalletError::invalid("request"))?;
+                let sig = app.sign_protocol(FRAME_LABEL, &[&provider, &json])?;
+                let frame = FrameDoc {
+                    v: 1,
+                    kind: FRAME_KIND.into(),
+                    message: b64(&json),
+                    sig: b64(&sig),
+                    cert: app.cert().signed().clone(),
+                    invite: None,
+                };
+                Ok(Asked {
+                    frame: serde_json::to_vec(&frame)
+                        .map_err(|_| WalletError::invalid("request"))?,
+                    hash: hash(&json),
+                    own,
+                })
+            })
+        })
+        .await
+    }
+
+    /// Check `answer` as Section 4.2 says, then the quote against `rfq` and the bounds of
+    /// Section 5.
+    async fn check_answer(
+        &self,
+        provider: [u8; 32],
+        rfq: Rfq,
+        asked: Asked,
+        answer: Vec<u8>,
+    ) -> Result<SwapQuoteAnswer, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                let now = now_ms(app);
+                let reader = Reader::Owner {
+                    provider,
+                    rfq: asked.hash,
+                };
+                let frame =
+                    authenticate_frame(&answer, &asked.own, reader, now).map_err(|_| unusable())?;
+                // Read again unless the copy is under 10 minutes old, which the exchange is not
+                // to outlast.
+                let identity = app.app_mut().identity_of(&provider, false).await?;
+                let standing = current(
+                    &identity.doc,
+                    &frame.message().from.app_id,
+                    &frame.cert().hash(),
+                );
+                let checked = frame.admit(standing).map_err(|_| unusable())?;
+                let body = Value::Object(checked.message.body.clone());
+                if checked.kind == Kind::Refusal {
+                    let refusal: Refusal =
+                        serde_json::from_value(body.clone()).map_err(|_| unusable())?;
+                    return Ok(SwapQuoteAnswer::Refused {
+                        code: body["code"].as_str().unwrap_or_default().to_owned(),
+                        reason: refusal.reason,
+                    });
+                }
+                let quote: Quote = serde_json::from_value(body.clone()).map_err(|_| unusable())?;
+                if quote.check_answers(&rfq).is_err()
+                    || quote.check_bounds().is_err()
+                    || !leaves_time(&quote)
+                    || quote.valid_until <= now / 1000
+                {
+                    return Err(unusable());
+                }
+                // A malformed code redeems nothing, and the commit would refuse it.
+                if let Some(code) = &checked.invite {
+                    invite_code_hash(code).map_err(|_| unusable())?;
+                }
+                // The record keeps the frame without its bearer code (Section 6, "Kept
+                // messages"), which is outside the signed message.
+                let mut frame: FrameDoc = parse_json(&answer).map_err(|_| unusable())?;
+                frame.invite = None;
+                Ok(SwapQuoteAnswer::Quoted {
+                    quote: SwapQuote {
+                        frame: b64(&serde_json::to_vec(&frame).map_err(|_| unusable())?),
+                        body: body.to_string(),
+                        checked_at: rfc3339(now),
+                        invite_code: checked.invite,
+                        confirmed: confirmed(&identity),
+                    },
+                })
+            })
+        })
+        .await
+    }
+
+    /// Refuse a quote request the wallet couldn't commit on, and name the provider's identity.
+    async fn may_ask(&self, provider: String) -> Result<[u8; 32], WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
+                runs_swap(app)?;
+                if app.app().reconcile_mode() {
+                    return Err(reconciling());
+                }
+                let provider = other_identity(app, &provider)?;
+                refuse_blocked(app, &provider).await?;
+                Ok(provider)
+            })
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl NativeWallet {
+    /// Read what `provider` offers from its public app records (`specs/swap/spec.md`
+    /// Section 3), to pick whom to ask. It tells the provider nothing: only its Homeserver and
+    /// its Dispatch are read, as for any public app record (Dispatch spec 4.3).
+    ///
+    /// `RetryLater` (`swap_quote_unanswered`) when none of its records could be read.
+    pub async fn swap_offers(self: Arc<Self>, provider: String) -> Result<SwapOffers, WalletError> {
+        crate::runtime::run(move || async move {
+            let provider = self.may_ask(provider).await?;
+            let client = RelayClient::new(self.relays)?;
+            let (offers, confirmed) = self.offers_of(provider, &client).await?;
+            Ok(SwapOffers {
+                offers: offers
+                    .into_iter()
+                    .map(|offered| SwapOffer {
+                        app_id: offered.app_id.to_vec(),
+                        offer: offered.json,
+                    })
+                    .collect(),
+                confirmed,
+            })
+        })
+        .await
+    }
+
+    /// Ask `provider` for a quote (`specs/swap/spec.md` Section 4). The wallet reads the
+    /// provider's quote endpoint from its public app record, sends it a signed `swap.rfq` over
+    /// HTTPS, and checks the answer: its signature, certificate and standing, that it answers
+    /// this request, and the bounds a wallet holds a quote to. The provider learns the wallet's
+    /// identity, the amount and the direction. Nothing is reserved, kept or owed on either
+    /// side.
+    ///
+    /// Several providers can be asked at once; one that is slow holds up no other call. Each
+    /// has 30 seconds to answer.
+    ///
+    /// Refused as invalid input for a request that isn't a swap edge; with `swap_not_offered`
+    /// when no app of the provider offers it over HTTPS; with `RetryLater`
+    /// (`swap_quote_unanswered`) when the provider couldn't be reached or gave no answer; and
+    /// with `swap_quote_invalid` for an answer that fails a check. The provider's own no is
+    /// [`SwapQuoteAnswer::Refused`].
+    pub async fn swap_quote(
+        self: Arc<Self>,
+        provider: String,
+        request: SwapQuoteRequest,
+    ) -> Result<SwapQuoteAnswer, WalletError> {
+        crate::runtime::run(move || async move {
+            let rfq = Rfq {
+                dir: if request.from == kinds::LIGHTNING {
+                    Dir::Reverse
+                } else {
+                    Dir::Submarine
+                },
+                from: request.from,
+                to: request.to,
+                amount_sat: Sats(request.amount_sat),
+                respond_by: 0,
+            };
+            rfq.check().map_err(|_| WalletError::invalid("request"))?;
+            let provider = self.may_ask(provider).await?;
+            let client = RelayClient::new(self.relays)?;
+            let (offers, _) = self.offers_of(provider, &client).await?;
+            let offered = offers
+                .into_iter()
+                .find(|offered| offered.takes(&rfq))
+                .ok_or_else(|| own_failure(SWAP_NOT_OFFERED))?;
+            let asked = self.sign_rfq(provider, rfq.clone()).await?;
+            let answer = ask(&client, offered.url, asked.frame.clone()).await?;
+            self.check_answer(provider, rfq, asked, answer).await
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::Relays;
+    use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+    use pubky_dispatch_core::records::{AppCert, AppCertBody, AppRecordBody};
+    use serde_json::json;
+
+    /// A provider whose endpoint isn't public HTTPS on port 443 is skipped (Section 3).
+    #[test]
+    fn test_swap_offer_takes_a_public_https_endpoint_only() {
+        let client = RelayClient::new(Relays::Public).unwrap();
+        let identity = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([2; 32], [3; 32]);
+        let cert = AppCertBody::new(
+            identity.public(),
+            keys.signing_public(),
+            keys.bundle_public(),
+            vec!["swap_provide".into()],
+            &[],
+            0,
+            1000,
+        );
+        let cert = AppCert::issue(&identity, cert).unwrap();
+        let offered = |https: &str| {
+            let mut body = AppRecordBody::new(&cert, vec![], 0);
+            let member = json!({"v": 1, "network": "regtest", "quote": {"https": https}});
+            body.protocols
+                .insert(PROTOCOL.into(), member.as_object().cloned().unwrap());
+            Offered::read(&AppRecord::sign(&keys, body).unwrap(), &client).is_some()
+        };
+        assert!(offered("https://swap.example.com/swap/v1/quote"));
+        for refused in [
+            "http://swap.example.com/swap/v1/quote",
+            "https://swap.example.com:8443/swap/v1/quote",
+            "https://127.0.0.1/swap/v1/quote",
+            "https://10.0.0.7/swap/v1/quote",
+            "swap.example.com",
+        ] {
+            assert!(!offered(refused), "{refused}");
+        }
+    }
+}

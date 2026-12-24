@@ -13,6 +13,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (swap spec Section 6). The code `swap_copies_conflict` is gone.
 - The host guide says how a new wallet rebuilds the open swaps of a removed one after a
   provider loss, so it can claim or refund them.
+- New in the bindings: `swap_offers` reads what a swap provider offers, and `swap_quote` asks
+  it for a quote over HTTPS and returns only one that passes the checks (swap spec Sections 3
+  to 5). Nothing that existed changes.
 - `swap_payment_outcome` answers failed once a claim that doesn't pay the payee is confirmed,
   also where the user didn't resolve the swap.
 

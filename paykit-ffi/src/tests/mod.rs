@@ -33,6 +33,7 @@ mod statement;
 mod storage;
 mod swap;
 mod swap_payment;
+mod swap_quotes;
 mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;
