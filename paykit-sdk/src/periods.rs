@@ -6,7 +6,7 @@
 //!   payer has accepted the subscription, as v0.1's quotes were: the app writes them into its
 //!   `payee_activity` period record in the batch that queues them, conditioned on the version
 //!   it read, so its other own apps can credit a proof that names them, and it sends none
-//!   once the record holds 8 for the period ([`Paykit::send_period_details`]).
+//!   the record has no room for ([`Paykit::send_period_details`]).
 //! - **A period record** keeps every details of its period, none replacing another; the
 //!   proof of the period and its receipt go there too, never into the request record
 //!   (Paykit wire 5.3 "Binding"). The payer stores details only for a subscription it
@@ -27,7 +27,6 @@ use paykit_lib::kinds::Kind;
 use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{
     ActivityRecord, ActivitySide, RecordBinding, StoredMessage, MAX_ATTEMPTED_PERIODS,
-    MAX_PERIOD_DETAILS,
 };
 use paykit_lib::{AttemptId, Body, PaymentEndpointIdentifier, Rate};
 use pubky_dispatch_client::app::{
@@ -862,8 +861,9 @@ impl Paykit {
     /// deny list holds the payer, and [`Refusal::NotNow`] while its copy isn't known, before
     /// anything else is judged, with nothing written or queued;
     /// [`Refusal::Usage`] for a one-time
-    /// request, or a period that holds 8 details already; [`Refusal::NotSubscribed`] before
-    /// the payer's acceptance; [`Refusal::Rejected`] or [`Refusal::Cancelled`];
+    /// request, or a period whose record has no room for further details;
+    /// [`Refusal::NotSubscribed`] before the payer's acceptance; [`Refusal::Rejected`] or
+    /// [`Refusal::Cancelled`];
     /// [`Refusal::AlreadyPaid`] for a period whose record shows it paid;
     /// [`crate::PaykitError::Lib`] with `Validation` for details that break Paykit wire 4.9
     /// against the request, such as a period that isn't one of its own, one that doesn't
@@ -1002,12 +1002,6 @@ impl Paykit {
                 )
                 .into());
             }
-            if held.is_some_and(|r| r.details().len() >= MAX_PERIOD_DETAILS) {
-                return Err(Refusal::Usage(
-                    "Paykit spec 8.2: a Billing Period has at most 8 period details".into(),
-                )
-                .into());
-            }
             // Period details are an own write of another kind than a stop: over a request
             // record or period record paused as divergent, or whose kept messages wait, they
             // wait for the user's confirmation, nothing signed, written or queued (Paykit spec
@@ -1021,6 +1015,16 @@ impl Paykit {
                 vec![request_hash],
                 body,
             )?;
+            // Each details stays in the record, so further ones go only while it keeps room for
+            // the period's proof and receipt (Paykit wire 5.3 "Room for period details").
+            let copy = self.own_copy(&signed)?;
+            if held.is_some_and(|r| !r.has_room_for_details(&copy)) {
+                return Err(Refusal::Usage(
+                    "Paykit wire 5.3: the period's record has no room for further period details"
+                        .into(),
+                )
+                .into());
+            }
             let msg_id = signed.msg_id().to_owned();
             // What ends its outbox copy past its 30 days, in the commit that queues it
             // (Paykit spec 8.1).
@@ -1047,7 +1051,7 @@ impl Paykit {
             {
                 Ok(_) => break msg_id,
                 // Kept to go at the next write or read: sent, as far as the caller goes, so a
-                // retry doesn't make second details that count toward the 8.
+                // retry doesn't make second details, which take room in the record.
                 Err(error) if error.kept_batch().is_some() => {
                     let batch_id = error.kept_batch().ok_or_else(PaykitError::corrupt)?;
                     return Ok(SentMessage {
@@ -2531,20 +2535,31 @@ mod tests {
     }
 
     #[test]
-    fn test_periods_details_past_eight_stored_no_more() {
+    fn test_periods_details_without_room_stored_no_more() {
         let (alice, bob) = parties();
         let mut record = empty(ActivitySide::Payer, bob.id());
-        for _ in 0..MAX_PERIOD_DETAILS {
-            let d = details(&bob, &alice, [7; 32], "2026-03-01T00:00:00.000Z");
-            assert!(place(&mut record, Role::PeriodDetails, d));
+        let next = || {
+            let mut body = details(&bob, &alice, [7; 32], "2026-03-01T00:00:00.000Z")
+                .message()
+                .body
+                .clone();
+            body.insert("padding".into(), json!("x".repeat(15_000)));
+            bob.message(&alice, "paykit.payment_period_details", vec![[7; 32]], body)
+        };
+        let mut last = next();
+        while record.has_room_for_details(&last) {
+            let held = record.details().len();
+            assert!(place(&mut record, Role::PeriodDetails, last.clone()));
+            assert_eq!(record.details().len(), held + 1);
+            last = next();
         }
-        assert_eq!(record.details().len(), MAX_PERIOD_DETAILS);
-        let ninth = details(&bob, &alice, [7; 32], "2026-03-01T00:00:00.000Z");
-        assert!(place(&mut record, Role::PeriodDetails, ninth.clone()));
-        assert_eq!(record.details().len(), MAX_PERIOD_DETAILS);
-        assert!(record.details().iter().all(|d| d.hash() != ninth.hash()));
+        let held = record.details().len();
+        assert!(held >= 8, "{held}");
+        assert!(place(&mut record, Role::PeriodDetails, last.clone()));
+        assert_eq!(record.details().len(), held);
+        assert!(record.details().iter().all(|d| d.hash() != last.hash()));
         // Processed, not stored: only reflected.
-        assert!(record.reflects(&ninth.message().msg_id));
+        assert!(record.reflects(&last.message().msg_id));
         record.to_json().unwrap();
     }
 
