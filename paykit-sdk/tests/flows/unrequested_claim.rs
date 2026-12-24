@@ -324,6 +324,7 @@ async fn late_receipt(mode: Mode) {
     let key = journaled_on(&wallet, &attempt_id).await;
     w.rail.complete_after_failure(&attempt_id);
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         matches!(
             resumed.as_slice(),

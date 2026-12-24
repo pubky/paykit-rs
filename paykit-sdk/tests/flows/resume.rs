@@ -2,17 +2,20 @@
 //! made is journaled with its proof, without the Dispatch, whatever another entry's step met,
 //! and nothing is journaled under a wallet-wide stop.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Rail, Refusal, RequestRef,
-    Resolution, Stage,
+    MessageDelivery, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, Rail,
+    ReconcileFinish, Refusal, RequestRef, Resolution, Stage,
 };
+use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::testing::{Fault, TestHomeserver};
+use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::common::{draft, request_from, store, FinishRestore, World};
 
@@ -4641,7 +4644,7 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
     assert!(wallet.resume_payments().await.unwrap().is_empty());
     assert_eq!(stage(&wallet, &attempt_id).await, Stage::Finished);
 
-    // The payment settles after all: the next resume reports it paid once and sends the proof.
+    // The payment settles after all: the next resume reports it paid once and queues the proof.
     w.rail.settle(&attempt_id, true);
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
@@ -4655,6 +4658,7 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
         wallet.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(wallet.resume_payments().await.unwrap().is_empty());
+    wallet.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -4733,6 +4737,7 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
         restored.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     assert!(restored.resume_payments().await.unwrap().is_empty());
+    restored.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -5037,6 +5042,7 @@ async fn test_resume_finished_done_handoff_failed_then_paid_does_not_mark_failed
     // stays false because the claim shows `done`, not `failed`.
     w.rail.complete_after_failure(&attempt_id);
     let late = restored.resume_payments().await.unwrap();
+    restored.flush().await.unwrap();
     assert!(
         matches!(
             late.as_slice(),
@@ -6009,4 +6015,302 @@ async fn test_resume_past_the_history_window_takes_the_answer_of_a_call_ending_m
         )),
         "{resumed:?}"
     );
+}
+
+/// A payment the method reports failed, not written yet, and a rejection for bob in a batch the
+/// wallet keeps, its answer lost. Returns the rejection's `msg_id`.
+async fn failed_payment_and_a_kept_rejection(w: &World, wallet: &mut Paykit) -> String {
+    let mut shop = w.shop().await;
+    let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let rejected = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.reject_request(&rejected, None).await.unwrap_err();
+    let mut queued = wallet.app().queued_messages("paykit").await.unwrap();
+    let rejection = queued.pop().expect("the rejection is kept");
+    assert!(queued.is_empty() && rejection.kept_batch.is_some());
+    w.rail.settle(&attempt_id, false);
+    rejection.msg_id
+}
+
+/// The places in `log` of the requests that contain each of `parts`.
+fn requests_with(log: &[String], parts: [&str; 2]) -> Vec<usize> {
+    (0..log.len())
+        .filter(|at| parts.iter().all(|part| log[*at].contains(part)))
+        .collect()
+}
+
+/// A resume sends the batch kept from before and finishes its payment, and leaves the message
+/// that batch queued to the host's flush, untried.
+#[tokio::test]
+async fn test_resume_leaves_the_message_of_a_kept_batch_to_a_flush() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let rejection = failed_payment_and_a_kept_rejection(&w, &mut wallet).await;
+    let before = w.router.log().len();
+    let reads = w.homeserver.identity_reads(&w.bob_id());
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Failed { .. }]),
+        "{outcomes:?}"
+    );
+    let log = w.router.log().split_off(before);
+    let writes = requests_with(&log, [w.alice.origin(), "/ops"]);
+    assert_eq!(writes.len(), 2, "the kept batch and the outcome: {log:?}");
+    let to_bob = requests_with(&log, [w.bob.origin(), ""]);
+    assert!(to_bob.is_empty(), "{log:?}");
+    assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+    let delivery = wallet.message_delivery(&rejection).await.unwrap();
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
+        "{delivery:?}"
+    );
+    wallet.flush().await.unwrap();
+    assert_accepted(&wallet, &rejection).await;
+}
+
+/// `msg_id` reached its recipient's inbox.
+async fn assert_accepted(wallet: &Paykit, msg_id: &str) {
+    let delivery = wallet.message_delivery(msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+}
+
+/// A payment's proof goes with the host's flush after the resume, also when only a kept batch
+/// wrote its outcome, so the payment's own step never came to it (Paykit spec 7.2).
+#[tokio::test]
+async fn test_flush_after_a_resume_sends_the_proof_of_an_outcome_a_kept_batch_wrote() {
+    for later_payment in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let attempts = two_in_flight(&w, &mut wallet).await;
+        w.rail.settle(&attempts[0], true);
+        w.alice.dispatch().fail_next(Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+        if later_payment {
+            // The later payment's own write sends the batch kept for the first one.
+            w.rail.settle(&attempts[1], true);
+        }
+        wallet.resume_payments().await.unwrap();
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(stage(&wallet, &attempts[0]).await, Stage::Finished);
+        while wallet.flush().await.unwrap() {}
+        let proof = wallet
+            .payment_outcomes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|outcome| match outcome {
+                PayOutcome::Paid {
+                    attempt_id,
+                    proof_msg_id,
+                    ..
+                } if attempt_id == attempts[0] => proof_msg_id,
+                _ => None,
+            })
+            .expect("the first payment has a proof");
+        assert_accepted(&wallet, &proof).await;
+    }
+}
+
+/// The world's Homeserver, which never answers a read of `silent`'s once it is set.
+struct SilentHomeserver {
+    inner: Arc<TestHomeserver>,
+    silent: Mutex<Option<[u8; 32]>>,
+    asked: AtomicUsize,
+}
+
+impl SilentHomeserver {
+    fn new(w: &World) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(&w.homeserver),
+            silent: Mutex::new(None),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn silence(&self, identity: Option<[u8; 32]>) {
+        *self.silent.lock().unwrap() = identity;
+    }
+}
+
+impl HomeserverReader for SilentHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if *self.silent.lock().unwrap() == Some(identity) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(std::future::pending());
+        }
+        self.inner.get(identity, path)
+    }
+}
+
+/// Alice's wallet with a request from bob it can reject and, with `pays`, a payment to carol
+/// still open, whose attempt is returned.
+async fn wallet_with_a_payment_to_carol(
+    w: &World,
+    homeserver: &Arc<SilentHomeserver>,
+    pays: bool,
+) -> (Paykit, RequestRef, Option<AttemptId>) {
+    let disk = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&disk)).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let homeserver = Arc::clone(homeserver) as Arc<dyn HomeserverReader>;
+    let mut wallet = w
+        .load_with_homeserver(&w.alice, disk, app_id, homeserver)
+        .await;
+    let selling = || paykit_sdk::AppScopes::new().request().build().unwrap();
+    let mut bobs = w.join(&w.bob, "shop", selling()).await;
+    let from_bob = request_from(&mut bobs, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let mut carols = w.join(&w.carol, "shop", selling()).await;
+    let from_carol = request_from(&mut carols, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    if !pays {
+        return (wallet, from_bob, None);
+    }
+    w.rail.next(Behaviour::Hang);
+    let paid = wallet
+        .pay_request(&from_carol, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = paid else {
+        panic!("{paid:?}");
+    };
+    (wallet, from_bob, Some(attempt_id))
+}
+
+/// Queue a rejection of `request` that bob's Dispatch doesn't take, then let his Homeserver
+/// answer nothing more, his identity due to be read again (Dispatch spec 4.3). Returns the rejection's `msg_id`.
+async fn queue_for_silent_bob(
+    w: &World,
+    wallet: &mut Paykit,
+    homeserver: &SilentHomeserver,
+    request: &RequestRef,
+) -> String {
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: String::new(),
+        after: 0,
+    });
+    wallet.reject_request(request, None).await.unwrap();
+    let queued = wallet.app().queued_messages("paykit").await.unwrap();
+    let rejection = queued
+        .iter()
+        .find(|message| message.to == w.bob_id())
+        .expect("the rejection is queued");
+    w.clock
+        .advance_ms(pubky_dispatch_client::app::DOC_CACHE_MS + 1);
+    homeserver.silence(Some(w.bob_id()));
+    rejection.msg_id.clone()
+}
+
+/// Nothing was asked of bob since `before`, and once he answers again, a flush sends him the
+/// rejection and, for a payment made to carol, sends her its proof.
+async fn flush_sends_what_waited(
+    w: &World,
+    wallet: &mut Paykit,
+    homeserver: &SilentHomeserver,
+    (before, rejection): (usize, &str),
+    paid: Option<AttemptId>,
+) {
+    let log = w.router.log().split_off(before);
+    assert_eq!(homeserver.asked.load(Ordering::SeqCst), 0);
+    for contact in [&w.bob, &w.carol] {
+        let asked = requests_with(&log, [contact.origin(), ""]);
+        assert!(asked.is_empty(), "{log:?}");
+    }
+    homeserver.silence(None);
+    while wallet.flush().await.unwrap() {}
+    assert_accepted(wallet, rejection).await;
+    if let Some(paid) = paid {
+        assert_eq!(stage(wallet, &paid).await, Stage::Finished);
+        let outcomes = wallet.payment_outcomes().await.unwrap();
+        let proof = outcomes.iter().find_map(|outcome| match outcome {
+            PayOutcome::Paid {
+                attempt_id,
+                proof_msg_id,
+                ..
+            } if *attempt_id == paid => proof_msg_id.as_deref(),
+            _ => None,
+        });
+        assert_accepted(wallet, proof.expect("a proof")).await;
+    }
+}
+
+/// A message queued for a contact whose Homeserver never answers holds up no resume, with
+/// nothing to finish or with a payment to somebody else.
+#[tokio::test]
+async fn test_resume_asks_nothing_of_a_contact_that_never_answers() {
+    for pays in [false, true] {
+        let w = World::new();
+        let homeserver = SilentHomeserver::new(&w);
+        let (mut wallet, request, paid) =
+            wallet_with_a_payment_to_carol(&w, &homeserver, pays).await;
+        let rejection = queue_for_silent_bob(&w, &mut wallet, &homeserver, &request).await;
+        if let Some(attempt) = &paid {
+            w.rail.settle(attempt, true);
+        }
+        let before = w.router.log().len();
+        let outcomes = wallet.resume_payments().await.unwrap();
+        assert_eq!(outcomes.len(), usize::from(pays), "{outcomes:?}");
+        let waited = (before, rejection.as_str());
+        flush_sends_what_waited(&w, &mut wallet, &homeserver, waited, paid).await;
+    }
+}
+
+/// [`test_resume_asks_nothing_of_a_contact_that_never_answers`], for the end of a restore's
+/// reconciliation (Paykit spec 7.3).
+#[tokio::test]
+async fn test_finish_reconcile_asks_nothing_of_a_contact_that_never_answers() {
+    for pays in [false, true] {
+        let w = World::new();
+        let homeserver = SilentHomeserver::new(&w);
+        let (mut wallet, request, paid) =
+            wallet_with_a_payment_to_carol(&w, &homeserver, pays).await;
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        let mut env = w.env(&w.alice, store());
+        env.homeserver = Arc::clone(&homeserver) as Arc<dyn HomeserverReader>;
+        let mut restored = Paykit::restore(
+            env,
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        crate::common::finish_listing(&mut restored).await;
+        let rejection = queue_for_silent_bob(&w, &mut restored, &homeserver, &request).await;
+        if let Some(attempt) = &paid {
+            w.rail.settle(attempt, true);
+        }
+        let before = w.router.log().len();
+        let finish = restored.finish_reconcile().await.unwrap();
+        assert!(
+            matches!(finish, ReconcileFinish::Done(Some(_))),
+            "{finish:?}"
+        );
+        let waited = (before, rejection.as_str());
+        flush_sends_what_waited(&w, &mut restored, &homeserver, waited, paid).await;
+    }
 }

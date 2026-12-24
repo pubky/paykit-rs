@@ -198,9 +198,11 @@ async fn receipt_after_loss(w: &World, source: Recovery) -> TestResult {
     );
     let key = phone.app().record_key(&target)?;
     rail.settle(&attempt_id, true);
-    let paid = tokio::spawn(Box::pin(
-        async move { Box::pin(payer.resume_payments()).await },
-    ))
+    let paid = tokio::spawn(Box::pin(async move {
+        let paid = Box::pin(payer.resume_payments()).await?;
+        Box::pin(payer.flush()).await?;
+        paykit_sdk::Result::Ok(paid)
+    }))
     .await??;
     assert!(matches!(paid.as_slice(), [PayOutcome::Paid { .. }]));
     // The reader keeps the original signed record without ever seeing the owner's

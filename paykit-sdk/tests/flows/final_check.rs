@@ -4090,6 +4090,7 @@ async fn test_resume_releases_no_new_acceptance_while_the_payer_side_awaits_keys
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"
@@ -4435,6 +4436,7 @@ async fn paid_after_unknown_then_failed_cut_off(stopped: bool) {
         );
     }
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     let sent = resumed
         .iter()
         .filter(|o| {

@@ -836,12 +836,13 @@ async fn test_unrequested_paid_with_its_outcome_unwritten_is_no_error() {
         panic!("money moved, so the call reports it paid: {outcome:?}");
     };
     assert_eq!(w.rail.executions(&attempt_id), 1);
-    // A resume writes the outcome and sends the proof, paying nothing again.
+    // A resume writes the outcome and queues the proof, paying nothing again.
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::RailPaid
     );
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert_eq!(
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished

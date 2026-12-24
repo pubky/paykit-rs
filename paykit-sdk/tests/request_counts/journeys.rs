@@ -59,7 +59,7 @@ const PAY_PUBLIC_ENDPOINT_DISPATCH_UNREACHABLE: Action = Action {
 };
 const RECORD_PUBLIC_PAYMENT_LATE: Action = Action {
     name: "record_public_payment_late",
-    what: "once its Dispatch can be reached again, the wallet's Paykit::resume_payments records the attempt pay_public_endpoint_dispatch_unreachable handed off, through Transport::send_before; clock: right after it",
+    what: "once its Dispatch can be reached again, the wallet's Paykit::resume_payments records the attempt pay_public_endpoint_dispatch_unreachable handed off, through Transport::send_before, and the Paykit::flush after it sends the proof; clock: right after it",
     window: false,
     store_bytes_vary: false,
 };
@@ -507,7 +507,9 @@ async fn public_endpoint_offline(lab: &Lab) -> TestResult {
     assert_eq!(lab.world.faults_left(), 0);
 
     let outcomes = Box::pin(lab.measure(&RECORD_PUBLIC_PAYMENT_LATE, async {
-        Ok(Box::pin(wallet.resume_payments()).await?)
+        let outcomes = Box::pin(wallet.resume_payments()).await?;
+        while Box::pin(wallet.flush()).await? {}
+        Ok(outcomes)
     }))
     .await?;
     let text = lab

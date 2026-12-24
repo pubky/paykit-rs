@@ -3402,6 +3402,7 @@ async fn test_provider_loss_restored_handoff_without_a_claim_the_method_shows_pa
     // before the loss (Paykit spec 7.2, 8.4).
     let (w, mut app, mut shop, request, attempt_id) = restored_handoff_without_a_claim(true).await;
     app.resume_payments().await.unwrap();
+    app.flush().await.unwrap();
     assert_eq!(
         stage_of(&app, &attempt_id).await,
         paykit_sdk::Stage::Finished

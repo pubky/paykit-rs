@@ -127,6 +127,7 @@ async fn test_method_facts_offline_payment() {
     w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
     wallet.resume_payments().await.unwrap();
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
     assert_alice_paid_bob(&w, PaidFor::Unrequested);

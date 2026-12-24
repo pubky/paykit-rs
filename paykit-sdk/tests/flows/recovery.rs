@@ -646,6 +646,7 @@ async fn test_recovery_failure_that_completed_after_all_sends_its_proof() {
         .await
         .unwrap();
     assert!(wallet.resume_payments().await.unwrap().is_empty());
+    wallet.flush().await.unwrap();
     // The payee verifies it and its receipt settles the claim.
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
@@ -1004,6 +1005,7 @@ async fn test_recovery_repeat_of_a_request_cancelled_since_withheld_and_paid_onc
         .with_history(true),
     );
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"

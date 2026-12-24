@@ -860,6 +860,7 @@ async fn test_restore_held_paid_proof_withdrawn_then_credited_once() {
     withdrawn(&mut wallet).await;
     unknown(&mut wallet, &id).await;
     let resumed = wallet.reconcile().await.unwrap();
+    wallet.flush().await.unwrap();
     let [PayOutcome::Paid {
         proof_msg_id: Some(replacement),
         ..

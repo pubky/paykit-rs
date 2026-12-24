@@ -307,6 +307,7 @@ async fn test_offline_public_reload_on_either_side_of_recording_custody() {
         }
         for _ in 0..2 {
             wallet.resume_payments().await.unwrap();
+            wallet.flush().await.unwrap();
         }
         if let Some(original) = retained {
             assert!(matches!(

@@ -326,7 +326,10 @@ impl Paykit {
     /// journal's payments, resolve the own open attempts the payment method's history can,
     /// and report what stays doubtful. An own attempt the journal lacks that was marked `failed`
     /// has its proof sent too, once the method's own answer to its handoff says it was paid
-    /// ([`crate::Rail::handoff_answer`]). The app stays in reconcile mode until
+    /// ([`crate::Rail::handoff_answer`]). The proofs and acceptances are only queued, as in
+    /// [`Paykit::resume_payments`]: the host calls [`Paykit::flush`] after the call, whatever
+    /// it returned, and the re-send requests after a restore go with the next
+    /// [`Paykit::receive`]. The app stays in reconcile mode until
     /// [`Paykit::finish_reconcile`] ends it.
     ///
     /// # Errors
@@ -343,6 +346,7 @@ impl Paykit {
     pub async fn reconcile(&mut self) -> Result<ReconcileReport> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        let _queued = self.leave_messages_queued();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.reconcile_inner(false)).await
     }
@@ -360,14 +364,13 @@ impl Paykit {
         }
         on_heap(|| self.repair_settlement_buckets()).await?;
         // After a restore, the counterparties of the open requests the records now show are
-        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2);
-        // what isn't sent now goes at the next receive. The hold read here also supplies the
-        // restore provenance below.
+        // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2).
+        // Only queued: the next receive sends them, so the reconciliation waits for none of
+        // these counterparties. The hold read here also supplies the restore provenance below.
         let restore_hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
         if restore_hold.as_ref().is_some_and(RestoreHold::asks_due) {
             on_heap(|| self.queue_restore_asks()).await?;
         }
-        let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
         let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
@@ -1398,9 +1401,8 @@ impl Paykit {
             .await?
             .is_some_and(|hold| hold.asks_due());
         if asks_owed {
+            // Only queued: the next receive sends them.
             on_heap(|| self.queue_restore_asks()).await?;
-            // Queued: what isn't sent now goes at the next receive.
-            let _ = Box::pin(self.send_asks(&mut None)).await;
         }
         on_heap(|| self.drop_unbacked_left_out()).await
     }
@@ -1441,6 +1443,8 @@ impl Paykit {
     ///   finds the wait later has reconciled already, which is safe to run again. Call again
     ///   after the next receive and show nothing.
     ///
+    /// It sends no message, as [`Paykit::reconcile`]: the host calls [`Paykit::flush`] after it.
+    ///
     /// It asks the user nothing, also when the app can't verify its history, as after more
     /// than 30 days away: the end of the mode ends that too (Dispatch spec 8.3). The answer
     /// comes from state only: a call that answers `Later` leaves the next call the same answer
@@ -1480,6 +1484,7 @@ impl Paykit {
     pub async fn finish_reconcile(&mut self) -> Result<ReconcileFinish> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        let _queued = self.leave_messages_queued();
         on_heap(|| self.finish_reconcile_inner()).await
     }
 

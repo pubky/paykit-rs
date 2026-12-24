@@ -550,6 +550,7 @@ async fn own_entry_past_its_record(
             .outcome,
     );
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     if receipt {
         shop.receive(None).await.unwrap();
         let record = shop.payee_activity().await.unwrap()[0].record;

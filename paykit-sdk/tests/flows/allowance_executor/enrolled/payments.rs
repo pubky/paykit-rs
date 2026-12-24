@@ -187,6 +187,7 @@ pub(super) async fn late_period_proof(
     assert!(rail.hold_history_outcome(&attempt_id));
     rail.complete_after_failure(&attempt_id);
     Box::pin(payer.resume_payments()).await?;
+    Box::pin(payer.flush()).await?;
     let (ledger, revision) = super::super::only_ledger(payer).await;
     let entry = &ledger.entries[0];
     assert_eq!(

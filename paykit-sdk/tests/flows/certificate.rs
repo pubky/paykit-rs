@@ -2289,6 +2289,7 @@ async fn test_certificate_wider_without_keys_finishes_a_dispatched_payment_once_
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     let [paykit_sdk::PayOutcome::Paid {
         proof_msg_id: Some(proof),
         ..
@@ -3621,6 +3622,7 @@ async fn test_certificate_late_receipt_for_a_record_not_listed_yet_is_held_then_
     };
     w.rail.complete_after_failure(&attempt_id);
     let resumed = phone.resume_payments().await.unwrap();
+    phone.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [paykit_sdk::PayOutcome::Paid { .. }]),
         "{resumed:?}"

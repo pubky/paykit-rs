@@ -17,7 +17,8 @@ use paykit_lib::{
     PaymentReference,
 };
 use paykit_sdk::{
-    AppScopes, PayOptions, Paykit, RequestDestination, RequestDraft, RequestRef, Resolution, Stage,
+    AppScopes, PayOptions, PayeeStatus, Paykit, RequestDestination, RequestDraft, RequestRef,
+    Resolution, Stage,
 };
 use pubky_dispatch_client::{
     app::UserConfirmed,
@@ -63,6 +64,15 @@ async fn requested(
     wallet: &NativeWallet,
     draft: RequestDraft,
 ) -> TestResult<RequestRef> {
+    Ok(Box::pin(requested_by_shop(world, wallet, draft)).await?.1)
+}
+
+/// [`requested`], with the shop that sent it.
+async fn requested_by_shop(
+    world: &World,
+    wallet: &NativeWallet,
+    draft: RequestDraft,
+) -> TestResult<(Paykit, RequestRef)> {
     receive(wallet, 0).await?;
     let mut shop = Box::pin(shop(world, wallet)).await?;
     let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft))
@@ -70,7 +80,7 @@ async fn requested(
         .request
         .ok_or("missing request")?;
     receive(wallet, 0).await?;
-    Ok(request)
+    Ok((shop, request))
 }
 
 /// Pay `request` with a `pay` the account holds past the wallet's wait. Returns the attempt,
@@ -229,6 +239,56 @@ async fn late_paid_without_the_pay_scope(world: &World) -> TestResult {
 fn test_late_answer_paid_without_the_pay_scope_stays_until_recorded() {
     run(Backend::Scripted, late_paid_without_the_pay_scope);
     run(Backend::Service, late_paid_without_the_pay_scope);
+}
+
+/// The `pay` answers late, and the wallet settles it in the background, which only queues the
+/// proof. The host learns to flush from the next `receive`, whose `sequence` moved past the
+/// one before with the payment's record, and that flush brings the proof to the payee.
+async fn late_paid_in_the_background(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    let (_host, wallet, ..) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (mut shop, request) = Box::pin(requested_by_shop(world, &wallet, draft()?)).await?;
+    let attempt = Box::pin(pay_held(&wallet, &request)).await?;
+    // The feed is read to its end, and nothing waits to be sent.
+    while wallet.flush().await? {}
+    receive(&wallet, 0).await?;
+    let before = wallet.receive().await?;
+    assert!(!before.more);
+
+    answer(&account, &attempt).await?;
+    let mut settled = false;
+    for _ in 0..1000 {
+        let payments = wallet.payments().await?;
+        if matches!(payments[0].stage, PaymentStage::Finished) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled, "the late answer was not settled");
+    let status = async |shop: &mut Paykit| -> TestResult<PayeeStatus> {
+        Box::pin(shop.receive(None)).await?;
+        let sales = shop.payee_activity().await?;
+        Ok(sales.first().ok_or("missing sale")?.status.clone())
+    };
+    assert_ne!(status(&mut shop).await?, PayeeStatus::ProofReceived);
+
+    let after = wallet.receive().await?;
+    assert_eq!(after.generation, before.generation);
+    assert!(after.sequence > before.sequence);
+    while wallet.flush().await? {}
+    assert_eq!(status(&mut shop).await?, PayeeStatus::ProofReceived);
+    assert_eq!(account.count(), 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_late_answer_settled_in_the_background_shows_the_host_when_to_flush() {
+    run(Backend::Scripted, late_paid_in_the_background);
+    run(Backend::Service, late_paid_in_the_background);
 }
 
 /// The user marks `sdk`'s one payment, `attempt`, failed.

@@ -900,6 +900,7 @@ async fn test_finish_reconcile_reads_a_record_once_its_key_comes() {
     assert!(refused.is_err(), "{refused:?}");
 
     let report = done(app.finish_reconcile().await.unwrap()).expect("a report");
+    app.flush().await.unwrap();
     assert!(
         matches!(report.resolved.as_slice(), [PayOutcome::Paid { .. }]),
         "{report:?}"
@@ -1297,7 +1298,7 @@ async fn test_finish_reconcile_store_failure_is_an_error() {
     let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
     let mut app = restore_on(&w, &backup, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
     crate::common::finish_listing(&mut app).await;
-    faulty.fail_put_once(b"");
+    faulty.fail_scan(b"out/", 0);
     assert!(app.finish_reconcile().await.is_err());
     assert!(app.app().reconcile_mode());
     done(finish_after_receives(&mut app).await);

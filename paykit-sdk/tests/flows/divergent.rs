@@ -932,6 +932,7 @@ async fn test_divergent_receipt_settles_its_claim_only_once_confirmed() {
     };
     w.rail.complete_after_failure(&attempt_id);
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     let record = wallet.request(&request).await.unwrap().record;
     set_divergent(&base, &wallet, &record, true);
     shop.receive(None).await.unwrap();
@@ -1477,6 +1478,7 @@ async fn test_divergent_resume_records_a_payment_made_once_confirmed_over_a_dive
         let listed = wallet.divergent_records().await.unwrap();
         assert!(!listed[0].paused && listed[0].divergent, "{listed:?}");
         let resumed = wallet.resume_payments().await.unwrap();
+        wallet.flush().await.unwrap();
         assert!(
             matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
             "{resumed:?}"
@@ -1809,6 +1811,7 @@ async fn test_divergent_outcome_waits_after_the_view_clears_until_confirmed() {
     );
     confirm(&mut wallet, &record).await.unwrap();
     let resumed = wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
         "{resumed:?}"

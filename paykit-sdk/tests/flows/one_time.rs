@@ -412,6 +412,7 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
 
     w.rail.complete_after_failure(&attempt);
     wallet.resume_payments().await.unwrap();
+    wallet.flush().await.unwrap();
     shop.receive(None).await.unwrap();
     let sale = shop.payee_activity().await.unwrap().entries.remove(0);
     assert_eq!(sale.status, PayeeStatus::ProofReceived);
