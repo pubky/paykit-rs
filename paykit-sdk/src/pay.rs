@@ -4263,18 +4263,32 @@ impl Paykit {
     /// and reads it in full before it does anything about it. Any other entry is checked in
     /// full here, so one with work left that doesn't bind stops the call.
     async fn listed_journal(&self) -> Result<Vec<state::ListedEntry>> {
+        let (journal, _) = self.listed_and_loose_facts().await?;
+        for listed in journal.iter().filter(|listed| !listed.over()) {
+            self.listed_in_full(listed).await?;
+        }
+        Ok(journal)
+    }
+
+    /// Every journal entry only looked at ([`state::ListedEntry`]), whatever its stage, and the
+    /// facts no journal entry holds, from the same two scans.
+    pub(crate) async fn listed_and_loose_facts(
+        &self,
+    ) -> Result<(Vec<state::ListedEntry>, Vec<AttemptFacts>)> {
         let mut facts = self.facts_by_attempt().await?;
         let mut journal = Vec::new();
         for (rest, listed) in self.local_scan::<state::ListedEntry>(key::JOURNAL).await? {
-            let listed = listed.with_facts(facts.remove(&rest))?;
-            if !listed.over() {
-                self.journal_entry_on(listed.attempt(), listed.obligation())
-                    .await?
-                    .ok_or_else(PaykitError::corrupt)?;
-            }
-            journal.push(listed);
+            journal.push(listed.with_facts(facts.remove(&rest))?);
         }
-        Ok(journal)
+        let loose = facts.into_values().map(state::StoredFacts::into_facts);
+        Ok((journal, loose.collect()))
+    }
+
+    /// The entry `listed` as the journal holds it, read in full ([`Paykit::journal_entry`]).
+    pub(crate) async fn listed_in_full(&self, listed: &state::ListedEntry) -> Result<JournalEntry> {
+        self.journal_entry_on(listed.attempt(), listed.obligation())
+            .await?
+            .ok_or_else(PaykitError::corrupt)
     }
 
     /// What the payment method said of every attempt, each named by its key past the prefix,

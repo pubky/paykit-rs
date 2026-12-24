@@ -1,13 +1,13 @@
 //! What a payment checks of the journal (Paykit spec 7.2): the entries of its own obligation
 //! in full, their messages' signatures included, and of every other one that it reads and
 //! pays the claim it names. So a payment never verifies the earlier payments again, and no
-//! entry that could be of its obligation is passed over. The lists verify an entry's
-//! signatures once for the bytes they show, and a resume only where it does something about
-//! the payment.
+//! entry that could be of its obligation is passed over. The list of the payments verifies an
+//! entry's signatures once for the bytes it shows, the list of the requests only those of a
+//! payment still open, and a resume only where it does something about the payment.
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef};
+use paykit_sdk::{PayOptions, PayOutcome, Paykit, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::RECONCILIATION_MS;
@@ -17,6 +17,10 @@ use serde_json::Value;
 
 use crate::common::{draft, request_from, World};
 use crate::local_state::{corrupt, held, held_json, journal, put};
+use crate::period_payments::{
+    by_user, february, january, monthly, pays_february, period_key, period_record, restored,
+    subscribed_to,
+};
 
 /// The signatures an entry of a request paid keeps: those of the certificates of its request
 /// and of its destination's carrier.
@@ -348,6 +352,94 @@ async fn test_journal_checks_resume_reads_an_entry_in_full_before_pruning_it() {
     put(&mut wallet, &key, &entry).await;
     wallet.resume_payments().await.unwrap();
     assert!(held(&wallet, &key).await.is_none());
+}
+
+#[tokio::test]
+async fn test_journal_checks_requests_only_looks_at_a_payment_that_is_over() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    let paid = pay(&mut wallet, &request).await.unwrap();
+    let key = journal(&paid.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let shown = wallet.requests().await.unwrap();
+    assert_eq!(shown.entries[0].status, RequestStatus::Paid);
+    let start = wallet.journal_checks();
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        assert_eq!(wallet.requests().await.unwrap(), shown, "{at}");
+    }
+    assert_eq!(wallet.journal_checks(), start);
+    let mut wrong = entry.clone();
+    wrong["d"]["obligation"] = Value::from(b64(&[7; 32]));
+    put(&mut wallet, &key, &wrong).await;
+    let error = wallet.requests().await.unwrap_err();
+    assert!(corrupt(&error), "another claim: {error:?}");
+    put_bytes(&mut wallet, &key, Vec::new()).await;
+    let error = wallet.requests().await.unwrap_err();
+    assert!(corrupt(&error), "unreadable: {error:?}");
+}
+
+#[tokio::test]
+async fn test_journal_checks_requests_refuses_a_bad_signature_of_a_payment_still_open() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requests(&w, &mut wallet, &mut shop, 1).await[0];
+    w.rail.next(Behaviour::Hang);
+    let pending = pay(&mut wallet, &request).await.unwrap();
+    assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+    let key = journal(&pending.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    let shown = wallet.requests().await.unwrap();
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        let error = wallet.requests().await.unwrap_err();
+        assert!(corrupt(&error), "{at}: {error:?}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    assert_eq!(wallet.requests().await.unwrap(), shown);
+}
+
+#[tokio::test]
+async fn test_journal_checks_requests_shows_a_finished_period_whose_record_is_gone() {
+    // The next period's attempt dropped January from the subscription's record (Paykit spec
+    // 8.2, "Attempted periods"), and its own record is gone when a restore on another device
+    // reads the records: only the finished journal entry names the period, which is shown
+    // paid (Paykit spec 7.1, No new attempt once paid), its signatures not verified again.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(&w, &mut shop, &mut wallet, monthly()).await;
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    let paid = paid.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    pays_february(&w, &mut wallet, &request).await;
+    let backup = wallet.backup().await.unwrap();
+    let record = period_key(&wallet, &request, january());
+    drop(wallet);
+    w.alice.dispatch().drop_record(&record).unwrap();
+    let mut wallet = restored(&w, &backup).await;
+    let read = period_record(&w, &wallet, &request, january()).await;
+    assert!(read.is_none(), "{read:?}");
+    let key = journal(&paid.attempt_id());
+    let entry = held_json(&wallet, &key).await;
+    assert_eq!(entry["d"]["stage"], "finished", "{entry}");
+    put(&mut wallet, &key, &forged(&entry, SIGNATURES[0])).await;
+
+    let start = wallet.journal_checks();
+    let shown = wallet.requests().await.unwrap().entries;
+    assert_eq!(wallet.journal_checks(), start);
+    let [view] = shown.as_slice() else {
+        panic!("one subscription: {shown:?}");
+    };
+    let shown: Vec<_> = view
+        .periods
+        .iter()
+        .map(|period| (period.billing_period, period.paid))
+        .collect();
+    assert_eq!(shown, [(january(), true), (february(), true)]);
 }
 
 /// Put `value` at `key` of Paykit's state, as it is.

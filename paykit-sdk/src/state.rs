@@ -2136,6 +2136,35 @@ impl ListedEntry {
         matches!(self.entry.stage, Stage::Finished | Stage::Abandoned)
     }
 
+    /// Whether the payment is still open ([`JournalEntry::open`]).
+    pub(crate) fn open(&self) -> bool {
+        self.entry.open()
+    }
+
+    /// Whether the payment is `Finished`: over, and not abandoned.
+    pub(crate) fn finished(&self) -> bool {
+        self.entry.stage == Stage::Finished
+    }
+
+    /// Whether the entry alone shows its obligation paid ([`JournalEntry::shows_paid`]).
+    pub(crate) fn shows_paid(&self) -> bool {
+        self.entry.shows_paid()
+    }
+
+    /// What the method said of the attempt.
+    pub(crate) fn facts(&self) -> &AttemptFacts {
+        &self.facts
+    }
+
+    /// The Billing Period the entry pays, by its payee, its request's hash and its start in
+    /// Unix seconds: `None` for a payment of no period.
+    pub(crate) fn billing_period(&self) -> Result<Option<([u8; 32], [u8; 32], u64)>> {
+        let (request, period) = (self.entry.request_hash()?, self.entry.period()?);
+        Ok(request
+            .zip(period)
+            .map(|(hash, period)| (self.entry.payee, hash, period.start_secs())))
+    }
+
     /// How the entry stands, for what a resume does and returns.
     pub(crate) fn standing(&self) -> EntryFacts {
         EntryFacts::of(self.attempt, &self.entry, &self.facts)

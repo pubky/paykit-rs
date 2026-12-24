@@ -876,10 +876,14 @@ async fn full_journal_checks(lab: &Lab) -> TestResult {
         let start = wallet.journal_checks();
         Box::pin(wallet.resume_payments()).await?;
         let resume_payments = wallet.journal_checks() - start;
+        let start = wallet.journal_checks();
+        Box::pin(wallet.requests()).await?;
+        let requests = wallet.journal_checks() - start;
         counts.push([
             ("pay_request", pay_request),
             ("payments", payments),
             ("resume_payments", resume_payments),
+            ("requests", requests),
         ]);
     }
     assert_eq!(counts[0], counts[1], "after {PAST_PAYMENTS:?} payments");
