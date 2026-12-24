@@ -51,7 +51,7 @@ use crate::pay::{
 };
 use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
-use crate::records::{conflict, KeptMessage};
+use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
     accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
     refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
@@ -957,9 +957,10 @@ impl Paykit {
                     signed,
                     &into,
                     Role::PeriodDetails,
-                    Vec::new(),
-                    &[],
-                    vec![kept],
+                    WrittenWith {
+                        local: vec![kept],
+                        ..WrittenWith::default()
+                    },
                 )
                 .await
             {

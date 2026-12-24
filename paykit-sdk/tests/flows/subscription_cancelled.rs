@@ -22,13 +22,17 @@ use paykit_sdk::{
     PaykitConfig, PaykitError, Rail, RailDeclaration, Refusal, RequestRef, RequestStatus,
     Resolution, Stage, StoppedBy,
 };
+use pubky_dispatch_client::app::AppError;
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimView, Outcome};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::Condition;
 
-use crate::common::{draft, endpoint, request_from, FinishRestore, ReadHook, World};
+use crate::common::{draft, endpoint, request_from, FailNextKeep, FinishRestore, ReadHook, World};
 use crate::period_payments::{
     by_policy, by_user, early, february, january, monthly, natural_target, period_natural,
     period_record, proof_of, request_puts, request_record, restored, subscribed_to,
@@ -54,15 +58,20 @@ struct Subscribed {
 }
 
 async fn subscribed() -> Subscribed {
-    let w = World::new();
     let stages = Arc::new(StageStore::default());
+    subscribed_on(stages.clone(), stages).await
+}
+
+/// [`subscribed`], the wallet on `store`.
+async fn subscribed_on(stages: Arc<StageStore>, store: Arc<dyn StateStore>) -> Subscribed {
+    let w = World::new();
     let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
     let mut wallet = Box::pin(w.join_through(
         &w.alice,
         "wallet",
         AppScopes::new().pay().manage_contacts().build().unwrap(),
         PaykitConfig::default(),
-        stages.clone(),
+        store,
         reads.clone(),
     ))
     .await;
@@ -93,6 +102,96 @@ impl Subscribed {
         let kept = kept.unwrap_err();
         assert!(kept.kept_batch().is_some(), "{kept:?}");
         assert_eq!(unanswered(&self.wallet).await.len(), 1);
+        assert_eq!(batch_of(&self.wallet).await, kept.kept_batch());
+    }
+
+    /// The wallet's user blocks the payee when `held`: sends to it are held from then on.
+    async fn blocks(&mut self, held: bool) {
+        if held {
+            self.wallet.block(&self.w.bob_id()).await.unwrap();
+        }
+    }
+
+    /// The wallet, loaded again from its store as after a restart.
+    async fn loaded_again(mut self) -> Self {
+        let app_id = self.wallet.app_id();
+        drop(self.wallet);
+        let (store, clock) = (self.stages.clone(), self.w.clock.clone());
+        self.wallet = self
+            .w
+            .load_on_clock(&self.w.alice, store, app_id, clock)
+            .await;
+        self
+    }
+
+    /// The wallet's user cancels and its process stops at `stop`; then the wallet, loaded
+    /// again, and whether the process stopped before the call returned.
+    async fn cut_off_cancelling(mut self, stop: StoreFault) -> (Self, bool) {
+        let app_id = self.wallet.app_id();
+        drop(self.wallet);
+        let store = Arc::new(FaultStore::new(self.stages.clone(), stop));
+        let clock = self.w.clock.clone();
+        self.wallet = self
+            .w
+            .load_on_clock(&self.w.alice, store.clone(), app_id, clock)
+            .await;
+        let reason = Some(REASON.to_owned());
+        let _ = self.wallet.cancel_request(&self.request, reason).await;
+        let stopped = store.stopped();
+        (self.loaded_again().await, stopped)
+    }
+
+    /// No payment of January starts, by hand, by policy or staged: refused as cancelled, or,
+    /// with the payee blocked, for whichever stop is read first.
+    async fn starts_no_payment(&mut self, held: bool) {
+        if !held {
+            return self.refuses_every_payment().await;
+        }
+        let calls = all_pay_calls(&self.w);
+        for by in [By::Hand, By::Policy] {
+            let refused = by.pay(&mut self.wallet, &self.request, january()).await;
+            assert!(refused.unwrap_err().refusal().is_some(), "{by:?}");
+        }
+        assert_eq!(all_pay_calls(&self.w), calls);
+    }
+
+    /// The call changed nothing: the wallet keeps nothing of it, January is paid as before it,
+    /// and the user's next call cancels.
+    async fn was_not_cancelled(&mut self, held: bool) {
+        assert!(unanswered(&self.wallet).await.is_empty(), "held {held}");
+        assert_eq!(batch_of(&self.wallet).await, None, "held {held}");
+        if held {
+            self.wallet.unblock(&self.w.bob_id()).await.unwrap();
+        }
+        assert_eq!(
+            status(&self.wallet, &self.request).await,
+            RequestStatus::Subscribed
+        );
+        let paid = by_user(&mut self.wallet, &self.request, february(), early()).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        self.blocks(held).await;
+        self.wallet
+            .cancel_request(&self.request, None)
+            .await
+            .unwrap();
+        self.is_cancelled(&self.wallet).await;
+    }
+
+    /// The shop learns of the cancellation and its reason, once sends to it aren't held.
+    async fn shop_is_told(&mut self, held: bool) {
+        if held {
+            self.shop.receive(None).await.unwrap();
+            let sold = &self.shop.payee_activity().await.unwrap()[0];
+            assert_eq!(sold.status, PayeeStatus::Accepted);
+            self.wallet.unblock(&self.w.bob_id()).await.unwrap();
+        }
+        // The message of a batch sent again goes with the host's next flush.
+        self.wallet.receive(None).await.unwrap();
+        self.wallet.flush().await.unwrap();
+        self.shop.receive(None).await.unwrap();
+        let sold = &self.shop.payee_activity().await.unwrap()[0];
+        assert_eq!(sold.status, PayeeStatus::Cancelled);
+        assert_eq!(sold.stop_reason.as_deref(), Some(REASON));
     }
 
     /// The next batch to alice's Dispatch doesn't reach it.
@@ -142,6 +241,7 @@ impl Subscribed {
         assert_eq!(view.status, RequestStatus::Cancelled);
         assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
         assert!(unanswered(app).await.is_empty());
+        assert_eq!(batch_of(app).await, None);
         assert!(app.notices().await.unwrap().is_empty());
     }
 }
@@ -149,7 +249,15 @@ impl Subscribed {
 /// Why the wallet's user cancels.
 const REASON: &str = "too many bills";
 
-/// The cancellations `app` keeps whose batch got no answer, as it stores them.
+/// The ID of the batch of its user's cancellation `app` keeps, from its marker.
+async fn batch_of(app: &Paykit) -> Option<[u8; 16]> {
+    let kept = app.app().protocol_scan("paykit", b"ub/").await.unwrap();
+    assert!(kept.len() < 2);
+    kept.first()
+        .map(|(_, id)| id.as_slice().try_into().unwrap())
+}
+
+/// The cancellations of its user's `app` keeps, not recorded yet, as it stores them.
 async fn unanswered(app: &Paykit) -> Vec<serde_json::Value> {
     let kept = app.app().protocol_scan("paykit", b"uc/").await.unwrap();
     kept.iter()
@@ -639,10 +747,7 @@ async fn test_subscription_cancelled_by_the_payer_isnt_handed_off_again_at_a_res
                 Some(Cancels::UnrecordedThenLoaded) => {
                     s.cancels_with_no_answer().await;
                     s.phone_writes().await;
-                    let app_id = s.wallet.app_id();
-                    drop(s.wallet);
-                    let (store, clock) = (s.stages.clone(), s.w.clock.clone());
-                    s.wallet = s.w.load_on_clock(&s.w.alice, store, app_id, clock).await;
+                    s = s.loaded_again().await;
                     assert_eq!(unanswered(&s.wallet).await.len(), 1);
                     s.unreachable();
                 }
@@ -906,13 +1011,15 @@ async fn test_subscription_cancellation_goes_over_a_new_attempt_on_a_period_it_k
     assert!(s.wallet.notices().await.unwrap().is_empty());
 }
 
-/// After each of the next `left` reads of a claim, `phone` writes the request record again.
+/// After each of the next `left` reads of a claim, `phone` writes the request record again;
+/// it is then sent back.
 fn writes_after_each_claim_read(
     reads: Arc<ReadHook>,
     mut phone: Paykit,
     natural: Vec<u8>,
     record: paykit_lib::records::ActivityRecord,
     left: usize,
+    sent: mpsc::Sender<Paykit>,
 ) {
     let next = Arc::clone(&reads);
     reads.after_read("/claims/", move || {
@@ -923,7 +1030,9 @@ fn writes_after_each_claim_read(
             phone
         });
         if left > 1 {
-            writes_after_each_claim_read(next, phone, natural, record, left - 1);
+            writes_after_each_claim_read(next, phone, natural, record, left - 1, sent);
+        } else {
+            assert!(sent.send(phone).is_ok());
         }
     });
 }
@@ -931,27 +1040,254 @@ fn writes_after_each_claim_read(
 #[tokio::test]
 async fn test_subscription_cancellation_stops_trying_after_three_conflicts() {
     // Another own app writes the record after every read: the third conflict is the call's
-    // error, nothing is cancelled, and the user's next call goes.
+    // error, nothing is cancelled or left to finish, a payment goes, and the user's next call
+    // cancels.
+    for held in [false, true] {
+        let mut s = subscribed().await;
+        By::Policy
+            .pay(&mut s.wallet, &s.request, january())
+            .await
+            .unwrap();
+        s.blocks(held).await;
+        s.phone.receive(None).await.unwrap();
+        let record = request_record(&s.w, &s.phone, &s.request).await;
+        let natural = request_natural(&s.request);
+        let (sent, back) = mpsc::channel();
+        writes_after_each_claim_read(s.reads.clone(), s.phone, natural, record, 3, sent);
+        let error = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+        s.phone = back.try_recv().unwrap();
+        assert!(matches!(error, PaykitError::Conflict(_)), "{error:?}");
+        s.was_not_cancelled(held).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_refused_for_good_leaves_nothing() {
+    // The store refuses to keep the batch, or the Dispatch refuses it for good.
+    for held in [false, true] {
+        for by_the_store in [true, false] {
+            let store = Arc::new(FailNextKeep::default());
+            let mut s = subscribed_on(Arc::default(), store.clone()).await;
+            s.blocks(held).await;
+            if by_the_store {
+                store.fail_before_keep();
+            } else {
+                s.w.alice.dispatch().fail_next(Fault::Error {
+                    path: "/ops".into(),
+                    code: ErrorCode::PermissionMissing,
+                    current: serde_json::Value::Null,
+                });
+            }
+            let error = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
+            assert_eq!(error.kept_batch(), None, "{error:?}");
+            s.was_not_cancelled(held).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_the_store_cant_tell_of_is_finished() {
+    // The commit that keeps the batch loses its answer, and nothing tells whether the batch is
+    // kept: the subscription shows cancelled, nothing is paid, and the next receive cancels.
+    for held in [false, true] {
+        let store = Arc::new(FailNextKeep::default());
+        let mut s = subscribed_on(Arc::default(), store.clone()).await;
+        s.blocks(held).await;
+        store.lose_keep_answer();
+        store.fail_pending_reads();
+        let reason = Some(REASON.to_owned());
+        let error = s.wallet.cancel_request(&s.request, reason).await;
+        let error = error.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PaykitError::Client(AppError::Store(StoreError::Unknown))
+            ),
+            "{error:?}"
+        );
+        store.heal_pending();
+        assert_eq!(unanswered(&s.wallet).await.len(), 1, "held {held}");
+        assert_eq!(
+            status(&s.wallet, &s.request).await,
+            RequestStatus::Cancelled
+        );
+        s.starts_no_payment(held).await;
+        s.wallet.receive(None).await.unwrap();
+        s.is_cancelled(&s.wallet).await;
+        s.shop_is_told(held).await;
+    }
+}
+
+/// The wallet's process stops at `stop` while its user cancels, then runs again. Whether it
+/// stopped before the call returned, and where: nothing kept yet, the cancellation without its
+/// batch, or both.
+async fn cut_off_then_finished(
+    stop: StoreFault,
+    held: bool,
+    phone_writes: bool,
+    resumes: bool,
+) -> Option<(bool, bool)> {
+    let case = format!("{stop:?}, held {held}, phone writes {phone_writes}, resumes {resumes}");
     let mut s = subscribed().await;
-    By::Policy
-        .pay(&mut s.wallet, &s.request, january())
-        .await
-        .unwrap();
-    s.phone.receive(None).await.unwrap();
-    let record = request_record(&s.w, &s.phone, &s.request).await;
-    let natural = request_natural(&s.request);
-    writes_after_each_claim_read(Arc::clone(&s.reads), s.phone, natural, record, 3);
-    let error = s.wallet.cancel_request(&s.request, None).await.unwrap_err();
-    assert!(matches!(error, PaykitError::Conflict(_)), "{error:?}");
+    s.blocks(held).await;
+    let writes = request_puts(&s.w, &s.wallet, &s.request).len();
+    let (mut s, stopped) = s.cut_off_cancelling(stop).await;
+    if !stopped {
+        return None;
+    }
+    let left = !unanswered(&s.wallet).await.is_empty();
+    let kept = batch_of(&s.wallet).await.is_some();
+    let sent = request_puts(&s.w, &s.wallet, &s.request).len() > writes;
+    if !left && !sent {
+        // Stopped before the user's cancellation was kept: nothing of the call is left.
+        assert!(!kept, "{case}");
+        let before = if held {
+            RequestStatus::Blocked
+        } else {
+            RequestStatus::Subscribed
+        };
+        assert_eq!(status(&s.wallet, &s.request).await, before, "{case}");
+        return Some((left, kept));
+    }
     assert_eq!(
         status(&s.wallet, &s.request).await,
-        RequestStatus::Subscribed
+        RequestStatus::Cancelled,
+        "{case}"
     );
-    s.wallet.cancel_request(&s.request, None).await.unwrap();
+    // The phone writes the record before the batch goes, so it is refused.
+    let refused = phone_writes && !sent;
+    if refused {
+        s.phone_writes().await;
+    }
+    s.starts_no_payment(held).await;
+    if resumes {
+        s.wallet.resume_payments().await.unwrap();
+    } else {
+        s.wallet.receive(None).await.unwrap();
+    }
+    s.is_cancelled(&s.wallet).await;
     assert_eq!(
-        status(&s.wallet, &s.request).await,
-        RequestStatus::Cancelled
+        request_puts(&s.w, &s.wallet, &s.request).len(),
+        writes + 1 + usize::from(refused),
+        "{case}"
     );
+    s.shop_is_told(held).await;
+    Some((left, kept))
+}
+
+/// Stop the wallet before and after every commit of its user's cancellation: whatever was
+/// kept by then is finished, and nothing is paid meanwhile.
+async fn cut_off_at_every_commit(held: bool, phone_writes: bool, resumes: bool) {
+    let mut found = std::collections::BTreeSet::new();
+    for stop in [
+        StoreFault::StopAfter as fn(u64) -> StoreFault,
+        StoreFault::StopBefore,
+    ] {
+        let mut n = 1;
+        while let Some(at) = cut_off_then_finished(stop(n), held, phone_writes, resumes).await {
+            found.insert(at);
+            n += 1;
+            assert!(n < 64, "the call never finished");
+        }
+    }
+    // Before the cancellation is kept, before its batch is, and before the batch's answer.
+    for at in [(false, false), (true, false), (true, true)] {
+        assert!(found.contains(&at), "{at:?} of {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_cut_off_anywhere_is_finished() {
+    for resumes in [false, true] {
+        cut_off_at_every_commit(false, false, resumes).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_cut_off_then_refused_is_made_again() {
+    for resumes in [false, true] {
+        cut_off_at_every_commit(false, true, resumes).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_cut_off_while_sends_are_held_is_finished() {
+    for phone_writes in [false, true] {
+        cut_off_at_every_commit(true, phone_writes, phone_writes).await;
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_cancellation_made_again_by_the_user_while_its_batch_is_kept() {
+    // The user cancels again before any receive. The first batch goes first: refused over the
+    // phone's write, the second call cancels; applied, or the phone having cancelled, the
+    // subscription is found cancelled. Nothing is left to finish either way.
+    for (phone_writes, phone_cancels) in [(true, false), (false, false), (false, true)] {
+        let mut s = subscribed().await;
+        s.cancels_with_no_answer().await;
+        if phone_writes {
+            s.phone_writes().await;
+        }
+        if phone_cancels {
+            s.phone.cancel_request(&s.request, None).await.unwrap();
+        }
+        let again = s.wallet.cancel_request(&s.request, None).await;
+        if phone_writes {
+            again.unwrap();
+        } else {
+            assert_eq!(refusal(&again.unwrap_err()), Refusal::Cancelled);
+        }
+        s.is_cancelled(&s.wallet).await;
+    }
+}
+
+/// The floor's batch the wallet keeps.
+async fn floor_batch(app: &Paykit) -> Option<[u8; 16]> {
+    let kept = app.app().protocol_get("paykit", b"fb").await.unwrap();
+    kept.map(|id| id.try_into().unwrap())
+}
+
+#[tokio::test]
+async fn test_subscription_cancelled_beside_a_block_floor_raise_without_an_answer() {
+    // Another own app unblocked carol, and the call's read of the lists raises the block floor
+    // (Paykit wire 5.6, Raising), whose batch gets no answer. The host isn't told of that
+    // batch: the cancellation is recorded, its message held while the deny list isn't known,
+    // or the call's own error comes back when nothing gets an answer.
+    for answered in [true, false] {
+        let mut s = subscribed().await;
+        s.wallet.block(&s.w.carol_id()).await.unwrap();
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut contacts = s.w.join(&s.w.alice, "contacts", scopes).await;
+        contacts.unblock(&s.w.carol_id()).await.unwrap();
+        s.w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+        for _ in 0..if answered { 1 } else { 2 } {
+            s.w.alice.dispatch().fail_next(Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+        }
+        let reason = Some(REASON.to_owned());
+        let cancelled = s.wallet.cancel_request(&s.request, reason).await;
+        if answered {
+            cancelled.unwrap();
+        } else {
+            let error = cancelled.unwrap_err();
+            assert!(floor_batch(&s.wallet).await.is_some(), "{error:?}");
+            assert_eq!(error.kept_batch(), batch_of(&s.wallet).await, "{error:?}");
+            assert_eq!(error.kept_batch(), None, "{error:?}");
+            assert!(unanswered(&s.wallet).await.is_empty());
+            assert_eq!(
+                status(&s.wallet, &s.request).await,
+                RequestStatus::Subscribed
+            );
+            let reason = Some(REASON.to_owned());
+            s.wallet.cancel_request(&s.request, reason).await.unwrap();
+        }
+        s.is_cancelled(&s.wallet).await;
+        s.wallet.receive(None).await.unwrap();
+        s.wallet.receive(None).await.unwrap();
+        s.shop_is_told(false).await;
+    }
 }
 
 #[tokio::test]
@@ -1256,14 +1592,14 @@ async fn test_subscription_cancellation_kept_again_waits_for_its_new_batch() {
     let mut s = subscribed().await;
     let writes = request_puts(&s.w, &s.wallet, &s.request).len();
     s.cancels_with_no_answer().await;
-    let first = unanswered(&s.wallet).await.remove(0);
+    let (first, batch) = (unanswered(&s.wallet).await, batch_of(&s.wallet).await);
     s.phone_writes().await;
     s.wallet.flush().await.unwrap();
     s.unreachable();
     let _ = s.wallet.receive(None).await;
-    let next = unanswered(&s.wallet).await.remove(0);
-    assert_ne!(first["d"]["batch"], next["d"]["batch"]);
-    assert_eq!(first["d"]["reason"], next["d"]["reason"]);
+    let next = batch_of(&s.wallet).await;
+    assert!(next.is_some() && next != batch);
+    assert_eq!(unanswered(&s.wallet).await, first);
     s.refuses_every_payment().await;
     s.wallet.receive(None).await.unwrap();
     s.is_cancelled(&s.wallet).await;

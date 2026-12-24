@@ -1192,7 +1192,10 @@ tell that nothing was paid (Paykit spec 7.1).
 
 When the call fails and the error's `kept_batch()` names a batch, don't call it again: this
 wallet starts no payment of the subscription any more, and `receive` or `resume_payments`
-finishes the cancellation, with nothing to ask the user. Until it is recorded, the
+finishes the cancellation, with nothing to ask the user. The same holds when the app ends
+during the call, or the store can't tell whether it kept the cancellation: read the
+request again, and while it shows `RequestStatus::Cancelled`, the cancellation goes on by
+itself. After any other error the call changed nothing. Until it is recorded, the
 subscription shows `RequestStatus::Cancelled` with no `stopped_by`, and another of the
 user's wallets may still pay it. Show that state as being cancelled, not as done, until
 `stopped_by` is set. A `PaykitError::Conflict` means that the user's other wallets kept

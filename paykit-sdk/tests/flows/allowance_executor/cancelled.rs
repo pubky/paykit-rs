@@ -12,6 +12,7 @@ use paykit_sdk::{
     Refusal, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::claims::Outcome;
 
@@ -310,4 +311,69 @@ async fn test_executor_cancellation_kept_refuses_payments_until_it_applies() {
         assert_eq!(f.status().await, RequestStatus::Cancelled);
         assert!(f.world.rail.all_pay_calls().is_empty());
     }
+}
+
+#[tokio::test]
+async fn test_executor_cancellation_cut_off_pays_nothing_and_is_finished() {
+    // The executor's process stops before or after a commit of its user's cancellation. From
+    // the one that keeps the cancellation on, nothing is paid under the Allowance once the
+    // executor runs again, a staged payment that waited is never made, and the next receive
+    // cancels.
+    let mut kept = 0;
+    for stop in [
+        StoreFault::StopAfter as fn(u64) -> StoreFault,
+        StoreFault::StopBefore,
+    ] {
+        for n in 1.. {
+            assert!(n < 64, "the call never finished");
+            let mut f = Box::pin(funded()).await;
+            let waiting = Box::pin(f.payer.pay_period_under_allowance_staged(
+                &f.request,
+                &f.period,
+                |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+                |_staged| async { CommitOutcome::Pending },
+            ))
+            .await
+            .outcome
+            .unwrap();
+            let app_id = f.payer.app_id();
+            drop(f.payer);
+            let store = Arc::new(FaultStore::new(f.stages.clone(), stop(n)));
+            let (alice, clock) = (&f.world.alice, &f.world.clock);
+            let loaded = f
+                .world
+                .load_on_clock(alice, store.clone(), app_id, clock.clone());
+            let mut stopping = Box::pin(loaded).await;
+            let _ = Box::pin(stopping.cancel_request(&f.request, None)).await;
+            drop(stopping);
+            if !store.stopped() {
+                break;
+            }
+            let loaded = f
+                .world
+                .load_on_clock(alice, f.stages.clone(), app_id, clock.clone());
+            f.payer = Box::pin(loaded).await;
+            let left = f.payer.app().protocol_scan("paykit", b"uc/").await;
+            if left.unwrap().is_empty() {
+                continue;
+            }
+            kept += 1;
+            assert_eq!(f.status().await, RequestStatus::Cancelled);
+            let refused = Box::pin(f.payer.pay_period_under_allowance(&f.request, &f.period))
+                .await
+                .outcome
+                .unwrap_err();
+            assert_eq!(refused.refusal(), Some(&Refusal::Cancelled), "{refused:?}");
+            let funded = Box::pin(f.payer.fund_staged_attempt(waiting.attempt_id())).await;
+            assert!(!matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+            Box::pin(f.payer.receive(None)).await.unwrap();
+            Box::pin(f.payer.resume_payments()).await.unwrap();
+            let record = request_record(&f.world, &f.payer, &f.request).await;
+            assert!(record.cancellation.is_some());
+            assert_eq!(f.outcome().await, Outcome::Failed);
+            assert_eq!(f.usage().await, (0, 0, "0".to_owned()));
+            assert!(f.world.rail.all_pay_calls().is_empty());
+        }
+    }
+    assert!(kept > 2, "{kept}");
 }
