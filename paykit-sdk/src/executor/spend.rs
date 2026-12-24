@@ -546,10 +546,9 @@ impl AllowanceReservation {
         }
         if let Some(ids) = self.endpoints() {
             let pricing = crate::pay::Pricing::of_request(
-                &body.amount,
+                body,
                 *request,
                 None,
-                body.conversion.as_ref(),
                 pubky_dispatch_client::app::Initiator::Automatic,
             )
             .under_allowance();
