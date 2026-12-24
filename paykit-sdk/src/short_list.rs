@@ -96,7 +96,8 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure; a corrupt store when the number kept isn't that of the entries.
+    /// A store failure; a corrupt store when the number kept isn't that of the entries, or is
+    /// zero, which is never kept.
     pub(crate) async fn short_list(&self, list: ShortList) -> Result<Vec<[u8; 32]>> {
         let Some(count) = self.local_get::<u64>(list.name()).await? else {
             return Ok(Vec::new());
@@ -107,7 +108,7 @@ impl Paykit {
             .iter()
             .map(|(member, _)| unb64_array(member).map_err(|_| PaykitError::corrupt()))
             .collect::<Result<Vec<_>>>()?;
-        if u64::try_from(members.len()).ok() != Some(count) {
+        if count == 0 || u64::try_from(members.len()).ok() != Some(count) {
             return Err(PaykitError::corrupt());
         }
         Ok(members)

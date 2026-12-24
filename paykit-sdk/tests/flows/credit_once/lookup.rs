@@ -405,9 +405,39 @@ async fn test_credit_once_record_seen_divergent_holds_the_next_credit_of_its_pay
 }
 
 #[tokio::test]
+async fn test_credit_once_labelled_sales_are_in_no_doubt_at_the_plain_app() {
+    // The identity's plain app reads the sales of a labelled shop under a key of its own
+    // (Paykit spec 3.1), so none of them is in doubt there, and its credits read none. The
+    // labelled shop is shown none of the plain app's.
+    let w = World::new();
+    let mut till = w.shop().await;
+    let mut shop = w.labelled_shop("shop1", "shop1").await;
+    let mut wallet = w.wallet("wallet").await;
+    let (_, first) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, SETTLEMENT).await;
+    let (_, open) = paid_request(&w, &mut shop, &mut wallet, SECOND_ON, OTHER).await;
+    assert!(shop.confirm_payment(&first).await.unwrap().is_some());
+    let (_, plain) = paid_request(&w, &mut till, &mut wallet, SECOND_ON, THIRD).await;
+    shop.receive(None).await.unwrap();
+    let name = Collection::PayeeActivity.name();
+    for (app, mut held) in [
+        (&till, vec![first, open, plain]),
+        (&shop, vec![first, open]),
+    ] {
+        let in_doubt = app.app().records_needing_care(name).await.unwrap();
+        assert!(in_doubt.is_empty(), "{in_doubt:?}");
+        let sales = app.payee_activity().await.unwrap();
+        let mut sales: Vec<_> = sales.iter().map(|sale| sale.record).collect();
+        sales.sort_unstable();
+        held.sort_unstable();
+        assert_eq!(sales, held);
+    }
+}
+
+#[tokio::test]
 async fn test_credit_once_short_list_missing_an_entry_refuses_every_credit() {
     // A list says how many it holds. The till lists a receipt the method named no settlement
-    // for, and lost that entry: the store is corrupt, and nothing is credited past it.
+    // for, and lost that entry: the store is corrupt, and nothing is credited past it, nor
+    // with a number of none, which no list keeps.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -418,16 +448,25 @@ async fn test_credit_once_short_list_missing_an_entry_refuses_every_credit() {
     let mut till = w.join(&w.bob, "till", selling()).await;
     till.receive(None).await.unwrap();
     assert!(till.verify_payment(&second).await.unwrap().is_some());
-    let [(entry, _)] = rows(&till, "rcu/").await.try_into().unwrap();
+    let [(name, number), (entry, _)] = rows(&till, "rcu").await.try_into().unwrap();
+    let mut none: serde_json::Value = serde_json::from_slice(&number).unwrap();
+    none["d"] = 0.into();
     lose(&mut till, entry).await;
-    let refused = till.verify_payment(&second).await;
-    assert!(
-        matches!(
-            refused,
-            Err(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
-        ),
-        "{refused:?}"
-    );
+    for value in [number, serde_json::to_vec(&none).unwrap()] {
+        let key = name.clone();
+        till.app_mut()
+            .protocol_commit("paykit", &[LocalWrite::Put { key, value }])
+            .await
+            .unwrap();
+        let refused = till.verify_payment(&second).await;
+        assert!(
+            matches!(
+                refused,
+                Err(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
+            ),
+            "{refused:?}"
+        );
+    }
 }
 
 #[tokio::test]
