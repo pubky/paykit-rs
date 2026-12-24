@@ -1205,6 +1205,7 @@ struct GatheredLists {
     paused_lists: Vec<[u8; 32]>,
     paused_held_records: Vec<[u8; 32]>,
     offered: bool,
+    left_to_the_user: bool,
     live: bool,
     expired: bool,
     used_up: bool,
@@ -5735,10 +5736,13 @@ impl Paykit {
         };
         let read = self.lists_read_of(payee).await?;
         // The version of each record's write selected from: every attempt on a list endpoint
-        // is conditioned on it, never on a write the app refused (Dispatch spec 8.2).
-        let versions: Vec<([u8; 16], RecordVersion)> =
-            read.iter().map(|(l, v)| (l.app_id, *v)).collect();
-        let mut lists: Vec<PaymentListRecord> = read.into_iter().map(|(l, _)| l).collect();
+        // is conditioned on it, never on a write the app refused (Dispatch spec 8.2). Whether
+        // that write is doubtful goes with it.
+        let versions: Vec<([u8; 16], RecordVersion, bool)> = read
+            .iter()
+            .map(|(l, v, doubtful)| (l.app_id, *v, *doubtful))
+            .collect();
+        let mut lists: Vec<PaymentListRecord> = read.into_iter().map(|(l, _, _)| l).collect();
         lists.retain(|l| app.is_none_or(|a| a == l.app_id));
         // A list held over its record, as when the record didn't read when it came, replaces
         // the record's list once placed (Paykit wire 5.4), by the test placement uses. Every
@@ -5967,6 +5971,11 @@ impl Paykit {
         // up when the payment can use none of its endpoints, so a newer one is asked for.
         let mut gathered = Vec::new();
         let mut used_up = false;
+        // Whether an automatic payment left an endpoint out because its list's record is
+        // doubtful, as when an app removed since put it back after a provider loss: it may be
+        // an older list, or lack its `used` marks. No automatic attempt relies on such a write
+        // (Dispatch spec 10.3 check 2, 12.2); the user may still pay it by hand.
+        let mut left_to_the_user = false;
         // The obligation being paid: none for a payment without a request, whose own is new.
         let paying = pricing.request.map(|request| {
             let period_start = pricing.period.map_or(0, |period| period.start_secs());
@@ -6007,11 +6016,23 @@ impl Paykit {
                 continue;
             }
             live = true;
+            // Every endpoint of a list carries its record and the version of the write it
+            // was read from: the attempt is conditioned on it, and its batch marks a
+            // single-use endpoint used.
+            let (version, doubtful) = versions
+                .iter()
+                .find(|(a, _, _)| *a == record.app_id)
+                .map(|(_, v, doubtful)| (*v, *doubtful))
+                .ok_or_else(PaykitError::corrupt)?;
             for (id, endpoint) in &list.payment_endpoints {
                 if !wanted(id) {
                     continue;
                 }
                 offered = true;
+                if doubtful && pricing.by == Initiator::Automatic {
+                    left_to_the_user = true;
+                    continue;
+                }
                 let destination = Destination::new(
                     record.app_id,
                     id,
@@ -6021,14 +6042,6 @@ impl Paykit {
                     endpoint.single_use,
                 );
                 let carrier = Carrier::Message(Box::new(record.list.clone()));
-                // Every endpoint of a list carries its record and the version of the write it
-                // was read from: the attempt is conditioned on it, and its batch marks a
-                // single-use endpoint used.
-                let version = versions
-                    .iter()
-                    .find(|(a, _)| *a == record.app_id)
-                    .map(|(_, v)| *v)
-                    .ok_or_else(PaykitError::corrupt)?;
                 let reserve = Some((record.clone(), version));
                 gathered.push(Choice::new(
                     id,
@@ -6084,6 +6097,7 @@ impl Paykit {
             paused_lists,
             paused_held_records,
             offered,
+            left_to_the_user,
             live,
             expired,
             used_up,
@@ -6213,6 +6227,7 @@ impl Paykit {
             paused_lists,
             paused_held_records,
             offered,
+            left_to_the_user,
             live,
             expired,
             used_up,
@@ -6254,6 +6269,10 @@ impl Paykit {
             on_heap(|| self.refuse_while_paused(&paused_lists)).await?;
         }
         if unsupported_only {
+            // The user pays it by hand, or a new list from the payee ends it.
+            if left_to_the_user {
+                return Err(AutomaticHold::Paused.refusal().into());
+            }
             return Err(unsupported("the payee's Private Payment List endpoints"));
         }
         // A list expired only by the service's time tells the user the device clock is
@@ -10625,10 +10644,29 @@ impl Paykit {
     /// Whether `entry`'s request record, a Billing Period's period record, or the
     /// `payment_lists` record of the list its destination came from, blocks an automatic
     /// payment ([`crate::divergent::Pause`]): a divergent request record pauses every period
-    /// of the request, and a period record its own (Paykit spec 6, 8.2).
+    /// of the request, and a period record its own (Paykit spec 6, 8.2). A doubtful list record
+    /// blocks an attempt the user did not start, as at its selection (Dispatch spec 10.3
+    /// check 2, 12.2).
     async fn divergent_withholds(&mut self, entry: &JournalEntry) -> Result<bool> {
+        if !entry.user_started {
+            if let Some(list) = self.destination_list(entry)? {
+                let held = self.app.shared_record(&list).await?;
+                if held.is_some_and(|held| held.doubtful) {
+                    return Ok(true);
+                }
+            }
+        }
         self.divergent_pauses(entry, crate::divergent::Pause::blocks_automatic)
             .await
+    }
+
+    /// The key of the `payment_lists` record of the list `entry`'s destination came from.
+    fn destination_list(&self, entry: &JournalEntry) -> Result<Option<[u8; 32]>> {
+        if entry.destination.source()? != DestinationSource::List {
+            return Ok(None);
+        }
+        let target = list_target(&entry.payee, &entry.destination.app_id);
+        Ok(Some(self.app.record_key(&target)?))
     }
 
     async fn divergent_pauses(
@@ -10643,12 +10681,7 @@ impl Paykit {
         if entry.period()?.is_some() {
             records.push(self.activity_key(&ActivityTarget::payer(entry.natural_key.clone()))?);
         }
-        if entry.destination.source()? == DestinationSource::List {
-            records.push(
-                self.app
-                    .record_key(&list_target(&entry.payee, &entry.destination.app_id))?,
-            );
-        }
+        records.extend(self.destination_list(entry)?);
         for record in records {
             if rule(on_heap(|| self.pause_at(&record)).await?) {
                 return Ok(true);
