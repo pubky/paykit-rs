@@ -5683,7 +5683,7 @@ fn settlement_marks(keys: &Keys) -> Value {
             "Paykit wire 5.7: the record isn't at the key of its bucket".into()
         )
     );
-    let mut wrong_policy = json!({
+    refused.push(json!({
         "bucket": unrequested.0,
         "name": "the payment without a request's bucket under payee_activity's policy",
         "policy_hash": b64(&other.hash().unwrap()),
@@ -5692,11 +5692,7 @@ fn settlement_marks(keys: &Keys) -> Value {
         "record_key": b64(&other_key),
         "value": String::from_utf8(value).unwrap(),
         "write_scopes": other.write_scopes,
-    });
-    if let Some(scope) = &other.delete_scope {
-        wrong_policy["delete_scope"] = json!(scope);
-    }
-    refused.push(wrong_policy);
+    }));
     json!({
         "accepted": accepted,
         "merges": settlement_mark_merges(&nk, &marks, &twice, one_time),
@@ -5998,11 +5994,7 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
         let error = match case.get("record_key") {
             None => bucket_at(&nk, value).unwrap_err(),
             Some(key) => {
-                let mut policy =
-                    Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
-                if let Some(scope) = case.get("delete_scope").and_then(Value::as_str) {
-                    policy = policy.with_delete_scope(scope);
-                }
+                let policy = Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
                 assert_eq!(
                     Collection::Settlements.policy_label(&policy),
                     None,
