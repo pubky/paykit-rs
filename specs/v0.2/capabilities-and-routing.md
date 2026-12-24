@@ -507,9 +507,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
     pays the provider's Lightning hold invoice; provider locks on-chain HTLC (`taproot_boltz` or
     `p2wsh`) within `fund_within_secs`; at `required_confirmations`, provider sends `swap.status`
     (`claimable: true`, `notify: true`); owner wakes and broadcasts the preimage claim paying the
-    Payee's exact on-chain output. While the Lightning payment is unsettled, claims stop at
-    `CLAIM_ABORT_MARGIN` (6 blocks before timeout); once settled on the owner's node, claims MUST
-    keep bumping — lowering the change output within the pre-reserved claim fee budget first, then
+    Payee's exact on-chain output. While the Lightning payment is unsettled, no first claim is
+    broadcast from `CLAIM_ABORT_MARGIN` (6 blocks before timeout), except as swap spec Section 6,
+    Abort, says; a claim that was possibly broadcast, and any claim once the payment settled on the
+    owner's node, MUST keep bumping — lowering the change output within the pre-reserved claim fee budget first, then
     adding wallet coins via a CPFP child transaction if that budget is exhausted, never taking fees
     from the Payee's output — until either the claim or a provider refund confirms (`pubky-swap#142`
     Section 7.1), with `orphan_after` sized past the timeout to cover the bumping window (step 1
@@ -810,8 +811,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          before revealing), outside any upload after a provider loss (item 5). From then on no app
          claims the lockup, so it can't pay the payee;
        - the provider's refund of a reverse lockup has 6 confirmations, read from the chain.
-       - a confirmed reverse claim of a record holding `user_resolved: true` has 6 confirmations
-         and no output paying `paykit.pay_to`'s exact address and amount (swap spec Section 6,
+       - a reverse claim of the swap's lockup has 6 confirmations and no output paying `paykit.pay_to`'s exact address and amount (swap spec Section 6,
          Several devices).
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
        with `timed_out`
