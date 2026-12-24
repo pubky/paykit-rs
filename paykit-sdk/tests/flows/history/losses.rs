@@ -1,0 +1,311 @@
+//! After a provider loss the new service holds what alice's apps upload, which may be a copy of
+//! a record from before it moved, or a history record from before the last move. What the
+//! Homeserver has still counts (Paykit spec 6.1, 7.3).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use paykit_sdk::{AppScopes, PayeeStatus, Paykit, PaykitConfig, Rail, Refusal, RequestedScopes};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::ScriptedDispatch;
+use pubky_dispatch_core::message::MessagePlaintext;
+use pubky_dispatch_core::records::{RemovedApp, DAY_MS};
+
+use super::format::Side;
+use super::mover::{Mover, MOVES_AFTER_MS};
+use super::payee::{credits, credits_no_more, shown, Sale};
+use super::{by_hand, day_0, idle, payments, pays_by_itself, read, Sent, MONTH_MS};
+use crate::common::{store, World};
+use crate::credit_once::selling;
+use crate::provider_loss::{declare_loss, follow_loss};
+
+pub(super) fn paying() -> RequestedScopes {
+    AppScopes::new().pay().build().unwrap()
+}
+
+/// Bob's `plaintext` comes to alice's `app` at `next`, the service she uses since the loss.
+pub(super) async fn comes_after_the_loss(
+    w: &World,
+    next: &ScriptedDispatch,
+    from: &str,
+    app: &mut Paykit,
+    plaintext: &MessagePlaintext,
+) {
+    let keys = w.bob.identity().app_keys(from);
+    let cert = w.bob.dispatch().app(&keys.app_id_bytes()).cert.unwrap();
+    next.send_plaintext(w.bob_id(), &cert, plaintext, &[app.app_id()])
+        .unwrap();
+    read(app).await;
+}
+
+/// Alice's app `name` joins at `next`.
+pub(super) async fn joins(
+    w: &World,
+    next: &ScriptedDispatch,
+    name: &str,
+    scopes: RequestedScopes,
+) -> Paykit {
+    let approved = w.approve(&w.alice, name, &scopes);
+    let doc = w.homeserver.identity_doc(&w.alice_id()).unwrap();
+    next.deliver_identity(&doc).unwrap();
+    let rail = Arc::clone(&w.rail) as Arc<dyn Rail>;
+    let env = w.env(&w.alice, store());
+    let config = PaykitConfig::default();
+    let mut app = Paykit::join(env, config, approved, rail, w.timer())
+        .await
+        .unwrap();
+    app.app_mut().invite(&w.bob_id()).await.unwrap();
+    read(&mut app).await;
+    app
+}
+
+/// Alice paid bob's request from her wallet, and its record moved. Her tablet was off since
+/// before the payment.
+struct Paid {
+    w: World,
+    wallet: Paykit,
+    tablet: Paykit,
+    mover: Mover,
+    sent: Sent,
+}
+
+/// `known`: an earlier record moved before the tablet went off, so it has a history record.
+async fn paid(known: bool) -> Paid {
+    let (w, _shop, mut wallet) = day_0().await;
+    let mut tablet = w.wallet("tablet").await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    if known {
+        let earlier = Sent::new(&w, "earlier", None);
+        earlier.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &earlier.request).await.unwrap();
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[earlier.payer_record(&mover)]);
+    }
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    read(&mut tablet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[sent.payer_record(&mover)]);
+    read(&mut wallet).await;
+    Paid {
+        w,
+        wallet,
+        tablet,
+        mover,
+        sent,
+    }
+}
+
+/// `app` pays `sent` neither by itself nor by hand, before and after it had time to read the
+/// Homeserver, and says that it is paid then.
+async fn pays_nothing(w: &World, app: &mut Paykit, sent: &Sent) {
+    let before = payments(w);
+    assert!(!pays_by_itself(app, &sent.request).await);
+    assert!(by_hand(&w, app, &sent.request).await.is_err());
+    idle(w, app).await;
+    assert!(!pays_by_itself(app, &sent.request).await);
+    let again = by_hand(&w, app, &sent.request).await;
+    assert_eq!(again, Err(Refusal::AlreadyPaid));
+    assert_eq!(payments(w), before);
+}
+
+/// The tablet uploads its unpaid copy of the request, and the wallet that paid is gone. With an
+/// older history record or with none, the index says what the copy doesn't.
+#[tokio::test]
+async fn test_history_loss_unpaid_copy_of_a_moved_request_isnt_paid() {
+    for known in [false, true] {
+        let Paid {
+            w,
+            wallet,
+            mut tablet,
+            sent,
+            ..
+        } = paid(known).await;
+        drop(wallet);
+        let next = declare_loss(&w);
+        follow_loss(&mut tablet).await;
+        let keys = tablet
+            .app()
+            .record_key(&Side::Payer.record(&sent.natural_key()));
+        assert!(next.record(&keys.unwrap()).is_some(), "{known}");
+        pays_nothing(&w, &mut tablet, &sent).await;
+    }
+}
+
+/// A wallet that joins after the loss has neither the request nor any history record: the
+/// folder alone says that something moved, and that this was paid.
+#[tokio::test]
+async fn test_history_loss_with_no_app_left_forgets_no_payment() {
+    let Paid {
+        w,
+        wallet,
+        tablet,
+        sent,
+        ..
+    } = paid(false).await;
+    drop((wallet, tablet));
+    let next = declare_loss(&w);
+    let mut later = joins(&w, &next, "later", paying()).await;
+    follow_loss(&mut later).await;
+    comes_after_the_loss(&w, &next, "shop", &mut later, &sent.plaintext).await;
+    pays_nothing(&w, &mut later, &sent).await;
+}
+
+/// The history record that comes back names an index from before the request moved: every root
+/// in the folder counts.
+#[tokio::test]
+async fn test_history_loss_older_history_record_hides_no_later_file() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let mut tablet = w.wallet("tablet").await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let mut sent = Vec::new();
+    for reference in ["one", "two"] {
+        let one = Sent::new(&w, reference, None);
+        one.comes_to(&w, &mut wallet).await;
+        by_hand(&w, &mut wallet, &one.request).await.unwrap();
+        w.clock.advance_ms(MONTH_MS);
+        mover.run(&[one.payer_record(&mover)]);
+        // The tablet reads of the first move alone.
+        if sent.is_empty() {
+            read(&mut tablet).await;
+        }
+        sent.push(one);
+    }
+    drop(wallet);
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    for one in &sent {
+        comes_after_the_loss(&w, &next, "shop", &mut tablet, &one.plaintext).await;
+        pays_nothing(&w, &mut tablet, one).await;
+    }
+}
+
+/// The user replaced the phone that moved the payments. After the loss nothing dates its history
+/// record any more, and it still says where the files are.
+#[tokio::test]
+async fn test_history_loss_history_record_of_a_replaced_app_still_counts() {
+    let Paid {
+        w,
+        mut wallet,
+        tablet,
+        mover,
+        sent,
+    } = paid(false).await;
+    drop(tablet);
+    w.clock.advance_ms(DAY_MS);
+    let gone = RemovedApp {
+        app_id: mover.app_id(),
+        distrust_from: w.clock.now_ms(),
+    };
+    let removed = w.alice.next_doc(|body| {
+        body.apps.retain(|app| app.app_id != gone.app_id);
+        body.removed.push(gone);
+    });
+    removed.unwrap();
+    read(&mut wallet).await;
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let mut later = joins(&w, &next, "later", paying()).await;
+    for app in [&mut wallet, &mut later] {
+        comes_after_the_loss(&w, &next, "shop", app, &sent.plaintext).await;
+        pays_nothing(&w, app, &sent).await;
+    }
+}
+
+/// Alice sells: her shop credited bob's payment and its record moved. Her tablet was off since
+/// before the credit, and nobody else is left. The tablet's copy is an unpaid request, and the
+/// file says that it was credited: another proof of the same payment credits nothing, and the
+/// user sees it as credited.
+#[tokio::test]
+async fn test_history_loss_older_copy_of_a_credited_request_is_credited_once() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let (record, over_ms) = sale.record(&mover);
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.deliver(&w.bob, "wallet", &w.alice, &[shop.app_id()], &proof);
+    read(&mut shop).await;
+    let receipt = credits(&mut shop, &record).await;
+    w.clock.advance_ms(MONTH_MS);
+    mover.run(&[(record, over_ms)]);
+    drop(shop);
+    let next = declare_loss(&w);
+    follow_loss(&mut tablet).await;
+    assert!(next.record(&record).is_some());
+    comes_after_the_loss(&w, &next, "wallet", &mut tablet, &proof).await;
+    credits_no_more(&mut tablet, &record, &receipt).await;
+    idle(&w, &mut tablet).await;
+    credits_no_more(&mut tablet, &record, &receipt).await;
+    assert_eq!(shown(&tablet).await[&record], PayeeStatus::Receipted);
+}
+
+/// Alice's tablet alone has bob's proof, and was off through the loss. Her shop's unpaid copy
+/// expired and moved. The tablet brings the proof back over that, and it is credited once.
+#[tokio::test]
+async fn test_history_loss_proof_of_an_offline_app_survives_the_move() {
+    let w = World::new();
+    let mut shop = w.join(&w.alice, "shop", selling()).await;
+    let mut tablet = w.join(&w.alice, "tablet", selling()).await;
+    let _wallet = w.join(&w.bob, "wallet", paying()).await;
+    let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payee(None), &shop);
+    let sale = Sale::new(&w, &mut shop).await;
+    read(&mut tablet).await;
+    let record = sale.record(&mover);
+    let proof = sale.paid(&w, &shop, 1).await;
+    w.deliver(&w.bob, "wallet", &w.alice, &[tablet.app_id()], &proof);
+    read(&mut tablet).await;
+    let next = declare_loss(&w);
+    follow_loss(&mut shop).await;
+    mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
+    w.clock.advance_ms(2 * MOVES_AFTER_MS);
+    mover.run(&[record]);
+    follow_loss(&mut tablet).await;
+    idle(&w, &mut tablet).await;
+    let proved = shown(&tablet).await[&record.0].clone();
+    assert_eq!(proved, PayeeStatus::ProofReceived);
+    let mut receipts = BTreeSet::new();
+    for app in [&mut tablet, &mut shop] {
+        read(app).await;
+        idle(&w, app).await;
+        receipts.extend(app.confirm_payment(&record.0).await.ok().flatten());
+    }
+    assert_eq!(receipts.len(), 1);
+}
+
+/// The loss comes in the middle of a move: the file and the index are written, and the new
+/// service holds the records again as they were. Whoever moves them then loses nothing, and
+/// they are in two files with the same values.
+#[tokio::test]
+async fn test_history_loss_in_the_middle_of_a_move_pays_nothing_again() {
+    let (w, _shop, mut wallet) = day_0().await;
+    let mut mover = Mover::join(&w, &w.alice, "mover", Side::Payer, &wallet);
+    let sent = Sent::new(&w, "paid", None);
+    sent.comes_to(&w, &mut wallet).await;
+    by_hand(&w, &mut wallet, &sent.request).await.unwrap();
+    w.clock.advance_ms(MONTH_MS);
+    let record = sent.payer_record(&mover);
+    let begun = mover.begin(&[record]);
+    let first = mover.write(&begun);
+    read(&mut wallet).await;
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    mover.goes_on_at(Arc::clone(&next), w.clock.now_ms());
+    w.clock.advance_ms(2 * MOVES_AFTER_MS);
+    let mut again = mover.begin(&[record]);
+    // It joins the root that nothing names.
+    again.roots.push(first);
+    let root = mover.write(&again);
+    assert_eq!(mover.files_of(&root, &record.0).len(), 2);
+    let history = mover.point(&again, &root).unwrap();
+    mover.delete(&again, 0, history).unwrap();
+    let mut later = joins(&w, &next, "later", paying()).await;
+    for app in [&mut wallet, &mut later] {
+        comes_after_the_loss(&w, &next, "shop", app, &sent.plaintext).await;
+        pays_nothing(&w, app, &sent).await;
+    }
+}
