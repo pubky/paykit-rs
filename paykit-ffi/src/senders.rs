@@ -210,6 +210,12 @@ impl Senders {
         }
     }
 
+    /// The ends of the tasks there are now.
+    #[cfg(test)]
+    pub(crate) fn under_way(&self) -> Vec<watch::Receiver<()>> {
+        self.running(|_| true)
+    }
+
     fn running(&self, which: impl Fn(&Task) -> bool) -> Vec<watch::Receiver<()>> {
         let open = self.open();
         let tasks = open
