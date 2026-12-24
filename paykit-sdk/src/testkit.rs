@@ -283,6 +283,30 @@ impl Dispatches {
         app
     }
 
+    /// Another installation of `app`, one of `signer`'s apps, restored from its backup on a
+    /// store of its own, with the payment method of `app`.
+    pub(crate) async fn restored(
+        &self,
+        signer: &pubky_dispatch_client::testing::TestSigner,
+        app: &mut crate::Paykit,
+    ) -> crate::Paykit {
+        use std::sync::Arc;
+        let backup = Box::pin(app.backup()).await.unwrap();
+        let env = signer.env_with(
+            Arc::new(pubky_dispatch_client::store::MemoryStore::new()),
+            Arc::clone(&self.router) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        );
+        let timer = Arc::new(ClockTimer(Arc::clone(&self.clock)));
+        let rail = Arc::clone(&app.rail);
+        let restore = crate::Paykit::restore(env, Default::default(), &backup, rail, timer);
+        Box::pin(restore).await.unwrap()
+    }
+
+    /// Every request sent, as `"METHOD origin path"`, in order.
+    pub(crate) fn log(&self) -> Vec<String> {
+        self.router.log()
+    }
+
     /// A batch `app`, one of alice's apps holding `paykit_manage_contacts`, makes and the
     /// client keeps (its send rate-limited), named at the marker of `stored`'s later write as
     /// the client names it: the write of `stored` is held. Returns the batch's ID.

@@ -1221,8 +1221,9 @@ impl Paykit {
             .as_ref()
             .filter(|_| on_claim && basis == Basis::Owner && resolution != Resolution::Unknown)
         {
-            batch = on_heap(|| self.executor_outcome(own, resolution == Resolution::Done, batch))
-                .await?;
+            // One try only: the Allowance and its ledger are read, not taken as held.
+            let done = resolution == Resolution::Done;
+            batch = on_heap(|| self.executor_outcome(own, done, false, batch)).await?;
             // The ledger's read may have seen the payment made: it is never confirmed
             // `failed` (Paykit spec 7.2, "Failed means definitively not paid").
             if resolution == Resolution::Failed && self.paid_seen(&attempt).await?.is_some() {
