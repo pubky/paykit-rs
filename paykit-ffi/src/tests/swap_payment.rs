@@ -24,7 +24,7 @@ use paykit_lib::{
 };
 use paykit_sdk::{Paykit, RequestDestination, RequestDraft, RequestRef};
 use pubky_dispatch_client::app::{LocalWrite, RecordContent, RecordTarget, SharedRecord};
-use pubky_dispatch_core::enc::{b64, pubky_id};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_harness::{Backend, World};
@@ -1757,6 +1757,111 @@ fn rebuilt_from_another_store(dir: Dir) {
             let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
             assert_eq!(answer, outcome, "{n}");
         }
+        Ok(())
+    });
+}
+
+/// A record rebuilt as disputed marks the one another device wrote meanwhile, so neither's end is
+/// evidence.
+#[test]
+fn test_swap_write_record_rebuilt_as_disputed_marks_what_another_device_wrote() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Reverse).await?;
+        let attempt = buyer.contracted(world).await?;
+        let held = serde_json::to_value(buyer.read().await?)?;
+        let bare = with(
+            held.clone(),
+            json!({"contract": null, "recovered": null, "swap_id": null, "lockup": null}),
+        );
+        let refused = with(
+            bare.clone(),
+            json!({"refusal": {"message": held["commit"], "request": null}}),
+        );
+        let rebuilt = with(held.clone(), json!({"recovered": true, "uploaded": true}));
+        let ended = with(rebuilt.clone(), json!({"unfunded": true}));
+        let end = "2026-12-18T12:00:00.000Z";
+        let mark = json!({"disputed": true, "final_at": end});
+        world.advance_ms(VALID_MS + FUND_MS);
+        for (n, (stored, mine)) in [
+            (&rebuilt, &ended),
+            (&ended, &rebuilt),
+            // Uploaded by the other device, its contract isn't one it recovered.
+            (&with(held, json!({"uploaded": true})), &ended),
+            (&refused, &bare),
+            (&bare, &refused),
+            (&refused, &rebuilt),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stored = with(stored.clone(), json!({"final_at": end}));
+            buyer.put(|record| *record = stored).await?;
+            let mine = with(mine.clone(), mark.clone());
+            let written = buyer.wallet.swap_write_record(None, mine.to_string());
+            let written = written.await?;
+            assert!(
+                matches!(written, SwapWrite::Written { .. }),
+                "{n}: {written:?}"
+            );
+            let read = buyer
+                .wallet
+                .swap_read_record(pubky_id(&buyer.provider), QID.into());
+            let read = read.await?.ok_or("no record")?;
+            let kept: Value = serde_json::from_str(&read.json)?;
+            assert_eq!(kept["disputed"], json!(true), "{n}");
+            assert_eq!(kept["uploaded"], json!(true), "{n}");
+            assert!(kept["final_at"].is_null(), "{n}");
+            let answer = swap_payment_outcome(attempt.clone(), read, SwapFacts::default())?;
+            let open = if kept["contract"].is_null() {
+                SwapPaymentOutcome::Unavailable
+            } else {
+                SwapPaymentOutcome::Pending
+            };
+            assert_eq!(answer, open, "{n}");
+        }
+        Ok(())
+    });
+}
+
+/// A compacted copy rebuilt with no `read` replaces what another device wrote meanwhile, as it
+/// is, and then takes a lockup seen late.
+#[test]
+fn test_swap_write_record_rebuilt_compacted_replaces_what_another_device_wrote() {
+    run(Backend::Scripted, async |world: &World| {
+        let buyer = buyer(world, Dir::Submarine).await?;
+        buyer.contracted(world).await?;
+        let held = serde_json::to_value(buyer.read().await?)?;
+        let hashed = |text: &Value| -> Res<Value> {
+            let bytes = unb64(text.as_str().ok_or("no text")?)?;
+            Ok(json!(b64(&hash(&bytes))))
+        };
+        let mut compact = with(held.clone(), compacted_with(true, PAYMENT_HASH));
+        compact["compacted"]["quote"] = hashed(&held["quote"])?;
+        compact["compacted"]["commit"] = hashed(&held["commit"]["msg"])?;
+        compact["compacted"]["contract"] = hashed(&held["contract"]["msg"])?;
+        for member in ["quote", "commit", "contract"] {
+            compact[member] = Value::Null;
+        }
+        compact["final_at"] = json!("2026-12-18T12:00:00.000Z");
+        for uploaded in [false, true] {
+            compact["uploaded"] = json!(uploaded);
+            for change in [json!({"uploaded": true}), json!({"disputed": true})] {
+                let stored = with(held.clone(), change);
+                buyer.put(|record| *record = stored).await?;
+                let written = buyer.wallet.swap_write_record(None, compact.to_string());
+                let written = written.await?;
+                assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+                assert_eq!(serde_json::to_value(buyer.read().await?)?, compact);
+            }
+        }
+        let written = buyer
+            .write(|record| record["observed"]["funding_txid"] = json!(TXID))
+            .await?;
+        assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
+        assert_eq!(
+            buyer.read().await?.observed.funding_txid.as_deref(),
+            Some(TXID)
+        );
         Ok(())
     });
 }
