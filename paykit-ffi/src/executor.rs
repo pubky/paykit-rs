@@ -44,8 +44,9 @@ pub struct AllowanceResumeOffer {
     /// is counted spent, for good once confirmed, and its obligation is never paid
     /// automatically again.
     pub usage: AllowanceUsage,
-    /// The restore wasn't clean: the prompt also says the backup may be older than an end of
-    /// the Allowance, and this one confirmation covers that too.
+    /// The Allowance also waits for its own confirmation, after a restore that wasn't clean or
+    /// a missed item: the prompt also says this app may not know of an end of the Allowance,
+    /// and this one confirmation covers that too.
     pub confirms_allowance: bool,
     /// Pass back to `confirm_allowance_resume` once the user confirms.
     pub token: Arc<AllowanceResumeToken>,
@@ -66,7 +67,8 @@ pub enum ResumeUnavailable {
     Inactive,
     /// The Allowance record changed since the backup.
     GrantChanged,
-    /// A provider loss came since the backup's ledger.
+    /// A provider loss came and this copy can't tell what was spent before it: it was
+    /// restored and not resumed before the loss, or another copy was resumed after it.
     ProviderLoss,
     /// A recovery notice stands: the signer resolves it first.
     RecoveryNotice,
@@ -200,7 +202,8 @@ impl NativeWallet {
     /// Complete this app's previously authorized first grant and record consent once it
     /// applies. Retry after a lost reply, including after reopening. A repeated call checks
     /// the current grant and ledger. A later consent hold requires confirmation. After a
-    /// provider loss see the host guide, "Request and Allowance status" (Paykit spec 8.3).
+    /// provider loss it answers `AllowanceNotResumedAfterRestore` until the user confirms a
+    /// resume (`allowance_resume`), and where none is offered (Paykit spec 8.3).
     pub async fn resume_allowance_executor(&self, record: Vec<u8>) -> Result<(), WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| {
@@ -212,8 +215,8 @@ impl NativeWallet {
     /// Renew this app's previously approved execution after the user confirms the displayed
     /// counterparty, terms and executor under this exact hold. A newer hold requires fresh
     /// confirmation. If the ledger cannot yet be verified, retry with the same confirmed hold.
-    /// After a provider loss the grant is written again but spending stays held; see the host
-    /// guide, "Request and Allowance status" (Paykit spec 8.3).
+    /// After a provider loss the user confirms a resume instead (`confirm_allowance_resume`),
+    /// which covers this confirmation too (Paykit spec 8.3).
     pub async fn confirm_allowance_executor(
         &self,
         hold: Arc<AllowanceHold>,
@@ -226,19 +229,19 @@ impl NativeWallet {
         .await
     }
 
-    /// Whether this restored app can resume automatic payment under the Allowance at
-    /// `record` on its user's confirmation, with the figures to show, or why not. Reads its
-    /// own `identity.json`, the Allowance record and its ledger afresh (Paykit spec 8.3,
-    /// Resuming on confirmation). It writes only what any read of the Allowance writes: the
-    /// clean-up of ledger preparations found refused or never sent, a rollback alarm, and the
+    /// Whether this app, restored or after a provider loss, can resume automatic payment under
+    /// the Allowance at `record` on its user's confirmation, with the figures to show, or why
+    /// not. Reads its own `identity.json`, the Allowance record and its ledger afresh (Paykit
+    /// spec 8.3, Resuming on confirmation). It writes only what any read of the Allowance writes:
+    /// the clean-up of ledger preparations found refused or never sent, a rollback alarm, and the
     /// end of a resume confirmed since the restore that it finds behind the ledger, so the
     /// Allowance's view names a resume needed again. Beside a complete history with no resume
     /// confirmed since the restore, it first checks Resuming the same executor: an ordinary
-    /// recording read of the ledger, which can change the stored executor checkpoint and keep
-    /// the payments it sees made. The read of the checkpoint a confirmation would keep keeps
-    /// nothing. Where the offer would also confirm the Allowance, it refuses as
-    /// `confirm_allowance_executor` refuses from local state, such as `PayerPassOwed` before
-    /// the first reconcile after the restore.
+    /// recording read of the ledger, which can change the stored executor checkpoint and keep the
+    /// payments it sees made. The read of the checkpoint a confirmation would keep keeps nothing.
+    /// Where the offer would also confirm the Allowance, it refuses as
+    /// `confirm_allowance_executor` refuses from local state, such as `PayerPassOwed` before the
+    /// first reconcile after the restore.
     pub async fn allowance_resume(&self, record: Vec<u8>) -> Result<AllowanceResume, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| {
@@ -250,8 +253,9 @@ impl NativeWallet {
     /// Take the user's confirmation of a resume offer, passing its `token` unchanged. Every
     /// condition is read again; if anything the offer binds changed, nothing is kept and
     /// the answer is `Changed` with what stands now. Where the offer `confirms_allowance`,
-    /// the same confirmation lifts the Allowance's hold after the restore (Paykit spec 8.3,
-    /// Resuming on confirmation).
+    /// the same confirmation lifts the Allowance's hold after the restore. After a provider
+    /// loss it writes the grant and the ledger again: after a lost answer, call it again with
+    /// the same `token` (Paykit spec 8.3, Resuming on confirmation, After provider loss).
     pub async fn confirm_allowance_resume(
         &self,
         token: Arc<AllowanceResumeToken>,
