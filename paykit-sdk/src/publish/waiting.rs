@@ -55,10 +55,11 @@ impl Paykit {
     /// A counterparty whose payment to a single-use endpoint of its list the payment method
     /// confirmed is named at once, however often it pays. Without that, its proofs and list
     /// requests bring one set only, so that it can't use up the host's addresses: `Used` and
-    /// `Requested` then wait until a payment from either of the last two lists shows (Paykit
-    /// spec 8.4, "Answering a list request"). One whose Dispatch refuses every list can't
-    /// either: after two in a row that didn't arrive, `NotDelivered` names it no more until
-    /// one arrives. Each comes back as its newest list nears its end.
+    /// `Requested` then wait until a payment from either of the last two lists shows. A payment
+    /// counts once, however often it is proven (Paykit spec 8.4, "Answering a list request").
+    /// One whose Dispatch refuses every list can't either: after two in a row that didn't
+    /// arrive, `NotDelivered` names it no more until one arrives. Each comes back as its newest
+    /// list nears its end.
     ///
     /// The SDK learns of a payment from the counterparty's proof or list request. An address
     /// paid without either shows only in the host's wallet, which then publishes a new set
