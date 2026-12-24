@@ -3335,7 +3335,14 @@ impl Paykit {
         // after the terminal refusals, which answer first as in `wait_ended` and
         // `requests()`, and before any journal entry, claim or reservation.
         if by == Initiator::Automatic {
-            if self.floor_settled(&stored).await? {
+            let request_key = self.activity_key(&target)?;
+            // The user's rejection or cancellation, not recorded yet, leaves the payment to the
+            // user (Paykit spec 8.1, "An answer not recorded yet").
+            if self.floor_settled(&stored).await?
+                || self
+                    .keeps_unrecorded_answer(&mut None, &request_key, &record)
+                    .await?
+            {
                 return Err(
                     Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
                 );
@@ -5049,6 +5056,17 @@ impl Paykit {
         }
         restored.sort();
         Ok(EarlierAttempts { entries, restored })
+    }
+
+    /// Whether an automatic attempt of `obligation` that this app opened stands before its
+    /// handoff. A restored one may have been handed off since the backup, so it doesn't count.
+    pub(crate) async fn automatic_attempt_waits(&self, obligation: &[u8; 32]) -> Result<bool> {
+        let entries = self.journal_for_obligation(obligation).await?;
+        Ok(entries.iter().any(|entry| {
+            matches!(entry.stage, Stage::Recorded | Stage::Attempted)
+                && !entry.restored
+                && !entry.user_started
+        }))
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
