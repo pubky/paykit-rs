@@ -427,7 +427,7 @@ impl Paykit {
         } else {
             (Need::FreshCopy, Records::None)
         };
-        if !public && !own_endpoints && self.lists_read_of(payee).await?.is_empty() {
+        if !public && !own_endpoints && !self.holds_a_list_of(payee).await? {
             return Ok(());
         }
         let wanted = Wanted {
