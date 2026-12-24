@@ -256,8 +256,9 @@ impl Paykit {
     /// records are listed and their scope keys held, and nothing stops the app (Paykit
     /// spec 7.2, Dispatch spec 12.4). It is asked only after a read Paykit made, once that
     /// read's stops were placed, so another protocol's read never decides a Paykit message;
-    /// what that read can't yet show waits: more pages, a listing owed by Paykit's marks, a
-    /// scope key not held. The client reports more work while it owes a listing by its own
+    /// what that read can't yet show waits: more pages, a message whose sender is still to be
+    /// asked ([`Paykit::senders_all_asked`]), a listing owed by Paykit's marks, a scope key not
+    /// held. The client reports more work while it owes a listing by its own
     /// measure, such as an upload over its record marks, so `more` covers that one.
     pub(crate) fn held_decisions_open(&self, report: &ReceiveReport, listing: &Listing) -> bool {
         !report.stopped
@@ -265,6 +266,7 @@ impl Paykit {
             && self.app.recovery_required().is_none()
             && self.app.alarm().is_none()
             && !report.more
+            && self.senders_all_asked()
             && listing.unlisted(self.app.cert()).is_none()
             && self.holds_scope_keys()
     }

@@ -2081,8 +2081,9 @@ impl Paykit {
         if (self.own_record_read_owed || self.app.reconcile_mode())
             && self.read_to_feed_end(&report).await?
         {
-            self.feed_reads.at_end = true;
-            // Such a read took any newer record of the app's (Dispatch spec 4.2).
+            self.feed_reads.at_end = self.senders_all_asked();
+            // Such a read took any newer record of the app's (Dispatch spec 4.2), whoever's
+            // messages wait.
             self.own_record_read_owed = false;
         }
         // Taken from the read itself, before any later step of this receive can finish the

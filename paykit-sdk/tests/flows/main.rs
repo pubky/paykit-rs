@@ -77,6 +77,7 @@ mod restore;
 mod restore_first_read;
 mod restore_held;
 mod restore_hold;
+mod restore_unjudged;
 mod resume;
 mod retained_receipts;
 mod routed_seams;

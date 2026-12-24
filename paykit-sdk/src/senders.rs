@@ -47,6 +47,8 @@ struct Noted {
     due: bool,
     /// Whether the last request for the look-up failed.
     unreached: bool,
+    /// Whether the contact is to be looked up for a message of their own.
+    looks_up: bool,
     /// The mark of the contact's [`Sending`]: dead once that is dropped.
     open: Weak<()>,
 }
@@ -121,6 +123,7 @@ impl Senders {
 pub struct Sending {
     to: [u8; 32],
     unreached: bool,
+    looks_up: bool,
     open: Arc<()>,
     copy: Option<PeerAnswer>,
     looked_up: Option<LookedUpRecipient>,
@@ -136,6 +139,13 @@ impl Sending {
     /// once gives these a limit of their own, so they never hold up the others.
     pub fn unreached(&self) -> bool {
         self.unreached
+    }
+
+    /// Whether a message of the contact's own waits for them to be looked up. A host that is
+    /// about to stop waits for these, and for those that follow them, as no more than 32 are
+    /// looked up at once.
+    pub fn looks_up(&self) -> bool {
+        self.looks_up
     }
 }
 
@@ -217,6 +227,7 @@ impl Paykit {
             Sending {
                 to: *to,
                 unreached: noted.unreached || unreached.contains(to),
+                looks_up: noted.looks_up,
                 open,
                 copy: None,
                 looked_up: None,
@@ -243,28 +254,38 @@ impl Paykit {
     /// A Rust host gives each contact a task, which holds the wallet only for the steps:
     ///
     /// ```no_run
-    /// use paykit_sdk::{Paykit, SendStep};
-    /// use std::sync::Arc;
+    /// use paykit_sdk::{Paykit, SendStep, Sending};
+    /// use std::{future::Future, pin::Pin, sync::Arc};
     /// use tokio::sync::Mutex;
     ///
-    /// // After every call on the wallet.
-    /// async fn send(wallet: &Arc<Mutex<Paykit>>) {
-    ///     for sending in wallet.lock().await.take_sendings() {
-    ///         let wallet = Arc::clone(wallet);
-    ///         tokio::spawn(async move {
-    ///             let mut next = Some(sending);
-    ///             while let Some(sending) = next {
-    ///                 let step = wallet.lock().await.send_step(sending).await;
-    ///                 next = match step {
-    ///                     // Without the wallet: a contact that can't be reached takes seconds.
-    ///                     Ok(SendStep::Ask(ask)) => Some(ask.ask().await),
-    ///                     Ok(SendStep::Again(sending)) => Some(sending),
-    ///                     // On an error the messages stay queued for the next flush.
-    ///                     Ok(SendStep::Done) | Err(_) => None,
-    ///                 };
-    ///             }
-    ///         });
+    /// type Wallet = Arc<Mutex<Paykit>>;
+    ///
+    /// // After every call on the wallet, each step included: one may bring further contacts.
+    /// fn start(wallet: &Wallet, app: &mut Paykit) {
+    ///     for sending in app.take_sendings() {
+    ///         tokio::spawn(send(Arc::clone(wallet), sending));
     ///     }
+    /// }
+    ///
+    /// fn send(wallet: Wallet, sending: Sending) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    ///     Box::pin(async move {
+    ///         let mut next = Some(sending);
+    ///         while let Some(sending) = next {
+    ///             let step = {
+    ///                 let mut app = wallet.lock().await;
+    ///                 let step = app.send_step(sending).await;
+    ///                 start(&wallet, &mut app);
+    ///                 step
+    ///             };
+    ///             next = match step {
+    ///                 // Without the wallet: a contact that can't be reached takes seconds.
+    ///                 Ok(SendStep::Ask(ask)) => Some(ask.ask().await),
+    ///                 Ok(SendStep::Again(sending)) => Some(sending),
+    ///                 // On an error the messages stay queued for the next flush.
+    ///                 Ok(SendStep::Done) | Err(_) => None,
+    ///             };
+    ///         }
+    ///     })
     /// }
     /// ```
     ///
@@ -292,8 +313,19 @@ impl Paykit {
 
     async fn send_step_inner(&mut self, mut sending: Sending) -> Result<SendStep> {
         let to = sending.to;
-        self.refresh_own()?;
-        self.require_first_read()?;
+        if let Err(refused) = self.may_send() {
+            // It sends nothing, but the contact's own message may be another protocol's.
+            if let Some(copy) = sending.copy.take() {
+                sending.looked_up = Some(self.app.take_recipient(copy).await?);
+            }
+            let noted = self.senders.noted.get(&to);
+            let sends = noted.is_some_and(|noted| !noted.messages.is_empty());
+            return match self.sender_lookup(&to).await? {
+                Some(lookup) => Ok(SendStep::Ask(SendAsk { sending, lookup })),
+                None if sends => Err(refused),
+                None => Ok(SendStep::Done),
+            };
+        }
         let _delivery = self.delivery_operation();
         // The time goes on, aged by the device clock as within one call, unless a deny change
         // was told: the lists are then read again (Paykit spec 8.1). A read of them that failed
@@ -347,6 +379,11 @@ impl Paykit {
         Ok(step)
     }
 
+    fn may_send(&mut self) -> Result<()> {
+        self.refresh_own()?;
+        Ok(self.require_first_read()?)
+    }
+
     /// What to ask for `from`, whose message waits for their newest `identity.json`.
     async fn sender_lookup(&mut self, from: &[u8; 32]) -> Result<Option<PeerAsk>> {
         let due = self.app.work_due();
@@ -366,6 +403,7 @@ impl Paykit {
             let noted = self.senders.noted.entry(work.contact()).or_default();
             noted.due = true;
             noted.unreached = work.unreached();
+            noted.looks_up = true;
         }
     }
 
