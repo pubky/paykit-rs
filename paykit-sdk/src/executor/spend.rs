@@ -1255,8 +1255,9 @@ mod tests {
     #[tokio::test]
     async fn test_spend_keeps_only_the_exact_ledger_its_own_batch_wrote() {
         // The reservation's batch proves the ledger the app holds: it is kept with no request.
-        // Then another installation writes the attempt's outcome, and this app reads it: the
-        // copy held is later than the batch's write, valid in itself, and never taken for it.
+        // Then another installation reserves for a payment of its own, and this app reads and
+        // accepts that ledger: the copy held is later than the batch's write, valid in itself, and
+        // still never taken for it.
         use std::sync::Arc;
 
         use crate::rail::{Behaviour, FakeRail};
@@ -1293,26 +1294,26 @@ mod tests {
         Box::pin(payer.resume_allowance_executor(&allowance.record))
             .await
             .unwrap();
-        let mut endpoints = std::collections::BTreeMap::new();
-        endpoints.insert(
-            paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
-            paykit_lib::PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
-        );
-        let draft = crate::requests::RequestDraft::new(
-            paykit_lib::PaymentAmount {
-                value: paykit_lib::Decimal::new("7").unwrap(),
-                asset: paykit_lib::Asset::new("btc").unwrap(),
-            },
-            paykit_lib::PaymentReference::new("order-1").unwrap(),
-            paykit_lib::bodies::RequestDestination::Endpoints(endpoints),
-        );
-        let sent = Box::pin(shop.send_request(payer.identity(), draft))
-            .await
-            .unwrap();
+        let mut requests = Vec::new();
+        for (value, reference) in [("7", "order-1"), ("3", "order-2")] {
+            let endpoint = paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11");
+            let payload = paykit_lib::PaymentEndpointPayload::new("lnbc1invoice");
+            let draft = crate::requests::RequestDraft::new(
+                paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new(value).unwrap(),
+                    asset: paykit_lib::Asset::new("btc").unwrap(),
+                },
+                paykit_lib::PaymentReference::new(reference).unwrap(),
+                paykit_lib::bodies::RequestDestination::Endpoints(
+                    [(endpoint.unwrap(), payload.unwrap())].into(),
+                ),
+            );
+            let sent = Box::pin(shop.send_request(payer.identity(), draft)).await;
+            requests.push(sent.unwrap().request.unwrap());
+        }
         Box::pin(payer.receive(None)).await.unwrap();
         rail.next(Behaviour::Hang);
-        let request = sent.request.unwrap();
-        let paid = Box::pin(payer.pay_under_allowance(&request, &allowance.record)).await;
+        let paid = Box::pin(payer.pay_under_allowance(&requests[0], &allowance.record)).await;
         let attempt = paid.outcome.unwrap().attempt_id();
 
         let entry = payer.journal_entry(&attempt).await.unwrap().unwrap();
@@ -1336,14 +1337,28 @@ mod tests {
                 break;
             }
         }
+        Box::pin(other.resume_allowance_executor(&allowance.record))
+            .await
+            .unwrap();
+        let hold = other.allowance(&allowance.record).await.unwrap().hold;
+        Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+            .await
+            .unwrap();
         // As the devices of one app share their receive keys, so neither pauses.
         let keys = other.app().device_keys();
         payer.app_mut().take_device_keys(keys).await.unwrap();
-        rail.settle(&attempt, true);
-        Box::pin(other.resume_payments()).await.unwrap();
-        // This app reads what the other wrote: the ledger, and the claim beside it.
-        payer.app_mut().read_record_fresh(&target).await.unwrap();
-        payer.app_mut().read_claim(&entry.obligation).await.unwrap();
+        w.clock.advance_ms(60_001);
+        Box::pin(other.receive(None)).await.unwrap();
+        if let Some(held) = other.request(&requests[1]).await.unwrap().held {
+            Box::pin(other.confirm_possibly_cancelled(&requests[1], &held, UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        rail.next(Behaviour::Hang);
+        let theirs = Box::pin(other.pay_under_allowance(&requests[1], &allowance.record)).await;
+        assert!(theirs.outcome.is_ok(), "{theirs:?}");
+        let usage = Box::pin(payer.reconcile_allowance(&allowance.record)).await;
+        assert_eq!(usage.unwrap().unwrap().lifetime().as_str(), "10");
         let later = ledger_proof(&payer, &ledger).await;
         assert!(later.record_revision().unwrap().seq > written.record_revision().unwrap().seq);
         assert!(!Box::pin(payer.keep_executor_reply(&entry, proofs))
