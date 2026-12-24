@@ -4701,8 +4701,7 @@ async fn test_publication_never_sends_one_recipients_endpoints_to_another() {
     }
     let accepted: Vec<_> = to_alice
         .iter()
-        .filter(|(.., accepted)| *accepted)
-        .map(|(_, payloads, _)| payloads.clone())
+        .map(|(_, payloads)| payloads.clone())
         .collect();
     assert_eq!(
         accepted,
