@@ -22,7 +22,8 @@ use pubky_dispatch_core::enc::{b64, pubky_id, unb64, zbase32_encode};
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
-use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::records::{AppCert, MAX_CERT_BODY_BYTES};
+use pubky_dispatch_core::sealed::MAX_JSON_LEN;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::rfc3339;
 use serde::Serialize;
@@ -40,9 +41,13 @@ use crate::error::{ensure, invalid, Error, Result};
 use crate::grant::{ExecutorGrant, LedgerHandoff};
 use crate::identifiers::{
     AllowanceId, AttemptId, PaymentEndpointIdentifier, PaymentEndpointPayload, SettlementId,
+    MAX_SETTLEMENT_ID_LEN,
 };
 use crate::json::{bad, check_v1, parse_object, Obj};
-use crate::kinds::{check_sender_for_request, check_sender_scopes, Kind, Side, OPAQUE_MEMBERS};
+use crate::kinds::{
+    check_sender_for_request, check_sender_scopes, Kind, Side, MAX_RECORDED_KIND_LEN,
+    OPAQUE_MEMBERS,
+};
 use crate::periods::{PeriodRef, Recurrence};
 use crate::scopes::{self, Label};
 use crate::ListVersion;
@@ -53,11 +58,6 @@ pub const RECENT_MSG_IDS: usize = 16;
 
 /// The most Billing Periods `attempted_periods` lists (Paykit spec 8.2, Paykit wire 5.3).
 pub const MAX_ATTEMPTED_PERIODS: usize = 16;
-
-/// The most period details a Billing Period has (Paykit spec 8.2, Paykit wire 4.9): the
-/// payee sends no more, and a period record holds them all, in `period_details` and
-/// `earlier_details`.
-pub const MAX_PERIOD_DETAILS: usize = 8;
 
 /// The most entries a request record's `reassociations` lists (Paykit wire 5.3).
 pub const MAX_REASSOCIATIONS: usize = 16;
@@ -708,6 +708,27 @@ struct PlaintextOut {
     json: String,
 }
 
+impl StoredOut {
+    /// A stored message of the largest size an activity record holds (Paykit wire 5.3 "Room
+    /// for period details"): the largest message of a stored kind (Paykit spec 5) with the
+    /// largest certificate (Dispatch wire 3.1).
+    fn largest() -> Self {
+        Self {
+            sender: pubky_id(&[0; 32]),
+            cert: CertOut {
+                body: b64(&[0; MAX_CERT_BODY_BYTES]),
+                sig: b64(&[0; 64]),
+            },
+            plaintext: PlaintextOut {
+                sender_app: b64(&[0; 16]),
+                signature: b64(&[0; 64]),
+                json: b64(&[0; MAX_RECORDED_KIND_LEN]),
+            },
+            accepted_at: Some(rfc3339(0)),
+        }
+    }
+}
+
 impl StoredMessage {
     /// A stored message from a received one: the sender identity, its certificate as the
     /// inbox entry carried it, the signed plaintext and the acceptance time. It is checked as
@@ -1069,7 +1090,7 @@ pub struct ActivityRecord {
     /// Billing Period that may have an open attempt; empty when absent.
     pub attempted_periods: Vec<u64>,
     /// A period record: every other period details held for the period, in the order of
-    /// Paykit wire 4.9, at most 7; empty when absent.
+    /// Paykit wire 4.9; empty when absent.
     pub earlier_details: Vec<StoredMessage>,
     /// A payer's request record of a recurring request, beside `allowance_id`: the Allowances
     /// the user moved later Billing Periods to, by ascending `from_period`; empty when absent.
@@ -1577,8 +1598,8 @@ impl ActivityRecord {
     /// ascending, each once, at most 16; `reassociations`, there too, beside `allowance_id`,
     /// each from a Billing Period start of the request; `manual_only`, only in a payer's
     /// request record or a payer's period record; and the period
-    /// details ([`ActivityRecord::details`]), at most 8, `period_details` the latest unless a
-    /// proof names it.
+    /// details ([`ActivityRecord::details`]), `period_details` the latest unless a proof names
+    /// it.
     ///
     /// # Errors
     ///
@@ -1749,9 +1770,9 @@ impl ActivityRecord {
         Ok(())
     }
 
-    /// The period details a period record holds (Paykit wire 4.9, 5.3): at most 8 in all,
-    /// `earlier_details` in order, no two as late as each other, and `period_details` the
-    /// latest of them, or, once the record holds a proof that names details, those.
+    /// The period details a period record holds (Paykit wire 4.9, 5.3): `earlier_details` in
+    /// order, no two as late as each other, and `period_details` the latest of them, or, once
+    /// the record holds a proof that names details, those.
     ///
     /// # Errors
     ///
@@ -1761,10 +1782,6 @@ impl ActivityRecord {
         if self.earlier_details.is_empty() {
             return Ok(());
         }
-        ensure(
-            self.earlier_details.len() < MAX_PERIOD_DETAILS,
-            "Paykit wire 5.3: earlier_details holds at most 7 details",
-        )?;
         let Some(current) = &self.period_details else {
             return invalid("Paykit wire 5.3: earlier_details without period_details");
         };
@@ -2343,7 +2360,42 @@ impl ActivityRecord {
 
     fn json_unchecked(&self) -> Result<Vec<u8>> {
         let msg_ids = written_msg_ids(&self.stored_msg_ids(), &self.msg_ids)?;
-        let out = ActivityOut {
+        self.write(&self.out(&msg_ids))
+    }
+
+    /// Whether the period record has room for `details` too (Paykit wire 5.3 "Room for period
+    /// details"): holding them, it still takes everything it may get later, a proof and a
+    /// receipt of the largest size, the longest settlement ID, and the newest other
+    /// `msg_id`s. The payee sends, and the payer stores, no details without room. Both count
+    /// alike, an `accepted_at` for each details and `manual_only`, so the payee, whose own
+    /// messages carry no acceptance time, stops no later than the payer.
+    pub fn has_room_for_details(&self, details: &StoredMessage) -> bool {
+        let missing = usize::from(self.proof.is_none()) + usize::from(self.receipt.is_none());
+        // Every `msg_id` is as long as another, a UUID.
+        let ids = self.stored().len() + 1 + missing + RECENT_MSG_IDS;
+        let msg_ids = vec![details.message.msg_id.clone(); ids];
+        let mut full = self.out(&msg_ids);
+        full.earlier_details.push(details.out());
+        for held in full
+            .period_details
+            .iter_mut()
+            .chain(&mut full.earlier_details)
+        {
+            held.accepted_at.get_or_insert_with(|| rfc3339(0));
+        }
+        full.proof.get_or_insert_with(StoredOut::largest);
+        full.receipt.get_or_insert_with(StoredOut::largest);
+        full.settlement_id
+            .get_or_insert_with(|| Some(b64(&[0; MAX_SETTLEMENT_ID_LEN])));
+        full.status = Some("receipted");
+        full.manual_only = true;
+        self.write(&full)
+            .is_ok_and(|json| json.len() <= MAX_JSON_LEN)
+    }
+
+    /// The members of the record value, with `msg_ids` as given.
+    fn out<'a>(&'a self, msg_ids: &'a [String]) -> ActivityOut<'a> {
+        ActivityOut {
             v: 1,
             counterparty: pubky_id(&self.counterparty),
             request: self.request.as_ref().map(StoredMessage::out),
@@ -2357,7 +2409,7 @@ impl ActivityRecord {
                 .settlement
                 .as_ref()
                 .map(|s| s.id().map(SettlementId::to_text)),
-            msg_ids: &msg_ids,
+            msg_ids,
             status: self.status.as_deref(),
             period_details: self.period_details.as_ref().map(StoredMessage::out),
             request_hash: self.request_hash.map(|h| b64(&h)),
@@ -2378,8 +2430,12 @@ impl ActivityRecord {
                 })
                 .collect(),
             manual_only: self.manual_only,
-        };
-        let json = serde_json::to_vec(&out)
+        }
+    }
+
+    /// `out` as JSON, with the members the record doesn't know as it read them.
+    fn write(&self, out: &ActivityOut<'_>) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(out)
             .map_err(|_| Error::Invalid(format!("{ACTIVITY}: can't be written")))?;
         self.unknown.write_into(json, &ACTIVITY_SHAPE, &[])
     }
@@ -2424,7 +2480,7 @@ pub struct UsedEndpoint {
 }
 
 /// A `payment_lists` record value (Paykit wire 5.4): the latest Private Payment List of one
-/// payee app, and the single-use endpoints used.
+/// payee app, and the single-use endpoints of it used.
 #[derive(Clone, Debug)]
 pub struct PaymentListRecord {
     /// The payee.
@@ -2433,7 +2489,8 @@ pub struct PaymentListRecord {
     pub app_id: [u8; 16],
     /// The latest `private_payment_list`.
     pub list: StoredMessage,
-    /// Single-use endpoints used.
+    /// Single-use endpoints used. An entry naming another version than `list`'s consumes
+    /// nothing, and isn't written.
     pub used: Vec<UsedEndpoint>,
     /// The `msg_id`s the record reflects.
     pub msg_ids: Vec<String>,
@@ -2523,9 +2580,14 @@ impl PaymentListRecord {
     /// The held-to-later rule of a `payment_lists` record (Paykit wire 4.13, 5.4, Dispatch spec
     /// 8.2): a reader that holds `self` ignores, and shows with its writer, a later write of
     /// another payee app or recipient, or one whose list is older than the one it holds, or of
-    /// the same `version` but another message, by hash; and one that drops a single-use
-    /// endpoint it saw used, at any version, which could then be paid twice. A later write
+    /// the same `version` but another message, by hash; and one of the same list that drops a
+    /// single-use endpoint of it seen used, which could then be paid twice. A later write
     /// holding the same list, its `used` grown, or a list of a greater `version`, is taken.
+    ///
+    /// Security: the used endpoints of a list go only with that list. An app pays only from
+    /// the list the record holds, no lower version replaces it, and the batch that marks a
+    /// single-use endpoint writes this record at the version its app read (Paykit spec 7.2
+    /// step 1), so none is payable again.
     ///
     /// Security: a publishing app's versions only grow per recipient (Paykit wire 4.13), so two
     /// lists of one version with other content are an equivocation; neither replaces the one
@@ -2548,19 +2610,28 @@ impl PaymentListRecord {
             later.list.message().to == self.list.message().to,
             "Paykit wire 5.4: a later write is addressed to another recipient",
         )?;
-        let version = |r: &PaymentListRecord| match r.list.body() {
-            Body::PrivatePaymentList(l) => Ok(l.version),
-            _ => invalid("Paykit wire 5.4: list holds another kind than private_payment_list"),
-        };
-        let (held, now) = (version(self)?, version(later)?);
+        let (held, now) = (self.list_version()?, later.list_version()?);
         ensure(
             now > held || (now == held && later.list.hash() == self.list.hash()),
             "Paykit wire 4.13: a later write holds an older list, or another list of the same version",
         )?;
         ensure(
-            self.used.iter().all(|u| later.used.contains(u)),
+            now > held
+                || self
+                    .used
+                    .iter()
+                    .filter(|u| u.version == held)
+                    .all(|u| later.used.contains(u)),
             "Paykit wire 5.4: a later write drops a single-use endpoint seen used",
         )
+    }
+
+    /// The `version` of the list held.
+    fn list_version(&self) -> Result<ListVersion> {
+        match self.list.body() {
+            Body::PrivatePaymentList(list) => Ok(list.version),
+            _ => invalid("Paykit wire 5.4: list holds another kind than private_payment_list"),
+        }
     }
 
     /// The record key, for `own` with the reader's own naming key (Paykit wire 1.5):
@@ -2598,9 +2669,10 @@ impl PaymentListRecord {
         Ok(record)
     }
 
-    /// Write the record value, `msg_ids` as its canonical list, [`bounded_msg_ids`] of the
-    /// stored list and `msg_ids`, and the members it doesn't know as it read them (Paykit wire
-    /// 5, 5.3, 5.4), after the record's rules, as a reader checks them.
+    /// Write the record value, only the `used` entries of the list it holds, `msg_ids` as its
+    /// canonical list, [`bounded_msg_ids`] of the stored list and `msg_ids`, and the members
+    /// it doesn't know as it read them (Paykit wire 5, 5.3, 5.4), after the record's rules, as
+    /// a reader checks them.
     ///
     /// # Errors
     ///
@@ -2608,15 +2680,15 @@ impl PaymentListRecord {
     /// [`Error::Invalid`] if the value can't be written.
     pub fn to_json(&self) -> Result<Vec<u8>> {
         self.check().map_err(Error::into_validation)?;
+        let version = self.list_version()?;
+        let used = || self.used.iter().filter(|u| u.version == version);
         let msg_ids = written_msg_ids(&msg_ids_of([&self.list]), &self.msg_ids)?;
         let out = ListOut {
             v: 1,
             payee: pubky_id(&self.payee),
             app_id: zbase32_encode(&self.app_id),
             list: self.list.out(),
-            used: self
-                .used
-                .iter()
+            used: used()
                 .map(|u| UsedOut {
                     version: u.version,
                     endpoint: u.endpoint.as_str().into(),
@@ -2627,9 +2699,7 @@ impl PaymentListRecord {
         };
         let json = serde_json::to_vec(&out)
             .map_err(|_| Error::Invalid(format!("{LISTS}: can't be written")))?;
-        let origins: Vec<(String, Origin)> = self
-            .used
-            .iter()
+        let origins: Vec<(String, Origin)> = used()
             .enumerate()
             .map(|(i, u)| (format!("/used/{i}"), u.origin))
             .collect();

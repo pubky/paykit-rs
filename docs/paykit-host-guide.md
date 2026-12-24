@@ -1906,7 +1906,7 @@ After a restore, Paykit decides the held messages of its own kinds that the rest
 | End of an accepted Allowance | Released while the Allowance record holds it, judged as an end the app made unless the user's origin is known. For a conflicted Allowance it is withdrawn with no notice: an end is never sent for one. When the record no longer shows it and the Allowance is still open, it is withdrawn with `StopNotRecorded`, whose `stop` names the Allowance's record, and the user may end that Allowance again. |
 | Payment proof | Released while the payer's record holds it and no receipt for its attempt. With a receipt recorded it is withdrawn and nothing is owed. When the record holds neither, it is withdrawn and told as every withdrawal is, as `DeliveryUnknown` or, never tried, as `MessageUndelivered`: reconcile the payment with the payee. |
 | One-time or recurring Payment Request | Withdrawn. Show the original first. If the payer never answered, the user may authorize a new request. |
-| Period details | Withdrawn. The payee may issue new details for an open period, within its limit of eight. The payer may ask for the originals by re-send request. |
+| Period details | Withdrawn. The payee may issue new details for an open period. The payer may ask for the originals by re-send request. |
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
 | Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |

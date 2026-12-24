@@ -2217,59 +2217,130 @@ fn test_activity_record_errors_never_show_the_settlement_id() {
     }
 }
 
-#[test]
-fn test_activity_record_largest_period_record_takes_the_longest_settlement_id() {
-    // Eight details, a proof and a receipt, each of the largest size an activity record
-    // stores, and the longest settlement ID fit a shared record value (Paykit spec 6).
-    use paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
-    let keys = Keys::from_seeds();
-    let p = payee_bases(&keys);
-    let largest = |base: &str, change: &dyn Fn(&mut pubky_dispatch_core::message::Message)| {
-        let padded = |len: usize| {
-            resign_with(&keys, base, |m| {
-                change(m);
-                m.body
-                    .insert("padding".into(), serde_json::json!("x".repeat(len)));
-            })
-        };
-        let message = padded(MAX_RECORDED_KIND_LEN - padded(0).plaintext().json().len());
-        assert_eq!(message.plaintext().json().len(), MAX_RECORDED_KIND_LEN);
-        message
-    };
-    let details: Vec<_> = (0..8u64)
-        .map(|n| {
-            largest("payment_period_details", &|m| {
-                m.msg_id = format!("6b1f0e2a-3c4d-4e5f-8a6b-{n:012x}");
-                m.created_at_ms += 1_000 * n;
-            })
+/// `base` of `messages.json` changed by `change`, its message padded to `len` bytes.
+fn padded_to(
+    keys: &Keys,
+    base: &str,
+    len: usize,
+    change: &dyn Fn(&mut pubky_dispatch_core::message::Message),
+) -> StoredMessage {
+    let padded = |padding: usize| {
+        resign_with(keys, base, |m| {
+            change(m);
+            m.body
+                .insert("padding".into(), serde_json::json!("x".repeat(padding)));
         })
-        .collect();
-    let (latest, earlier) = details.split_last().unwrap();
-    let request_hash = p.period.request_hash.unwrap();
-    let proof = largest("payment_proof_period", &|m| {
-        m.refs = vec![request_hash, latest.hash()];
-    });
-    let credited = p.period.receipt.as_ref().unwrap().message().body.clone();
-    let receipt = largest("payment_receipt", &|m| {
-        m.refs = vec![proof.hash(), request_hash];
-        m.body.clone_from(&credited);
-    });
-    let record = ActivityRecord {
-        period_details: Some(latest.clone()),
-        earlier_details: earlier.to_vec(),
-        proof: Some(proof),
-        receipt: Some(receipt),
-        settlement: named(&[0xff; MAX_SETTLEMENT_ID_LEN]),
-        msg_ids: (0..16u64)
-            .map(|n| format!("7c2f1e3b-4d5e-4f60-9b7c-{n:012x}"))
-            .collect(),
-        status: Some("receipted".into()),
-        ..p.period.clone()
     };
-    let json = record.to_json().unwrap();
+    let message = padded(len - padded(0).plaintext().json().len());
+    assert_eq!(message.plaintext().json().len(), len);
+    message
+}
+
+/// The `n`th period details of a period, `len` bytes, accepted at `accepted_at`.
+fn numbered_details(keys: &Keys, n: u64, len: usize, accepted_at: Option<u64>) -> StoredMessage {
+    let details = padded_to(keys, "payment_period_details", len, &|m| {
+        m.msg_id = format!("6b1f0e2a-3c4d-4e5f-8a6b-{n:012x}");
+        m.created_at_ms += n;
+    });
+    StoredMessage::new(
+        details.sender(),
+        details.cert().signed(),
+        details.plaintext().clone(),
+        accepted_at,
+        &details.message().to,
+    )
+    .unwrap()
+}
+
+/// `record`, a period record without details, holding as many details of `len` bytes as it
+/// has room for, and their count.
+fn filled(keys: &Keys, record: &ActivityRecord, len: usize) -> (ActivityRecord, usize) {
+    let accepted_at = (record.side == ActivitySide::Payer).then_some(1_772_236_800_000);
+    let mut record = record.clone();
+    for n in 0.. {
+        let next = numbered_details(keys, n, len, accepted_at);
+        if !record.has_room_for_details(&next) {
+            break;
+        }
+        if let Some(earlier) = record.period_details.replace(next) {
+            record.earlier_details.push(earlier);
+        }
+    }
+    let held = record.details().len();
+    (record, held)
+}
+
+#[test]
+fn test_activity_record_period_details_leave_room_for_the_proof_and_receipt() {
+    // A period record holding every details it has room for, of the largest or a usual size,
+    // still takes a proof and a receipt of the largest size and the longest settlement ID
+    // within the limit on a shared record value (Paykit spec 6, 8.2; Paykit wire 5.3 "Room
+    // for period details").
+    use paykit_lib::kinds::MAX_RECORDED_KIND_LEN;
     let limit = pubky_dispatch_core::sealed::MAX_JSON_LEN;
-    assert!(json.len() <= limit, "{} of {limit} bytes", json.len());
-    ActivityRecord::read(&json, &pubky(BOB), ActivitySide::Payee).unwrap();
+    let keys = Keys::from_seeds();
+    let p = payee_bases(&keys).period;
+    let empty = ActivityRecord {
+        period_details: None,
+        proof: None,
+        receipt: None,
+        settlement: None,
+        ..p.clone()
+    };
+    for (len, at_least) in [(MAX_RECORDED_KIND_LEN, 8), (1_000, 80)] {
+        let (full, held) = filled(&keys, &empty, len);
+        assert!(held >= at_least, "{held} details of {len} bytes");
+        let current = full.period_details.clone().unwrap();
+        let request_hash = p.request_hash.unwrap();
+        let proof = padded_to(&keys, "payment_proof_period", MAX_RECORDED_KIND_LEN, &|m| {
+            m.refs = vec![request_hash, current.hash()];
+        });
+        let credited = p.receipt.as_ref().unwrap().message().body.clone();
+        let receipt = padded_to(&keys, "payment_receipt", MAX_RECORDED_KIND_LEN, &|m| {
+            m.refs = vec![proof.hash(), request_hash];
+            m.body.clone_from(&credited);
+        });
+        let record = ActivityRecord {
+            proof: Some(proof),
+            receipt: Some(receipt),
+            settlement: named(&[0xff; MAX_SETTLEMENT_ID_LEN]),
+            msg_ids: (0..16u64)
+                .map(|n| format!("7c2f1e3b-4d5e-4f60-9b7c-{n:012x}"))
+                .collect(),
+            status: Some("receipted".into()),
+            ..full
+        };
+        let json = record.to_json().unwrap();
+        assert!(json.len() <= limit, "{} of {limit} bytes", json.len());
+        let read = ActivityRecord::read(&json, &pubky(BOB), ActivitySide::Payee).unwrap();
+        assert_eq!(read.details().len(), held);
+    }
+}
+
+#[test]
+fn test_activity_record_room_for_period_details_is_alike_on_both_sides() {
+    // The payee's own details carry no acceptance time and its record no `manual_only`: it
+    // counts both, so it stops where the payer does (Paykit wire 5.3 "Room for period
+    // details").
+    let keys = Keys::from_seeds();
+    let payee = ActivityRecord {
+        period_details: None,
+        proof: None,
+        receipt: None,
+        settlement: None,
+        ..payee_bases(&keys).period
+    };
+    let payer = ActivityRecord {
+        manual_only: true,
+        period_details: None,
+        ..period_held(&keys).0
+    };
+    // Sizes that end at different distances from the limit.
+    for len in [900, 1_000, 1_100] {
+        let (_, sent) = filled(&keys, &payee, len);
+        let (_, stored) = filled(&keys, &payer, len);
+        assert_eq!(sent, stored, "{len} bytes");
+    }
 }
 
 const MSG_IDS_DESCRIPTION: &str = "Wire 5.3, 5.4: binding_accepted's payment_lists record with \
@@ -4082,46 +4153,6 @@ fn test_activity_record_seen_period_details_the_proof_write_names_earlier_ones()
 }
 
 #[test]
-fn test_activity_record_period_details_at_most_eight() {
-    let keys = Keys::from_seeds();
-    let (held, _) = period_held(&keys);
-    let details = |n: u64| {
-        resign_with(&keys, "payment_period_details", |m| {
-            m.msg_id = format!("6b1f0e2a-3c4d-4e5f-8a6b-{n:012x}");
-            m.created_at_ms -= 1000 * (n + 1);
-        })
-    };
-    let alice = pubky(ALICE);
-    let with = |n: u64| {
-        let mut earlier: Vec<_> = (0..n).map(details).collect();
-        earlier.reverse();
-        ActivityRecord {
-            earlier_details: earlier,
-            ..held.clone()
-        }
-    };
-    let seven = with(7);
-    let json = seven.to_json().unwrap();
-    assert_eq!(
-        ActivityRecord::read(&json, &alice, ActivitySide::Payer)
-            .unwrap()
-            .details()
-            .len(),
-        8
-    );
-    let eight = with(8);
-    assert!(eight.to_json().is_err());
-    let error = ActivityRecord::read(
-        &eight.to_json_unchecked().unwrap(),
-        &alice,
-        ActivitySide::Payer,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("at most 7"), "{error}");
-}
-
-#[test]
 fn test_activity_record_seen_marks_are_kept() {
     use paykit_lib::identifiers::AllowanceId;
     use paykit_lib::records::Reassociation;
@@ -4463,14 +4494,38 @@ fn test_payment_list_record_later_write_keeps_used_entries() {
     };
     let error = held.check_later_write(&dropped).unwrap_err().to_string();
     assert!(error.contains("seen used"), "{error}");
-    // At a greater version too: wire 5.4 gives a newer list no reset of used.
+}
+
+#[test]
+fn test_payment_list_record_used_entries_go_with_their_list() {
+    // The write that installs a list of a greater version carries over no used entry, and a
+    // reader that saw them takes it (Paykit wire 4.13, 5.4).
+    let keys = Keys::from_seeds();
+    let alice = pubky(ALICE);
+    let (held, _) = list_case(&keys, 0);
     let (_, newer) = list_case(&keys, 1);
-    let newer_dropped = PaymentListRecord {
+    let written = PaymentListRecord {
         list: newer,
-        used: Vec::new(),
         ..held.clone()
     };
-    assert!(held.check_later_write(&newer_dropped).is_err());
+    let newer = PaymentListRecord::read(&written.to_json().unwrap(), &alice).unwrap();
+    assert!(newer.used.is_empty(), "{:?}", newer.used);
+    held.check_later_write(&newer).unwrap();
+    // The entries of the list held are written.
+    let again = PaymentListRecord::read(&held.to_json().unwrap(), &alice).unwrap();
+    assert_eq!(again.used.len(), held.used.len());
+
+    // An entry naming another version than the list's consumes nothing: a later write of the
+    // same list leaves it out, and only it.
+    let mut stray = newer.clone();
+    stray.used.clone_from(&held.used);
+    stray.check_later_write(&newer).unwrap();
+    let mut both = held.clone();
+    both.used.push(paykit_lib::records::UsedEndpoint {
+        version: paykit_lib::ListVersion::new(9, 9).unwrap(),
+        ..held.used[0].clone()
+    });
+    both.check_later_write(&held).unwrap();
 }
 
 #[test]

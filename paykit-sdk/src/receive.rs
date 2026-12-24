@@ -3002,8 +3002,8 @@ fn list_effect(
                 }
                 if record_gone(&condition) {
                     // Gone at a generation covered by a declared provider loss: treat as absent
-                    // on the new service under Missing history, while keeping known `used`
-                    // marks if history is continuous for `stored`.
+                    // on the new service under Missing history. A list no newer than the
+                    // one held changes nothing.
                     if let Some(old) = &bound {
                         if next_list_record(Some(old.clone()), stored).is_none() {
                             return Ok(());
@@ -3033,7 +3033,8 @@ fn list_effect(
 
 /// The `payment_lists` record after `stored`, a list, on `held`; `None` when nothing
 /// changes: the list is reflected already, or of a version no newer than the one held
-/// (Paykit wire 4.13). The marks of single-use endpoints used are kept.
+/// (Paykit wire 4.13). The marks of single-use endpoints used go with the list they
+/// belong to: the record is written without those of the older one (Paykit wire 5.4).
 pub(crate) fn next_list_record(
     held: Option<PaymentListRecord>,
     stored: &StoredMessage,
