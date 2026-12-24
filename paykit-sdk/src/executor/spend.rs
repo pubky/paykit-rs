@@ -1009,6 +1009,19 @@ impl Paykit {
         Ok(false)
     }
 
+    /// The keys of the records of the Allowance `entry` was reserved under, and of its ledger:
+    /// none for a payment under no Allowance.
+    pub(crate) fn allowance_records(&self, entry: &JournalEntry) -> Result<Vec<[u8; 32]>> {
+        let Some(under) = &entry.allowance else {
+            return Ok(Vec::new());
+        };
+        let id = under.id()?;
+        Ok(vec![
+            self.app.record_key(&allowance_target(&entry.payee, &id))?,
+            self.app.record_key(&ledger_target(&entry.payee, &id))?,
+        ])
+    }
+
     /// Read the Allowance `entry` was reserved under once for its handoff (Paykit spec 8.3,
     /// "Executor"; 14, "Payment checks"), and whether the handoff is held already: a record
     /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait
@@ -1037,8 +1050,6 @@ impl Paykit {
             crate::pay::unless_stop(error)?;
             return Ok(true);
         }
-        // A divergence the read shows is kept before anything is judged on it (Paykit spec 6).
-        self.pause_at(&key).await?;
         let repeat = matches!(kind, Handoff::Repeat { .. });
         if repeat && Box::pin(self.approved_opening(&key)).await?.is_none() {
             return Ok(true);

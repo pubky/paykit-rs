@@ -33,6 +33,7 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::Condition;
+use pubky_dispatch_core::records::{IdentityDoc, ServiceKeyEntry};
 
 use crate::common::{
     draft, endpoint, is_corrupt, request_from, FailNextKeep, FinishRestore, ReadHook, World,
@@ -768,6 +769,81 @@ async fn test_subscription_records_divergent_before_the_read_hold_a_period() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_seen_divergent_stays_paused_when_the_next_read_fails() {
+    // The first read before the handoff shows the subscription's record divergent, and the
+    // read of the period's fails. Nothing is paid, and a newer view of the subscription's
+    // doesn't end the pause: the user confirms it first (Paykit spec 6, Divergent records).
+    for by in [By::Hand, By::Policy] {
+        let mut s = subscribed().await;
+        let parent = record_key(&s.wallet, &s.request, Read::Subscription);
+        let period = record_key(&s.wallet, &s.request, Read::Period);
+        let (dispatch, app) = (s.w.alice.dispatch().clone(), s.wallet.app_id());
+        s.stages.on_stage("attempted", move || {
+            dispatch.make_divergent(app, parent, [7; 32]).unwrap();
+            dispatch.fail_next(Fault::Unreachable {
+                path: format!("/records/{}", pubky_dispatch_core::enc::b64(&period)),
+                after: 0,
+            });
+        });
+        let outcome = by.pay(&mut s.wallet, &s.request, january()).await;
+        assert!(s.stages.fired());
+        assert_eq!(all_pay_calls(&s.w), 0, "{by:?}: {outcome:?}");
+        assert_eq!(outcome.is_err(), matches!(by, By::Hand), "{outcome:?}");
+        let disk: Arc<dyn StateStore> = s.stages.clone();
+        crate::divergent::set_divergent(&disk, &s.wallet, &parent, false);
+        assert!(
+            crate::divergent::shown_paused(&s.wallet, &parent).await,
+            "{by:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_subscription_record_answered_at_a_later_generation_holds_an_automatic_payment() {
+    // The account's service goes on to a later generation, which the wallet doesn't follow
+    // yet, before the read of the subscription's record or of the period's: the answer shows
+    // the wallet nothing (Dispatch wire 7.1). An automatic payment is held, as for any read
+    // that fails (Paykit spec 14, "Payment checks").
+    for of in [Read::Subscription, Read::Period] {
+        let mut s = subscribed().await;
+        let read_before = match of {
+            Read::Period => {
+                let parent = record_key(&s.wallet, &s.request, Read::Subscription);
+                format!("/records/{}", pubky_dispatch_core::enc::b64(&parent))
+            }
+            _ => "/allow".to_owned(),
+        };
+        let alice = &s.w.alice;
+        let mut next = alice.body();
+        next.service_keys.push(ServiceKeyEntry {
+            generation: next.generation,
+            key: next.inbox.service_key,
+        });
+        next.version += 1;
+        next.generation += 1;
+        let next = IdentityDoc::sign(alice.identity().key(), next).unwrap();
+        let (dispatch, router) = (alice.dispatch().clone(), s.w.router.clone());
+        let (reads, same_key) = (s.reads.clone(), alice.identity().service_secret());
+        s.stages.on_stage("attempted", move || {
+            reads.after_read(&read_before, move || {
+                let later = dispatch.change_key_into(same_key);
+                later.deliver_identity(&next).unwrap();
+                router.add_dispatch(crate::common::ALICE_ORIGIN, &later);
+            });
+        });
+        let held = By::Policy.pay(&mut s.wallet, &s.request, january()).await;
+        assert!(s.reads.fired(), "{of:?}");
+        assert!(
+            matches!(held, Ok(PayOutcome::Pending { .. })),
+            "{of:?}: {held:?}"
+        );
+        assert_eq!(all_pay_calls(&s.w), 0, "{of:?}");
+        let payment = s.wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, Stage::Attempted, "{of:?}");
     }
 }
 

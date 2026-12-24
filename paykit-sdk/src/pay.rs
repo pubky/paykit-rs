@@ -11036,15 +11036,10 @@ impl Paykit {
         let target = ActivityTarget::payer(natural);
         if let Some(period) = entry.period()?.filter(|_| !entry.user_started) {
             for record in [&target, &ActivityTarget::payer(entry.natural_key.clone())] {
-                match on_heap(|| self.read_period_for_handoff(record, None, Initiator::Automatic))
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(true),
-                    Err(error) => {
-                        unless_stop(error)?;
-                        return Ok(true);
-                    }
+                let read =
+                    on_heap(|| self.read_period_for_handoff(record, None, Initiator::Automatic));
+                if !read.await? {
+                    return Ok(true);
                 }
             }
             self.keep_divergence(entry).await?;
@@ -11136,8 +11131,14 @@ impl Paykit {
     /// Keep any divergence the copies held show in the records `entry`'s payment goes by, so
     /// no newer view of one clears it before the user confirms it (Paykit spec 6).
     async fn keep_divergence(&mut self, entry: &JournalEntry) -> Result<()> {
-        for record in self.records_that_pause(entry)? {
-            on_heap(|| self.pause_at(&record)).await?;
+        let records = self.records_that_pause(entry)?;
+        self.keep_divergence_at(&records).await
+    }
+
+    /// [`Paykit::keep_divergence`], of `records`.
+    async fn keep_divergence_at(&mut self, records: &[[u8; 32]]) -> Result<()> {
+        for record in records {
+            on_heap(|| self.pause_at(record)).await?;
         }
         Ok(())
     }
@@ -11313,6 +11314,10 @@ impl Paykit {
     /// A block, a cancellation, a rejection, an end or a raise of the floor that another own
     /// app applies after its read is too late for this payment (Paykit spec 14).
     ///
+    /// A divergence of a record it goes by, the Allowance's and its ledger's included, is kept
+    /// before the reads and after them, however they end: no newer view clears one seen before
+    /// the user confirms it (Paykit spec 6, Divergent records).
+    ///
     /// # Errors
     ///
     /// By hand, a read that fails; a wallet-wide stop; a store failure.
@@ -11322,17 +11327,38 @@ impl Paykit {
         by: Initiator,
         kind: Handoff,
     ) -> Result<Option<FinalCheck>> {
+        let reads_records = by == Initiator::Automatic
+            || WaitClaim::renewed(kind).is_some()
+            || entry.billing_period.is_some()
+            || self.lost_a_provider();
+        let mut records = self.allowance_records(entry)?;
+        if reads_records {
+            records.extend(self.records_that_pause(entry)?);
+        }
+        self.keep_divergence_at(&records).await?;
+        // Behind `dyn`: the reads nest deep, and the compiler limits how deep a future it
+        // checks for `Send` may be.
+        let read: BoxFuture<'_, Result<Option<FinalCheck>>> =
+            on_heap(|| self.records_read_for_handoff(entry, by, kind, reads_records));
+        let read = read.await;
+        let kept = self.keep_divergence_at(&records).await;
+        let stop = read?;
+        kept?;
+        Ok(stop)
+    }
+
+    /// The reads of [`Paykit::read_for_handoff`], which keeps what they show divergent.
+    /// `reads_records` where the payment's own records are read.
+    async fn records_read_for_handoff(
+        &mut self,
+        entry: &JournalEntry,
+        by: Initiator,
+        kind: Handoff,
+        reads_records: bool,
+    ) -> Result<Option<FinalCheck>> {
         const HOLD: Option<FinalCheck> = Some(FinalCheck::Hold);
         let automatic = by == Initiator::Automatic;
         let renewed = WaitClaim::renewed(kind);
-        let reads_records = automatic
-            || renewed.is_some()
-            || entry.billing_period.is_some()
-            || self.lost_a_provider();
-        // Before its records are read, and after: a newer view clears no divergence seen.
-        if reads_records {
-            self.keep_divergence(entry).await?;
-        }
         if let Some(claim) = &renewed {
             match on_heap(|| self.wait_ended(entry, claim)).await? {
                 Some(WaitStop::Ended(refusal)) => return Ok(Some(FinalCheck::Refused(refusal))),
@@ -11378,9 +11404,6 @@ impl Paykit {
                 }
             }
             _ => {}
-        }
-        if reads_records {
-            self.keep_divergence(entry).await?;
         }
         if automatic {
             if pays_one_time_request(entry)

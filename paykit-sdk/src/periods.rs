@@ -608,7 +608,7 @@ impl Paykit {
     /// # Errors
     ///
     /// By hand, the read's failure, which shows nothing of the record: an automatic handoff is
-    /// held on it. The store's.
+    /// held on it, but for a wallet-wide stop. The store's.
     pub(crate) async fn read_period_for_handoff(
         &mut self,
         target: &ActivityTarget,
@@ -621,6 +621,10 @@ impl Paykit {
                 Err(read_failure(&reason).unwrap_or_else(period_record_unread))
             }
             Ok(Err(_)) | Err(PaykitError::Refused(_)) => Ok(false),
+            Err(error) if by == Initiator::Automatic => {
+                crate::pay::unless_stop(error)?;
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
