@@ -453,18 +453,18 @@ private enum WalletConsumer {
         let original: EnrollmentRequest
         do {
             let first = host()
-            let entry = try await first.beginEnrollment(reference: reference)
+            let entry = try await first.beginEnrollment(reference: reference, scopes: WalletScopes(pay: true))
             do {
                 _ = try await first.prepareEnrollment(reference: reference, clientId: "wallet.example",
                     clientKey: key, capabilities: "/pub/another.json:rw", authSecret: secret, scopes: WalletScopes(pay: true))
                 preconditionFailure("invalid app capabilities were pinned")
             } catch WalletError.InvalidInput(let field) { precondition(field == "capabilities") }
-            original = try await first.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: entry.appRecordPath + ":rw", authSecret: secret, scopes: WalletScopes(pay: true))
+            original = try await first.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: entry.capabilities, authSecret: secret, scopes: WalletScopes(pay: true))
         }
         let next = host()
-        let entry = try await next.beginEnrollment(reference: reference)
+        let entry = try await next.beginEnrollment(reference: reference, scopes: WalletScopes(pay: true))
         precondition(entry.appId == original.appId)
-        let caps = entry.appRecordPath + ":rw"
+        let caps = entry.capabilities
         let resumed = try await next.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: caps, authSecret: secret, scopes: WalletScopes(pay: true))
         precondition(resumed.requestHash == original.requestHash && resumed.signedRequest == original.signedRequest)
         precondition(String(reflecting: resumed) == "EnrollmentRequest(<redacted>)")
@@ -499,8 +499,8 @@ private enum WalletConsumer {
         // Cancelling the Swift task does not stop the call: its commit keeps the physical
         // namespace exclusively owned until it finishes, and the task still gets its answer.
         let interrupted = Data(repeating: 13, count: 16)
-        let pending = try await next.beginEnrollment(reference: interrupted)
-        let interruptedCaps = pending.appRecordPath + ":rw"
+        let pending = try await next.beginEnrollment(reference: interrupted, scopes: WalletScopes(pay: true))
+        let interruptedCaps = pending.capabilities
         store.holdNextWrite()
         let task = Task {
             try await next.prepareEnrollment(reference: interrupted, clientId: "wallet.example",
@@ -510,7 +510,7 @@ private enum WalletConsumer {
         precondition(arrived)
         task.cancel()
         do {
-            _ = try await next.beginEnrollment(reference: interrupted)
+            _ = try await next.beginEnrollment(reference: interrupted, scopes: WalletScopes(pay: true))
             preconditionFailure("the running commit lost ownership")
         } catch WalletError.Storage(let failure) {
             guard case .InUse = failure else { throw failure }

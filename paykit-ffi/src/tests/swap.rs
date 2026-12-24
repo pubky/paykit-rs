@@ -93,11 +93,13 @@ async fn wallet_on(
     }
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![44; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), scopes.clone())
+        .await?;
     let auth = AuthRequest {
         client_id: "bitkit.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [13; 32],
     };
     let request = enrollment
@@ -982,11 +984,13 @@ async fn laptop_of(
     };
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![44; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), scopes.clone())
+        .await?;
     let auth = AuthRequest {
         client_id: "laptop.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [13; 32],
     };
     let request = enrollment

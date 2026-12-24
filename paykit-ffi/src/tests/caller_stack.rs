@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     fixture_relay::Relay, PaymentOptions, RecurringRequestStatus, StoppedBy, WalletEnrollment,
-    WalletError, WalletScopes,
+    WalletError,
 };
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
@@ -144,13 +144,13 @@ async fn lifecycle(world: &World) -> TestResult {
 
     let (owner, at) = (enrollment.clone(), reference.clone());
     let info = call("begin_enrollment", move || {
-        block_on(owner.begin_enrollment(at))
+        block_on(owner.begin_enrollment(at, super::paying()))
     })
     .await?;
     let auth = AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [9; 32],
     };
     let (owner, at, asked) = (enrollment.clone(), reference.clone(), auth.clone());
@@ -161,10 +161,7 @@ async fn lifecycle(world: &World) -> TestResult {
             asked.client_key.into(),
             asked.caps.clone(),
             asked.secret.into(),
-            WalletScopes {
-                pay: true,
-                ..Default::default()
-            },
+            super::paying(),
         ))
     })
     .await?;
@@ -273,16 +270,14 @@ async fn own_key(world: &World) -> TestResult {
     let wallet_host = host(world, root.path(), account);
     let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let reference = vec![12; 16];
-    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let info = enrollment
+        .begin_enrollment(reference.clone(), super::paying())
+        .await?;
     let auth = AuthRequest {
         client_id: "self.example".into(),
         client_key: [7; 32],
-        caps: format!("{}:rw", info.app_record_path),
+        caps: info.capabilities,
         secret: [13; 32],
-    };
-    let scopes = WalletScopes {
-        pay: true,
-        ..Default::default()
     };
     let request = enrollment
         .prepare_enrollment(
@@ -291,7 +286,7 @@ async fn own_key(world: &World) -> TestResult {
             auth.client_key.into(),
             auth.caps.clone(),
             auth.secret.into(),
-            scopes,
+            super::paying(),
         )
         .await?;
     let secret = id.key().secret_bytes().to_vec();

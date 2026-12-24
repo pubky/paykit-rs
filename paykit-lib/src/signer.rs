@@ -25,10 +25,10 @@
 //! hand-over judges the same certificates the same way.
 
 use pubky_dispatch_core::scopes::Permission;
-use pubky_dispatch_signer::{Protocol, ScopeDef};
+use pubky_dispatch_signer::{GrantPath, Protocol, ScopeDef};
 
 use crate::scopes::{
-    check_requested_scopes, permissions_for, PaykitScope, ScopeName, PAYKIT_PREFIX,
+    check_requested_scopes, paykit_scopes, permissions_for, PaykitScope, ScopeName, PAYKIT_PREFIX,
     PAYKIT_SCOPE_NAMES,
 };
 
@@ -88,6 +88,29 @@ impl Protocol for PaykitProtocol {
         permissions_for(&owned(scopes))
     }
 
+    /// The Homeserver folder of each of `scopes` that has one
+    /// ([`PaykitScope::homeserver_folder`]), with what it is for (Paykit spec 3.4). The user may
+    /// decline any of them: an app does without what it keeps there.
+    fn grant_paths(&self, _: &[u8; 16], scopes: &[&str]) -> Vec<GrantPath> {
+        paykit_scopes(&owned(scopes))
+            .iter()
+            .filter_map(|scope| {
+                Some(GrantPath {
+                    path: scope.homeserver_folder()?,
+                    purpose: match scope {
+                        PaykitScope::Pay => "Keep the history of payments you made",
+                        PaykitScope::RequestLabel(_) => {
+                            "Keep the history of payments received through this app"
+                        }
+                        PaykitScope::Settlements => "Keep track of which payments were credited",
+                        _ => "Keep the history of payments you received",
+                    }
+                    .to_owned(),
+                })
+            })
+            .collect()
+    }
+
     /// A labelled selling scope `paykit_request:<label>` belongs to one current app at a time,
     /// so that no two selling apps read and answer each other's sales (Paykit spec 3.1). Every
     /// other scope, plain `paykit_request` included, may be held by several.
@@ -105,7 +128,7 @@ mod tests {
 
     use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
     use pubky_dispatch_core::records::{AppCert, AppCertBody};
-    use pubky_dispatch_signer::{GrantPath, Protocols, Refusal, ScopeTerms, SignerError};
+    use pubky_dispatch_signer::{Protocols, Refusal, ScopeTerms, SignerError};
 
     use super::*;
     use crate::scopes::{check_own_certificate, keyed_scopes};
@@ -345,16 +368,60 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_protocol_adds_no_homeserver_paths() {
+    fn test_signer_protocol_adds_the_folder_of_each_role() {
         let protocols = paykit();
-        for scopes in [
-            &["paykit_pay", "paykit_contacts"][..],
-            &["paykit_request", "paykit_settlements", "paykit_contacts"],
-            &EXECUTOR,
-        ] {
+        let paths = |scopes: &[&str]| -> Vec<String> {
             let scopes = names(scopes);
             protocols.terms(&scopes).unwrap();
-            assert!(protocols.grant_paths(&[3; 16], &scopes).unwrap().is_empty());
+            let added = protocols.grant_paths(&[3; 16], &scopes).unwrap();
+            assert!(added.iter().all(|added| !added.purpose.is_empty()));
+            added.into_iter().map(|added| added.path).collect()
+        };
+        assert_eq!(paths(&EXECUTOR), ["/priv/paykit/v1/payer/"]);
+        assert_eq!(
+            paths(&["paykit_request", "paykit_settlements", "paykit_contacts"]),
+            ["/priv/paykit/v1/payee/", "/priv/paykit/v1/settlements/"]
+        );
+        assert!(paths(&["paykit_allowance", "paykit_contacts"]).is_empty());
+        // The most a request asks for: a payer's app selling under 8 labels of the longest
+        // name. The Dispatch takes each path, and all of them beside the app's record and
+        // backup (Dispatch wire 3.9 step 3).
+        let labels: Vec<String> = (1..=8)
+            .map(|i| format!("paykit_request:{i}{}", "a".repeat(31)))
+            .collect();
+        let mut most = vec!["paykit_pay", "paykit_settlements", "paykit_contacts"];
+        most.extend(labels.iter().map(String::as_str));
+        let most = paths(&most);
+        assert_eq!(most.len(), 10);
+        let app_id = [3; 16];
+        let mut caps = vec![
+            pubky_dispatch_core::records::app_record_path(&app_id),
+            pubky_dispatch_core::records::app_backup_path(&app_id),
+        ];
+        caps.extend(most.iter().cloned());
+        let caps: Vec<String> = caps.iter().map(|path| format!("{path}:rw")).collect();
+        let further = pubky_dispatch_core::records::check_caps(&caps.join(","), &app_id)
+            .unwrap()
+            .len();
+        assert_eq!(further, most.len());
+    }
+
+    /// The user may decline any folder (Paykit spec 3.4).
+    #[test]
+    fn test_signer_protocol_takes_any_set_of_its_folders() {
+        let protocols = paykit();
+        let scopes = names(&[
+            "paykit_pay",
+            "paykit_request",
+            "paykit_settlements",
+            "paykit_contacts",
+        ]);
+        let added = protocols.grant_paths(&[3; 16], &scopes).unwrap();
+        let paths: Vec<&str> = added.iter().map(|added| added.path.as_str()).collect();
+        for allowed in [&paths[..], &paths[..1], &paths[1..], &[]] {
+            protocols
+                .check_grant_paths(&[3; 16], &scopes, allowed)
+                .unwrap();
         }
     }
 
@@ -381,9 +448,10 @@ mod tests {
         let scopes = names(&["paykit_pay", "paykit_contacts", "chat"]);
         protocols.terms(&scopes).unwrap();
         let paths = protocols.grant_paths(&[3; 16], &scopes).unwrap();
-        assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].path, "/pub/chat/status");
-        assert_eq!(paths[0].purpose, "Publish chat status");
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].path, "/priv/paykit/v1/payer/");
+        assert_eq!(paths[1].path, "/pub/chat/status");
+        assert_eq!(paths[1].purpose, "Publish chat status");
     }
 
     #[test]
