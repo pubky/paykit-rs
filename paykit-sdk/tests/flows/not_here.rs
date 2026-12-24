@@ -26,7 +26,7 @@ use crate::period_payments::{
     by_policy, by_user, details, february, january, march, monthly, period_record, request_record,
     subscribed_to, write_payer_record,
 };
-use crate::provider_loss::{doubt_of, executions, restored};
+use crate::provider_loss::{declare_loss, doubt_of, executions, follow_loss, restored};
 
 /// Write the history record of `app`'s side `history`, as the own app that moved a record does.
 pub(crate) async fn moved_some(app: &mut Paykit, history: Collection) {
@@ -310,6 +310,44 @@ async fn test_not_here_own_payment_found_paid_after_a_restore_is_not_written() {
         assert_eq!(w.alice.dispatch().record(&record).is_some(), !moved);
         assert_eq!(executions(&w), 1);
     }
+}
+
+#[tokio::test]
+async fn test_not_here_own_payment_found_paid_without_its_claim_stays_kept() {
+    // The provider loss took the claim, and the record isn't here either. The restored install
+    // alone knows of the payment, so it keeps it with its proof, also past the deadline and
+    // the 30 days after it, when a finished payment goes otherwise.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut laptop = w.wallet("laptop").await;
+    let mut shop = w.shop().await;
+    let deadline = w.clock.now_ms() + DAY_MS;
+    let dated = undated().with_payment_deadline_ms(deadline);
+    let (request, attempt) = handed_off_with(&w, &mut wallet, &mut shop, dated).await;
+    let record = as_listed(&wallet, &request).await.record;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    w.clock.advance_ms(MOVED_AFTER_MS + 2 * DAY_MS);
+    let service = declare_loss(&w);
+    follow_loss(&mut laptop).await;
+    moved_some(&mut laptop, Collection::PayerHistory).await;
+    w.rail.settle(&attempt, true);
+    let mut wallet = restored(&w, &backup).await;
+    follow_loss(&mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(claim.is_none(), "{claim:?}");
+    for _ in 0..2 {
+        wallet.resume_payments().await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        assert_eq!(payment.stage, Stage::Finished);
+        assert!(payment.paid_by_method);
+    }
+    assert!(service.record(&record).is_none());
+    let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(claim.is_none(), "{claim:?}");
+    assert_eq!(executions(&w), 1);
 }
 
 #[tokio::test]

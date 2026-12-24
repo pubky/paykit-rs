@@ -3476,6 +3476,7 @@ impl Paykit {
             user_paid: false,
             request: Some(KeptMessage::of(&stored)),
             record_held: false,
+            record_not_here: false,
             transfer_bound: Some(bound),
             price,
             failed_on_claim: false,
@@ -4091,6 +4092,7 @@ impl Paykit {
             user_paid: false,
             request: None,
             record_held: false,
+            record_not_here: false,
             transfer_bound: Some(bound),
             price: None,
             failed_on_claim: false,
@@ -8675,6 +8677,7 @@ impl Paykit {
                 on_heap(|| self.outcome_record(entry, &target, paid, proof.as_ref(), overwrite))
                     .await?
             };
+            let not_here = matches!(decision, OutcomeRecord::NotHere);
             let mut compare = None;
             let record_write = match decision {
                 OutcomeRecord::Write(write) => Some(*write),
@@ -8682,16 +8685,7 @@ impl Paykit {
                     compare = Some(condition);
                     None
                 }
-                OutcomeRecord::Unchanged => None,
-                OutcomeRecord::NotHere => {
-                    // With no record to show it, the app keeps the obligation paid for good,
-                    // not only for as long as its journal holds the entry (Paykit spec 7.1, No
-                    // new attempt once paid).
-                    let source = crate::journal::PaidSource::MethodProof;
-                    self.saw_paid(&attempt_id, entry.obligation, source, entry.deadline)
-                        .await?;
-                    None
-                }
+                OutcomeRecord::Unchanged | OutcomeRecord::NotHere => None,
                 OutcomeRecord::Held => {
                     if !entry.record_held {
                         entry.record_held = true;
@@ -8770,6 +8764,7 @@ impl Paykit {
                 Stage::Finished
             });
             finished.record_held = false;
+            finished.record_not_here = not_here;
             finished.proof_msg_id = proof.as_ref().map(|p| p.msg_id().to_owned());
             let written_outcome = if paid {
                 Some(PayOutcome::Paid {
@@ -10218,12 +10213,14 @@ impl Paykit {
     /// What a later reconcile, a restore's included, needs stays: every entry still open
     /// or owing its acceptance, one whose handoff the payment method reported failed while
     /// its history may still show it paid, one paid after `failed` was written, whose
-    /// receipt the user is told about, and one that ended unpaid under an Allowance
+    /// receipt the user is told about, one paid whose record isn't here
+    /// ([`JournalEntry::record_not_here`]), and one that ended unpaid under an Allowance
     /// ([`JournalEntry::unpaid_under_allowance`]). A bound passes as [`bound_passed`] says. An
     /// entry's acknowledged notices go with it.
     ///
-    /// Four of those have no bound of their own: a payment made after `failed` was written
-    /// waits for its receipt for as long as no receipt comes, a handoff the method
+    /// Five of those have no bound of their own: a payment made after `failed` was written
+    /// waits for its receipt for as long as no receipt comes, a payment in no record is shown
+    /// by its entry alone, a handoff the method
     /// reported failed is asked about for as long as the method's history keeps it, without
     /// end for a method whose history is kept for good, a restored handoff the user
     /// resolved as paid with no claim to settle, whose obligation has no deadline, is the
@@ -10285,6 +10282,7 @@ impl Paykit {
                 entry.failed_by_method
                     || entry.ask_method
                     || entry.failed_on_claim
+                    || entry.record_not_here
                     || entry.unpaid_under_allowance(),
                 entry.deadline,
                 entry.journaled_at_ms,
@@ -12101,7 +12099,8 @@ pub(crate) fn dispatch_unavailable(error: &AppError) -> bool {
 /// `Finished` or `Abandoned` one from its `deadline` plus [`RECONCILIATION_MS`], or, without
 /// one, from [`MAX_CLAIM_AGE_MS`] after it was journaled. `None` for one a later reconcile
 /// needs: every other stage, and one whose payment method may still show it paid, that waits
-/// for a late receipt or that ended unpaid under an Allowance (`asked_about`).
+/// for a late receipt, that alone shows its payment or that ended unpaid under an Allowance
+/// (`asked_about`).
 pub(crate) fn prune_bound(
     stage: Stage,
     asked_about: bool,

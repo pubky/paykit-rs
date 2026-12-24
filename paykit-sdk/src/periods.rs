@@ -1875,6 +1875,7 @@ impl Paykit {
             user_paid: false,
             request: Some(KeptMessage::of(&stored)),
             record_held: false,
+            record_not_here: false,
             transfer_bound: Some(bound),
             price,
             failed_on_claim: false,

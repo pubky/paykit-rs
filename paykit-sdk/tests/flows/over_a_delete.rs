@@ -155,14 +155,14 @@ async fn own_payment_found_paid(failed: bool) {
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
     if !failed {
-        // 400 days later neither the claim nor the journal shows the payment any more.
+        // 400 days later the claim is gone, and only what the app keeps shows the payment.
         let obligation = wallet.payments().await.unwrap()[0].obligation;
         w.clock.set_ms(start + MAX_CLAIM_AGE_MS / 2);
         renew_all(&w, &mut [("wallet", &mut wallet)], &mut shop).await;
         w.clock.set_ms(start + MAX_CLAIM_AGE_MS + DAY_MS);
         finish_listing(&mut wallet).await;
         wallet.resume_payments().await.unwrap();
-        assert!(!holds(&wallet, &crate::local_state::journal(&attempt)).await);
+        assert!(holds(&wallet, &crate::local_state::journal(&attempt)).await);
         let claim = wallet.app_mut().read_claim(&obligation).await.unwrap();
         assert!(claim.is_none(), "{claim:?}");
     }

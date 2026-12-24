@@ -460,6 +460,11 @@ pub(crate) struct JournalEntry {
     /// for the host ([`PaymentView::record_held`]), until the record reads again or
     /// [`crate::Paykit::repair_activity_record`] writes it again.
     pub(crate) record_held: bool,
+    /// The payment was found made once its activity record had been moved, or may have been:
+    /// no record this app can write shows it. The entry and its proof are all this app has to
+    /// show the payment by, so they stay (Paykit spec 6.1, "A late message or payment").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) record_not_here: bool,
     /// The transfer the attempt may make, as its planning allowed it. `None` only in an
     /// entry a reconcile rebuilt from its claim (`restored`), which is never handed off
     /// again.
@@ -969,6 +974,7 @@ impl JournalEntry {
             failed_before_call: self.failed_before_call,
             failed_on_claim: self.failed_on_claim,
             record_held: self.record_held,
+            record_not_here: self.record_not_here,
             user_resolved: self.user_resolved,
             user_paid: self.user_paid,
             restored: self.restored,
@@ -990,6 +996,7 @@ impl JournalEntry {
         self.proof_msg_id = other.proof_msg_id.clone();
         if self.stage == Stage::RailPaid {
             self.record_sent()?;
+            self.record_not_here = other.record_not_here;
         }
         Ok(self)
     }
@@ -1019,6 +1026,7 @@ pub(crate) struct EntryMembers {
     pub(crate) failed_before_call: bool,
     pub(crate) failed_on_claim: bool,
     pub(crate) record_held: bool,
+    pub(crate) record_not_here: bool,
     pub(crate) user_resolved: Option<UserResolution>,
     pub(crate) user_paid: bool,
     pub(crate) restored: bool,
@@ -1035,7 +1043,8 @@ pub(crate) struct EntryMembers {
 ///    refused first call leaves it, or `Finished`, as this app's own `failed` before the
 ///    method's call does; never with a proof or the method's failure.
 /// 4. A failure on the claim only beside a proof; a record held only beside a proof, at
-///    `RailPaid`, where the outcome waits for it.
+///    `RailPaid`, where the outcome waits for it; a record not here only beside a proof, at
+///    `AcceptanceOwed` or `Finished`, as the outcome that found it so leaves the entry.
 /// 5. The user's resolution, on the claim ([`JournalEntry::user_resolved`]) or off it
 ///    ([`JournalEntry::user_paid`]), only at `Finished`, as the resolution finishes the entry
 ///    (Paykit spec 7.3), or beside the method's proof. One
@@ -1068,6 +1077,8 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
         || matches!(stage, Stage::RailFailed | Stage::Finished) && !m.proof && !m.failed_by_method;
     let claim_failure_placed = !m.failed_on_claim || m.proof;
     let record_held_placed = !m.record_held || m.proof && stage == Stage::RailPaid;
+    let not_here_placed =
+        !m.record_not_here || m.proof && matches!(stage, Stage::AcceptanceOwed | Stage::Finished);
     let resolution_placed =
         m.user_resolved.is_none() && !m.user_paid || stage == Stage::Finished || m.proof;
     let user_paid_placed =
@@ -1078,6 +1089,7 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
         && no_payment_started_placed
         && claim_failure_placed
         && record_held_placed
+        && not_here_placed
         && resolution_placed
         && user_paid_placed
 }
@@ -2058,6 +2070,7 @@ pub(crate) mod tests {
             user_paid: false,
             request: None,
             record_held: false,
+            record_not_here: false,
             transfer_bound: None,
             price: None,
             failed_on_claim: false,
@@ -2459,7 +2472,7 @@ pub(crate) mod tests {
             Stage::Finished,
             Stage::Abandoned,
         ] {
-            for bits in 0u32..(1 << 11) {
+            for bits in 0u32..(1 << 12) {
                 let bit = |n: u32| bits & (1 << n) != 0;
                 for user_resolved in [None, Some(Done), Some(Unknown), Some(Failed)] {
                     let members = EntryMembers {
@@ -2470,6 +2483,7 @@ pub(crate) mod tests {
                         failed_before_call: bit(2),
                         failed_on_claim: bit(3),
                         record_held: bit(4),
+                        record_not_here: bit(11),
                         user_resolved,
                         user_paid: bit(5),
                         restored: bit(6),
@@ -2484,6 +2498,7 @@ pub(crate) mod tests {
                     entry.failed_before_call = members.failed_before_call;
                     entry.failed_on_claim = members.failed_on_claim;
                     entry.record_held = members.record_held;
+                    entry.record_not_here = members.record_not_here;
                     entry.user_resolved = user_resolved;
                     entry.user_paid = members.user_paid;
                     entry.restored = members.restored;
@@ -2755,6 +2770,30 @@ pub(crate) mod tests {
                 EntryMembers {
                     record_held: true,
                     ..at(RailFailed)
+                },
+                false,
+            ),
+            (
+                "a record not here once finished",
+                EntryMembers {
+                    record_not_here: true,
+                    ..paid(Finished)
+                },
+                true,
+            ),
+            (
+                "a record not here before the outcome",
+                EntryMembers {
+                    record_not_here: true,
+                    ..paid(RailPaid)
+                },
+                false,
+            ),
+            (
+                "a record not here without a proof",
+                EntryMembers {
+                    record_not_here: true,
+                    ..at(Finished)
                 },
                 false,
             ),
