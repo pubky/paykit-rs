@@ -141,7 +141,8 @@ impl Paykit {
     /// A refusal of the wallet as a whole, a store failure or an alarm. The messages stay
     /// queued and go with the next flush. A failed try is no error. A refusal by Paykit's rules,
     /// such as that of a certificate it doesn't take, stops the messages only: a sender is
-    /// looked up all the same, since what waits for them may be another protocol's.
+    /// looked up all the same, since what waits for them may be another protocol's. An app that
+    /// was removed ([`Paykit::app_removed`]) looks nobody up either.
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
@@ -188,7 +189,9 @@ impl Paykit {
         answer: Option<PeerAnswer>,
     ) -> Result<Option<PeerAsk>> {
         if work.looks_up() {
-            // Nothing is sent, and what waits for the contact may be another protocol's.
+            // Nothing is sent, and what waits for the contact may be another protocol's. A
+            // removed app acts for none.
+            self.refuse_removed()?;
             return Ok(self.app.peer_step(work, answer).await?);
         }
         self.refresh_own()?;

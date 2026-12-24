@@ -9,7 +9,7 @@ use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
     RequestStatus,
 };
-use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::app::{AppEvent, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -451,6 +451,55 @@ async fn test_removed_app_reads_nothing_for_the_calls_it_refuses() {
     assert_removed(wallet.flush_outbox_in_delivery().await);
     assert_eq!(w.router.log().len(), sent);
     assert_eq!(w.homeserver.identity_reads(&w.alice_id()), read);
+}
+
+/// The removal is known, and the client still takes itself for current: a message waits to be
+/// sent to bob, and one of his for him to be looked up. Neither goes on, whether his server was
+/// asked before the removal or not, and nothing is listed to be asked again.
+#[tokio::test]
+async fn test_removed_app_looks_nobody_up_and_sends_nothing() {
+    for asked in [false, true] {
+        let w = World::new();
+        let mut wallet = wallet_on(&w, "wallet", store()).await;
+        let mut shop = w.shop().await;
+        wallet.receive(None).await.unwrap();
+        wallet.send_apart(true);
+        w.clock.advance_ms(DOC_CACHE_MS);
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let report = wallet.receive(None).await.unwrap().report;
+        assert_eq!(report.senders_awaited, 1);
+        let request = draft("2", w.clock.now_ms());
+        let sent = wallet.send_request(w.bob_id(), request).await.unwrap();
+        let due = wallet.work_due();
+        assert_eq!(due.iter().filter(|work| work.looks_up()).count(), 1);
+        assert_eq!(due.len(), 2);
+        let mut steps = Vec::new();
+        for work in due {
+            let answer = if asked {
+                let ask = wallet.peer_step(&work, None).await.unwrap().unwrap();
+                Some(ask.ask().await)
+            } else {
+                None
+            };
+            steps.push((work, answer));
+        }
+
+        remove(&w, wallet.app_id());
+        assert!(wallet.confirm_removed().await.unwrap());
+        let requests = w.router.log().len();
+        let reads = w.homeserver.identity_reads(&w.bob_id());
+        for (work, answer) in steps {
+            assert_removed(wallet.peer_step(&work, answer).await);
+        }
+        assert!(wallet.work_due().is_empty() && wallet.messages_to_send().is_empty());
+        assert_eq!(w.router.log().len(), requests);
+        assert_eq!(w.homeserver.identity_reads(&w.bob_id()), reads);
+        let delivery = wallet.message_delivery(&sent.msg_id).await.unwrap();
+        assert!(
+            matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. })),
+            "{delivery:?}"
+        );
+    }
 }
 
 #[tokio::test]
