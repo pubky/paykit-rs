@@ -45,7 +45,7 @@ use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
 use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
-use crate::pay::{BlockedPayment, WriteStamp};
+use crate::pay::{counted_view, BlockedPayment, WriteStamp};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::publish::offers::OfferNamed;
@@ -2862,7 +2862,8 @@ impl Paykit {
         for period in periods.iter_mut().filter(|period| !period.paid) {
             let named = period.billing_period;
             let obligation = self.obligation(&payee, &hash, named.start_secs());
-            let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
+            let kept = self.app.claim_evidence(&obligation).await?;
+            let view = kept.and_then(counted_view);
             let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
             let status = Box::pin(status).await?;
             period.paid = status == Some(RequestStatus::Paid);
@@ -2996,7 +2997,7 @@ impl Paykit {
     }
 
     /// Whether the highest service time verified is at or past `deadline`.
-    fn reached(&self, deadline: Option<u64>) -> bool {
+    pub(crate) fn reached(&self, deadline: Option<u64>) -> bool {
         deadline.is_some_and(|deadline| self.service_time().is_some_and(|t| deadline <= t))
     }
 
@@ -3231,11 +3232,8 @@ impl Paykit {
             return Ok(self.recurring_status(record, request));
         }
         let obligation = self.obligation(payee, hash, 0);
-        let view = self
-            .app
-            .claim_evidence(&obligation)
-            .await?
-            .map(|evidence| evidence.view);
+        let kept = self.app.claim_evidence(&obligation).await?;
+        let view = kept.and_then(counted_view);
         // A payment made counts, a cancellation it crossed included (Paykit spec 8.1).
         if view
             .as_ref()
@@ -3267,10 +3265,10 @@ impl Paykit {
         Ok(RequestStatus::Open)
     }
 
-    /// What the claim of `obligation`, as `view` shows it, and what this app keeps of its own
-    /// payments and of a provider loss say of its payment: made, being made, or maybe made.
-    /// `None` when nothing does. `request` is the payer's stored request, `period` its Billing
-    /// Period, if any.
+    /// What the claim of `obligation`, as `view` ([`counted_view`]) shows it, and what this app
+    /// keeps of its own payments, of the claims before it and of a provider loss say of its
+    /// payment: made, being made, or maybe made. `None` when nothing does. `request` is the
+    /// payer's stored request, `period` its Billing Period, if any.
     async fn payment_status(
         &self,
         obligation: &[u8; 32],
@@ -3301,31 +3299,8 @@ impl Paykit {
                         return Ok(Some(RequestStatus::BeingPaidHere));
                     }
                     // Another own app's attempt stays open once orphaned, until it is
-                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
-                    // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
-                    // the kept view shows orphaned, whose owner the app's copy of
-                    // `identity.json` lists as removed, or whose orphan age has passed on the
-                    // highest service time verified, which the Dispatch has reached too. The
-                    // three clauses mirror the orphan rule of Dispatch spec 10.2 and Dispatch
-                    // wire 6.8 ("Orphaned"): owner not current, `now >= opened_at +
-                    // orphan_after`, or rebuilt from an upload, which only the view's flag
-                    // carries. The Dispatch's `Attempt::orphaned` encodes that rule, but on
-                    // the service's `Attempt` and a known `now`; the app holds an
-                    // `AttemptView` and may have verified no service time yet. The kept view
-                    // is rendered when the claim was last read, so neither a later removal nor
-                    // the passing age shows in its flag. An owner that copy doesn't list yet
-                    // may have just joined, and its attempt is still live.
-                    let doc = self.app.own_identity();
-                    let orphaned = view.attempts.iter().any(|a| {
-                        a.outcome == Outcome::Open
-                            && (a.orphaned
-                                || doc.lists_removed(&a.owner)
-                                || self.reached(Some(
-                                    a.opened_at
-                                        .saturating_add(a.orphan_after.saturating_mul(1000)),
-                                )))
-                    });
-                    return Ok(Some(if orphaned {
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3).
+                    return Ok(Some(if self.orphaned_attempt(view) {
                         RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
@@ -3335,20 +3310,33 @@ impl Paykit {
                     // Another own app's `failed` attempt holds as the payment would (Paykit
                     // spec 7.1, 8.3): only its maker answers for it.
                     let me = self.app_id();
-                    let doubtful = self
-                        .app
-                        .claim_doubt(obligation)
-                        .await?
-                        .is_some_and(|d| d.doubtful())
-                        || view.attempts.iter().any(|a| {
-                            a.outcome == Outcome::Unknown
-                                || a.outcome == Outcome::Failed && a.owner != me
-                        });
+                    let doubtful = view.attempts.iter().any(|a| {
+                        a.outcome == Outcome::Unknown
+                            || a.outcome == Outcome::Failed && a.owner != me
+                    });
                     if doubtful {
                         return Ok(Some(RequestStatus::MayBePaid));
                     }
                 }
             }
+        }
+        // What the kept claims leave in doubt, one that is gone included: a payment asks the
+        // user about it (Paykit spec 7.1, 7.3; Dispatch spec 12.6). An attempt of a payment
+        // this app still has under way is no doubt: a new one is refused as in progress.
+        let doubt = self.app.claim_doubt(obligation).await?.unwrap_or_default();
+        if doubt.doubtful() {
+            let under_way = self.own_payments(reads).await?.open.iter().any(|entry| {
+                &entry.obligation == obligation
+                    && !entry.restored
+                    && entry
+                        .attempt()
+                        .is_ok_and(|id| doubt.orphaned.contains(&id.to_bytes()))
+            });
+            return Ok(Some(if under_way {
+                RequestStatus::BeingPaidHere
+            } else {
+                RequestStatus::MayBePaid
+            }));
         }
         // A restored attempt no claim shows open, as once its claim is gone, may have been paid
         // all the same (Paykit spec 7.2, 8.4).
