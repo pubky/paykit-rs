@@ -124,7 +124,7 @@ A Paykit App's certificate is the Dispatch's (Dispatch wire 3.1). Paykit fixes i
 
 **Dispatch permissions from Paykit's scopes** (spec 3.1). The table's second column is Paykit's: the signer sets `permissions` from Paykit's scopes by it, and from another protocol's scopes by that protocol's table. An app derives Paykit's part again to check its own certificate; names it doesn't know, and other protocols' scopes, grant nothing in it. A scope may appear in several rows. The list holds each permission that one of the scopes grants, once, in the order below.
 
-A row may be added to this table, or a scope to a row, without a new certificate version (`v`); taking one away needs one (spec 3.2). Vectors: `documents.json` `certificate_rejections`, which the Dispatch takes (`dispatch_accepts`); lists every reader refuses are the Dispatch set's `permission_rejections`.
+A row may be added to this table, or a scope to a row, without a new certificate version (`v`); taking one away needs one (spec 3.2). Vectors: `documents.json` `certificate_checks`, which the Dispatch takes (`dispatch_accepts`); lists every reader refuses are the Dispatch set's `permission_rejections`.
 
 | Dispatch permission | Granted by any of |
 |---|---|
