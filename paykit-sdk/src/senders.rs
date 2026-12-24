@@ -151,6 +151,17 @@ impl SendAsk {
     }
 }
 
+/// Whether the try of a message couldn't reach its contact, by the delivery still `owed`, if it
+/// is, and where the message is now. `None` for one that is gone without an answer, as past its
+/// time: that says nothing of the contact.
+fn unreached(owed: Option<bool>, now: Option<&Delivery>) -> Option<bool> {
+    let answered = matches!(
+        now,
+        Some(Delivery::Accepted { .. } | Delivery::Failed { .. })
+    );
+    owed.or(answered.then_some(false))
+}
+
 impl Paykit {
     /// Send apart from now on, for as long as this value is loaded: no call tries the messages
     /// it queues any more, and [`Paykit::flush`] asks no contact's Homeserver. An answer that
@@ -283,12 +294,16 @@ impl Paykit {
             if let Some(lookup) = self.app.recipient_lookup(&to).await? {
                 break SendStep::Ask(SendAsk { sending, lookup });
             }
-            Box::pin(self.app.flush_message(msg_id)).await?;
+            let delivery = Box::pin(self.app.flush_message(msg_id)).await?;
             let owed = self.app.outbox_delivery(msg_id).await?;
-            if owed.is_some_and(|owed| owed.unreached) {
-                self.senders.unreached.insert(to);
-            } else {
-                self.senders.unreached.remove(&to);
+            match unreached(owed.map(|owed| owed.unreached), delivery.as_ref()) {
+                Some(true) => {
+                    self.senders.unreached.insert(to);
+                }
+                Some(false) => {
+                    self.senders.unreached.remove(&to);
+                }
+                None => {}
             }
             tried += 1;
         };
@@ -341,5 +356,26 @@ impl Paykit {
             self.note_to_send(owed);
         }
         self.app.delivery(msg_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{unreached, Delivery};
+
+    #[test]
+    fn test_senders_message_gone_without_an_answer_says_nothing_of_its_contact() {
+        assert_eq!(unreached(None, None), None);
+        let accepted = Delivery::Accepted { accepted_at_ms: 1 };
+        let refused = Delivery::Failed {
+            reason: String::new(),
+            failed_at_ms: 1,
+        };
+        for answer in [accepted, refused] {
+            assert_eq!(unreached(None, Some(&answer)), Some(false));
+            // A re-send still owed decides, whatever became of the first delivery.
+            assert_eq!(unreached(Some(true), Some(&answer)), Some(true));
+        }
+        assert_eq!(unreached(Some(false), None), Some(false));
     }
 }
