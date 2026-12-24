@@ -214,8 +214,15 @@ enum Asks {
         dispatch: Option<([u8; 32], PeerAsk)>,
         /// How long to wait for it once the records have come, counted from the asking.
         grace_ms: Option<u64>,
-        records: Option<(Records, PublicRead, Vec<([u8; 16], PeerAsk)>)>,
+        records: Option<Box<RecordAsks>>,
     },
+}
+
+/// The reads of the app records `of`, by app, under the copy `observed`.
+struct RecordAsks {
+    of: Records,
+    observed: PublicRead,
+    asks: Vec<([u8; 16], PeerAsk)>,
 }
 
 /// What [`Asks`] brought. A Dispatch's answer isn't in it: it is taken from
@@ -237,9 +244,9 @@ impl Asks {
                 grace_ms,
                 records,
             } => {
-                let (of, observed, asks) = match records {
-                    Some((of, observed, asks)) => (Some(of), Some(observed), asks),
-                    None => (None, None, Vec::new()),
+                let (under, asks) = match records.map(|records| *records) {
+                    Some(RecordAsks { of, observed, asks }) => (Some((of, observed)), asks),
+                    None => (None, Vec::new()),
                 };
                 let (apps, asks): (Vec<_>, Vec<_>) = asks.into_iter().unzip();
                 let reads = Box::pin(join_all(asks.into_iter().map(PeerAsk::ask)));
@@ -264,9 +271,8 @@ impl Asks {
                         (Some(doc), reads)
                     }
                 };
-                let records = of
-                    .zip(observed)
-                    .map(|(of, observed)| RecordReads::new(of, observed, apps, &reads));
+                let records =
+                    under.map(|(of, observed)| RecordReads::new(of, observed, apps, &reads));
                 Came::Rest { waited, records }
             }
         }
@@ -276,7 +282,7 @@ impl Asks {
 /// Where a look-up stands.
 enum Next {
     Ask(Asks),
-    Found(PeerIdentity, Option<RecordReads>),
+    Found(Box<Payee>),
     /// Its servers were asked, and gave no copy as fresh as the call needs.
     Unread,
 }
@@ -295,6 +301,8 @@ impl Paykit {
     /// methods without this has the same requests made while the wallet is held.
     ///
     /// ```no_run
+    /// #![recursion_limit = "256"]
+    ///
     /// use paykit_sdk::{Paykit, PayOptions, PayResult, PayeeLookUp, PayeeTurn, RequestRef};
     /// use tokio::sync::Mutex;
     ///
@@ -524,7 +532,7 @@ impl Paykit {
             match Box::pin(self.next_ask(wanted, asked)).await? {
                 Err(refusal) => return Ok(Err(refusal)),
                 Ok(Next::Unread) => return Ok(Ok(None)),
-                Ok(Next::Found(identity, records)) => return Ok(Ok(Some((identity, records)))),
+                Ok(Next::Found(found)) => return Ok(Ok(Some(*found))),
                 Ok(Next::Ask(asks)) => {
                     if let Some(turn) = self.payee_turn_open() {
                         turn.lacks.get_or_insert((*wanted, asks));
@@ -618,18 +626,18 @@ impl Paykit {
                 .iter()
                 .filter(|of| **of == wanted.records);
             if current.is_none() && same.count() < ASKS_PER_CALL && observed.open(now) {
-                records = Some((
-                    wanted.records,
+                records = Some(Box::new(RecordAsks {
+                    of: wanted.records,
                     observed,
-                    self.record_asks(&identity, wanted),
-                ));
+                    asks: self.record_asks(&identity, wanted),
+                }));
             } else {
                 let latest = current.or_else(|| covering.next());
                 held = latest.map(|read| read.only(wanted.records));
             }
         }
         if dispatch.is_none() && records.is_none() {
-            return Ok(Ok(Next::Found(identity, held)));
+            return Ok(Ok(Next::Found(Box::new((identity, held)))));
         }
         Ok(Ok(Next::Ask(Asks::Rest {
             dispatch,
