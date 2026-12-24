@@ -23,7 +23,7 @@ use pubky_dispatch_signer::{
     KeyRecoverySurvey, RecordsFault, Refusal, RestoredSigner, Signer, SignerEnv, SignerError,
     SignerStatus, Source, UserAction,
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Why an identity's account has to start again ([`AccountLoss`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -227,9 +227,10 @@ struct Held {
     published: bool,
     /// The generation and version of that one, where it names this Dispatch.
     shown: Option<(u64, u64)>,
-    /// The service key the newest copy names there. An account that hasn't followed a change of
-    /// the service's key still answers under it (Dispatch spec 12.5).
-    service_key: Option<[u8; 32]>,
+    /// The service keys the copies name there. An account that hasn't followed a change of the
+    /// service's key still answers under the earlier one (Dispatch spec 12.5), which the newest
+    /// copy needn't name: the signer's backup is written before the delivery.
+    service_keys: BTreeSet<[u8; 32]>,
     /// The installation this device's signer records are of, where they read.
     install: Option<[u8; 16]>,
     /// Whether these records hold a start its Dispatch hasn't taken.
@@ -416,19 +417,19 @@ impl StartAgain {
         });
         let there = |doc: &&IdentityDoc| doc.inbox().url == origin;
         let shown = docs[0].as_ref().filter(there).map(place_of);
-        let service_key = docs
+        let service_keys = docs
             .iter()
             .flatten()
             .filter(there)
-            .max_by_key(|doc| place_of(doc))
-            .map(|doc| doc.inbox().service_key);
+            .map(|doc| doc.inbox().service_key)
+            .collect();
         Ok(Held {
             origin,
             generation,
             delivered,
             published: docs[0].is_some(),
             shown,
-            service_key,
+            service_keys,
             install,
             pending,
             unreadable,
@@ -438,7 +439,7 @@ impl StartAgain {
     /// Ask the Dispatch about the account. Only an answer to a request signed for this question
     /// counts, so that no earlier one can be shown again (Dispatch wire 7.4.15, 7.6). It is
     /// signed with the key the survey checked or, for an account that hasn't followed a change
-    /// of it, the one the newest copy names (Dispatch spec 12.5).
+    /// of it, an earlier one a copy names (Dispatch spec 12.5).
     async fn ask(&self, held: &Held, survey: &KeyRecoverySurvey) -> Result<Told, WalletError> {
         let failed = |error| map_restore_error(SignerError::Dispatch(error));
         let unread = Told::Notice {
@@ -455,9 +456,12 @@ impl StartAgain {
             .map_err(failed)?
             .apps()
             .await;
-        let earlier = held.service_key.filter(|key| *key != survey.service_key);
-        if let (Err(ClientError::BadServiceSignature { .. }), Some(earlier)) = (&answer, earlier) {
-            let client = self.client(held, earlier)?.with_account_created(created);
+        let checked = |key: &&[u8; 32]| **key == survey.service_key;
+        for earlier in held.service_keys.iter().filter(|key| !checked(key)) {
+            if !matches!(answer, Err(ClientError::BadServiceSignature { .. })) {
+                break;
+            }
+            let client = self.client(held, *earlier)?.with_account_created(created);
             answer = client.map_err(failed)?.apps().await;
         }
         match answer {

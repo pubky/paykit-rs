@@ -20,7 +20,7 @@ use pubky_dispatch_core::{
     enc::b64,
     http::{header, sign_response, NoticeReason, RecoveryNotice, ResponseParts},
     keys::IdentityKey,
-    records::AccountObservationBody,
+    records::{AccountObservationBody, EnrollmentAnswer},
 };
 use serde_json::json;
 use std::{collections::BTreeMap, sync::atomic::AtomicU32};
@@ -41,7 +41,8 @@ fn loss(generation: u64) -> AccountLoss {
 }
 
 /// The Dispatch as it answers with `key`: what `says` gives for a request, which isn't sent
-/// then, is signed with it, and discovery names it. Any other answer stays as it is.
+/// then, is signed with it, and discovery and an enrollment's answer name it (Dispatch wire
+/// 7.4.1). Any other answer stays as it is.
 struct Answers<F> {
     inner: Arc<dyn Transport>,
     key: IdentityKey,
@@ -80,10 +81,15 @@ where
                 (sent.headers, sent.body) = (Vec::new(), Vec::new());
             }
             let mut answer = self.inner.send(sent).await?;
+            let asks = |path| request.path_and_query.ends_with(path);
             if let Some((status, body)) = said {
                 (answer.status, answer.body) = (status, serde_json::to_vec(&body).unwrap());
-            } else if request.path_and_query.ends_with("/account") && answer.status == 200 {
+            } else if asks("/account") && answer.status == 200 {
                 let mut told = AccountObservationBody::from_json(&answer.body).unwrap();
+                told.service_key = self.key.public();
+                answer.body = told.to_json().unwrap();
+            } else if asks("/enroll") && answer.status == 200 {
+                let mut told = EnrollmentAnswer::from_json(&answer.body).unwrap();
                 told.service_key = self.key.public();
                 answer.body = told.to_json().unwrap();
             } else {
@@ -748,6 +754,51 @@ async fn past_a_changed_service_key(world: &World) -> TestResult {
 fn test_start_account_again_past_a_changed_service_key() {
     run(Backend::Scripted, past_a_changed_service_key);
     run(Backend::Service, past_a_changed_service_key);
+}
+
+/// The Dispatch changed its key, and the account it can't serve still answers under the earlier
+/// one. A start that stopped at its delivery had written the signer's backup before, which names
+/// the new key. Called again with no loss, it finds the notice under the key that only
+/// `identity.json` still names, and goes on with the delivery.
+async fn past_a_backup_naming_a_changed_key(world: &World) -> TestResult {
+    let [id] = identities(world, ["backed up"]).await?;
+    let (mut own, wallet, saved) = joined(world, &id).await?;
+    wallet.shutdown().await?;
+    Box::pin(world.restore_behind_mark(ORIGIN, &id)).await?;
+    Box::pin(world.retire(ORIGIN, &id, FIRST)).await?;
+    let deliveries = Arc::new(AtomicU32::new(0));
+    let sent = deliveries.clone();
+    own.through(|inner| Answers {
+        inner,
+        key: new_key(),
+        says: move |request: &Request| {
+            sent.fetch_add(u32::from(request.method == "PUT"), Ordering::SeqCst);
+            None
+        },
+    });
+    world.unreachable("PUT", "/identity");
+    let stopped = own.start(Some(&saved), ORIGIN, None).await;
+    assert!(stopped.is_err() && world.faults_left() == 0, "{stopped:?}");
+    assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    let [shown, backup] = published(world, &id).await?;
+    let shown: SignedDoc = serde_json::from_slice(&shown.ok_or("no identity.json")?)?;
+    let shown = IdentityDoc::verify(&shown, &id.public())?;
+    assert_eq!(shown.inbox().service_key, its_key().public());
+    let backup: SignerBackup = serde_json::from_slice(&backup.ok_or("no signer backup")?)?;
+    let named = backup.open(id.key())?.identity_doc().inbox().service_key;
+    assert_eq!(named, new_key().public());
+
+    // The Dispatch behind has the earlier key only, so it takes no version naming another.
+    let again = own.start(Some(&saved), ORIGIN, None).await;
+    assert!(again.is_err());
+    assert!(deliveries.load(Ordering::SeqCst) > 1, "{again:?}");
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_past_a_backup_naming_a_changed_key() {
+    run(Backend::Scripted, past_a_backup_naming_a_changed_key);
+    run(Backend::Service, past_a_backup_naming_a_changed_key);
 }
 
 /// A notice for the generation before the one the Dispatch took last comes from before that
