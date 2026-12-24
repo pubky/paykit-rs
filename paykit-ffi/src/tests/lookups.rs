@@ -27,7 +27,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::JoinHandle,
+};
 
 mod resume;
 
@@ -37,7 +40,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 struct Homes {
     inner: Arc<dyn HomeserverReader>,
     silent: Mutex<Vec<[u8; 32]>>,
-    /// Whether the host's next read of a silent one panics.
+    /// Whether the host's reads of the silent ones panic.
     panics: AtomicBool,
     /// Whom the silent ones were asked for, in that order.
     asked: Mutex<Vec<[u8; 32]>>,
@@ -64,13 +67,10 @@ impl HomeserverReader for Homes {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             if self.silent.lock().unwrap().contains(&identity) {
-                assert!(
-                    !self.panics.swap(false, Ordering::SeqCst),
-                    "the host panics"
-                );
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 let _waiting = Waiting(&self.waiting);
                 self.asked.lock().unwrap().push(identity);
+                assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
                 if let Ok(permit) = self.gate.acquire().await {
                     permit.forget();
                 }
@@ -290,20 +290,34 @@ async fn received(app: &mut Paykit, kind: &str, count: usize) -> TestResult {
     read
 }
 
+/// The identities of `count` contacts whose Homeservers are silent.
+fn silent_contacts(world: &World, homes: &Homes, count: usize) -> TestResult<Vec<[u8; 32]>> {
+    let mut away = Vec::new();
+    for n in 0..count {
+        away.push(world.identity(&format!("away{n}"))?.public());
+    }
+    homes.silent.lock().unwrap().extend(&away);
+    Ok(away)
+}
+
 /// Sharing a list with a contact whose Homeserver is silent asks nothing of it. While a flush
-/// looks the contact up, the wallet shows its payments, changes its lists, receives a request
-/// and pays it.
+/// looks 47 such contacts up, the wallet shows its payments, changes its lists, receives a
+/// request and pays it, resumes its payments and asks another contact for a payment.
 async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, silent) = Box::pin(opened(world, root.path(), account)).await?;
     let mut seller = Box::pin(shop(world, &host, &wallet)).await?;
 
+    let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
     let to = || Vec::from(silent);
     soon(wallet.publish_list_to(to(), list("lno1first"))).await?;
+    for away in silent_contacts(world, &homes, 46)? {
+        soon(wallet.publish_list_to(away.into(), list("lno1away"))).await?;
+    }
     homes.asked(0).await;
     let flushing = flush(&wallet);
-    homes.asked(1).await;
+    homes.asked(32).await;
 
     assert!(soon(wallet.payments()).await?.is_empty());
     soon(wallet.publish_list_to(to(), list("lno1second"))).await?;
@@ -311,12 +325,16 @@ async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
     let request = Box::pin(requested(&mut seller, &wallet, "meanwhile")).await?;
     pay(wallet.clone(), request).await;
     assert_eq!(soon(wallet.payments()).await?.len(), 1);
+    soon(wallet.resume_payments()).await?;
+    let sent = soon(ask(&wallet, peer, "meanwhile")).await??;
+    assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
+    received(&mut payer, "paykit.payment_request", 1).await?;
     assert!(!flushing.is_finished());
-    homes.asked(1).await;
-    // The Homeserver answers: there is no such contact. The flush ends.
-    homes.gate.add_permits(1);
+    homes.asked(32).await;
+    // The Homeservers answer: there are no such contacts. The flush ends.
+    homes.gate.close();
     assert!(!soon(flushing).await??);
-    homes.asked(1).await;
+    homes.asked(47).await;
     wallet.shutdown().await?;
     Ok(())
 }
@@ -325,6 +343,58 @@ async fn contact_lookups_hold_up_no_call(world: &World) -> TestResult {
 fn test_lookups_hold_up_no_other_call() {
     run(Backend::Scripted, contact_lookups_hold_up_no_call);
     run(Backend::Service, contact_lookups_hold_up_no_call);
+}
+
+/// A call goes before a contact's next turn, also when both wait for the call before them.
+async fn calls_go_before_the_sends(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, _, silent) = Box::pin(opened(world, root.path(), account)).await?;
+    soon(wallet.publish_list_to(silent.into(), list("lno1first"))).await?;
+    let flushing = flush(&wallet);
+    homes.asked(1).await;
+
+    let (running, end) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let first = tokio::spawn({
+        let (wallet, running, end) = (wallet.clone(), running.clone(), end.clone());
+        async move {
+            let call = wallet.with_wallet(move |_| {
+                Box::pin(async move {
+                    running.notify_one();
+                    end.notified().await;
+                    Ok(())
+                })
+            });
+            call.await
+        }
+    });
+    soon(running.notified()).await;
+    // The contact's answer is there, so its task waits for a turn.
+    homes.gate.add_permits(1);
+    homes.left().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second = wallet.with_wallet(|app| {
+        Box::pin(async move {
+            let mut tries = Vec::new();
+            for queued in app.app().queued_messages("paykit").await? {
+                let delivery = app.app().outbox_delivery(&queued.msg_id).await?;
+                tries.extend(delivery.map(|delivery| delivery.tries));
+            }
+            Ok(tries)
+        })
+    });
+    let (tries, ()) = soon(async { tokio::join!(second, async { end.notify_one() }) }).await;
+    assert_eq!(tries?, [0]);
+    soon(first).await??;
+    assert!(!soon(flushing).await??);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_calls_go_before_the_sends() {
+    run(Backend::Scripted, calls_go_before_the_sends);
+    run(Backend::Service, calls_go_before_the_sends);
 }
 
 /// A contact whose Homeserver was silent before holds up no message to another: while one flush
@@ -504,6 +574,8 @@ async fn requests_wait_for_their_delivery(world: &World) -> TestResult {
         sent.delivery,
         MessageDelivery::Queued { tries: 0, .. }
     ));
+    homes.asked(3).await;
+    homes.panics.store(false, Ordering::SeqCst);
     homes.gate.close();
     let sent = soon(ask(&wallet, peer, "fourth")).await??;
     assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
@@ -554,15 +626,13 @@ async fn unreached_contacts_have_places_of_their_own(world: &World) -> TestResul
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (wallet, homes, host, _) = Box::pin(opened(world, root.path(), account)).await?;
     let (peer, mut payer) = Box::pin(contact(world, &host, &wallet)).await?;
-    let mut away = Vec::new();
-    for n in 0..34 {
-        away.push(world.identity(&format!("away{n}"))?.public());
-    }
+    let away = silent_contacts(world, &homes, 34)?;
     for to in &away {
         soon(wallet.publish_list_to((*to).into(), list("lno1away"))).await?;
     }
+    homes.gate.add_permits(34);
     while soon(wallet.flush()).await? {}
-    homes.silent.lock().unwrap().extend(&away);
+    homes.asked.lock().unwrap().clear();
     world.advance_ms(DOC_CACHE_MS);
 
     let flushing = flush(&wallet);
@@ -591,6 +661,32 @@ fn test_lookups_of_unreached_contacts_have_places_of_their_own() {
         Backend::Scripted,
         unreached_contacts_have_places_of_their_own,
     );
+}
+
+/// Lookups that fail at once, or panic in the host, end: each flush makes one for each contact,
+/// and no other call makes any.
+async fn lookups_that_fail_at_once_end(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet, homes, _, _) = Box::pin(opened(world, root.path(), account)).await?;
+    homes.gate.close();
+    for to in silent_contacts(world, &homes, 47)? {
+        soon(wallet.publish_list_to(to.into(), list("lno1away"))).await?;
+    }
+    for (flushes, panics) in [(1, false), (2, true), (3, true), (4, false)] {
+        homes.panics.store(panics, Ordering::SeqCst);
+        assert!(!soon(wallet.flush()).await?);
+        while soon(wallet.receive()).await?.more {}
+        soon(wallet.payments()).await?;
+        homes.asked(47 * flushes).await;
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lookups_that_fail_at_once_end() {
+    run(Backend::Scripted, lookups_that_fail_at_once_end);
 }
 
 /// A flush whose host stops waiting leaves the sends going, one for each contact. They end with

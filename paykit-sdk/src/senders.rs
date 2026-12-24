@@ -35,6 +35,9 @@ pub(crate) struct Senders {
 struct Noted {
     /// Each message with the tries it had when it was noted, in the order noted.
     messages: Vec<(String, u64)>,
+    /// Whether one was noted since the contact's last [`Sending`] was given out, so one that
+    /// is dropped, as by a host whose lookup always panics, isn't given again for the same.
+    due: bool,
     /// The mark of the contact's [`Sending`]: dead once that is dropped.
     open: Weak<()>,
 }
@@ -45,7 +48,9 @@ impl Senders {
             self.unreached.insert(owed.to);
         }
         self.keep_time(time);
-        let messages = &mut self.noted.entry(owed.to).or_default().messages;
+        let noted = self.noted.entry(owed.to).or_default();
+        noted.due = true;
+        let messages = &mut noted.messages;
         match messages.iter_mut().find(|(id, _)| *id == owed.msg_id) {
             // Asked for again since: it is tried again too.
             Some((_, tries)) => *tries = owed.tries,
@@ -70,9 +75,9 @@ impl Senders {
 /// The messages to one contact that the host sends now ([`Paykit::take_sendings`]), one at a
 /// time per contact. What a call notes for the contact meanwhile goes with it.
 ///
-/// Dropping it, as a task that is cancelled or panics does, sends nothing more and frees the
-/// contact's place: its messages stay queued and go with the next [`Paykit::flush`], or with
-/// the contact's next `Sending`, which the next [`Paykit::take_sendings`] gives.
+/// Dropping it, as a task that is cancelled or panics does, sends nothing more. Its messages stay
+/// queued, and go with the contact's next `Sending`, which the next message to the contact or
+/// the next [`Paykit::flush`] brings.
 ///
 /// It belongs to the loaded [`Paykit`] that gave it out. To another, such as the same app
 /// closed and loaded again while the contact's Homeserver was asked, it means nothing:
@@ -149,19 +154,20 @@ impl Paykit {
         self.senders.apart = true;
     }
 
-    /// The contacts that have messages to send and no [`Sending`] yet. It reads no store, so a
-    /// host calls it after every call on the wallet ([`Paykit::send_apart`]). A call that
-    /// failed may have noted messages too.
+    /// The contacts that got messages to send since their last [`Sending`] and have none now. It
+    /// reads no store, so a host calls it after every call on the wallet
+    /// ([`Paykit::send_apart`]). A call that failed may have noted messages too.
     pub fn take_sendings(&mut self) -> Vec<Sending> {
         let Senders {
             noted, unreached, ..
         } = &mut self.senders;
         let free = noted
             .iter_mut()
-            .filter(|(_, noted)| noted.open.strong_count() == 0);
+            .filter(|(_, noted)| noted.due && noted.open.strong_count() == 0);
         free.map(|(to, noted)| {
             let open = Arc::new(());
             noted.open = Arc::downgrade(&open);
+            noted.due = false;
             Sending {
                 to: *to,
                 unreached: unreached.contains(to),
