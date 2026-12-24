@@ -13,7 +13,7 @@ use crate::{
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -44,8 +44,6 @@ struct Open {
     starting: HashSet<PeerWork>,
     /// The tasks, each of which leaves its sender when it ends, however it ends.
     tasks: Vec<watch::Receiver<()>>,
-    /// The tasks that send the swap requests to a provider.
-    swaps: HashMap<[u8; 32], watch::Receiver<()>>,
     /// The messages somebody waits for, who is told once none of them is still to be tried.
     waits: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
 }
@@ -133,24 +131,15 @@ impl Senders {
     }
 
     /// In a flush: send the swap requests that wait for their reply grant, those to each
-    /// provider in a task of its own. A provider that still has one of an earlier flush is left
-    /// to it.
+    /// provider in a task of its own.
     pub(crate) async fn send_swap_requests(
         &self,
         app: &mut Paykit,
     ) -> Result<SwapRequests, WalletError> {
         let mut tasks = Vec::new();
         for provider in swap_requests::providers(app).await? {
-            if self.open().swaps.get(&provider).is_some_and(is_running) {
-                continue;
-            }
-            let (end, ended) = watch::channel(());
-            self.open().swaps.insert(provider, ended);
             let senders = self.clone();
-            tasks.push(self.spawn(async move {
-                let _end = end;
-                senders.send_swap_requests_to(provider).await
-            })?);
+            tasks.push(self.spawn(async move { senders.send_swap_requests_to(provider).await })?);
         }
         Ok(SwapRequests(tasks))
     }
