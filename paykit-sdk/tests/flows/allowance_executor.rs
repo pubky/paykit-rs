@@ -69,6 +69,15 @@ pub(crate) async fn first_grant() -> (World, paykit_sdk::Paykit, paykit_sdk::Pay
     Box::pin(first_grant_in(crate::common::store(), terms())).await
 }
 
+/// [`first_grant`], the payer's wallet on `store` with `config`.
+pub(crate) async fn first_grant_on(
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    config: paykit_sdk::PaykitConfig,
+) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+    let scopes = AppScopes::new().allowance_execute().build().unwrap();
+    Box::pin(first_grant_configured(store, terms(), scopes, config)).await
+}
+
 async fn first_grant_in(
     store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
     terms: AllowanceTerms,
@@ -5987,7 +5996,7 @@ async fn test_allowance_refuses_an_earlier_failed_attempt_outside_its_ledger() {
     ));
 }
 
-fn repeat_without_method_history(world: &World) {
+pub(crate) fn repeat_without_method_history(world: &World) {
     world.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(
             paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
