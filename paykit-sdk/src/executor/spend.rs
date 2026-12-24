@@ -173,6 +173,23 @@ fn terms_not_active() -> crate::PaykitError {
     ))
 }
 
+/// The condition an executor's batch built at service time `at` lands on (Paykit spec 8.3,
+/// Paykit wire 5.5): only while its figures and its entries' periods still hold, and before
+/// the Allowance expires.
+pub(super) fn entry_window(
+    terms: &paykit_lib::allowances::AllowanceTerms,
+    at: u64,
+) -> Result<Condition> {
+    let mut end = terms.entry_window_end(at)?;
+    if let Some(expiry) = &terms.expires_at {
+        end = end.min(expiry.ms());
+    }
+    Ok(Condition::ServerTimeIn {
+        start: Some(at),
+        end: Some(end),
+    })
+}
+
 /// Why the Allowance's terms pay nothing at service time `at`: ended once `expires_at` is
 /// reached, and not active before `active_from` (Paykit spec 8.3). Every automatic payment
 /// and every resume after a restore ([`crate::Paykit::allowance_resume`]) asks this one rule.
@@ -314,7 +331,8 @@ pub(crate) fn standing(app: &Paykit, view: &AllowanceView, consent: ConsentState
         return Standing::Final(Refusal::AllowanceEnded);
     }
     // After a provider loss an Allowance set up in an earlier generation and never granted
-    // here can't be granted now (Paykit spec 8.3, Acceptance): it pays nothing automatically.
+    // here can't be granted now (Paykit spec 8.3, Acceptance): it pays nothing automatically,
+    // and no resume is offered.
     if view.granted_before_loss && !own {
         return Standing::Final(Refusal::NotAutomatic(SET_UP_BEFORE_LOSS.into()));
     }
@@ -329,33 +347,22 @@ pub(crate) fn standing(app: &Paykit, view: &AllowanceView, consent: ConsentState
         }
         None => return Standing::Temporary(read_again("the deny list isn't known")),
     }
-    // One this app executes, last confirmed before the loss, waits for the user's
-    // confirmation again, which writes its grant at the current generation; that grant
-    // establishes no complete usage authority, so its usage waits for a repair (Paykit spec
-    // 8.3, "After provider loss"). Neither lifts the hold of a one-time request the loss
-    // leaves in doubt (Paykit spec 7.3), nor the block floor rewritten after it (spec 8.1).
     // A known wait comes first: confirming wouldn't lift it.
     // A missed item or a record not held as executing needs: a flagged record can stay so,
     // so it is shown, not waited on.
     if let ConsentState::Waiting(why) = consent {
         return Standing::Temporary(why);
     }
-    // The regrant is a write over the record: while that waits for the user's confirmation
-    // of the record, or for the messages kept over it, so does the Allowance's (Paykit spec 6).
+    // One this app executes, granted before the last provider loss: its user confirms its
+    // usage in a resume, which writes its grant and ledger again, or ends it where none is
+    // offered (Paykit spec 8.3, After provider loss). The resume writes over the record: while
+    // that waits for the user's confirmation of the record, or for the messages kept over it,
+    // so does the Allowance's (Paykit spec 6).
     if view.granted_before_loss {
-        return match view.record_write_waits {
-            true => Standing::Temporary(execution_held(WAITS_FOR_RECORD_WRITE)),
-            false => Standing::Confirm,
-        };
-    }
-    // The regrant written, a newer hold asks the user again first; then its usage waits.
-    if view.regranted_after_loss {
-        return match consent {
-            ConsentState::ConfirmAgain => Standing::Confirm,
-            _ => Standing::Temporary(Refusal::HeldForUser(
-                crate::HeldForUserReason::AllowanceNotResumed,
-            )),
-        };
+        return Standing::Temporary(match view.record_write_waits {
+            true => execution_held(WAITS_FOR_RECORD_WRITE),
+            false => super::not_resumed(),
+        });
     }
     match (consent, own) {
         (ConsentState::Held, true) => Standing::Payable,
@@ -413,8 +420,8 @@ fn status_standing(status: AllowanceStatus, proposed_here: bool) -> Option<Stand
 /// automatically.
 pub(crate) const SET_UP_BEFORE_LOSS: &str = "the Allowance was set up before a provider loss and never granted here, so it can't be granted now: the user can end it and set up a new one";
 
-/// Why an Allowance last confirmed before a provider loss waits before asking the user.
-pub(crate) const WAITS_FOR_RECORD_WRITE: &str = "the Allowance record is divergent or has messages to write first: the user confirms the record as shown, a newer write ends it, or the next receive writes the messages";
+/// Why an Allowance granted before a provider loss waits before its user confirms a resume.
+pub(crate) const WAITS_FOR_RECORD_WRITE: &str = "the Allowance record was seen divergent or has messages to write first: the user confirms the record as shown, or the next receive writes the messages";
 
 /// Why a payment waits on usage that doesn't follow the Allowance's terms.
 const INCONSISTENT_USAGE: &str =
@@ -771,14 +778,7 @@ impl AllowanceReservation {
         }
         entry.allowance = Some(JournalAllowance::new(&self.id, revision));
         entry.allowance_expires_at_ms = checked.terms.expires_at.as_ref().map(|t| t.ms());
-        let mut end = checked.terms.entry_window_end(checked.at)?;
-        if let Some(expiry) = &checked.terms.expires_at {
-            end = end.min(expiry.ms());
-        }
-        let window = Condition::ServerTimeIn {
-            start: Some(checked.at),
-            end: Some(end),
-        };
+        let window = entry_window(&checked.terms, checked.at)?;
         checked.stage(app, batch, vec![window], false).await
     }
 }

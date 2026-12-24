@@ -48,7 +48,8 @@ pub enum WalletError {
     UpdateRequired,
     /// The approval failed verification against the chosen identity and authentication request,
     /// or the identity's signer refuses the app's request or this step. The causes aren't told
-    /// apart: `ReviewedApp::approve` lists those of an approval.
+    /// apart: `ReviewedApp::approve` lists those of an approval. A selling label another app
+    /// holds isn't among them: that is `Permanent` with the code `label_taken`.
     #[error("approval verification failed")]
     ApprovalRefused,
     /// The native secure random generator could not produce the required key material.
@@ -139,7 +140,18 @@ pub struct WalletFailure {
     pub(crate) settlement_warning: Option<SettlementWarningOutcome>,
     pub(crate) kept_batch: Option<Vec<u8>>,
     pub(crate) dispatch_refusal: Option<Arc<crate::DispatchRefusal>>,
+    pub(crate) taken_label: Option<TakenLabel>,
     pub(crate) refusal: Option<Arc<PaymentRefusal>>,
+}
+
+/// A selling label another current app of the identity holds, so the signer gives it to no
+/// other app (Paykit spec 3.1; Dispatch spec 3.3).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TakenLabel {
+    /// The label.
+    pub label: String,
+    /// The 16-byte App ID of the app that holds it, as in `AppSummaryView::app_id`.
+    pub app_id: Vec<u8>,
 }
 
 /// The fields a host may log; the refusals show only their codes.
@@ -154,6 +166,7 @@ impl std::fmt::Debug for WalletFailure {
             .field("settlement_warning", &self.settlement_warning)
             .field("kept_batch", &self.kept_batch.is_some())
             .field("dispatch_refusal", &self.dispatch_refusal)
+            .field("taken_label", &self.taken_label.is_some())
             .field("refusal", &self.refusal)
             .finish()
     }
@@ -202,6 +215,10 @@ impl WalletFailure {
     /// The Dispatch rule that held this call or a batch ahead of it.
     pub fn dispatch_refusal(&self) -> Option<Arc<crate::DispatchRefusal>> {
         self.dispatch_refusal.clone()
+    }
+    /// For `label_taken`, the label and the app that holds it; `None` for every other code.
+    pub fn taken_label(&self) -> Option<TakenLabel> {
+        self.taken_label.clone()
     }
     /// The payment refusal behind the failure, with its evidence.
     pub fn refusal(&self) -> Option<Arc<PaymentRefusal>> {
@@ -277,6 +294,8 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
+/// Another current app of the identity holds the selling label an app asks for (Paykit spec 3.1).
+pub(crate) const LABEL_TAKEN: (Category, &str) = (Category::Permanent, "label_taken");
 /// A backup older than what the installed wallet keeps of a provider loss.
 pub(crate) const BACKUP_OUTDATED: (Category, &str) = (Category::NeedsUser, "backup_outdated");
 /// A backup, or the installed state a restore in place builds on, that doesn't verify, doesn't
@@ -299,9 +318,10 @@ pub(crate) const SWAP_COPIES_CONFLICT: (Category, &str) =
 
 /// The answers one call gives of its own ([`own_failure`], [`not_now_as`]), for the host guide's table.
 #[cfg(test)]
-pub(crate) const OF_ONE_CALL: [(Category, &str); 9] = [
+pub(crate) const OF_ONE_CALL: [(Category, &str); 10] = [
     PUSH_NOT_REGISTERED,
     DEVICE_CLOCK_OFF,
+    LABEL_TAKEN,
     BACKUP_OUTDATED,
     BACKUP_UNUSABLE,
     SWAP_QUOTE_USED,
@@ -364,6 +384,7 @@ fn failure(category: Category, code: &str) -> (Category, WalletFailure) {
             settlement_warning: None,
             kept_batch: None,
             dispatch_refusal: None,
+            taken_label: None,
             refusal: None,
         },
     )
@@ -386,6 +407,14 @@ fn into_error((category, mut failure): (Category, WalletFailure)) -> WalletError
 /// A failure one call finds itself, with the case and the code it gives of its own.
 pub(crate) fn own_failure((category, code): (Category, &str)) -> WalletError {
     into_error(failure(category, code))
+}
+
+/// The refusal of a selling label the app `app_id` holds.
+pub(crate) fn label_taken(label: String, app_id: [u8; 16]) -> WalletError {
+    let (category, mut failure) = failure(LABEL_TAKEN.0, LABEL_TAKEN.1);
+    let app_id = app_id.into();
+    failure.taken_label = Some(TakenLabel { label, app_id });
+    into_error((category, failure))
 }
 
 /// `error` as the host gets it, with `own` for the Dispatch client's refusal for now
@@ -536,7 +565,6 @@ fn held_for_user_code(reason: &crate::HeldForUserKind) -> &'static str {
         R::CancellationOrderUnknown => "cancellation_order_unknown",
         R::PublicationConflict => "publication_conflict",
         R::RecordUnreadable => "record_unreadable",
-        R::AllowanceNotResumed => "allowance_not_resumed",
         R::AllowanceNotResumedAfterRestore => "allowance_not_resumed_after_restore",
         R::AllowanceExecutionHeld => "allowance_execution_held",
         R::AttemptCheck => "attempt_check",

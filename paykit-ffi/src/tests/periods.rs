@@ -521,6 +521,70 @@ fn test_recurring_requests_manual_period_and_receipt() {
     run(Backend::Service, manual_period);
 }
 
+/// After the payer's provider loss, the wallet pays one Billing Period of an earlier
+/// subscription by passing back the refusal it showed for it, and the next one, which starts
+/// after the loss's window, with nothing to confirm.
+async fn period_after_loss(world: &World) -> TestResult {
+    let mut w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    w.payer.accept_subscription(id.clone(), None).await?;
+    let mut periods = w.schedule.periods(2)?.into_iter().map(PeriodRef::from);
+    let first: BillingPeriod = periods.next().ok_or("no first period")?.into();
+    let next: BillingPeriod = periods.next().ok_or("no second period")?.into();
+
+    let recovery = "https://buyer-recovery.payments.test";
+    world.lose_dispatch("https://buyer.payments.test");
+    let buyer = world.identity("buyer")?;
+    world.add_dispatch(recovery, &[&buyer]).await?;
+    Box::pin(w.signer.declare_provider_loss(
+        recovery,
+        pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+    ))
+    .await?;
+    world.advance_ms(1_000);
+    let payer = &w.payer;
+    payer
+        .lend(async |app| Box::pin(app.app_mut().refresh_identity()).await.map(drop))
+        .await??;
+    for _ in 0..4 {
+        receive(payer).await?;
+    }
+    super::reconcile::reconcile(payer).await?;
+    super::reconcile::finish(payer).await?;
+
+    let pay = async |period: &BillingPeriod, options: PaymentOptions| {
+        payer.pay_period(id.clone(), period.clone(), options).await
+    };
+    let shown = refusal(
+        decision(pay(&first, PaymentOptions::default()).await?),
+        "needs_user",
+        "may_be_paid",
+    )?;
+    let shown = shown.refusal().ok_or("missing payment doubt")?;
+    let RefusalKind::MayBePaid { doubt: Some(doubt) } = shown.kind() else {
+        return Err("expected the doubt to confirm".into());
+    };
+    assert!(doubt.before_loss.is_some());
+    let confirmed = PaymentOptions {
+        confirmed_refusals: vec![shown.clone()],
+        ..Default::default()
+    };
+    assert_eq!(w.account.count(), 0);
+    paid(pay(&first, confirmed).await?)?;
+    assert_eq!(w.account.count(), 1);
+    world.advance_ms(next.starts_at.saturating_sub(world.now_ms()));
+    receive(payer).await?;
+    paid(pay(&next, PaymentOptions::default()).await?)?;
+    assert_eq!(w.account.count(), 2);
+    w.close().await
+}
+
+#[test]
+fn test_periods_after_a_provider_loss_go_on_once_one_doubt_is_confirmed() {
+    run(Backend::Scripted, period_after_loss);
+    run(Backend::Service, period_after_loss);
+}
+
 async fn automatic_price(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open(world, false)).await?;
     let payer = &w.payer;
@@ -1186,6 +1250,32 @@ async fn listed_stop_reason(world: &World) -> TestResult {
 fn test_requests_list_who_stopped_and_the_other_sides_reason() {
     run(Backend::Scripted, listed_stop_reason);
     run(Backend::Service, listed_stop_reason);
+}
+
+async fn listed_unrecorded_cancellation(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    world.unreachable("POST", "/ops");
+    let failure = refusal(
+        w.payer.cancel_request(id.clone(), None).await,
+        "outcome_unknown",
+        "transport",
+    )?;
+    assert!(failure.kept_batch().is_some());
+    let view = w.request(&id).await?;
+    assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
+    assert_eq!(view.stopped_by, None);
+    receive(&w.payer).await?;
+    let view = w.request(&id).await?;
+    assert!(matches!(view.status, RecurringRequestStatus::Cancelled));
+    assert_eq!(view.stopped_by, Some(StoppedBy::Payer));
+    w.close().await
+}
+
+#[test]
+fn test_requests_show_a_cancellation_that_isnt_recorded_yet() {
+    run(Backend::Scripted, listed_unrecorded_cancellation);
+    run(Backend::Service, listed_unrecorded_cancellation);
 }
 
 async fn listed_crossing_cancellation(world: &World) -> TestResult {

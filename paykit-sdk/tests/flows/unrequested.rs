@@ -434,7 +434,11 @@ async fn test_unrequested_next_generation_list_replaces_the_last_counter() {
 
 /// A `private_payment_list` from bob's `shop` to alice at `version`, with one single-use
 /// on-chain endpoint paying `payload`, as a record stores it: signed, not delivered.
-fn stored_list(w: &World, version: paykit_lib::ListVersion, payload: &str) -> serde_json::Value {
+pub(crate) fn stored_list(
+    w: &World,
+    version: paykit_lib::ListVersion,
+    payload: &str,
+) -> serde_json::Value {
     let mut endpoints = std::collections::BTreeMap::new();
     endpoints.insert(
         crate::common::endpoint("btc-bitcoin-p2wpkh"),
@@ -473,7 +477,7 @@ fn stored_list(w: &World, version: paykit_lib::ListVersion, payload: &str) -> se
 }
 
 /// The `payment_lists` record of bob's shop, as `app` holds it, and its target.
-async fn list_record(
+pub(crate) async fn list_record(
     app: &paykit_sdk::Paykit,
     w: &World,
 ) -> (pubky_dispatch_client::app::RecordTarget, serde_json::Value) {
@@ -1117,7 +1121,7 @@ async fn paid_destination(app: &Paykit) -> serde_json::Value {
 }
 
 /// The `used` entries of `app`'s record of bob's shop's list.
-async fn used_entries(app: &Paykit, w: &World) -> Vec<serde_json::Value> {
+pub(crate) async fn used_entries(app: &Paykit, w: &World) -> Vec<serde_json::Value> {
     let (_, held) = list_record(app, w).await;
     held.get("used")
         .and_then(serde_json::Value::as_array)

@@ -51,7 +51,7 @@ use crate::pay::{
 };
 use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
-use crate::records::{conflict, KeptMessage};
+use crate::records::{conflict, KeptMessage, WrittenWith};
 use crate::requests::{
     accepted, cancelled, expiry_deadline, payment_ended, payment_history_lost, read_failure,
     refuse_blocked_acceptance, rejected, request_of, MessageDelivery, RequestRef, SentMessage,
@@ -94,7 +94,8 @@ pub enum PeriodPrice<'a> {
 }
 
 /// One Billing Period of a recurring request, from the period record the app holds (Paykit
-/// wire 5.3), or, on the payer's side, one attempted with no record yet that may be paid.
+/// wire 5.3), or, on the payer's side, one attempted with no record the app can read that is
+/// or may be paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeriodView {
@@ -106,11 +107,16 @@ pub struct PeriodView {
     /// first (Paykit wire 4.9, 5.3): the latest is the payer's default, and each stays valid
     /// until its own expiry. Details invalid against the request aren't shown.
     pub details: Vec<PeriodDetailsView>,
-    /// The record holds a proof of the period's payment, credited or not.
+    /// The record holds a proof of the period's payment, credited or not. The payer's also
+    /// where the period's claim is SETTLED or this app keeps that it was paid, as a one-time
+    /// request shows with [`crate::RequestStatus::Paid`] (Paykit spec 7.1).
     pub paid: bool,
-    /// The payer's: the period isn't shown paid, but a payment of it may have been made, as
-    /// a one-time request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2,
-    /// 7.3). Never set on the payee's side.
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made or
+    /// may still be: an own app's attempt is open, or its outcome isn't known, as a one-time
+    /// request shows with [`crate::RequestStatus::MayBePaid`] (Paykit spec 7.2, 7.3). It
+    /// stays set after a cancellation until the attempt's outcome (Paykit spec 8.2,
+    /// "Ending"), and for a `failed` attempt of another own app, whose own payment method
+    /// alone answers for it (Paykit spec 7.1). Never set on the payee's side.
     pub may_be_paid: bool,
     /// The payee issued a receipt for this period. The payee shows the credit
     /// once it holds the signed proof the receipt confirms. The payer can see
@@ -424,8 +430,8 @@ pub(crate) enum Window {
 ///
 /// - **A subscription running:** only for a request the payer accepted, as v0.1 holds
 ///   details before acceptance invalid, and that neither side rejected or cancelled, nor
-///   is `stopped` by a payee's cancellation the app keeps and hasn't placed yet (Paykit
-///   spec 8.1, the kept-copy stop): a subscription that runs no more has no periods to pay.
+///   is `stopped` by a cancellation the app keeps and hasn't placed yet
+///   ([`crate::Paykit::kept_stop`]): a subscription that runs no more has no periods to pay.
 /// - **A period that takes details** on `t`, the highest service time verified
 ///   ([`takes_details`]). So a payee can make the payer hold period records only for
 ///   periods it may still pay.
@@ -950,7 +956,15 @@ impl Paykit {
                 )?,
             )?;
             match self
-                .send_with_record(signed, &into, Role::PeriodDetails, Vec::new(), vec![kept])
+                .send_with_record(
+                    signed,
+                    &into,
+                    Role::PeriodDetails,
+                    WrittenWith {
+                        local: vec![kept],
+                        ..WrittenWith::default()
+                    },
+                )
                 .await
             {
                 Ok(_) => break msg_id,
@@ -1108,6 +1122,7 @@ impl Paykit {
                 || !accepted(&record)
                 || !held.authenticated
                 || held.written_at_ms.is_none()
+                || self.own_cancellation_kept(target).await?
                 || self
                     .kept_stop_message(target)
                     .await?
@@ -1147,8 +1162,13 @@ impl Paykit {
     ///   whatever the attempt's outcome. A record holding the mark already is only
     ///   conditioned on.
     /// - After payer-provider loss, a period of an earlier subscription may already have
-    ///   been paid early. It stays held while its payment history is incomplete, including
-    ///   when the user confirms paying it early (Paykit spec 7.3, 8.2).
+    ///   been paid, early too, or cancelled by the payee since. It is refused
+    ///   [`Refusal::MayBePaid`] until the user confirms that doubt
+    ///   ([`PayOptions::with_may_be_paid_confirmed`]); confirming to pay it early doesn't. The
+    ///   first period paid that way confirms the subscription after that loss: periods that
+    ///   start after the loss's window are ordinary from then on, automatic payments
+    ///   included, and one that started before its end keeps its own doubt (Paykit spec 7.3,
+    ///   Going on with a subscription).
     /// - A payee's cancellation prevents opening a new attempt. If it arrives after the
     ///   attempt batch succeeds, that attempt finishes and sends its proof (Paykit spec 8.1).
     ///
@@ -1399,6 +1419,7 @@ impl Paykit {
         } else {
             self.payer_request(request).await?
         };
+        let judged = self.judged_record(&target).await?;
         let (stored, body) = request_of(&record).ok_or(Refusal::NotFound)?;
         let (stored, body) = (stored.clone(), body.clone());
         if !body.is_recurring() {
@@ -1420,8 +1441,8 @@ impl Paykit {
         if rejected(&record) {
             return Err(Refusal::Rejected.into());
         }
-        // A cancellation either side recorded, or a payee's the app keeps, stops every
-        // period (Paykit spec 8.2, "Ending").
+        // A cancellation either side recorded, or one the app keeps, stops every period
+        // (Paykit spec 8.2, "Ending").
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
@@ -1838,6 +1859,19 @@ impl Paykit {
             user_resolved: None,
             billing_period: Some(KeptPeriod::of(&period)),
         };
+        // A payment by hand made over a provider loss's doubt goes on with the subscription
+        // (Paykit spec 7.3).
+        // Not while the history is unverified: no loss decides the doubt then, so none is
+        // confirmed (Paykit spec 6, "Continuous history"). Nor by a doubt passed for a period
+        // the loss doesn't leave in doubt, or no longer does.
+        let subscription_confirmed = by == Initiator::User
+            && options
+                .may_be_paid_confirmed
+                .is_some_and(|doubt| doubt.before_loss.is_some() && !doubt.unverified_history)
+            && self
+                .loss_doubt(&obligation, Some(&stored), Some(period), by)
+                .await?
+                .is_doubtful();
         Ok(Planned::Pay(Box::new(Plan {
             entry,
             record: target,
@@ -1845,13 +1879,14 @@ impl Paykit {
             step,
             reserve,
             create: None,
-            on_record: true,
+            on_record: Some(judged),
             allowance: funding,
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
             doubt_confirmed,
             end_hold,
+            subscription_confirmed,
             conditions,
             record_writes,
             orphan_after_s: options.orphan_after_s,

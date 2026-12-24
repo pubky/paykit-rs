@@ -342,7 +342,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [227, 227],
+        store_calls: [228, 228],
         entries: [43, 71],
         families: &["p/paykit/oc/", "proct/"],
         reason: PROCT_AND_COUNTED_ON_RECEIVE,
@@ -351,7 +351,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [227, 227],
+        store_calls: [228, 228],
         entries: [49, 119],
         families: &["p/paykit/oc/", "proct/", "sent/"],
         reason: PROCT_SENT_AND_COUNTED_ON_RECEIVE,
@@ -360,7 +360,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [227, 227],
+        store_calls: [228, 228],
         entries: [53, 151],
         families: &["proct/", "sent/"],
         reason: PROCT_AND_SENT_ON_RECEIVE,
@@ -369,8 +369,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Messages,
-        store_calls: [176, 176],
-        entries: [96, 166],
+        store_calls: [178, 178],
+        entries: [97, 167],
         families: &["sent/"],
         reason: "before money moves, queueing the acceptance has the Dispatch client \
                  authenticate every message copy it keeps from the last 30 days (`sent/`, its \
@@ -380,8 +380,8 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "pay_request_warm",
         axis: Axis::Journal,
-        store_calls: [176, 176],
-        entries: [110, 278],
+        store_calls: [178, 178],
+        entries: [111, 279],
         families: &["p/paykit/j/", "sent/"],
         reason: "an ordinary one-time payment reads the whole payment journal \
                  (`p/paykit/j/`), again for this app's earlier attempts of the obligation \

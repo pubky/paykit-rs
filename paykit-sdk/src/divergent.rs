@@ -29,7 +29,8 @@
 //!   divergent, so the payee gets the proof of a payment made.
 //! - **By hand only after the user's confirmation** ([`Pause::blocks_by_hand`]): paying a
 //!   request, paying to an endpoint of a paused list, single-use or reusable, and a user's
-//!   `done` ([`crate::Refusal::Divergent`]).
+//!   `done` ([`crate::Refusal::Divergent`]). So does the resume of an Allowance after a
+//!   provider loss, against its record and its ledger (Paykit spec 8.3).
 //! - **A credit only after a confirmation shown for a credit** ([`Pause::blocks_credit`],
 //!   Paykit spec 8.1 step 4): a payee app credits no proof while its record, or another
 //!   record of the same counterparty, was seen divergent and its user hasn't confirmed it
@@ -540,8 +541,9 @@ impl Pause {
         self.paused || self.divergent || self.writes_waiting
     }
 
-    /// A payment, acceptance or `done` by hand waits for the user's confirmation, and then
-    /// for the messages kept over the record to be written.
+    /// A payment, acceptance or `done` by hand, or the resume of an Allowance after a provider
+    /// loss, waits for the user's confirmation, and then for the messages kept over the record
+    /// to be written.
     pub(crate) fn blocks_by_hand(self) -> bool {
         self.paused || self.writes_waiting
     }
@@ -1530,34 +1532,30 @@ impl Paykit {
     /// view shows it divergent whatever the user confirmed, the credit waits with no refusal
     /// the user could confirm, and is made once none does (Paykit spec 6, "Divergent
     /// records"; 8.1 step 4). Whether the credit may go on.
+    ///
+    /// Whose each record is comes from the standing's pass of the same attempt
+    /// ([`Paykit::kept_counterparties`]), or, where none is kept, from opening each here.
+    /// Whether a record is paused is always read here.
     pub(crate) async fn refuse_credit_while_paused(
         &mut self,
         record: &[u8; 32],
         counterparty: &[u8; 32],
         unrequested: bool,
     ) -> Result<bool> {
+        let held = match self.kept_counterparties() {
+            Some(kept) => kept,
+            None => self.read_counterparties().await?,
+        };
+        // A record that doesn't open or bind, a delete among them, may be of the same
+        // counterparty, and its upload may hold a receipt: it counts as one of the
+        // counterparty's here, failing closed, and holds the credit only while it is
+        // paused, divergent or not confirmed for a credit.
         let mut records = vec![*record];
-        for held in self
-            .app
-            .records_of(Collection::PayeeActivity.name())
-            .await?
-        {
-            if held.key == *record {
-                continue;
-            }
-            // A record that doesn't open or bind, a delete among them, may be of the same
-            // counterparty, and its upload may hold a receipt: it counts as one of the
-            // counterparty's here, failing closed, and holds the credit only while it is
-            // paused, divergent or not confirmed for a credit. A failure to read one is the
-            // call's error.
-            match self.bound_payee_record(&held) {
-                Ok((_, other)) if other.counterparty != *counterparty => {}
-                Ok(_) | Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
-                    records.push(held.key)
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        records.extend(
+            held.into_iter()
+                .filter(|(key, of)| key != record && of.is_none_or(|of| of == *counterparty))
+                .map(|(key, _)| key),
+        );
         if unrequested {
             for record in &records {
                 let pause = self.pause_at(record).await?;
@@ -1570,6 +1568,24 @@ impl Paykit {
         self.refuse_where(&records, Pause::blocks_credit, true)
             .await?;
         Ok(true)
+    }
+
+    /// Whose each `payee_activity` record held is, opening each. A failure to read one is the
+    /// call's error.
+    async fn read_counterparties(&self) -> Result<crate::waiting::RecordCounterparties> {
+        let held = self
+            .app
+            .records_of(Collection::PayeeActivity.name())
+            .await?;
+        held.iter()
+            .map(|held| match self.bound_payee_record(held) {
+                Ok((_, bound)) => Ok((held.key, Some(bound.counterparty))),
+                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
+                    Ok((held.key, None))
+                }
+                Err(error) => Err(error),
+            })
+            .collect()
     }
 
     /// The mark the client's report `event` that `record` was seen divergent sets, a duty

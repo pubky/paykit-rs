@@ -70,7 +70,7 @@ pub struct RecurringRequest {
     pub stop_reason: Option<String>,
     /// Who stopped the request or subscription, when it is `Rejected`, always by the payer,
     /// or `Cancelled` (Paykit spec 8.1, 8.2), never which of that side's apps. Absent
-    /// otherwise.
+    /// otherwise, and while this app's own cancellation isn't recorded yet.
     pub stopped_by: Option<crate::StoppedBy>,
     /// The exact hold to show before the user confirms acceptance or payment (Paykit spec 7.2).
     pub held: Option<Arc<PaymentRefusal>>,
@@ -96,9 +96,9 @@ pub struct RecurringRequest {
     /// doesn't say.
     pub per_period_endpoints: bool,
     /// The period records the payer holds, in period order. Each period is paid at the
-    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
-    /// listed only while it may be paid (`may_be_paid`); otherwise get it from
-    /// [`billing_period_at`] with this request's `recurrence`.
+    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record the
+    /// app can read is listed only while it is or may be paid (`paid`, `may_be_paid`);
+    /// otherwise get it from [`billing_period_at`] with this request's `recurrence`.
     pub periods: Vec<PeriodView>,
 }
 

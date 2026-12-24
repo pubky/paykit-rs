@@ -282,7 +282,16 @@ pub(crate) struct MethodAnswers {
     /// The retained receipts (`rc/`), read once ([`Paykit::retained_index`]), cleared with
     /// the standing and by every write of a retained receipt.
     retained: Option<Vec<crate::deletions::RetainedEntry>>,
+    /// Whose each record held is, as the last pass for a standing opened them, for the
+    /// credit's pause check after it ([`Paykit::refuse_credit_while_paused`]), cleared with
+    /// the standing.
+    counterparties: Option<RecordCounterparties>,
 }
+
+/// Every `payee_activity` record held, in the order the client lists them, with its
+/// counterparty: `None` for one that doesn't open or bind, a delete among them, which may be
+/// of any.
+pub(crate) type RecordCounterparties = Vec<([u8; 32], Option<[u8; 32]>)>;
 
 /// What this app's own payment method states of who paid a payment without a request it
 /// confirms ([`Paykit::who_paid`]; Paykit spec 7.2, "What a payment method declares"; 8.4,
@@ -638,7 +647,8 @@ impl Paykit {
     /// check ([`Paykit::settlement_credit`]). A record holding a different write at its held
     /// version is counted for no one, as by every other reader of a record's value, and
     /// listed for the credit's check. Kept for the rest of the receive, until a writer
-    /// forgets it ([`Paykit::standing_changed`]).
+    /// forgets it ([`Paykit::standing_changed`]), with whose each record is
+    /// ([`Paykit::kept_counterparties`]).
     pub(crate) async fn standing_with(
         &self,
         settlement: &SettlementId,
@@ -648,11 +658,20 @@ impl Paykit {
             return Ok(known);
         }
         let mut standing = Standing::default();
+        let mut counterparties = RecordCounterparties::new();
         for held in self
             .app
             .records_of(paykit_lib::collections::Collection::PayeeActivity.name())
             .await?
         {
+            // Opened once, for the standing and for the pause check after it, which takes
+            // the counterparty of a disputed record too.
+            let opened = match self.bound_payee_record(&held) {
+                Err(error) if !says_nothing(&error) => return Err(error),
+                opened => opened.ok(),
+            };
+            let counterparty = opened.as_ref().map(|(_, bound)| bound.counterparty);
+            counterparties.push((held.key, counterparty));
             if paykit_lib::collections::Collection::PayeeActivity
                 .policy_label(&held.policy)
                 .is_none()
@@ -672,13 +691,9 @@ impl Paykit {
                 }
                 StandingEntry::Read => {}
             }
-            let (target, bound) = match self.bound_payee_record(&held) {
-                Ok(bound) => bound,
-                Err(error) if says_nothing(&error) => {
-                    standing.unknown.push(held.key);
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some((target, bound)) = opened else {
+                standing.unknown.push(held.key);
+                continue;
             };
             // The settlement is matched first: a record of another settlement is never
             // checked for a credit, so nothing of its own, such as a parent request held
@@ -719,7 +734,10 @@ impl Paykit {
                 crate::receipts::ReceiptBinding::Invalid => {}
             }
         }
-        self.with_answers(|a| a.standing.insert(settlement.clone(), standing.clone()));
+        self.with_answers(|a| {
+            a.standing.insert(settlement.clone(), standing.clone());
+            a.counterparties = Some(counterparties);
+        });
         Ok(standing)
     }
 
@@ -746,6 +764,7 @@ impl Paykit {
         self.with_answers(|a| {
             a.standing.clear();
             a.retained = None;
+            a.counterparties = None;
         });
     }
 
@@ -865,6 +884,12 @@ impl Paykit {
             return None;
         }
         Some(self.begin_method_answers(false))
+    }
+
+    /// Whose each record held is, if the standing of this credit attempt opened them and no
+    /// record may have changed since.
+    pub(crate) fn kept_counterparties(&self) -> Option<RecordCounterparties> {
+        self.with_answers(|a| a.counterparties.clone()).flatten()
     }
 
     /// The retained receipts kept for this receive or call, if read already.
@@ -1262,6 +1287,26 @@ mod tests {
             standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
             StandingEntry::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn test_settlement_standing_forgets_whose_its_records_are_with_itself() {
+        // Whose each record is serves the pause check of the same attempt only: what forgets
+        // a standing forgets it too, a record that may have changed as well as a new attempt
+        // (Paykit spec 8.1 step 4).
+        use crate::Paykit;
+        let dispatches = crate::testkit::Dispatches::new();
+        let selling = crate::AppScopes::new().request().build().unwrap();
+        let shop = dispatches.join(&dispatches.bob, "shop", selling).await;
+        let settlement = super::SettlementId::new(vec![7; 32]).unwrap();
+        let _answers = shop.begin_call_answers();
+        for forget in [Paykit::standing_changed, Paykit::prepare_again] {
+            assert_eq!(shop.kept_counterparties(), None);
+            shop.standing_with(&settlement, &[]).await.unwrap();
+            assert_eq!(shop.kept_counterparties(), Some(Vec::new()));
+            forget(&shop);
+        }
+        assert_eq!(shop.kept_counterparties(), None);
     }
 
     #[test]

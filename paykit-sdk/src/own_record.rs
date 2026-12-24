@@ -1553,7 +1553,7 @@ mod gate_tests {
         // its first step that reaches the own Dispatch, and a listing of the records before
         // it lists (`Paykit::held_change_settled_before_read`). Each such read in a file
         // outside `UNGATED` has the telling earlier in its function, and so has the flush of
-        // a held message, which can write its record job at the own Dispatch
+        // a held message, which goes through the client's send path
         // (`Paykit::give_up_expired_held`). The identity refreshes and the send's flush in
         // `UNGATED` are not gated. This pins the calls named below: each one is counted per
         // file, so a new call of one of them fails this test until it is placed. Other
