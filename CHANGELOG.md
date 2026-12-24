@@ -7,6 +7,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Before the user pays or accepts a request that may have been moved to the Homeserver,
+  the wallet looks it up there (Paykit spec 6.1). A file that shows it paid, rejected or
+  cancelled refuses the call, and a request that was never moved is paid without the
+  warning that it may already be paid.
+- New `NativeWallet::update_history` (`updateHistory`): the host calls it in a loop while
+  it returns true, once after the wallet was opened and when the app is idle. A Rust host
+  uses the new `HistoryWork` with `Paykit::next_history_step`, `HistoryStep::run` and
+  `Paykit::finish_history_step`.
+- Two new calls of `WalletHomeserver` that every host of the bindings implements: `list`,
+  the names of all files in a folder, and `session_is_current` (`sessionIsCurrent`),
+  whether the session is at the Homeserver the identity names now.
+- After a provider loss, the later Billing Periods of a subscription its user went on with
+  wait until the wallet has read whether the subscription was stopped before the loss.
+
 ## [0.2.0-rc7] - 2026-12-23
 
 Seventh published build of Paykit v0.2, for integration work. It is not the launch build.

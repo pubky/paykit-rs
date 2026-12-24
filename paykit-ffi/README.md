@@ -115,12 +115,13 @@ A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`
 
 ## Answer the Homeserver callbacks
 
-`WalletHomeserver` has three calls: `get`, `put` and `delete`. Each gets an `identity` and a `path`.
+`WalletHomeserver` has five calls: `get`, `put`, `delete`, `list` and `sessionIsCurrent`. Each gets an `identity`; the first three also get a `path`, and `list` a `folder`.
 
 - `identity` is the 32-byte Ed25519 public key of the Pubky identity whose Homeserver the call is for. The host's Pubky client finds that Homeserver; Paykit doesn't.
 - `path` is the absolute path on that Homeserver. It starts with `/pub/` or `/priv/`. Pass it on as it is.
+- `folder` is such a path that ends with `/`.
 
-Use that identity's authenticated session for every `put`, every `delete` and every `get` under `/priv/`. A `get` under `/pub/` may read publicly, and must when the session is refused for it, for that identity's own files too: a signer that removes this app usually revokes its session as well, and only `identity.json` then shows the removal (`app_removed`).
+Use that identity's authenticated session for every `put`, every `delete`, every `list` and every `get` under `/priv/`. A `get` under `/pub/` may read publicly, and must when the session is refused for it, for that identity's own files too: a signer that removes this app usually revokes its session as well, and only `identity.json` then shows the removal (`app_removed`).
 
 Answer `get` with null only when the Homeserver confirmed that the file is absent (HTTP 404). Answer every other failure with a `HomeserverException` (`HomeserverError` in Swift), never with null:
 
@@ -133,6 +134,10 @@ Answer `get` with null only when the Homeserver confirmed that the file is absen
 Paykit starts a `put` or a `delete` only once every earlier one of the same identity and path has ended, also one it stopped waiting for, so a late write never lands over a newer one. This works only if the callback answers when its request is really over. Limit the request itself, for example with the HTTP client's own timeout, never only the waiting for it: a request that goes on after the callback answered can still land over a newer write. A request may take longer than Paykit's 10 seconds: Paykit then treats the outcome as unknown, and later writes of that file wait for it. But every request needs some limit: a write that never ends blocks every later write of that file until the app restarts. Those count as timed out, and your callback isn't called for them.
 
 `put` replaces what is at the path. Answer it only once the write is durable. A `delete` of a file that isn't there succeeds. Answer `delete` only once the delete is durable.
+
+Answer `list` with the names of all files directly in the folder: the last part of each file's path, from every page of the Homeserver's listing. A folder that isn't there is an empty list. Any failure is an error as for `get`, also when only a later page failed: from a shorter list Paykit would take it that a payment was never moved, and the user could pay it twice (Paykit spec 6.1).
+
+Answer `sessionIsCurrent` with whether the session is at the Homeserver that the identity names now. Look the Homeserver up past every cache of the Pubky client: after the user moved to another Homeserver, a session at the old one can go on answering. When it can't be looked up, answer with an error, never with a guess. Paykit asks each time it listed that folder or read its index there.
 
 Paykit takes `Unavailable` and `Refused` to mean that nothing was sent. For a `put` or a `delete`, answer one of them only when the write did not take effect. Answer `Timeout` when it may have.
 

@@ -1245,6 +1245,22 @@ The outbox is the host's to drive. `Paykit::flush` (`NativeWallet::flush` in the
 
 A request the recipient's Dispatch refused because the sender isn't admitted yet stays queued, and is sent again when a delivery try reaches it after the recipient admits the sender. `Paykit::message_delivery` (`NativeWallet::message_delivery`) tells where a message stands: kept in a batch, queued with its tries, waiting for admission, waiting for a current certificate, accepted by the recipient's inbox, or failed. `None` means the client keeps no delivery status for that message ID; the request's activity may still hold evidence, so look at it before sending anything in the message's place.
 
+### Records of finished payments
+
+A record of a finished payment may be moved from the Dispatch to the user's Homeserver 30 days after its date (Paykit spec 6.1). Two things of this are the host's to do.
+
+**Call `updateHistory` when the app is idle** (`NativeWallet::update_history` in the wallet bindings): in a loop while it returns true, once after the wallet was opened, and after a `receive` with nothing left to read. It keeps what the wallet knows of the moved records current. Each call reads a few files, and the wallet's other calls go on meanwhile. The host can stop at any moment, and later calls go on from there. It asks the user nothing and needs no screen: a Homeserver that doesn't answer or refuses is no error, it returns false. Where nothing was ever moved, it makes no request.
+
+A Rust host does the same with `HistoryWork::idle`: `Paykit::next_history_step` gives the next step, `HistoryStep::run` does it at the Homeserver without the wallet, and `Paykit::finish_history_step` takes what came of it.
+
+**Before the user pays or accepts**, the wallet looks a request up that may have been moved. The wallet bindings do it in `requestDestinationPreview`, `payRequest`, `periodDestinationPreview`, `payPeriod`, `swapOpenPayment`, `acceptSubscription` and `acceptSubscriptionUnderAllowance`, within 10 seconds in all, and the wallet's other calls go on meanwhile. A Rust host runs the steps of `HistoryWork::before` in the same way before each of these calls, for the request and, for a Billing Period, the period too, and stops them at a limit of its own.
+
+- A file shows the request paid, rejected or cancelled: the call is refused `already_paid`, `rejected` or `cancelled`, as with a record at the Dispatch.
+- Nothing about it was moved: the call goes on as for any request. An automatic payment of a request that old is refused all the same, so its user pays it.
+- The wallet can't tell, as when the Homeserver doesn't answer or the user didn't approve Paykit's folder: a payment is refused `may_be_paid`, with the doubt to show, and a payment made with that doubt confirmed goes on. An acceptance goes on without a question.
+
+After a provider loss, a subscription that its user went on with waits with its later Billing Periods until the wallet has read whether it was cancelled before the loss. So automatic payments of it need `updateHistory` too.
+
 ### Paying with a swap
 
 A swap that pays a Paykit payment is one attempt, opened before the commit and funded only on the swap's own record (`specs/v0.2/capabilities-and-routing.md` Section 4.2). The bindings keep which swap an attempt pays, compute its horizon and set every deadline:
