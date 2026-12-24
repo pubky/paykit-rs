@@ -634,9 +634,9 @@ async fn test_sends_flush_reads_the_outbox_once() {
         shop.send_now().await.unwrap();
         costs.push((less(noted, before), less(counts(), noted)));
     }
-    // Each contact's two steps read 39 values by key. The rest is one read of the lists, for the
+    // Each contact's two steps read 35 values by key. The rest is one read of the lists, for the
     // service time that a message is judged by: 28 reads, 3 scans and 4 commits.
-    let sent = |contacts: u64| (28 + 39 * contacts, 3, 4);
+    let sent = |contacts: u64| (28 + 35 * contacts, 3, 4);
     assert_eq!(costs, [((8, 8, 0), sent(1)), ((8, 8, 0), sent(47))]);
 }
 
