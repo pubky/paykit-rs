@@ -94,8 +94,8 @@ pub enum PeriodPrice<'a> {
 }
 
 /// One Billing Period of a recurring request, from the period record the app holds (Paykit
-/// wire 5.3), or, on the payer's side, one attempted with no record yet that is or may be
-/// paid.
+/// wire 5.3), or, on the payer's side, one attempted with no record the app can read that is
+/// or may be paid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeriodView {

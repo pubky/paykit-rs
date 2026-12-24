@@ -1506,6 +1506,36 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
 }
 
 #[tokio::test]
+async fn test_period_payments_paid_period_whose_record_does_not_read_is_shown() {
+    // Another own app wrote the paid period's record with a value that doesn't read, and a
+    // restore on another device reads only that one. The subscription's record still lists the
+    // period, and this app's own state shows its payment: it is shown paid, never left out as
+    // one nobody paid (Paykit spec 7.1, 7.2, 8.2).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    let paid = by_user(&mut wallet, &request, january(), PayOptions::default()).await;
+    assert!(matches!(paid.unwrap(), PayOutcome::Paid { .. }));
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    phone.receive(None).await.unwrap();
+    let target = natural_target(&period_natural(&request, january()));
+    let unread = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+    phone.app_mut().read_record(&target).await.unwrap();
+    crate::periods::writes_value(&mut phone, &target, &unread).await;
+    let wallet = restored(&w, &backup).await;
+    let read = period_record(&w, &wallet, &request, january()).await;
+    assert!(read.is_none(), "{read:?}");
+
+    let shown = wallet.request(&request).await.unwrap().periods;
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].billing_period, january());
+    assert!(shown[0].paid && !shown[0].may_be_paid, "{shown:?}");
+}
+
+#[tokio::test]
 async fn test_period_payments_restored_attempt_no_record_lists_is_shown() {
     // The backup holds an attempt on a period whose batch hadn't reached the Dispatch: no
     // record lists the period, and only the journal names it. The request shows it once, as

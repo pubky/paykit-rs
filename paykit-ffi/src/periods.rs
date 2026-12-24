@@ -96,9 +96,9 @@ pub struct RecurringRequest {
     /// doesn't say.
     pub per_period_endpoints: bool,
     /// The period records the payer holds, in period order. Each period is paid at the
-    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
-    /// listed only while it is or may be paid (`paid`, `may_be_paid`); otherwise get it from
-    /// [`billing_period_at`] with this request's `recurrence`.
+    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record the
+    /// app can read is listed only while it is or may be paid (`paid`, `may_be_paid`);
+    /// otherwise get it from [`billing_period_at`] with this request's `recurrence`.
     pub periods: Vec<PeriodView>,
 }
 

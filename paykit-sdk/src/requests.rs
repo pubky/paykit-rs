@@ -2733,9 +2733,8 @@ impl Paykit {
         for period in &mut periods {
             period.allowance = paid_under.get(&period.record).copied().flatten();
         }
-        // A period paid automatically at the request's amount has no record before its proof:
-        // the request record lists it from its attempt on (Paykit spec 8.2), and it is shown
-        // while it is or may be paid.
+        // A period with no record the app can read is shown while it is or may be paid: the
+        // request record lists it from its attempt on (Paykit spec 8.2).
         let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
         let mut attempted = record.attempted_periods.clone();
         // A restored attempt may have no batch at the Dispatch: only its journal entry then

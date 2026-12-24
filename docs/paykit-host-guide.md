@@ -1146,7 +1146,7 @@ so no message can name any of its periods: `periods` then returns an error, as d
 every time. `first` returns an error only when the first period is out of range, and `last`
 only when the last one is, so a Rust host checks both before using either. The `periods` of
 either view list only the periods that already have a record, and the payer's also one
-attempted before it has a record while it is or may be paid (`PeriodView::paid`,
+attempted with no record the app can read while it is or may be paid (`PeriodView::paid`,
 `PeriodView::may_be_paid`).
 
 For a current period outside an Allowance, choose how

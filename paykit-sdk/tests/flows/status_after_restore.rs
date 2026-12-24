@@ -25,8 +25,7 @@ use crate::period_payments::{by_policy, by_user, january, monthly, subscribed_to
 pub(crate) enum Asked {
     Once,
     Period,
-    /// The Billing Period, paid automatically: only the subscription's record names it before
-    /// its proof is written (Paykit spec 8.2).
+    /// The Billing Period, paid automatically (Paykit spec 8.2).
     PeriodByPolicy,
 }
 
