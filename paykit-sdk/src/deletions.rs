@@ -11,7 +11,7 @@ use paykit_lib::identifiers::SettlementId;
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{LocalWrite, ReceiveContext, RecordObservation, StoreFailure};
-use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
+use pubky_dispatch_core::enc::{serde_b64, serde_text};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::ActivityTarget;
@@ -34,7 +34,7 @@ pub(crate) struct ReceiptEvidence {
     record: [u8; 32],
     #[serde(with = "serde_b64")]
     hash: [u8; 32],
-    #[serde(with = "serde_b64_vec")]
+    #[serde(with = "serde_text")]
     value: Vec<u8>,
     #[serde(deserialize_with = "Option::deserialize")]
     label: Option<String>,
@@ -119,7 +119,7 @@ impl ReceiptEvidence {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestEvidence {
-    #[serde(with = "serde_b64_vec")]
+    #[serde(with = "serde_text")]
     value: Vec<u8>,
     #[serde(deserialize_with = "Option::deserialize")]
     label: Option<String>,

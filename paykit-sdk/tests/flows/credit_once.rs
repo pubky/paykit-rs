@@ -909,10 +909,9 @@ type RowDamage = (&'static str, fn(&mut Vec<u8>, &mut serde_json::Value), bool);
 
 /// The signed roles kept in `row`, changed by `edit`.
 fn edit_roles(row: &mut serde_json::Value, edit: impl FnOnce(String) -> String) {
-    use pubky_dispatch_core::enc::{b64, unb64};
-    let roles = unb64(row["d"]["value"].as_str().unwrap()).unwrap();
-    let edited = edit(String::from_utf8(roles).unwrap());
-    row["d"]["value"] = b64(edited.as_bytes()).into();
+    let kept = row["d"]["value"].as_str().unwrap();
+    let edited = edit(kept.strip_prefix(':').unwrap().to_owned());
+    row["d"]["value"] = format!(":{edited}").into();
 }
 
 #[tokio::test]
