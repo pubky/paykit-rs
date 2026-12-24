@@ -1660,7 +1660,7 @@ impl Stored for crate::publish::ListRecipient {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
         match family {
             StateKey::ListRecipient(id) if self.recipient == *id && id != binder.identity() => {
-                self.check()
+                self.check(binder)
             }
             _ => corrupt(),
         }
@@ -1714,6 +1714,42 @@ impl Stored for ListAsk {
     }
 }
 
+impl KeptMessage {
+    /// Refuse the members that no message kept for `family` carries.
+    pub(crate) fn check_members(&self, family: &StateKey) -> Result<()> {
+        // A member of a bounded pool, the kept replies or the kept stops, is ordered by when
+        // its inbox accepted it, by the feed `seq` its entry was read at within one
+        // millisecond (`records::KeptOrder`): which one the bounds drop, which of an
+        // Allowance's ends stops it and which of its answers is the record's response. A
+        // conflict's stop is ordered the same way among its record's answers: an answer
+        // accepted after it never takes the response. One without its acceptance time or its
+        // `seq` can't be ordered, whatever its kind, so this is checked first, before any
+        // kind's own check can take the value; a held list is ordered by nothing, and no
+        // writer gives it a `seq`.
+        let pooled = matches!(
+            family,
+            StateKey::KeptCancellation { .. }
+                | StateKey::KeptReply { .. }
+                | StateKey::AllowanceEnd { .. }
+                | StateKey::Conflict(_)
+        );
+        if pooled {
+            self.order()?;
+        } else if self.seq().is_some() {
+            return corrupt();
+        }
+        if (self.pending_create.is_some() || self.ended_acceptance.is_some())
+            && !matches!(family, StateKey::AllowanceEnd { .. })
+        {
+            return corrupt();
+        }
+        if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
+            return corrupt();
+        }
+        Ok(())
+    }
+}
+
 impl sealed::Sealed for KeptMessage {}
 
 /// A message kept: verified for this app, and of the record its key names.
@@ -1747,35 +1783,7 @@ impl sealed::Sealed for KeptMessage {}
 ///   spec 8.3, "Conflicted").
 impl Stored for KeptMessage {
     fn bind(&self, _: &str, family: &StateKey, binder: &Binder<'_>) -> Result<()> {
-        // A member of a bounded pool, the kept replies or the kept stops, is ordered by when
-        // its inbox accepted it, by the feed `seq` its entry was read at within one
-        // millisecond (`records::KeptOrder`): which one the bounds drop, which of an
-        // Allowance's ends stops it and which of its answers is the record's response. A
-        // conflict's stop is ordered the same way among its record's answers: an answer
-        // accepted after it never takes the response. One without its acceptance time or its
-        // `seq` can't be ordered, whatever its kind, so this is checked first, before any
-        // kind's own check can take the value; a held list is ordered by nothing, and no
-        // writer gives it a `seq`.
-        let pooled = matches!(
-            family,
-            StateKey::KeptCancellation { .. }
-                | StateKey::KeptReply { .. }
-                | StateKey::AllowanceEnd { .. }
-                | StateKey::Conflict(_)
-        );
-        if pooled {
-            self.order()?;
-        } else if self.seq().is_some() {
-            return corrupt();
-        }
-        if (self.pending_create.is_some() || self.ended_acceptance.is_some())
-            && !matches!(family, StateKey::AllowanceEnd { .. })
-        {
-            return corrupt();
-        }
-        if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
-            return corrupt();
-        }
+        self.check_members(family)?;
         let message = self.stored(&binder.own)?;
         if (matches!(family, StateKey::KeptReply { .. })
             || (matches!(family, StateKey::Conflict(_))
@@ -5408,7 +5416,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_raw_batch_ids_and_damage_to_their_reads() {
         // Sixteen bytes that also read as an envelope of another version.
-        let id = br#"{"v":8,"d":1234}"#;
+        let id = br#"{"v":10,"d":123}"#;
         assert_eq!(id.len(), 16);
         let off = key::offline_batch(&AttemptId::from_bytes([5; 16]));
         assert!(!other_version_held([(off.as_bytes(), id.as_slice())]));
@@ -5458,7 +5466,7 @@ mod tests {
     #[test]
     fn test_local_version_leaves_batch_ids_of_any_length_to_their_reads() {
         // Two IDs' worth of bytes that also read as an envelope of another version.
-        let ids = br#"{"v":8,"d":"abcdefghijklmnopqr"}"#;
+        let ids = br#"{"v":10,"d":"abcdefghijklmnopq"}"#;
         assert_eq!(ids.len(), 32);
         let publication = PublicationKey {
             recipient: [1; 32],
