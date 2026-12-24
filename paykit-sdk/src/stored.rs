@@ -488,12 +488,11 @@ impl Paykit {
             if entry.sender != *payee || entry.message.as_ref().is_some_and(other_kind) {
                 continue;
             }
-            // One that doesn't verify for this app names nothing it could stop.
-            let kept = match parked_message(&entry, &own) {
-                Some(stop) => self.keeps_stop_of(&stop).await?,
-                None => false,
+            // One that fails the message's own checks is dropped by them, never applied.
+            let Some(stop) = parked_message(&entry, &own) else {
+                continue;
             };
-            if !kept {
+            if !self.keeps_stop_of(&stop).await? {
                 return Ok(true);
             }
         }
@@ -502,7 +501,8 @@ impl Paykit {
 
     /// Whether what `stop`, a payee's cancellation or a counterparty's `allowance_end`, names is
     /// stopped already as every payment reads it: by the record this app holds, or by a stop it
-    /// keeps for the record (Paykit spec 8.1, 8.3).
+    /// keeps for the record (Paykit spec 8.1, 8.3). A payer's cancellation of a request this
+    /// identity sent stops no payment of its own.
     async fn keeps_stop_of(&mut self, stop: &StoredMessage) -> Result<bool> {
         if let Some(id) = crate::allowances::named_allowance(stop.body()) {
             let target = crate::allowances::allowance_target(&stop.sender(), id);
@@ -516,6 +516,18 @@ impl Paykit {
         let target = ActivityTarget::payer(natural_key::request_record(&stop.sender(), &request));
         let record = self.held_activity(&target).await?;
         if record.as_ref().is_some_and(crate::requests::cancelled) {
+            return Ok(true);
+        }
+        let sale = ActivityTarget::payee(
+            natural_key::request_record(&self.identity(), &request),
+            stop.body().label(),
+        );
+        let sale = self.held_activity(&sale).await?;
+        if sale
+            .as_ref()
+            .and_then(crate::requests::request_of)
+            .is_some()
+        {
             return Ok(true);
         }
         let kept = self.kept_stop_copies(&target).await?;

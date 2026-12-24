@@ -42,6 +42,26 @@ impl Setup {
         }
     }
 
+    /// Alice's wallet and bob's shop, each buying and selling, with no Allowance.
+    async fn both_ways() -> Self {
+        let store = Arc::new(FailingRecordReads::default());
+        let w = World::new();
+        let scopes = || AppScopes::new().pay().request().build().unwrap();
+        let config = day_window();
+        let join = w.join_with(&w.alice, "wallet", scopes(), config, store.clone());
+        let mut wallet = Box::pin(join).await;
+        let mut shop = Box::pin(w.join(&w.bob, "shop", scopes())).await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        Self {
+            w,
+            store,
+            wallet,
+            shop,
+            allowance: [0; 32],
+        }
+    }
+
     /// The wallet reads its feed while no Homeserver answers, past the 10 minutes its copy of
     /// a sender's `identity.json` serves: what came waits. The Homeservers then answer again.
     async fn receive_unjudged(&mut self) {
@@ -720,4 +740,52 @@ async fn test_unjudged_stop_holds_an_acceptance_under_the_allowance_and_none_by_
     s.receive().await;
     s.accept_under_allowance(&request).await.unwrap();
     assert!(s.shop_receives(ACCEPTANCE).await);
+}
+
+#[tokio::test]
+async fn test_unjudged_stored_stop_that_fails_its_checks_holds_nothing() {
+    // A stored cancellation whose certificate had expired when it was accepted is dropped by
+    // the checks, whenever they run: it can't stop anything, so it holds nothing back.
+    let mut s = Setup::new().await;
+    let (request, _) = s.one_time("1").await;
+    let (_, sale) = s.one_time("2").await;
+    s.cancel(&sale).await;
+    s.store_unjudged().await;
+    let mut s = s
+        .reload_changed(|entry| entry["reason"] = json!("Refused"))
+        .await;
+    let error = s.under_allowance(&request).await.unwrap_err();
+    assert!(refused_unjudged(&error), "{error:?}");
+    let past_expiry = s.w.clock.now_ms() + 100 * 365 * 86_400_000;
+    let mut s = s
+        .reload_changed(|entry| entry["accepted_at_ms"] = json!(past_expiry))
+        .await;
+    let paid = s.under_allowance(&request).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
+async fn test_unjudged_stored_cancellation_of_the_wallets_own_sale_holds_nothing() {
+    // Bob cancels a subscription he bought from alice. Stored for good, his message says
+    // nothing of what alice pays him.
+    let mut s = Setup::both_ways().await;
+    let (request, _) = Pays::PeriodByPolicy.request(&mut s).await;
+    let bought = Box::pin(request_from(&mut s.wallet, s.w.bob_id(), monthly())).await;
+    Box::pin(s.shop.receive(None)).await.unwrap();
+    Box::pin(s.shop.accept_subscription(&bought)).await.unwrap();
+    s.receive().await;
+    Box::pin(s.shop.cancel_request(&bought, None))
+        .await
+        .unwrap();
+    s.store_unjudged().await;
+    let error = Pays::PeriodByPolicy
+        .pay(&mut s, &request)
+        .await
+        .unwrap_err();
+    assert!(refused_unjudged(&error), "{error:?}");
+    let mut s = s
+        .reload_changed(|entry| entry["reason"] = json!("Refused"))
+        .await;
+    let paid = Pays::PeriodByPolicy.pay(&mut s, &request).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
