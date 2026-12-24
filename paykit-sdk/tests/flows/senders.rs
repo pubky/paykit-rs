@@ -501,6 +501,43 @@ async fn test_senders_deny_change_after_a_failed_read_has_the_lists_read_again()
     }
 }
 
+/// The lists couldn't be read while one contact's message was judged. The next flush or receive
+/// reads them, and that serves a send that was open all along: its message goes without another
+/// flush. The first contact's goes with the next flush.
+#[tokio::test]
+async fn test_senders_lists_that_a_later_call_read_serve_an_open_send() {
+    for by_flush in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        shop.send_apart();
+        let (to, away) = (wallet.identity(), nobody(&w, "away"));
+        let sent = queue(&w, &mut shop, to, "1").await;
+        let waits = queue(&w, &mut shop, away, "1").await;
+        w.clock.advance_ms(HOUR_MS);
+        w.bob.dispatch().fail_next(Fault::Unanswered {
+            path: "/allow".into(),
+            after: 0,
+        });
+        let mut open = shop.take_sendings();
+        let first = open.iter().position(|next| next.to() == away).unwrap();
+        finish(&mut shop, open.remove(first)).await;
+        assert_eq!(shop.sending_to(&waits), None);
+
+        let from = w.router.log().len();
+        if by_flush {
+            shop.flush().await.unwrap();
+        } else {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(asked(&w, from, "/allow"), 1);
+        finish(&mut shop, open.remove(0)).await;
+        assert_eq!(received(&mut wallet).await, [sent], "flush: {by_flush}");
+        shop.flush().await.unwrap();
+        assert_eq!(shop.sending_to(&waits), Some(away));
+    }
+}
+
 /// Alice's wallet, which sends apart and just paid a request of the shop, whose
 /// `identity.json` it has to read again.
 async fn paid(w: &World) -> (Paykit, Paykit, RequestRef) {
