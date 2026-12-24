@@ -1258,7 +1258,7 @@ Start a pass over the queue (Dispatch spec 11):
 - before the app goes to the background;
 - otherwise from time to time, with growing pauses.
 
-Call `resumePayments` after a `receive` when the app starts, returns to the foreground or gets its network back. Call it too when the payment method reports the outcome of an open payment, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment that isn't finished, with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
+Call `resumePayments` after a `receive` at every app start. Call it too when the payment method reports the outcome of a payment, also of one it had reported failed, and after a payment call that ended without a definite outcome. Otherwise call it only while `payments()` lists a payment whose stage is neither `Finished` nor `Abandoned`: when the app returns to the foreground, when it gets its network back, and in between with growing pauses. Don't call it after every `receive`: it goes through every payment the wallet keeps. Make one call at a time, and `flush` after it: the resume sends only the messages of the payments it finishes.
 
 A feed wait or a `receive` that brought nothing starts no pass: each pass looks up again every contact that can't be reached. What a `receive` queues by itself, such as the renewal of a list, moves the `sequence` that the next `receive` reports, and goes with the pass after that one.
 
