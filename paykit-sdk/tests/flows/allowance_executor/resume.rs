@@ -18,6 +18,7 @@ use super::{
 };
 use crate::common::{draft, request_from, share_keys, store, World, HOUR_MS};
 
+mod followed;
 mod trial;
 
 /// A wallet restored from `backup` into a new store, its reconciliation after the restore
