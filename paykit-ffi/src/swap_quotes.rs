@@ -3,7 +3,10 @@
 //! the quote that comes back. Nothing here goes over the Dispatch or is kept in the store: a
 //! quote binds the wallet to nothing until [`NativeWallet::swap_commit`].
 
-use crate::error::{own_failure, SWAP_NOT_OFFERED, SWAP_QUOTE_INVALID, SWAP_QUOTE_UNANSWERED};
+use crate::error::{
+    own_failure, SWAP_NOT_OFFERED, SWAP_PROVIDER_EQUIVOCATED, SWAP_QUOTE_INVALID,
+    SWAP_QUOTE_UNANSWERED,
+};
 use crate::relay::RelayClient;
 use crate::swap::{other_identity, reconciling, refuse_blocked, runs_swap};
 use crate::{NativeWallet, WalletError};
@@ -19,7 +22,7 @@ use pubky_dispatch_core::ident::invite_code_hash;
 use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::net::{check_url, UrlUse};
-use pubky_dispatch_core::records::{app_record_path, AppRecord, IdentityDoc, IDENTITY_PATH};
+use pubky_dispatch_core::records::{app_record_path, AppRecord, IdentityDoc};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::rfc3339;
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode, Url};
@@ -39,6 +42,9 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The longest a quote lasts, in seconds (`specs/swap/spec.md` Section 7.1 step 1).
 const QUOTE_LIFETIME_S: u64 = 300;
 
+/// Seconds a block takes on average.
+const BLOCK_S: u64 = 600;
+
 /// The most bytes a quote frame takes (`specs/swap/spec.md` Section 4.2 step 0).
 const MAX_FRAME: usize = swap_protocol::frame::MAX_FRAME;
 
@@ -50,6 +56,9 @@ const REVERSE_CLAIM_BLOCKS: u64 = 36 + 6;
 /// Blocks a submarine swap leaves between the lockup's expected confirmation and its timeout
 /// (`specs/swap/spec.md` Section 5, Timeout and confirmation bounds).
 const SUBMARINE_BLOCKS: u64 = 102;
+
+/// The networks an offer names (`specs/swap/spec.md` Section 3).
+const NETWORKS: [&str; 4] = ["bitcoin", "testnet", "signet", "regtest"];
 
 /// What one app of a provider offers in its public app record.
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
@@ -173,7 +182,12 @@ impl Offered {
         let doc: OfferDoc = serde_json::from_value(Value::Object(member.clone())).ok()?;
         let https = doc.quote.https.as_deref()?;
         // The URL is another party's: it is checked as it is spelled (Section 3, `https`).
-        if doc.v != 1 || (client.public_only() && check_url(https, &UrlUse::Relay).is_err()) {
+        if doc.v != 1
+            // One that takes no commit offers nothing.
+            || !record.accepts("swap.commit")
+            || !NETWORKS.contains(&doc.network.as_str())
+            || (client.public_only() && check_url(https, &UrlUse::Relay).is_err())
+        {
             return None;
         }
         Some(Self {
@@ -276,10 +290,19 @@ fn unread(identity: &PeerIdentity) -> bool {
     identity.homeserver == HomeserverCopy::Unavailable && !confirmed(identity)
 }
 
-/// Whether `bytes` are an `identity.json` of `provider`'s.
-fn verifies(provider: &[u8; 32], bytes: &[u8]) -> bool {
-    serde_json::from_slice::<SignedDoc>(bytes)
-        .is_ok_and(|signed| IdentityDoc::verify(&signed, provider).is_ok())
+/// Why the client gives no copy of a provider's `identity.json`. It names both reasons `NotNow`
+/// and tells them apart in its text alone: one seen equivocating stays refused (Dispatch spec
+/// 4.3), and one that couldn't be read may be read later.
+fn identity_refused(error: AppError) -> WalletError {
+    match &error {
+        AppError::Refused(AppRefusal::NotNow(reason)) if reason.contains("equivocated") => {
+            own_failure(SWAP_PROVIDER_EQUIVOCATED)
+        }
+        AppError::Refused(AppRefusal::NotNow(reason)) if reason.contains("no identity.json") => {
+            unanswered()
+        }
+        _ => error.into(),
+    }
 }
 
 /// Run the Dispatch's half of a lookup, if there is one, until the set is dropped.
@@ -298,6 +321,8 @@ async fn may_ask_now(app: &mut Paykit) -> Result<(), WalletError> {
     if app.app().reconcile_mode() {
         return Err(reconciling());
     }
+    // Not one that is paused, stopped or waiting for a recovery either.
+    app.app().may_attempt(false).map_err(AppError::Refused)?;
     Ok(())
 }
 
@@ -330,6 +355,12 @@ async fn ask(client: &RelayClient, url: Url, frame: Vec<u8>) -> Result<Vec<u8>, 
         .map_err(|_| unanswered())?;
     if response.status() != StatusCode::OK {
         return Err(unanswered());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_FRAME as u64)
+    {
+        return Err(unusable());
     }
     let mut answer = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unanswered())? {
@@ -388,19 +419,7 @@ impl NativeWallet {
                 })
             })
             .await?;
-        match lookup {
-            Ok(lookup) => Ok((lookup, reads)),
-            // Either nothing is held and nothing could be read, or the client refuses the
-            // identity for good, as one seen equivocating. Only the first is no answer.
-            Err(refused @ AppError::Refused(AppRefusal::NotNow(_))) => {
-                let read = reads.homeserver.get(provider, IDENTITY_PATH.into()).await;
-                Err(match read {
-                    Ok(Some(bytes)) if verifies(&provider, &bytes) => refused.into(),
-                    _ => unanswered(),
-                })
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok((lookup.map_err(identity_refused)?, reads))
     }
 
     /// Take the Dispatch's half of a lookup, which `dispatch` runs, or `identity` as it is
@@ -415,7 +434,10 @@ impl NativeWallet {
         };
         let answer = answer.map_err(|_| unanswered())?;
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.app_mut().finish_identity_lookup(answer).await?) })
+            Box::pin(async move {
+                let identity = app.app_mut().finish_identity_lookup(answer).await;
+                identity.map_err(identity_refused)
+            })
         })
         .await
     }
@@ -582,22 +604,25 @@ impl NativeWallet {
             || !leaves_time(&quote)
             || quote.valid_until <= now_s
             || quote.valid_until > now_s.saturating_add(QUOTE_LIFETIME_S)
-            // Nothing can be funded within no time.
-            || quote.fund_within_secs == 0
+            // Nothing can be funded within no time, nor once the contract has timed out.
+            || !(1..=quote.htlc_timeout_blocks.saturating_mul(BLOCK_S))
+                .contains(&quote.fund_within_secs)
         {
             return Err(unusable());
         }
         // The record keeps the frame as it came, which `swap.list` returns it as, but for its
         // bearer code (Section 6, "Kept messages"), which is outside the signed message.
-        let frame = match &checked.invite {
-            None => answer,
-            Some(code) => {
-                // A malformed code redeems nothing, and the commit would refuse it.
-                invite_code_hash(code).map_err(|_| unusable())?;
-                let mut frame: FrameDoc = parse_json(&answer).map_err(|_| unusable())?;
-                frame.invite = None;
-                serde_json::to_vec(&frame).map_err(|_| unusable())?
-            }
+        // A malformed code redeems nothing, and the commit would refuse it.
+        if let Some(code) = &checked.invite {
+            invite_code_hash(code).map_err(|_| unusable())?;
+        }
+        let spelled: Value = parse_json(&answer).map_err(|_| unusable())?;
+        let frame = if spelled.get("invite").is_none() {
+            answer
+        } else {
+            let mut frame: FrameDoc = parse_json(&answer).map_err(|_| unusable())?;
+            frame.invite = None;
+            serde_json::to_vec(&frame).map_err(|_| unusable())?
         };
         Ok(SwapQuoteAnswer::Quoted {
             quote: SwapQuote {
@@ -679,7 +704,9 @@ impl NativeWallet {
     /// the swap is asked. A caller that stops waiting ends the request, though the provider may
     /// have got it.
     ///
-    /// Refused as invalid input for a request that isn't a swap edge; with `swap_not_offered`
+    /// Refused as invalid input for a request that isn't a swap edge or has no amount; with
+    /// `swap_provider_equivocated` for a provider seen signing two versions of one
+    /// `identity.json`; with `swap_not_offered`
     /// when no app of the provider offers it over HTTPS; with `RetryLater`
     /// (`swap_quote_unanswered`) when the provider couldn't be reached or gave no answer; and
     /// with `swap_quote_invalid` for an answer that fails a check. The provider's own no is
@@ -702,6 +729,9 @@ impl NativeWallet {
                 respond_by: 0,
             };
             rfq.check().map_err(|_| WalletError::invalid("request"))?;
+            if rfq.amount_sat.0 == 0 {
+                return Err(WalletError::invalid("request"));
+            }
             let provider = self.may_ask(provider).await?;
             let client = RelayClient::new(self.relays)?;
             let takes = |offered: &Offered| offered.takes(&rfq);
@@ -747,7 +777,7 @@ mod tests {
         );
         let cert = AppCert::issue(&identity, cert).unwrap();
         let offered = |https: &str| {
-            let mut body = AppRecordBody::new(&cert, vec![], 0);
+            let mut body = AppRecordBody::new(&cert, vec!["swap.commit".into()], 0);
             let member = json!({"v": 1, "network": "regtest", "quote": {"https": https}});
             body.protocols
                 .insert(PROTOCOL.into(), member.as_object().cloned().unwrap());

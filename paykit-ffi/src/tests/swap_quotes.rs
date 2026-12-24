@@ -33,6 +33,8 @@ struct Answer {
     refusal: Option<Value>,
     /// Another invite code than its own.
     invite: Option<String>,
+    /// The quote's frame with `"invite": null`.
+    null_invite: bool,
     /// No invite code, as for an owner its lists admit, and the frame spelled in its own way.
     admitted: bool,
     /// The hash it names as the RFQ's.
@@ -156,6 +158,11 @@ fn answered(
         sign_frame(keys, cert, &recipient, &message.to_json().unwrap(), invite).unwrap();
     if answer.admitted {
         frame = own_spelling(&frame);
+    }
+    if answer.null_invite {
+        let mut spelled: Value = serde_json::from_slice(&frame).unwrap();
+        spelled["invite"] = Value::Null;
+        frame = serde_json::to_vec(&spelled).unwrap();
     }
     http("200 OK", &frame)
 }
@@ -426,6 +433,7 @@ fn test_swap_quote_answer_failing_a_check_is_refused() {
             // Longer than a quote lasts, and no time to fund in.
             quoting(json!({"valid_until": now_s + 301})),
             quoting(json!({"fund_within_secs": 0})),
+            quoting(json!({"fund_within_secs": 144 * 600 + 1})),
             // A refusal whose code isn't text.
             Answer {
                 refusal: Some(json!({"code": {"busy": null}, "reason": "Later"})),
@@ -482,6 +490,7 @@ fn test_swap_quote_not_offered_asks_nobody() {
         let provider = Provider::start(world, owner).await?;
         for change in [
             json!({"network": "bitcoin"}),
+            json!({"network": "liquid"}),
             json!({"v": 2}),
             json!({"quote": {"iroh": "node"}}),
             json!({"edges": []}),
@@ -811,6 +820,73 @@ fn test_swap_quote_of_an_unlisted_app_can_be_asked_again_while_nothing_is_read()
         world.unreachable("GET", &format!("/v1/{}/identity", provider.id()));
         let code = failure(&wallet, &provider, reverse()).await?;
         assert_eq!(code, "swap_quote_unanswered");
+        Ok(())
+    });
+}
+
+/// A frame that spells out that it has no invite code is kept without the member.
+#[test]
+fn test_swap_quote_drops_a_null_invite() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        provider.answers(Answer {
+            admitted: true,
+            null_invite: true,
+            ..Default::default()
+        });
+        let answer = wallet.clone().swap_quote(provider.id(), reverse()).await?;
+        let SwapQuoteAnswer::Quoted { quote } = answer else {
+            return Err("refused".into());
+        };
+        let frame: Value = serde_json::from_slice(&unb64(&quote.frame)?)?;
+        assert_eq!(frame.get("invite"), None);
+        Ok(())
+    });
+}
+
+/// A request for nothing asks nobody.
+#[test]
+fn test_swap_quote_refuses_a_zero_amount() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        let mut request = reverse();
+        request.amount_sat = 0;
+        let refused = wallet.clone().swap_quote(provider.id(), request).await;
+        assert!(matches!(refused, Err(WalletError::InvalidInput { .. })));
+        assert_eq!(provider.times_asked(), 0);
+        Ok(())
+    });
+}
+
+/// A provider seen signing two versions of one `identity.json` stays refused, also while its
+/// Homeserver is away.
+#[test]
+fn test_swap_quote_refuses_an_equivocating_provider_for_good() {
+    run(Backend::Scripted, async |world: &World| {
+        let (wallet, owner) = wallet(world, "asker", true).await?;
+        let provider = Provider::start(world, owner).await?;
+        wallet.clone().swap_offers(provider.id()).await?;
+        let doc = world
+            .files()
+            .identity_doc(&provider.public())
+            .ok_or("no identity.json")?;
+        let mut body = doc.body().clone();
+        body.record_max_age = Some(body.record_max_age.unwrap_or(30 * 24 * 60 * 60) - 1);
+        let other = IdentityDoc::sign(provider.identity.key(), body)?;
+        world.files().put(
+            provider.public(),
+            IDENTITY_PATH,
+            serde_json::to_vec(other.signed())?,
+        );
+        world.advance_ms(11 * 60 * 1_000);
+        for down in [false, true] {
+            world.files().set_down(down);
+            let code = failure(&wallet, &provider, reverse()).await?;
+            assert_eq!(code, "swap_provider_equivocated");
+        }
+        assert_eq!(provider.times_asked(), 0);
         Ok(())
     });
 }
