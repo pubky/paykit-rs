@@ -5,7 +5,7 @@ use crate::{
     fixed,
     self_enroll::{
         clear_records_replaced, keyring_of, map_restore_error, map_signer_error, own_secret,
-        paykit_protocols, retry_later, stored_origin, NO_USABLE_ANSWER,
+        paykit_protocols, retry_later, stored_origin,
     },
     LocalSigner, NativeWallet, SignerStore, WalletError, WalletHost,
 };
@@ -92,13 +92,15 @@ impl WalletHost {
     /// none: it finishes a start that had begun, and begins no second one. It begins another only
     /// where the first can't end: the Dispatch refused it for good and took no later one, no
     /// longer answers it under the key it was made for, went back to an earlier version, or lost
-    /// the account again. With no `loss`, an account that a start gave is lost again only once
-    /// the notice for it is permanent. Called again after it returned, it changes nothing.
+    /// the account again. An account that a start gave is lost again only once the notice for it
+    /// is permanent, or the Dispatch holds nothing of it. Called again after it returned, it
+    /// changes nothing.
     ///
     /// `WalletError::RetryLater` means that the Dispatch or the Homeserver gave no usable answer
-    /// for now, as in an outage, or that every copy of `identity.json` is older than the loss:
-    /// each call then gets one generation further. `WalletError::UpdateRequired` means that a
-    /// newer version of the signer wrote this device's records or the signer's backup: nothing
+    /// for now, as in an outage, or that the operator may still bring back an account that a
+    /// start gave. It also means that every copy of `identity.json` is older than the loss: each
+    /// call then gets one generation further. `WalletError::UpdateRequired` means that a newer
+    /// version of the signer wrote this device's records or the signer's backup: nothing
     /// changes, and the updated app goes on.
     ///
     /// Save the returned signer ID as after a restore. Then the wallet calls
@@ -251,9 +253,9 @@ enum Told {
     /// It serves the account, at this generation and version.
     Serves((u64, u64)),
     /// It can't serve it: it gives a recovery notice for this generation (Dispatch wire 7.6).
-    /// A notice that doesn't read, or a copy of `identity.json` that the identity key didn't
-    /// sign, is held as one for the newest generation it is known to have taken, which its
-    /// operator may still clear.
+    /// A notice that doesn't read or is about an earlier generation, or a copy of
+    /// `identity.json` that the identity key didn't sign, is held as one for the newest
+    /// generation it is known to have taken, which its operator may still clear.
     Notice { generation: u64, permanent: bool },
     /// It holds no version of it: an enrollment waits for one where `enrolled`, else it holds
     /// nothing at all.
@@ -284,6 +286,11 @@ impl StartAgain {
             // may have taken over, and is then the one that signs.
             survey = self.look().await?.1;
             cut_off.extend(unfound(&survey));
+        } else if self.loss.is_some() {
+            // The copies can be older than what the Dispatch took last. Without a loss given it
+            // was asked already.
+            let changed = retry_later("the account changed while it was read");
+            self.not_served(&held, &survey, lost, changed).await?;
         }
         // The user's tap is the confirmation.
         let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
@@ -473,7 +480,7 @@ impl StartAgain {
                     if notice.generation < held.delivered
                         && notice.reason != NoticeReason::MarkLost =>
                 {
-                    Err(retry_later(NO_USABLE_ANSWER))
+                    Ok(unread)
                 }
                 Ok(notice) => Ok(Told::Notice {
                     generation: notice.generation.max(held.delivered),
@@ -584,7 +591,7 @@ impl StartAgain {
             }
             // The signer returns a start the Dispatch refused for good as it is, without asking
             // whether a later one was taken meanwhile.
-            self.not_served(held, survey, lost, false, waits).await?;
+            self.not_served(held, survey, lost, waits).await?;
             return Ok(None);
         }
         let mut cut_off = finished.cut_off;
@@ -675,39 +682,36 @@ impl StartAgain {
         if !ends {
             return Err(error);
         }
-        self.not_served(held, survey, lost, true, error).await
+        self.not_served(held, survey, lost, error).await
     }
 
-    /// Ask the Dispatch whether another start may leave the one that wasn't finished behind:
-    /// `error` where it serves the account past the loss, or can't for now. Every other start
-    /// after an unfinished one is made on this answer. With `taken`, the Dispatch can have taken
-    /// the unfinished one and lost it again. Otherwise a notice for its generation is about a
-    /// start made elsewhere, which a loss from before it doesn't cover.
+    /// Ask the Dispatch before another start is made, over one that wasn't finished or over the
+    /// account the wallet's loss names: that start leaves behind whatever the Dispatch holds.
+    /// `error` where it serves the account past the loss.
+    ///
+    /// A notice that isn't permanent is about data the operator may still bring back. It allows
+    /// a start only for a generation that is given up already: one the loss covers or, with no
+    /// loss known, one that the start in these records leaves behind.
     async fn not_served(
         &self,
         held: &Held,
         survey: &KeyRecoverySurvey,
         lost: Option<Lost>,
-        taken: bool,
         error: WalletError,
     ) -> Result<(), WalletError> {
-        let another = match self.ask(held, survey).await? {
-            Told::Serves((generation, _)) => !past_the_loss(lost, survey, generation),
+        match self.ask(held, survey).await? {
+            Told::Serves((generation, _)) if past_the_loss(lost, survey, generation) => Err(error),
             Told::Notice {
-                permanent: true, ..
-            } => true,
-            // With no loss known, the start these records hold covers what it left behind only.
-            // The Dispatch can have taken it since, and its operator may still bring that back.
-            Told::Notice { generation, .. } => {
-                let covers = taken || !past_the_loss(lost, survey, generation);
-                left_behind(survey, generation) || (lost.is_some() && covers)
-            }
-            Told::Nothing { .. } => true,
-        };
-        if another {
-            Ok(())
-        } else {
-            Err(error)
+                generation,
+                permanent: false,
+            } => match lost {
+                Some(_) if past_the_loss(lost, survey, generation) => {
+                    Err(retry_later("the account may still come back"))
+                }
+                None if !left_behind(survey, generation) => Err(error),
+                Some(_) | None => Ok(()),
+            },
+            Told::Serves(_) | Told::Notice { .. } | Told::Nothing { .. } => Ok(()),
         }
     }
 

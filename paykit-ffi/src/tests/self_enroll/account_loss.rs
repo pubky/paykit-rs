@@ -751,12 +751,13 @@ fn test_start_account_again_past_a_changed_service_key() {
 
 /// A notice for the generation before the one the Dispatch took last comes from before that
 /// one, and starts nothing. Only one that says the mark is lost counts for the newest, since
-/// the Dispatch can't tell the generation any more (Dispatch wire 7.6). An answer it signs in an
-/// outage says nothing at all.
+/// the Dispatch can't tell the generation any more (Dispatch wire 7.6). A loss of that newest one
+/// starts another whatever such a notice says. An answer it signs in an outage says nothing.
 async fn on_what_a_notice_is_about(world: &World) -> TestResult {
     let names = [
         "earlier",
         "earlier, told",
+        "earlier than the loss",
         "mark lost",
         "mark lost, told",
         "busy",
@@ -798,10 +799,14 @@ async fn on_what_a_notice_is_about(world: &World) -> TestResult {
             },
         });
         let enrollments = world.enrollments_sent();
-        let told = case.ends_with("told").then(|| loss(FIRST));
+        let told = match case {
+            "earlier than the loss" => Some(loss(2)),
+            _ => case.ends_with("told").then(|| loss(FIRST)),
+        };
         let answer = own.start(Some(&saved), ORIGIN, told).await;
         let another = world.enrollments_sent() > enrollments;
-        assert_eq!(another, case.starts_with("mark"), "{case}: {answer:?}");
+        let lost = case.starts_with("mark") || case.ends_with("the loss");
+        assert_eq!(another, lost, "{case}: {answer:?}");
         assert_eq!(at_dispatch(world, &id).await?.hash(), held.hash(), "{case}");
         if case == "busy" {
             let failure = answer.as_ref().err().and_then(WalletError::failure);
@@ -1267,7 +1272,7 @@ fn test_start_account_again_past_an_alarm_with_no_loss_given() {
 /// The Dispatch shows an earlier version of the generation the first start gave, or lost that
 /// one, while the signer holds an alarm about it. The user tapped with the loss before: the
 /// alarm comes back each time it is cleared, so the call makes another start instead of
-/// stopping at it.
+/// stopping at it. For the lost one it waits until the operator says that it stays lost.
 async fn past_an_alarm_about_the_new_generation(world: &World) -> TestResult {
     let names = ["held", "met in the call", "lost again"];
     for (case, id) in names.into_iter().zip(identities(world, names).await?) {
@@ -1296,6 +1301,12 @@ async fn past_an_alarm_about_the_new_generation(world: &World) -> TestResult {
             lose(world, &id, false).await?;
             let read = wallet.receive().await;
             assert_eq!(code(&read).as_deref(), Some("dispatch_recovery_required"));
+            let enrollments = world.enrollments_sent();
+            let waits = own.start_again(&saved, FIRST).await;
+            let again = matches!(waits, Err(WalletError::RetryLater { .. }));
+            assert!(again, "{waits:?}");
+            assert_eq!(world.enrollments_sent(), enrollments);
+            Box::pin(world.retire(ORIGIN, &id, 2)).await?;
         }
         let first = own.start_again(&saved, FIRST).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
@@ -1556,12 +1567,21 @@ fn test_start_account_again_past_a_loss_met_on_the_way() {
 /// The Dispatch loses the account again before the wallet read the first start: that start is
 /// lost too, so the call makes another one instead of answering that it is done. So it does
 /// where the Dispatch lost all it knew of the account, and then answers that it doesn't host it.
+/// While the operator may still bring that start back, nothing changes, also where every copy of
+/// `identity.json` is from before it.
 async fn after_a_second_loss(world: &World) -> TestResult {
-    let cases = [(false, false), (false, true), (true, false), (true, true)];
-    let names = ["one", "two", "three", "four"];
-    for ((all, new_phone), id) in cases.into_iter().zip(identities(world, names).await?) {
-        let case = format!("all {all}, new phone {new_phone}");
+    let cases = [
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, true, false),
+    ];
+    let names = ["one", "two", "three", "four", "five"];
+    for ((all, new_phone, older), id) in cases.into_iter().zip(identities(world, names).await?) {
+        let case = format!("all {all}, new phone {new_phone}, older copies {older}");
         let (own, wallet, saved) = joined(world, &id).await?;
+        let before = published(world, &id).await?;
         lose(world, &id, false).await?;
         own.start_again(&saved, FIRST).await?;
         if all {
@@ -1574,6 +1594,34 @@ async fn after_a_second_loss(world: &World) -> TestResult {
             own.damage()?;
             own
         };
+        if older {
+            for (path, file) in [IDENTITY_PATH, SIGNER_BACKUP_PATH].into_iter().zip(before) {
+                publish(world, &id, path, &file.ok_or("no file")?).await?;
+            }
+        }
+        if !all {
+            let (files, records) = (published(world, &id).await?, here.signer_records()?);
+            let enrollments = world.enrollments_sent();
+            for _ in 0..2 {
+                let waits = here.start_again(&saved, FIRST).await;
+                let again = matches!(waits, Err(WalletError::RetryLater { .. }));
+                assert!(again, "{case}: {waits:?}");
+            }
+            assert_eq!(world.enrollments_sent(), enrollments, "{case}");
+            assert!(published(world, &id).await? == files, "{case}");
+            // Where the copies show that start, the signer is restored here first, and the next
+            // call goes on from that.
+            if older {
+                assert_eq!(here.signer_records()?, records, "{case}");
+            }
+            Box::pin(world.retire(ORIGIN, &id, 2)).await?;
+        }
+        if older {
+            // From those copies, each call gets one generation further.
+            let waits = here.start_again(&saved, FIRST).await;
+            let again = matches!(waits, Err(WalletError::RetryLater { .. }));
+            assert!(again, "{case}: {waits:?}");
+        }
         let first = here.start_again(&saved, FIRST).await;
         let first = first.map_err(|error| format!("{case}: {error:?}"))?;
         assert_eq!(first.records_replaced, !new_phone, "{case}");
